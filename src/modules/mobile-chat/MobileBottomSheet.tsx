@@ -31,8 +31,12 @@ export function MobileBottomSheet({
         />
         <Drawer.Content
           data-testid={testId}
-          className="fixed inset-x-0 bottom-0 z-[9930] flex max-h-[82dvh] flex-col rounded-t-2xl bg-[#FFFFFF] text-foreground shadow-2xl outline-none dark:bg-[#171B24]"
-          style={{ paddingBottom: 'max(12px, env(safe-area-inset-bottom))' }}
+          className="friday-gba-modal fixed inset-x-0 bottom-0 z-[9930] flex max-h-[82dvh] flex-col bg-[#FFFFFF] text-foreground shadow-2xl outline-none dark:bg-[#171B24]"
+          style={{
+            paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
+            // Keep the two bottom corners flush with the phone's safe area.
+            clipPath: 'polygon(0 4px, 2px 4px, 2px 2px, 4px 2px, 4px 0, calc(100% - 4px) 0, calc(100% - 4px) 2px, calc(100% - 2px) 2px, calc(100% - 2px) 4px, 100% 4px, 100% 100%, 0 100%)',
+          }}
         >
           {/* Swipe drag handle */}
           <div className="flex shrink-0 justify-center pb-1.5 pt-2.5">

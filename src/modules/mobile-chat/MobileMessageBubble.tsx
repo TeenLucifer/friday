@@ -6,7 +6,7 @@ import type {
   TouchEvent as ReactTouchEvent,
 } from 'react';
 import {
-  AtSign,
+  Trash2,
   Copy,
   CornerUpLeft,
   FileCode2,
@@ -24,12 +24,10 @@ import {
   formatOwnerDisplayName,
   formatStructuredMentionPreview,
   isImageArtifactPath,
-  isStructuredMentionId,
   loadAuthenticatedChatImageUrl,
   loadAuthenticatedSyncBlobUrl,
   lookupAuthoritativeAgentMeta,
   PokemonAvatar,
-  resolvePreferredStructuredMentionId,
   type AgentAvatarIndex,
   type ResolveStructuredMentionContext,
 } from '@/modules/group-chat';
@@ -44,16 +42,6 @@ export type MobileMessageQuote = {
   msgUid: string;
   senderName: string;
   excerpt: string;
-};
-
-export type MobileMessageMentionTarget = {
-  id: string;
-  displayName: string;
-  nodeId: string;
-  taskId: string;
-  sessionId?: string | null;
-  isOwner?: boolean;
-  avatarPokemonId?: number | null;
 };
 
 export type MobileMessageFileRef = {
@@ -100,8 +88,8 @@ export type MobileMessageBubbleProps = {
   onCloseActionBar?: () => void;
   onCopyMessage?: (text: string) => void;
   onQuoteMessage?: (quote: MobileMessageQuote) => void;
-  onMentionSender?: (target: MobileMessageMentionTarget) => void;
-  onPreviewImage?: (payload: { src: string; filename: string }) => void;
+  onDeleteMessage?: (msgUid: string) => void;
+  onPreviewImage?: (button: HTMLButtonElement) => void;
   onOpenFile?: (target: MobileFilePreviewTarget) => void;
   onAvatarTap?: (message: GroupMessage) => void;
 };
@@ -113,8 +101,7 @@ const LONG_PRESS_MOVE_THRESHOLD_PX = 10;
 const PILL_TOP_CLEARANCE_PX = 68;
 const PILL_FALLBACK_TOP_CLEARANCE_PX = 140;
 const PILL_VIEWPORT_PADDING_PX = 12;
-const ESTIMATED_THREE_ACTION_PILL_WIDTH_PX = 204;
-const ESTIMATED_TWO_ACTION_PILL_WIDTH_PX = 136;
+const ESTIMATED_ACTION_PILL_WIDTH_PX = 212;
 
 const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
   remarkGfm,
@@ -155,7 +142,7 @@ const MOBILE_MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['componen
   pre: ({ children, ...rest }) => (
     <pre
       {...rest}
-      className="my-2 max-w-full overflow-x-auto rounded-xl bg-black/10 p-2.5 text-[12px] leading-relaxed dark:bg-black/30"
+      className="my-2 max-w-full overflow-x-auto bg-black/10 p-2.5 text-[12px] leading-relaxed [clip-path:var(--gba-cut)] dark:bg-black/30"
     >
       {children}
     </pre>
@@ -366,7 +353,7 @@ function MobileMessageImage({
 }: {
   item: MobileMessageImageRef;
   blobSyncVersion: number;
-  onPreview?: (payload: { src: string; filename: string }) => void;
+  onPreview?: (button: HTMLButtonElement) => void;
 }) {
   // Async image load status for this attachment (`loading` | `loaded` | `failed`).
   const [loadState, setLoadState] = useState<{ src: string | null; failed: boolean }>({
@@ -416,13 +403,14 @@ function MobileMessageImage({
       <button
         type="button"
         data-testid="mobile-bubble-image"
-        onClick={() => onPreview?.({ src: loadState.src!, filename: item.filename })}
-        className="block max-w-full overflow-hidden rounded-xl focus:outline-none"
+        data-gallery-thumb=""
+        onClick={(event) => onPreview?.(event.currentTarget)}
+        className="block max-w-full overflow-hidden [clip-path:var(--gba-cut)] focus:outline-none"
       >
         <img
           src={loadState.src}
           alt={item.filename}
-          className="max-h-[260px] max-w-full rounded-xl object-cover"
+          className="max-h-[260px] max-w-full object-cover [clip-path:var(--gba-cut)]"
           loading="lazy"
         />
       </button>
@@ -432,7 +420,7 @@ function MobileMessageImage({
   return (
     <div
       data-testid="mobile-bubble-image-placeholder"
-      className="flex h-28 w-44 items-center justify-center gap-1.5 rounded-xl bg-black/[0.06] text-[12px] text-[#7C8598] dark:bg-white/[0.06]"
+      className="flex h-28 w-44 items-center justify-center gap-1.5 bg-black/[0.06] text-[12px] text-[#7C8598] [clip-path:var(--gba-cut)] dark:bg-white/[0.06]"
     >
       <ImageIcon className="h-4 w-4 shrink-0" />
       <span className="truncate px-2">{loadState.failed ? item.filename : '加载图片中…'}</span>
@@ -470,9 +458,7 @@ function computeActionPillPlacement(
     return { placeBelow, shiftX: 0 };
   }
 
-  const estimatedWidth = isSelf
-    ? ESTIMATED_TWO_ACTION_PILL_WIDTH_PX
-    : ESTIMATED_THREE_ACTION_PILL_WIDTH_PX;
+  const estimatedWidth = ESTIMATED_ACTION_PILL_WIDTH_PX;
   const minLeft = viewportLeft + PILL_VIEWPORT_PADDING_PX;
   const maxRight = viewportRight - PILL_VIEWPORT_PADDING_PX;
 
@@ -499,7 +485,7 @@ function computeActionPillPlacement(
  * - Zero heavy borders, 3-tier soft surfaces, soft translucent primary self-bubbles (`border-primary/25 bg-primary/15 text-foreground`)
  * - Zero role/level/node pills or desktop badges
  * - 36px pixel Pokémon avatar for others; zero avatar/name for self
- * - 400ms long-press floating pill bar (`复制 | 引用 | @TA`), cancelled if pointer moves >10px,
+ * - 400ms long-press floating pill bar (`复制 | 引用 | 删除`), cancelled if pointer moves >10px,
  *   clamped to viewport bounds, safe-area aware, and suppresses accidental trailing clicks
  */
 export const MobileMessageBubble = memo(function MobileMessageBubble({
@@ -520,7 +506,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
   onCloseActionBar,
   onCopyMessage,
   onQuoteMessage,
-  onMentionSender,
+  onDeleteMessage,
   onPreviewImage,
   onOpenFile,
   onAvatarTap,
@@ -658,7 +644,11 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
     }, 600);
   }, []);
 
+  const selectedText = useRef('');
   const openPillBar = useCallback(() => {
+    const selection = window.getSelection();
+    selectedText.current = selection?.rangeCount && bubbleRef.current?.contains(selection.getRangeAt(0).commonAncestorContainer)
+      ? selection.toString() : '';
     setPillPlacement(computeActionPillPlacement(bubbleRef.current, isSelf));
     onOpenActionBar?.(message.msgUid);
   }, [isSelf, message.msgUid, onOpenActionBar]);
@@ -751,38 +741,8 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
     event.stopPropagation();
   }, []);
 
-  const resolvedMentionTarget = useMemo(() => {
-    if (isSelf || isSystem) return null;
-    const resolvedAgentId = authMeta?.id ?? message.agentId?.trim() ?? null;
-    const resolvedTaskId = isOwner
-      ? COORDINATOR_TASK_ID
-      : (message.taskId?.trim() || resolvedAgentId || '');
-    const resolvedSessionId = message.sessionId ?? authMeta?.sessionId ?? null;
-    const mentionId = resolvePreferredStructuredMentionId({
-      nodeId: targetNodeId,
-      taskId: resolvedTaskId,
-      agentId: resolvedAgentId,
-      sessionId: resolvedSessionId,
-    });
-    if (!isStructuredMentionId(mentionId)) return null;
-    return {
-      id: mentionId,
-      taskId: resolvedTaskId,
-      sessionId: resolvedSessionId,
-    };
-  }, [
-    authMeta,
-    isOwner,
-    isSelf,
-    isSystem,
-    message.agentId,
-    message.sessionId,
-    message.taskId,
-    targetNodeId,
-  ]);
-
   const handleCopyAction = useCallback(() => {
-    const text = buildCopyableText(message, mentionContext);
+    const text = selectedText.current || buildCopyableText(message, mentionContext);
     onCopyMessage?.(text);
     onCloseActionBar?.();
   }, [mentionContext, message, onCloseActionBar, onCopyMessage]);
@@ -795,28 +755,6 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
     });
     onCloseActionBar?.();
   }, [mentionContext, message, onCloseActionBar, onQuoteMessage, senderDisplayName]);
-
-  const handleMentionAction = useCallback(() => {
-    if (!resolvedMentionTarget) return;
-    onMentionSender?.({
-      id: resolvedMentionTarget.id,
-      displayName: senderDisplayName,
-      nodeId: targetNodeId,
-      taskId: resolvedMentionTarget.taskId,
-      sessionId: resolvedMentionTarget.sessionId,
-      isOwner,
-      avatarPokemonId: resolvedAvatarPokemonId,
-    });
-    onCloseActionBar?.();
-  }, [
-    isOwner,
-    onCloseActionBar,
-    onMentionSender,
-    resolvedAvatarPokemonId,
-    resolvedMentionTarget,
-    senderDisplayName,
-    targetNodeId,
-  ]);
 
   if (isSystem) {
     return (
@@ -855,46 +793,46 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
             ? { transform: `translateX(${pillPlacement.shiftX}px)` }
             : undefined
         }
-        className={`absolute ${positionClass} ${alignClass} z-30 flex w-max items-center gap-0.5 whitespace-nowrap rounded-full bg-[#242B3A] px-1.5 py-1 text-[13px] font-medium text-white shadow-xl dark:bg-[#2D3548]`}
+        className={`!absolute ${positionClass} ${alignClass} friday-gba-menu z-30 flex w-max items-center gap-0.5 whitespace-nowrap px-2 py-1 text-[13px] font-medium text-foreground`}
       >
         <button
           type="button"
           data-testid={`mobile-bubble-action-copy-${message.msgUid}`}
           onClick={handleCopyAction}
-          className="inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 active:bg-white/15"
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-1 whitespace-nowrap px-2 py-1 active:bg-primary/15"
         >
           <Copy className="h-3.5 w-3.5 shrink-0" />
           <span>复制</span>
         </button>
-        <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/15" />
+        <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-border" />
         <button
           type="button"
           data-testid={`mobile-bubble-action-quote-${message.msgUid}`}
           onClick={handleQuoteAction}
-          className="inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 active:bg-white/15"
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-1 whitespace-nowrap px-2 py-1 active:bg-primary/15"
         >
           <CornerUpLeft className="h-3.5 w-3.5 shrink-0" />
           <span>引用</span>
         </button>
-        {!isSelf && resolvedMentionTarget !== null && (
-          <>
-            <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/15" />
-            <button
-              type="button"
-              data-testid={`mobile-bubble-action-mention-${message.msgUid}`}
-              onClick={handleMentionAction}
-              className="inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 active:bg-white/15"
-            >
-              <AtSign className="h-3.5 w-3.5 shrink-0" />
-              <span>@TA</span>
-            </button>
-          </>
-        )}
+        <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-border" />
+        <button
+          type="button"
+          data-testid={`mobile-bubble-action-delete-${message.msgUid}`}
+          disabled={!onDeleteMessage}
+          onClick={() => {
+            onCloseActionBar?.();
+            onDeleteMessage?.(message.msgUid);
+          }}
+          className="inline-flex min-h-[44px] shrink-0 items-center gap-1 whitespace-nowrap px-2 py-1 text-destructive active:bg-primary/15 disabled:opacity-50"
+        >
+          <Trash2 className="h-3.5 w-3.5 shrink-0" />
+          <span>删除</span>
+        </button>
       </div>
     );
   };
 
-  const bubbleBody = (
+  const bubbleContent = (
     <div
       ref={bubbleRef}
       data-testid={`mobile-message-bubble-${message.msgUid}`}
@@ -907,27 +845,25 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
       onTouchMove={handleTouchMove}
       onTouchEnd={clearLongPressTimer}
       onTouchCancel={clearLongPressTimer}
-      onClickCapture={handleBubbleClickCapture}
       onContextMenu={(event) => {
         event.preventDefault();
         clearLongPressTimer();
         openPillBar();
       }}
       style={{ WebkitTouchCallout: 'none' }}
-      className={`relative min-w-0 max-w-full select-none transition-all ${
+      className={`relative min-w-0 max-w-full select-text transition-colors ${
         isSelf
-          ? 'rounded-[18px] rounded-tr-[4px] border border-primary/25 bg-primary/15 px-3.5 py-2.5 text-foreground'
-          : 'rounded-[18px] rounded-tl-[4px] bg-[#FFFFFF] px-3.5 py-2.5 text-[#111827] dark:bg-[#1D222E] dark:text-[#E5E7EB]'
-      } ${actionBarOpen ? 'ring-2 ring-primary/50' : ''} ${
-        highlighted ? 'ring-2 ring-amber-400/80' : ''
+          ? 'friday-gba-card border border-primary/25 bg-primary/15 px-3.5 py-2.5 text-foreground'
+          : 'friday-gba-card bg-[#FFFFFF] px-3.5 py-2.5 text-[#111827] dark:bg-[#1D222E] dark:text-[#E5E7EB]'
+      } ${actionBarOpen ? 'ring-2 ring-inset ring-primary/50' : ''} ${
+        highlighted ? 'ring-2 ring-inset ring-amber-400/80' : ''
       }`}
     >
-      {renderPillBar()}
 
       {message.kind === 'report' ? (
         <div className="space-y-2">
           {reportBackground && (
-            <div className="rounded-xl bg-black/[0.04] px-2.5 py-2 text-[13px] leading-relaxed text-[#6B7280] dark:bg-white/[0.05] dark:text-[#9CA3AF]">
+            <div className="bg-black/[0.04] px-2.5 py-2 text-[13px] leading-relaxed text-[#6B7280] [clip-path:var(--gba-cut)] dark:bg-white/[0.05] dark:text-[#9CA3AF]">
               <div className="mb-0.5 text-[11px] font-medium text-[#7C8598]">背景</div>
               <p className="whitespace-pre-wrap break-words">{reportBackground}</p>
             </div>
@@ -986,7 +922,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
                   channelId,
                 })
               }
-              className={`flex min-h-[44px] w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors ${fileCardClass}`}
+              className={`flex min-h-[44px] w-full items-center gap-2.5 px-3 py-2 text-left transition-colors [clip-path:var(--gba-cut)] ${fileCardClass}`}
             >
               {isCodeFileName(file.title) ? (
                 <FileCode2 className="h-4 w-4 shrink-0 opacity-80" />
@@ -1001,6 +937,14 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
           ))}
         </div>
       )}
+    </div>
+  );
+
+  // Keep the toolbar outside the clipped bubble so the pixel corners don't crop it.
+  const bubbleBody = (
+    <div className="relative min-w-0 max-w-full" onClickCapture={handleBubbleClickCapture}>
+      {renderPillBar()}
+      {bubbleContent}
     </div>
   );
 
@@ -1036,7 +980,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
           data-testid={`mobile-message-avatar-${message.msgUid}`}
           aria-label={senderDisplayName}
           onClick={() => onAvatarTap?.(message)}
-          className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[#ECEFF4] focus:outline-none dark:bg-[#171B24]"
+          className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden bg-[#ECEFF4] [clip-path:var(--gba-cut)] focus:outline-none dark:bg-[#171B24]"
         >
           <PokemonAvatar
             taskId={isOwner ? COORDINATOR_TASK_ID : message.taskId}

@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, FileText, Image as ImageIcon, Loader2, Search, X } from 'lucide-react';
+import { ChevronLeft, FileText, Image as ImageIcon, Search, X } from 'lucide-react';
 
 import {
+  FRIDAY_GROUP_MESSAGE_DELETED_EVENT,
+  type DeleteGroupMessageEventDetail,
   extractCloudCliAssetImageFilename,
   formatStructuredMentionPreview,
   GroupChannelAvatar,
@@ -12,6 +14,7 @@ import {
   resolveChannelDisplay,
   useGroupChat,
   type ResolveStructuredMentionContext,
+  PixelBusyMatrix,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { api } from '@/shared/api';
@@ -22,6 +25,7 @@ import type {
   GroupMessageSearchKind,
   GroupMessageSearchPayload,
 } from '@/shared/types';
+import { useMobileGallery } from '@/modules/mobile-chat/hooks/useMobileGallery';
 import { ImageLightboxModal } from '@/shared/ui';
 
 export type MobileChatSearchViewProps = {
@@ -175,7 +179,7 @@ function SearchThumb({
   onPreview,
 }: {
   item: SearchImageRef;
-  onPreview: (payload: { src: string; filename: string }) => void;
+  onPreview: (button: HTMLButtonElement) => void;
 }) {
   // Resolved authenticated object URL for this thumbnail preview.
   const [src, setSrc] = useState<string | null>(null);
@@ -218,9 +222,10 @@ function SearchThumb({
       type="button"
       onClick={(event) => {
         event.stopPropagation();
-        if (src) onPreview({ src, filename: item.filename });
+        if (src) onPreview(event.currentTarget);
       }}
-      className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[#ECEFF4] dark:bg-[#252B3B]"
+      data-gallery-thumb=""
+      className="friday-gba-card flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-[#ECEFF4] dark:bg-[#252B3B]"
     >
       {src ? (
         <img src={src} alt={item.filename} className="h-full w-full object-cover" />
@@ -254,10 +259,13 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
   const [kind, setKind] = useState<GroupMessageSearchKind>('all');
   // Selected time range filter pill.
   const [timeRange, setTimeRange] = useState<SearchTimeFilter>('all');
-  // Accumulated deduplicated message search hits.
-  const [items, setItems] = useState<GroupMessage[]>([]);
-  // Total hits count reported by backend search API.
-  const [total, setTotal] = useState(0);
+  // Rows and count must change together when a deletion is delivered twice (HTTP + WS).
+  const [{ items, total }, setResults] = useState<{ items: GroupMessage[]; total: number }>({
+    items: [],
+    total: 0,
+  });
+  // Retain deletions for this search view so a late page cannot restore a removed hit.
+  const deletedHits = useRef(new Set<string>());
   // True when more paginated search results exist on the server.
   const [hasMore, setHasMore] = useState(false);
   // True while the primary search request is in flight.
@@ -266,8 +274,7 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   // Error text when the search request fails.
   const [error, setError] = useState<string | null>(null);
-  // Active full-screen image lightbox payload.
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(null);
+  const { gallery, openGallery, closeGallery } = useMobileGallery();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const requestSeqRef = useRef(0);
@@ -276,21 +283,40 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
   const isGlobalMode = !channelId;
 
   useEffect(() => {
+    const handleDeleted = (event: Event) => {
+      const detail = (event as CustomEvent<DeleteGroupMessageEventDetail>).detail;
+      if (!detail?.msgUid || (channelId && channelId !== detail.channelId)) return;
+      const key = detail.channelId + '::' + detail.msgUid;
+      if (deletedHits.current.has(key)) return;
+      deletedHits.current.add(key);
+      setResults((prev) => {
+        const remaining = prev.items.filter((msg) =>
+          msg.msgUid !== detail.msgUid || (msg.channelId || channelId || 'group') !== detail.channelId,
+        );
+        if (remaining.length === prev.items.length) return prev;
+        return { items: remaining, total: Math.max(0, prev.total - 1) };
+      });
+    };
+    window.addEventListener(FRIDAY_GROUP_MESSAGE_DELETED_EVENT, handleDeleted);
+    return () => window.removeEventListener(FRIDAY_GROUP_MESSAGE_DELETED_EVENT, handleDeleted);
+  }, [channelId]);
+
+  useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
   // Register lightbox overlay dismiss handler for hardware/browser back key (M-P1-2).
   useEffect(() => {
     if (!registerOverlayDismiss) return undefined;
-    if (lightboxImage) {
-      registerOverlayDismiss(() => setLightboxImage(null));
+    if (gallery) {
+      registerOverlayDismiss(closeGallery);
     } else {
       registerOverlayDismiss(null);
     }
     return () => {
       registerOverlayDismiss(null);
     };
-  }, [lightboxImage, registerOverlayDismiss]);
+  }, [closeGallery, gallery, registerOverlayDismiss]);
 
   // Abort any in-flight search or pagination request on unmount.
   useEffect(() => {
@@ -373,12 +399,14 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
         const payload = await response.json().catch(() => null);
         if (seq !== requestSeqRef.current || controller?.signal.aborted) return;
         const normalized = normalizeSearchResponse(payload);
-        setItems((prev) =>
-          append
-            ? mergeUniqueMessages(prev, normalized.items, channelId)
-            : mergeUniqueMessages([], normalized.items, channelId),
+        const hits = normalized.items.filter((msg) =>
+          !deletedHits.current.has((msg.channelId || channelId || 'group') + '::' + msg.msgUid),
         );
-        setTotal(normalized.total);
+        const removed = normalized.items.length - hits.length;
+        setResults((prev) => ({
+          items: mergeUniqueMessages(append ? prev.items : [], hits, channelId),
+          total: Math.max(0, normalized.total - removed),
+        }));
         setHasMore(normalized.hasMore);
       } catch (err) {
         if (controller?.signal.aborted || seq !== requestSeqRef.current) return;
@@ -417,13 +445,12 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
   const displayedLoading = shouldQueryMessages && isLoading;
   const displayedError = shouldQueryMessages ? error : null;
 
-  const placeholder = channelId
-    ? `搜索 ${channelTitleById.get(channelId) || '当前会话'} 的聊天记录`
-    : '搜索会话或聊天记录';
+  const placeholder = channelId ? '搜索聊天记录…' : '搜索…';
 
   return (
     <div
       data-testid="mobile-chat-search-view"
+      data-mobile-gallery=""
       className="flex h-full w-full flex-col overflow-hidden bg-[#F4F5F7] text-[#111827] dark:bg-[#0D0F14] dark:text-[#F3F4F6]"
     >
       {/* Topbar with borderless search pill */}
@@ -472,9 +499,8 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
         </div>
 
         {/* Media & time filter pills */}
-        <div className="mt-1 flex items-center gap-1.5 overflow-x-auto px-3.5">
+        <div className="mt-1 grid grid-cols-4 gap-1 px-3">
           {([
-            { id: 'all', label: '全部' },
             { id: 'image', label: '图片' },
             { id: 'file', label: '文件' },
           ] as const).map((pill) => {
@@ -484,8 +510,9 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                 key={pill.id}
                 type="button"
                 data-testid={`mobile-search-kind-${pill.id}`}
-                onClick={() => setKind(pill.id)}
-                className={`shrink-0 rounded-full px-3 py-1 text-[13px] font-medium transition-colors ${
+                aria-pressed={active}
+                onClick={() => setKind(active ? 'all' : pill.id)}
+                className={`friday-gba-btn-secondary min-h-[44px] min-w-0 whitespace-nowrap px-1 text-[13px] font-medium transition-colors ${
                   active
                     ? 'bg-[#2563EB] text-white'
                     : 'bg-[#ECEFF4] text-[#6B7280] dark:bg-[#1D222E] dark:text-[#9CA3AF]'
@@ -496,10 +523,7 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
             );
           })}
 
-          <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-black/10 dark:bg-white/10" />
-
           {([
-            { id: 'all', label: '全部时间' },
             { id: '7d', label: '近 7 天' },
             { id: '30d', label: '近 30 天' },
           ] as const).map((pill) => {
@@ -509,8 +533,9 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                 key={pill.id}
                 type="button"
                 data-testid={`mobile-search-time-${pill.id}`}
-                onClick={() => setTimeRange(pill.id)}
-                className={`shrink-0 rounded-full px-3 py-1 text-[13px] font-medium transition-colors ${
+                aria-pressed={active}
+                onClick={() => setTimeRange(active ? 'all' : pill.id)}
+                className={`friday-gba-btn-secondary min-h-[44px] min-w-0 whitespace-nowrap px-1 text-[13px] font-medium transition-colors ${
                   active
                     ? 'bg-[#2563EB]/15 text-[#2563EB] dark:bg-[#2563EB]/25 dark:text-[#93C5FD]'
                     : 'bg-[#ECEFF4] text-[#6B7280] dark:bg-[#1D222E] dark:text-[#9CA3AF]'
@@ -539,7 +564,7 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
             {matchedChannels.length > 0 && (
               <section data-testid="mobile-search-channels-section">
                 <div className="mb-1.5 px-1 text-[12px] font-medium text-[#7C8598]">会话</div>
-                <div className="overflow-hidden rounded-2xl bg-[#FFFFFF] dark:bg-[#171B24]">
+                <div className="friday-gba-card overflow-hidden bg-[#FFFFFF] dark:bg-[#171B24]">
                   {matchedChannels.map((ch, idx) => {
                     const display = resolveChannelDisplay(ch, agentAvatarIndex);
                     return (
@@ -583,19 +608,19 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
 
               {displayedLoading ? (
                 <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-[#7C8598]">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>正在搜索…</span>
+                  <PixelBusyMatrix className="h-4 w-4" />
+                  <span>搜索中…</span>
                 </div>
               ) : displayedError ? (
-                <div className="rounded-2xl bg-[#FFFFFF] px-4 py-8 text-center text-[13px] text-red-500 dark:bg-[#171B24] dark:text-red-400">
+                <div className="friday-gba-card bg-[#FFFFFF] px-4 py-8 text-center text-[13px] text-red-500 dark:bg-[#171B24] dark:text-red-400">
                   {displayedError}
                 </div>
-              ) : displayedItems.length === 0 ? (
+              ) : displayedItems.length === 0 && !displayedHasMore ? (
                 <div
                   data-testid="mobile-search-empty"
-                  className="rounded-2xl bg-[#FFFFFF] px-4 py-10 text-center text-[13px] text-[#7C8598] dark:bg-[#171B24]"
+                  className="friday-gba-card bg-[#FFFFFF] px-4 py-10 text-center text-[13px] text-[#7C8598] dark:bg-[#171B24]"
                 >
-                  未找到匹配的聊天记录
+                  无匹配消息
                 </div>
               ) : (
                 <div className="flex flex-col gap-2">
@@ -613,17 +638,18 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                     return (
                       <div
                         key={getMessageDedupeKey(msg, hitChannelId)}
+                        data-media-channel={hitChannelId}
                         role="button"
                         tabIndex={0}
                         data-testid={`mobile-search-hit-${msg.msgUid}`}
                         onClick={() => onSelectHit(hitChannelId, msg.msgUid)}
                         onKeyDown={(event) => {
-                          if (event.key === 'Enter' || event.key === ' ') {
+                          if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                             event.preventDefault();
                             onSelectHit(hitChannelId, msg.msgUid);
                           }
                         }}
-                        className="cursor-pointer rounded-2xl bg-[#FFFFFF] px-3.5 py-3 text-left transition-colors active:bg-[#ECEFF4] dark:bg-[#171B24] dark:active:bg-[#1D222E]"
+                        className="friday-gba-card cursor-pointer bg-[#FFFFFF] px-3.5 py-3 text-left transition-colors active:bg-[#ECEFF4] dark:bg-[#171B24] dark:active:bg-[#1D222E]"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-1.5">
@@ -649,11 +675,11 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
 
                         {images.length > 0 && (
                           <div className="mt-2 flex flex-wrap gap-1.5">
-                            {images.slice(0, 4).map((img) => (
+                            {images.map((img) => (
                               <SearchThumb
                                 key={img.key}
                                 item={img}
-                                onPreview={setLightboxImage}
+                                onPreview={openGallery}
                               />
                             ))}
                           </div>
@@ -682,11 +708,11 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                       data-testid="mobile-search-load-more"
                       disabled={isLoadingMore}
                       onClick={() => void runSearch(displayedItems.length, true)}
-                      className="mt-1 flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-2xl bg-[#FFFFFF] text-[14px] font-medium text-[#2563EB] active:bg-[#ECEFF4] disabled:opacity-50 dark:bg-[#171B24] dark:text-[#60A5FA]"
+                      className="friday-gba-card mt-1 flex min-h-[44px] w-full items-center justify-center gap-1.5 bg-[#FFFFFF] text-[14px] font-medium text-[#2563EB] active:bg-[#ECEFF4] disabled:opacity-50 dark:bg-[#171B24] dark:text-[#60A5FA]"
                     >
                       {isLoadingMore ? (
                         <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <PixelBusyMatrix className="h-4 w-4" />
                           <span>加载中…</span>
                         </>
                       ) : (
@@ -701,11 +727,11 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
         )}
       </div>
 
-      {lightboxImage && (
+      {gallery && (
         <ImageLightboxModal
-          src={lightboxImage.src}
-          filename={lightboxImage.filename}
-          onClose={() => setLightboxImage(null)}
+          items={gallery.items}
+          initialIndex={gallery.initialIndex}
+          onClose={closeGallery}
         />
       )}
     </div>

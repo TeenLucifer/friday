@@ -56,6 +56,7 @@ const harness = vi.hoisted(() => ({
     openKanban: () => void;
     openQuotaBoard?: () => void;
     openPokedexBoard?: () => void;
+    openNewTerminal?: () => void;
     openTaskFile: (filePath: string, nodeId?: string) => void;
     openTaskSession: (
       binding: { provider: 'agy' | 'codex' | 'claude' | 'cursor'; id: string; label?: string },
@@ -520,7 +521,7 @@ test('shows FRIDAY pixel home watermark on fresh load, omits legacy WorkspaceTas
     </PaletteOpsProvider>,
   );
 
-  // 1. Fresh load defaults to the FRIDAY dark-silver pixel home screen (dino + silver logo + drifting sprites, 0 open tabs).
+  // 1. Fresh load defaults to the quiet FRIDAY GBA home card (zero 72-sprite marquee, 0 open tabs).
   const home = screen.getByTestId('friday-home-watermark');
   expect(home).toBeTruthy();
   expect(screen.queryByTestId('mock-kanban-board')).toBeNull();
@@ -531,16 +532,12 @@ test('shows FRIDAY pixel home watermark on fresh load, omits legacy WorkspaceTas
   expect(logoSvg.getAttribute('shape-rendering')).toBe('crispEdges');
   expect(logoSvg.getAttribute('data-variant')).toBe('silver');
   expect(logoSvg.innerHTML).toContain('#9aa4c2');
-  const spriteBackdrop = within(home).getByTestId('friday-home-sprite-backdrop');
-  expect(spriteBackdrop.getAttribute('aria-hidden')).toBe('true');
-  expect(spriteBackdrop.className).toContain('opacity-15');
-  expect(spriteBackdrop.className).toContain('dark:opacity-20');
-  const spriteImages = spriteBackdrop.querySelectorAll('img[src^="/avatars/pokemon/"]');
-  expect(spriteImages.length).toBeGreaterThanOrEqual(32);
-  expect(spriteImages[0]?.className).toMatch(/\bh-(20|24)\b/);
+  expect(within(home).queryByTestId('friday-home-sprite-backdrop')).toBeNull();
 
-  // 1b. Clicking the `工作台` quick-entry opens unified Workbench with NO global WorkspaceTaskContextBar.
-  fireEvent.click(screen.getByTestId('home-entry-workbench'));
+  // 1b. Opening unified Workbench via workspaceActions has NO global WorkspaceTaskContextBar.
+  act(() => {
+    harness.registeredWorkspaceActions?.openKanban?.();
+  });
   expect(screen.getByTestId('mock-kanban-board')).toBeTruthy();
   expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
 
@@ -759,9 +756,7 @@ test('Agent session terminal tab detaches without killing PTY on close while pla
       'task-beta',
       'local',
     );
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', { key: '`', code: 'Backquote', ctrlKey: true, bubbles: true, cancelable: true }),
-    );
+    harness.registeredWorkspaceActions?.openNewTerminal?.();
   });
 
   const terminalPanels = (harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal');
@@ -905,23 +900,22 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(within(home).getByTestId('pixel-dino-mark')).toBeTruthy();
     const logoSvg = within(home).getByRole('img', { name: 'FRIDAY' });
     expect(logoSvg.getAttribute('data-variant')).toBe('silver');
-    const spriteBackdrop = within(home).getByTestId('friday-home-sprite-backdrop');
-    expect(within(spriteBackdrop).getByTestId('friday-home-sprite-lane-1')).toBeTruthy();
-    expect(within(spriteBackdrop).getByTestId('friday-home-sprite-lane-4')).toBeTruthy();
+    expect(within(home).queryByTestId('friday-home-sprite-backdrop')).toBeNull();
     expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC · WIN ONLINE');
-    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('新建终端');
+    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('终端');
     expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain(getQuickJumpShortcutLabel());
     expect(getQuickJumpShortcutLabel('MacIntel')).toBe('⌘K');
     expect(getQuickJumpShortcutLabel('Win32')).toBe('Ctrl+K');
     expect(getQuickJumpShortcutLabel('Linux x86_64')).toBe('Ctrl+K');
     expect(activePanelEvents).toContain('home');
 
-    // Only the 2 unified buttons exist: 聊天 / 工作台 (matching the left Activity Rail 100%).
-    const buttons = within(home).getAllByRole('button');
-    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['聊天', '工作台']);
+    // Duplicate entry buttons are removed from watermark (navigation lives in the left pixel Rail).
+    expect(within(home).queryAllByRole('button')).toHaveLength(0);
 
-    // 1. Click `聊天` -> opens Group Chat panel.
-    fireEvent.click(screen.getByTestId('home-entry-chat'));
+    // 1. Opening Group Chat via callback mounts panel cleanly.
+    act(() => {
+      harness.openGroupChatCallback?.();
+    });
     expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
 
     // Closing the only tab returns to the FRIDAY pixel home screen and notifies `home`.
@@ -931,8 +925,10 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
     expect(activePanelEvents[activePanelEvents.length - 1]).toBe('home');
 
-    // 2. Click `工作台` -> opens single-page unified 工作台 panel showing BOTH Projects wall & Team wall.
-    fireEvent.click(screen.getByTestId('home-entry-workbench'));
+    // 2. Opening Workbench via workspaceActions mounts single-page unified 工作台 panel.
+    act(() => {
+      harness.registeredWorkspaceActions?.openKanban?.();
+    });
     expect(screen.queryByTestId('workbench-view-switcher')).toBeNull();
     expect(screen.getByTestId('workbench-filter-bar')).toBeTruthy();
     expect(screen.getByTestId('workbench-dock-panel')).toBeTruthy();
@@ -952,7 +948,8 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(winTab.getAttribute('role')).toBe('tab');
     expect(localTab.querySelector('[data-pixel-icon="pokeball"]')).toBeNull();
     expect(localTab.querySelector('span.rounded-full')).toBeTruthy();
-    expect(localTab.className.includes('bg-[var(--surface-active)]')).toBe(true);
+    expect(localTab.className.includes('friday-gba-card')).toBe(true);
+    expect(localTab.getAttribute('data-selected')).toBe('true');
     expect(localTab.getAttribute('aria-selected')).toBe('true');
     expect(winTab.getAttribute('aria-selected')).toBe('false');
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
@@ -1012,10 +1009,8 @@ test('DockWatermark falls back to FRIDAY ONLINE when node context has only gener
   );
 
   expect(screen.getByTestId('friday-home-status').textContent).toContain('FRIDAY ONLINE');
-  fireEvent.click(screen.getByTestId('home-entry-chat'));
-  fireEvent.click(screen.getByTestId('home-entry-workbench'));
-  expect(openGroupChat).toHaveBeenCalledTimes(1);
-  expect(openKanban).toHaveBeenCalledTimes(1);
+  expect(screen.queryByTestId('home-entry-chat')).toBeNull();
+  expect(screen.queryByTestId('home-entry-workbench')).toBeNull();
 });
 
 test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, sessionId, and nodeId across terminal, quota-board, and close transitions', () => {

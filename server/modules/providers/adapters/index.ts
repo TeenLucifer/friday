@@ -3,6 +3,7 @@ import {
   SUPPORTED_AGENT_PROVIDERS,
   type AgentProviderAdapter,
   type ProviderInstallProbe,
+  type ProviderModelOption,
   type SupportedAgentProvider,
 } from '@/modules/providers/adapter.types.js';
 import { AgyProviderAdapter } from '@/modules/providers/adapters/agy.adapter.js';
@@ -52,6 +53,7 @@ export type ProbeAvailableProvidersOptions = {
   refresh?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  homeDir?: string;
   cacheTtlMs?: number;
   now?: () => number;
   adapters?: readonly AgentProviderAdapter[];
@@ -66,7 +68,7 @@ export async function probeAvailableProviders(
 ): Promise<{ providers: ProviderInstallProbe[]; probedAt: string; cached: boolean }> {
   const nowMs = options.now ? options.now() : Date.now();
   const ttlMs = options.cacheTtlMs ?? DEFAULT_AVAILABLE_CACHE_TTL_MS;
-  const usesCustomContext = Boolean(options.env || options.platform || options.adapters);
+  const usesCustomContext = Boolean(options.env || options.platform || options.homeDir || options.adapters);
 
   if (!options.refresh && !usesCustomContext && availableCache && nowMs - availableCache.probedAtMs < ttlMs) {
     return {
@@ -83,7 +85,30 @@ export async function probeAvailableProviders(
   const targetAdapters = options.adapters ?? listProviderAdapters();
   const runProbe = async (): Promise<{ providers: ProviderInstallProbe[]; probedAt: string; cached: boolean }> => {
     const settled = await Promise.allSettled(
-      targetAdapters.map((adapter) => adapter.probeInstalled(options.env, options.platform)),
+      targetAdapters.map(async (adapter): Promise<ProviderInstallProbe> => {
+        const probe = await adapter.probeInstalled(options.env, options.platform);
+        if (probe.models !== undefined) {
+          return probe;
+        }
+        if (!probe.installed || !probe.supportsManagedAgent || typeof adapter.probeModels !== 'function') {
+          return { ...probe, models: [] };
+        }
+        let models: ProviderModelOption[] = [];
+        try {
+          const discovered = await adapter.probeModels({
+            binaryPath: probe.binaryPath,
+            env: options.env,
+            platform: options.platform,
+            homeDir: options.homeDir,
+          });
+          if (Array.isArray(discovered)) {
+            models = discovered;
+          }
+        } catch {
+          models = [];
+        }
+        return { ...probe, models };
+      }),
     );
     const providers: ProviderInstallProbe[] = settled.map((result, idx) => {
       const adapter = targetAdapters[idx]!;
@@ -99,6 +124,7 @@ export async function probeAvailableProviders(
         binaryPath: null,
         version: null,
         supportsManagedAgent: false,
+        models: [],
         diagnostics: `探测 ${cliLabel} 失败`,
       };
     });
@@ -146,14 +172,22 @@ export {
   resolvePiSessionFilePath,
 } from '@/modules/providers/adapters/pi.adapter.js';
 export {
+  buildProviderModelLaunchArgs,
   findExecutableInPath,
   MANAGED_RULES_MIRROR_HEADER,
+  MODEL_PROBE_TIMEOUT_MS,
   probeCliProviderBinary,
   registerHandoffDigestExtractor,
+  runCliTextProbe,
   SAFE_ADAPTER_SESSION_ID_PATTERN,
+  SAFE_MODEL_ID_PATTERN,
+  SAFE_REASONING_EFFORT_PATTERN,
   sanitizeAddDirs,
   sanitizeAgentIdForFilename,
   sanitizeSafeCliPath,
+  sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
+  stripAnsiAndSpinnerFrames,
   syncManagedRulesMirror,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';

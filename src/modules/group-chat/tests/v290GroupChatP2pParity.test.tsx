@@ -92,20 +92,21 @@ test('GroupChatMembersSidebar disables terminal open on offline remote project m
 
   const linuxRow = screen.getByTestId('chat-member-row-node-linux-p2p-audit-sess-linux');
   assert.equal(linuxRow.getAttribute('data-node-offline'), 'true');
-  assert.ok(within(linuxRow).getByTestId('project-member-offline-badge-node-linux-linux-dev'));
-  const linuxTerminalBtn = within(linuxRow).getByRole('button', {
-    name: /Linux 工程（节点离线，暂不可打开终端）/,
-  }) as HTMLButtonElement;
-  assert.equal(linuxTerminalBtn.disabled, true);
-  assert.ok((linuxTerminalBtn.getAttribute('title') ?? '').includes('所属节点已离线'));
-
-  fireEvent.click(linuxTerminalBtn);
+  assert.ok(linuxRow.textContent?.includes('离线'));
+  // Left-click still opens read-only agent profile, while right-click -> 打开终端 is disabled for offline remote node.
+  fireEvent.contextMenu(linuxRow);
+  const linuxTerminalMenuBtn = within(screen.getByTestId('chat-member-context-menu'))
+    .getByText('打开终端')
+    .closest('button') as HTMLButtonElement;
+  assert.equal(linuxTerminalMenuBtn.disabled, true);
+  fireEvent.click(linuxTerminalMenuBtn);
   assert.equal(onOpenTerminal.mock.calls.length, 0);
 
-  // Online local member remains clickable.
+  // Online local member opens terminal cleanly via right-click -> 打开终端.
   const macRow = screen.getByTestId('chat-member-row-local-p2p-audit-sess-mac');
   assert.equal(macRow.getAttribute('data-node-offline'), 'false');
-  fireEvent.click(within(macRow).getByRole('button', { name: '打开 Mac 工程 终端' }));
+  fireEvent.contextMenu(macRow);
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('打开终端'));
   assert.equal(onOpenTerminal.mock.calls.length, 1);
 });
 

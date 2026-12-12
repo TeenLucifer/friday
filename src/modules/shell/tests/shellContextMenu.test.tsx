@@ -7,24 +7,35 @@ import '@/modules/i18n';
 import ShellContextMenu from '@/modules/shell/ShellContextMenu';
 
 const copyText = vi.hoisted(() => vi.fn(async () => true));
-vi.mock('@/shared/utils', () => ({ copyTextToClipboard: copyText }));
+vi.mock('@/shared/utils', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    copyTextToClipboard: copyText,
+  };
+});
 
-function setup(selection = 'selected terminal text', readOnly = false) {
+function setup(selection = 'selected terminal text', readOnly = false, sessionKey = 'sess-1') {
   const containerRef = createRef<HTMLDivElement>();
   const terminal = { getSelection: () => selection, paste: vi.fn(), selectAll: vi.fn(), clear: vi.fn(), focus: vi.fn(), options: { disableStdin: readOnly } };
   const terminalRef = { current: terminal as unknown as Terminal | null };
-  const app = render(<><div ref={containerRef} /><ShellContextMenu containerRef={containerRef} terminalRef={terminalRef} /></>);
+  const app = render(
+    <>
+      <div ref={containerRef} />
+      <ShellContextMenu containerRef={containerRef} terminalRef={terminalRef} sessionKey={sessionKey} />
+    </>,
+  );
   const open = () => {
     const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 });
     act(() => { containerRef.current!.dispatchEvent(event); });
     return event;
   };
-  return { ...app, open, terminal, terminalRef };
+  return { ...app, open, terminal, terminalRef, containerRef };
 }
 
 beforeEach(() => {
   copyText.mockClear();
-  vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { readText: vi.fn(async () => 'pasted\ntext') } });
+  vi.stubGlobal('navigator', { platform: 'MacIntel', clipboard: { readText: vi.fn(async () => 'pasted text') } });
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -44,7 +55,7 @@ test('paste goes through xterm paste rather than raw input, and select all keeps
   const { open, terminal } = setup();
   open();
   fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
-  await waitFor(() => expect(terminal.paste).toHaveBeenCalledWith('pasted\ntext'));
+  await waitFor(() => expect(terminal.paste).toHaveBeenCalledWith('pasted text'));
   expect(screen.queryByRole('menu')).toBeNull();
   open();
   fireEvent.click(screen.getByRole('menuitem', { name: '全选' }));
@@ -108,4 +119,87 @@ test('clear menu item clears the terminal buffer and restores focus', () => {
   expect(terminal.clear).toHaveBeenCalledOnce();
   expect(terminal.focus).toHaveBeenCalled();
   expect(screen.queryByRole('menu')).toBeNull();
+});
+
+test('171 desktop right-click multiline paste requires confirmation: zero writes before confirm, cancel writes nothing, confirm writes once', async () => {
+  navigator.clipboard.readText = vi.fn(async () => 'QA-line-1\nQA-line-2');
+  const { open, terminal } = setup('');
+
+  // 1. Click paste -> zero writes before confirm, opens confirmation dialog
+  open();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
+  });
+  expect(terminal.paste).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog')).toBeTruthy();
+  expect(screen.getByTestId('shell-multiline-paste-preview').textContent).toContain('QA-line-1');
+
+  // 2. Cancel -> zero writes
+  fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-cancel'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(terminal.paste).not.toHaveBeenCalled();
+
+  // 3. Re-open & confirm -> writes exact multiline payload once
+  open();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
+  });
+  expect(terminal.paste).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
+  expect(terminal.paste).toHaveBeenCalledTimes(1);
+  expect(terminal.paste).toHaveBeenCalledWith('QA-line-1\nQA-line-2');
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+test('171 native paste event intercepts multiline text before xterm writes, lets single-line & image pastes pass through, and discards on session switch', () => {
+  const { containerRef, terminal, rerender, terminalRef } = setup('', false, 'sess-A');
+
+  const dispatchPaste = (text: string, files: File[] = []) => {
+    const evt = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(evt, 'clipboardData', {
+      value: {
+        files,
+        items: files.map((f) => ({ kind: 'file', type: f.type, getAsFile: () => f })),
+        getData: (type: string) => (type === 'text/plain' ? text : ''),
+      },
+    });
+    act(() => {
+      containerRef.current!.dispatchEvent(evt);
+    });
+    return evt;
+  };
+
+  // Single-line native paste is NOT intercepted (xterm handles it directly)
+  const singleEvt = dispatchPaste('echo ok');
+  expect(singleEvt.defaultPrevented).toBe(false);
+  expect(screen.queryByRole('dialog')).toBeNull();
+
+  // Image paste is NOT intercepted (useShellImages handles screenshot uploads)
+  const imgFile = new File(['png'], 'shot.png', { type: 'image/png' });
+  const imgEvt = dispatchPaste('line1\nline2', [imgFile]);
+  expect(imgEvt.defaultPrevented).toBe(false);
+  expect(screen.queryByRole('dialog')).toBeNull();
+
+  // Multiline native paste IS intercepted with zero writes before confirmation
+  const multiEvt = dispatchPaste('QA-line-1\nQA-line-2');
+  expect(multiEvt.defaultPrevented).toBe(true);
+  expect(terminal.paste).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog')).toBeTruthy();
+
+  // Switching session discards the pending confirmation cleanly with zero writes
+  rerender(
+    <>
+      <div ref={containerRef} />
+      <ShellContextMenu containerRef={containerRef} terminalRef={terminalRef} sessionKey="sess-B" />
+    </>,
+  );
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(terminal.paste).not.toHaveBeenCalled();
+
+  // Confirming after a fresh native multiline paste writes once
+  const multiEvt2 = dispatchPaste('cmd-1\r\ncmd-2');
+  expect(multiEvt2.defaultPrevented).toBe(true);
+  fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
+  expect(terminal.paste).toHaveBeenCalledTimes(1);
+  expect(terminal.paste).toHaveBeenCalledWith('cmd-1\r\ncmd-2');
 });

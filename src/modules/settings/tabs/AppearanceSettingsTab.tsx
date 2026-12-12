@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useTheme } from '@/shared/context/ThemeContext';
 import type { CodeEditorSettingsState, ThemeMode } from '@/shared/types';
+import { FridaySelect } from '@/shared/ui';
 import { LanguageSelector } from '@/modules/i18n';
 import SettingsCard from '@/modules/settings/SettingsCard';
 import SettingsRow from '@/modules/settings/SettingsRow';
@@ -32,23 +33,22 @@ export default function AppearanceSettingsTab({
   const { themeMode, setThemeMode } = useTheme();
 
   return (
-    <div className="space-y-8">
-      <SettingsSection title={t('appearanceSettings.theme.label')}>
+    <div className="space-y-6">
+      <SettingsSection title={t('appearanceSettings.general', { defaultValue: '常规' })}>
         <SettingsCard divided>
-          <SettingsRow
-            label={t('appearanceSettings.theme.label')}
-            description={t('appearanceSettings.theme.description')}
-          >
-            <select
+          <SettingsRow label={t('appearanceSettings.theme.label')}>
+            <FridaySelect
               value={themeMode}
-              onChange={(event) => setThemeMode(event.target.value as ThemeMode)}
-              aria-label={t('appearanceSettings.theme.label')}
-              className="w-full touch-manipulation rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-2 text-sm text-foreground focus:border-primary focus:outline-none sm:w-36"
-            >
-              <option value="light">{t('appearanceSettings.theme.light')}</option>
-              <option value="dark">{t('appearanceSettings.theme.dark')}</option>
-              <option value="system">{t('appearanceSettings.theme.system')}</option>
-            </select>
+              onChange={(value) => setThemeMode(value as ThemeMode)}
+              ariaLabel={t('appearanceSettings.theme.label')}
+              size="md"
+              className="w-36"
+              options={[
+                { value: 'light', label: t('appearanceSettings.theme.light') },
+                { value: 'dark', label: t('appearanceSettings.theme.dark') },
+                { value: 'system', label: t('appearanceSettings.theme.system') },
+              ]}
+            />
           </SettingsRow>
           <LanguageSelector />
         </SettingsCard>
@@ -56,10 +56,7 @@ export default function AppearanceSettingsTab({
 
       <SettingsSection title={t('appearanceSettings.codeEditor.title')}>
         <SettingsCard divided>
-          <SettingsRow
-            label={t('appearanceSettings.codeEditor.wordWrap.label')}
-            description={t('appearanceSettings.codeEditor.wordWrap.description')}
-          >
+          <SettingsRow label={t('appearanceSettings.codeEditor.wordWrap.label')}>
             <SettingsToggle
               checked={codeEditorSettings.wordWrap}
               onChange={onCodeEditorWordWrapChange}
@@ -67,10 +64,7 @@ export default function AppearanceSettingsTab({
             />
           </SettingsRow>
 
-          <SettingsRow
-            label={t('appearanceSettings.codeEditor.lineNumbers.label')}
-            description={t('appearanceSettings.codeEditor.lineNumbers.description')}
-          >
+          <SettingsRow label={t('appearanceSettings.codeEditor.lineNumbers.label')}>
             <SettingsToggle
               checked={codeEditorSettings.lineNumbers}
               onChange={onCodeEditorLineNumbersChange}
@@ -80,7 +74,6 @@ export default function AppearanceSettingsTab({
 
           <SettingsRow
             label={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim 快捷键' })}
-            description={t('appearanceSettings.codeEditor.vimMode.description', { defaultValue: '在源码文件编辑器中启用 Vim 键位操作。' })}
           >
             <SettingsToggle
               checked={codeEditorSettings.vimMode ?? true}
@@ -89,25 +82,25 @@ export default function AppearanceSettingsTab({
             />
           </SettingsRow>
 
-          <SettingsRow
-            label={t('appearanceSettings.codeEditor.fontSize.label')}
-            description={t('appearanceSettings.codeEditor.fontSize.description')}
-          >
-            <select
+          <SettingsRow label={t('appearanceSettings.codeEditor.fontSize.label')}>
+            <FridaySelect
               value={codeEditorSettings.fontSize}
-              onChange={(event) => onCodeEditorFontSizeChange(event.target.value)}
-              className="w-full touch-manipulation rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-2 text-sm text-foreground focus:border-primary focus:outline-none sm:w-28"
-            >
-              <option value="10">10px</option>
-              <option value="11">11px</option>
-              <option value="12">12px</option>
-              <option value="13">13px</option>
-              <option value="14">14px</option>
-              <option value="15">15px</option>
-              <option value="16">16px</option>
-              <option value="18">18px</option>
-              <option value="20">20px</option>
-            </select>
+              onChange={onCodeEditorFontSizeChange}
+              ariaLabel={t('appearanceSettings.codeEditor.fontSize.label')}
+              size="md"
+              className="w-28"
+              options={[
+                { value: '10', label: '10px' },
+                { value: '11', label: '11px' },
+                { value: '12', label: '12px' },
+                { value: '13', label: '13px' },
+                { value: '14', label: '14px' },
+                { value: '15', label: '15px' },
+                { value: '16', label: '16px' },
+                { value: '18', label: '18px' },
+                { value: '20', label: '20px' },
+              ]}
+            />
           </SettingsRow>
         </SettingsCard>
       </SettingsSection>
@@ -116,7 +109,7 @@ export default function AppearanceSettingsTab({
         <SettingsCard>
           <SettingsRow
             label={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI 跳过权限确认' })}
-            description={t('terminalSettings.skipPermissions.description', { defaultValue: '新建 Claude Code 终端会话时自动附带 --dangerously-skip-permissions 参数。' })}
+            description="附带 --dangerously-skip-permissions 启动"
           >
             <SettingsToggle
               checked={claudeSkipPermissions}

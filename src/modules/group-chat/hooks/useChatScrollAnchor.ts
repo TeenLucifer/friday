@@ -222,17 +222,20 @@ export function useChatScrollAnchor({
     scrollToBottom('auto');
   }, [activeChannelId, effectiveActive, isHistoryBrowseMode, isLoading, messages.length, scrollToBottom]);
 
-  // Keep viewport glued to the bottom when async images or collapsible Markdown blocks grow inner height while still anchored.
+  // Keep viewport glued to the bottom when async images, collapsible Markdown blocks,
+  // or a docked bottom companion terminal drawer change inner or viewport height while anchored.
   useEffect(() => {
     if (!effectiveActive || isHistoryBrowseMode || typeof ResizeObserver !== 'function') return undefined;
     const inner = messageListInnerRef.current;
-    if (!inner) return undefined;
+    const container = scrollContainerRef.current;
+    if (!inner && !container) return undefined;
     const observer = new ResizeObserver(() => {
       if (pendingAnchorRef.current) return;
       if (!isAtBottomRef.current || hasUserScrolledRef.current) return;
       scrollToBottom('auto');
     });
-    observer.observe(inner);
+    if (inner) observer.observe(inner);
+    if (container) observer.observe(container);
     return () => observer.disconnect();
   }, [activeChannelId, effectiveActive, isHistoryBrowseMode, scrollToBottom]);
 

@@ -659,6 +659,16 @@ export function createAgentsMcpServer(
         provider: AGENT_PROVIDER_SCHEMA
           .optional()
           .describe('CLI provider for this Agent (default `"agy"`).'),
+        model: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('Optional model ID override for this provider (null/omitted follows CLI default).'),
+        reasoningEffort: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('Optional reasoning effort level supported by the selected provider/model (null/omitted follows default).'),
         sessionId: z
           .string()
           .optional()
@@ -703,6 +713,8 @@ export function createAgentsMcpServer(
           name: args.name,
           role: validation.roleName,
           provider: args.provider,
+          model: args.model,
+          reasoningEffort: args.reasoningEffort,
           sessionId: args.sessionId,
           avatarPokemonId: args.avatarPokemonId,
           launchCwd: args.launchCwd,

@@ -697,6 +697,22 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
   }
 
   const autoWakeColumnsCache = new WeakMap<Database, boolean>();
+  const messageDeletedAtColumnsCache = new WeakMap<Database, boolean>();
+
+  function ensureGroupMessagesDeletedAtColumn(db: Database): boolean {
+    if (messageDeletedAtColumnsCache.get(db) === true) return true;
+    try {
+      const columns = db.prepare('PRAGMA table_info(group_messages)').all() as Array<{ name: string }>;
+      if (columns.length === 0) return false;
+      if (!columns.some((col) => col.name === 'deleted_at')) {
+        db.exec('ALTER TABLE group_messages ADD COLUMN deleted_at TEXT');
+      }
+      messageDeletedAtColumnsCache.set(db, true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function hasAutoWakePauseColumns(db: Database): boolean {
     if (autoWakeColumnsCache.get(db) === true) return true;
@@ -862,10 +878,47 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const channelId = asNonEmptyString(p.channelId, 'group');
     if (!msgUid || !channelId) return { changed: false, missingBlobs: [] };
 
+    ensureGroupMessagesDeletedAtColumn(db);
+
     const sortKey = asNonEmptyString(p.sortKey, buildMessageSortKey(op.hlc, op.originEpoch, op.originSeq));
     const existing = db
-      .prepare('SELECT id, sort_key FROM group_messages WHERE msg_uid = ? LIMIT 1')
-      .get(msgUid) as { id: number; sort_key: string } | undefined;
+      .prepare('SELECT id, channel_id, sort_key, deleted_at FROM group_messages WHERE msg_uid = ? LIMIT 1')
+      .get(msgUid) as { id: number; channel_id: string | null; sort_key: string; deleted_at: string | null } | undefined;
+
+    const isDelete = op.opType === 'delete' || Boolean(p.deletedAt);
+    if (isDelete) {
+      const deletedAt = asNonEmptyString(p.deletedAt, new Date().toISOString());
+      if (existing) {
+        if (existing.deleted_at) {
+          return { changed: false, missingBlobs: [] };
+        }
+        db.prepare('UPDATE group_messages SET deleted_at = ? WHERE msg_uid = ?').run(deletedAt, msgUid);
+        return {
+          changed: true,
+          channelId: existing.channel_id?.trim() || channelId,
+          missingBlobs: [],
+        };
+      }
+      // Tombstone-before-append: persist a soft-deleted placeholder row so out-of-order historical
+      // sync replay of the original `append` op can NEVER resurrect this deleted message.
+      db.prepare(
+        `INSERT OR IGNORE INTO group_messages (
+           msg_uid, sort_key, channel_id, sender_type, sender_name, node_id, node_name,
+           kind, content, artifacts_json, attachments_json, mentions_json,
+           needs_user_attention, created_at, deleted_at
+         ) VALUES (?, ?, ?, 'system', '', ?, '', 'chat', '', '[]', '[]', '[]', 0, ?, ?)`,
+      ).run(msgUid, sortKey, channelId, op.originPeerId, deletedAt, deletedAt);
+      return {
+        changed: true,
+        channelId,
+        missingBlobs: [],
+      };
+    }
+
+    // Tombstone guard: once a message has been soft-deleted, never let a stale or replayed append resurrect it.
+    if (existing?.deleted_at) {
+      return { changed: false, missingBlobs: [] };
+    }
     if (existing && existing.sort_key <= sortKey) {
       return { changed: false, missingBlobs: [] };
     }
@@ -959,7 +1012,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
            mentions_json = excluded.mentions_json,
            needs_user_attention = excluded.needs_user_attention,
            created_at = excluded.created_at
-         WHERE excluded.sort_key < group_messages.sort_key`,
+         WHERE excluded.sort_key < group_messages.sort_key
+           AND group_messages.deleted_at IS NULL`,
       )
       .run(
         msgUid,
@@ -1785,8 +1839,9 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const clean = sha256.trim().toLowerCase();
     if (!clean) return [];
     const db = resolveDb();
+    ensureGroupMessagesDeletedAtColumn(db);
     const rows = db
-      .prepare('SELECT DISTINCT channel_id FROM group_messages WHERE attachments_json LIKE ?')
+      .prepare('SELECT DISTINCT channel_id FROM group_messages WHERE attachments_json LIKE ? AND deleted_at IS NULL')
       .all(`%${clean}%`) as Array<{ channel_id: string }>;
     return rows.map((r) => r.channel_id).filter(Boolean);
   }

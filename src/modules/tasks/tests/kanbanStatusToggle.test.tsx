@@ -40,6 +40,7 @@ let mockGroupMembers: GroupMemberRecord[] = [];
 
 vi.mock('@/modules/nodes', () => ({
   isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
+  NodePillSwitcher: () => null,
   useNodes: () => ({
     selfPeerId: 'local',
     nodes: [
@@ -254,8 +255,7 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   const memberFilter = screen.getByTestId('kanban-member-filter');
   assert.equal(memberFilter.getAttribute('role'), 'combobox');
   const newProjBtn = screen.getByRole('button', { name: '新建项目' });
-  assert.ok(newProjBtn.className.includes('rounded-lg'));
-  assert.ok(newProjBtn.className.includes('bg-primary/15'));
+  assert.ok(newProjBtn.className.includes('friday-gba-btn-primary'));
 
   // 2. Flat project capsule grid renders without swimlanes on soft unified --surface-chat canvas.
   assert.ok(screen.getByTestId('kanban-canvas').className.includes('bg-[var(--surface-chat)]'));
@@ -263,15 +263,13 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   assert.ok(screen.getByTestId('kanban-project-grid'));
   assert.equal(screen.getByTestId('kanban-card-status-proj-alpha').textContent?.trim(), '进行中');
 
-  // 3. Project card keeps ONLY 3 elements:
-  //    (a) custom ProjectAvatar + title + PixelBusyMatrix
-  //    (b) horizontal member avatars (PM gold ring, hover name, click terminal w/o bubbling)
-  //    (c) minimal subtask progress counter (only when subtasks exist)
+  // 3. GBA Project card keeps ONLY minimal elements:
+  //    (a) boxless member sprites + status pill (no dot) + PixelBusyMatrix (no left ProjectAvatar)
+  //    (b) project title + gold pixel subtask progress counter (only when subtasks exist)
   const alphaCard = document.querySelector('[data-kanban-card="proj-alpha"]');
   assert.ok(alphaCard);
-  assert.ok(alphaCard?.className.includes('rounded-xl'));
-  assert.ok(alphaCard?.className.includes('bg-[var(--surface-bubble)]'));
-  assert.ok(screen.getByTestId('kanban-project-avatar-proj-alpha').querySelector('[data-project-avatar="ball:ultra"]'));
+  assert.ok(alphaCard?.className.includes('friday-gba-card'));
+  assert.equal(screen.queryByTestId('kanban-project-avatar-proj-alpha'), null);
   assert.ok(screen.getByTestId('kanban-card-busy-proj-alpha').querySelector('[data-pixel-busy-matrix="true"]'));
   assert.equal(screen.getByTestId('kanban-subtask-progress-proj-alpha').textContent?.trim(), '1/2');
   assert.equal(screen.queryByTestId('kanban-subtask-progress-proj-simple'), null);
@@ -289,10 +287,9 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   assert.equal(alphaCard?.textContent?.includes('claudecodeui'), false);
   assert.equal(alphaCard?.textContent?.includes('已完成子任务'), false);
 
-  // 5. Clicking a member Pokémon avatar opens terminal without opening TaskDetailDrawer.
+  // 5. Clicking a member Pokémon sprite opens terminal without opening TaskDetailDrawer.
   const pmBadge = screen.getByTestId('kanban-member-badge-proj-alpha-_friday');
   assert.equal(pmBadge.getAttribute('data-member-role'), 'pm');
-  assert.ok(pmBadge.className.includes('ring-amber-500'));
   assert.ok(pmBadge.getAttribute('title')?.includes('星期五 (PM)'));
   fireEvent.click(pmBadge);
   assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 1);

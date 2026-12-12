@@ -12,7 +12,7 @@ import {
 import { scoreAnyFuzzyField } from '@/shared/fuzzySearch';
 import { getCurrentSelfPeerId } from '@/shared/nodeRouting';
 import { POKEMON_EVOLUTIONS, type PokemonEvolutionEdge } from '@/shared/pokemonEvolution';
-import { PixelCloseIcon, PixelPokedexIcon, PixelSearchIcon, PokemonTypeBadge } from '@/shared/ui';
+import { PixelCloseIcon, PixelSearchIcon, PokemonTypeBadge } from '@/shared/ui';
 
 const POKEDEX_MIN_ID = 1;
 const PAGE_SIZE = 80;
@@ -226,11 +226,26 @@ export default function PokedexPanel() {
     return scored.map((item) => item.entry);
   }, [collectedIds, filterMode, query]);
 
+  const ownerAgentByPokemonId = useMemo(() => {
+    const map = new Map<number, AgentRecord>();
+    const agents = agentsCtx?.agents ?? [];
+    for (const agent of agents) {
+      if (agent.status === 'archived') continue;
+      const rawId = agent.avatarPokemonId;
+      if (typeof rawId !== 'number' || !Number.isInteger(rawId)) continue;
+      if (!map.has(rawId)) {
+        map.set(rawId, agent);
+      }
+    }
+    return map;
+  }, [agentsCtx?.agents]);
+
   const visibleEntries = filteredEntries.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredEntries.length - visibleEntries.length);
   const selectedEntry = selectedId !== null ? (getPokedexEntryById().get(selectedId) ?? null) : null;
   const selectedDexMeta = selectedEntry ? getPokemonDexMeta(selectedEntry.id) : null;
   const selectedCollected = selectedEntry ? collectedIds.has(selectedEntry.id) : false;
+  const selectedOwnerAgent = selectedEntry ? (ownerAgentByPokemonId.get(selectedEntry.id) ?? null) : null;
   const selectedChain = selectedEntry ? formatPokedexEvolutionChain(selectedEntry.id) : '';
   const selectedEvolutions = selectedEntry ? (POKEMON_EVOLUTIONS[selectedEntry.id] ?? []) : [];
   const previewAgent: AgentRecord | null =
@@ -255,20 +270,17 @@ export default function PokedexPanel() {
     <>
       <div
         data-testid="pokedex-board-panel"
-        className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]"
+        className="friday-gba-page-enter flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]"
       >
         {/* Single-row top toolbar aligned with QuotaBoardPanel / TeamBoard */}
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <PixelPokedexIcon className="h-4 w-4 shrink-0 text-foreground/85" />
-            <h1 className="text-sm font-semibold tracking-tight text-foreground">精灵图鉴</h1>
-          </div>
+          <h1 className="text-sm font-semibold tracking-tight text-foreground">精灵图鉴</h1>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
             <div
               role="tablist"
               aria-label="图鉴筛选"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-[var(--surface-bubble)] p-0.5"
+              className="inline-flex shrink-0 items-center gap-4"
             >
               <button
                 type="button"
@@ -279,9 +291,9 @@ export default function PokedexPanel() {
                   setFilterMode('all');
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`relative py-1 text-xs font-medium transition-colors ${
                   filterMode === 'all'
-                    ? 'bg-[var(--surface-active)] text-foreground'
+                    ? 'text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-primary'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -296,9 +308,9 @@ export default function PokedexPanel() {
                   setFilterMode('collected');
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`relative py-1 text-xs font-medium transition-colors ${
                   filterMode === 'collected'
-                    ? 'bg-[var(--surface-active)] text-foreground'
+                    ? 'text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-primary'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -316,8 +328,8 @@ export default function PokedexPanel() {
                   setQuery(event.target.value);
                   setVisibleCount(PAGE_SIZE);
                 }}
-                placeholder="搜索名称 / 属性 / 编号"
-                className="h-7 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                placeholder="搜索图鉴…"
+                className="friday-gba-input h-7 w-full pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60"
               />
             </div>
           </div>
@@ -329,8 +341,8 @@ export default function PokedexPanel() {
             {visibleEntries.length === 0 ? (
               <div className="flex h-44 items-center justify-center text-xs text-muted-foreground">
                 {filterMode === 'collected' && !query.trim()
-                  ? '暂无已收录的宝可梦'
-                  : '没有匹配的宝可梦，换个关键词试试'}
+                  ? '暂无收录'
+                  : '无匹配结果'}
               </div>
             ) : (
               <>
@@ -347,16 +359,17 @@ export default function PokedexPanel() {
                         type="button"
                         data-testid={`pokedex-entry-${entry.id}`}
                         data-collected={isCollected ? 'true' : 'false'}
+                        data-selected={isSelected ? 'true' : undefined}
                         aria-pressed={isSelected}
                         onClick={() => {
                           setSelectedId(entry.id);
                           setPreviewOpen(false);
                         }}
-                        className={`flex flex-col items-center gap-1 rounded-xl px-1.5 py-2.5 text-center transition-colors ${
+                        className={`friday-gba-card flex flex-col items-center gap-1 px-1.5 py-2.5 text-center transition-colors ${
                           isSelected
-                            ? 'bg-primary/10 ring-1 ring-primary/50'
+                            ? ''
                             : isCollected
-                              ? 'bg-[var(--surface-bubble)] hover:bg-[var(--surface-hover)]'
+                              ? 'hover:bg-[var(--surface-hover)]'
                               : 'bg-[var(--surface-sidebar)] hover:bg-[var(--surface-hover)]'
                         }`}
                       >
@@ -393,9 +406,9 @@ export default function PokedexPanel() {
                       type="button"
                       data-testid="pokedex-load-more"
                       onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                      className="rounded-lg bg-[var(--surface-bubble)] px-4 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+                      className="friday-gba-btn-secondary px-4 py-1.5 text-xs font-medium"
                     >
-                      加载更多（剩余 {remainingCount} 只）
+                      加载更多 ({remainingCount})
                     </button>
                   </div>
                 )}
@@ -408,7 +421,7 @@ export default function PokedexPanel() {
         {selectedEntry && (
           <div
             data-testid="pokedex-detail-panel"
-            className="shrink-0 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3"
+            className="friday-gba-step-enter shrink-0 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3"
           >
             <div className="mx-auto flex max-w-[1360px] items-center gap-3">
               <img
@@ -429,15 +442,11 @@ export default function PokedexPanel() {
                   <span className="text-xs font-semibold text-foreground">
                     {selectedEntry.zhName}
                   </span>
-                  <span
-                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                      selectedCollected
-                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                        : 'bg-[var(--surface-active)] text-muted-foreground'
-                    }`}
-                  >
-                    {selectedCollected ? '已收录' : '未收录'}
-                  </span>
+                  {selectedCollected && (
+                    <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                      已收录
+                    </span>
+                  )}
                   {selectedDexMeta?.genus && (
                     <span
                       data-testid="pokedex-detail-genus"
@@ -482,14 +491,35 @@ export default function PokedexPanel() {
                   {selectedChain}
                 </div>
               </div>
+              {selectedOwnerAgent && (
+                <button
+                  type="button"
+                  data-testid="pokedex-open-agent-detail-btn"
+                  onClick={() => {
+                    window.dispatchEvent(
+                      new CustomEvent('friday:open-workbench-detail', {
+                        detail: {
+                          kind: 'agent',
+                          id: selectedOwnerAgent.id,
+                          nodeId: selectedOwnerAgent.nodeId,
+                          returnTo: { panel: 'pokedex-board' },
+                        },
+                      }),
+                    );
+                  }}
+                  className="friday-gba-btn-primary shrink-0 px-3 py-1.5 text-xs"
+                >
+                  查看员工
+                </button>
+              )}
               {selectedEvolutions.length > 0 && (
                 <button
                   type="button"
                   data-testid="pokedex-preview-evolve-btn"
                   onClick={() => setPreviewOpen(true)}
-                  className="shrink-0 rounded-lg bg-primary/15 px-2.5 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20"
+                  className="friday-gba-btn-secondary shrink-0 px-2.5 py-1.5 text-xs font-medium"
                 >
-                  预览进化动画
+                  进化预览
                 </button>
               )}
               <button
@@ -499,7 +529,7 @@ export default function PokedexPanel() {
                   setPreviewOpen(false);
                   setSelectedId(null);
                 }}
-                className="shrink-0 rounded-md p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                className="shrink-0 p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelCloseIcon className="h-3 w-3" />
               </button>

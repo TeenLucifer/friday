@@ -31,6 +31,7 @@ export {
   type TaskSessionGroup,
 } from '@/modules/group-chat/taskMemberAggregation';
 export {
+  FRIDAY_GROUP_MESSAGE_DELETED_EVENT,
   GROUP_MAIN_CHANNEL_ID,
   GroupChatProvider,
   useGroupChat,
@@ -43,6 +44,8 @@ export type {
   ChatFilesDrawerRequest,
   ChatHistoryBrowseState,
   ChatMessageSearchRequest,
+  DeleteGroupMessageEventDetail,
+  DeleteGroupMessageResult,
   GroupChatContextValue,
   GroupChatDraftsContextValue,
   PendingChatImage,

@@ -200,11 +200,11 @@ test('TeamBoard and SidebarAgentsPanel render Lv badges (including Lv.100 gold),
   const { unmount } = render(<TeamBoard />);
 
   const lv16Badge = screen.getByTestId('team-card-level-eng-1');
-  assert.equal(lv16Badge.textContent, 'Lv.16');
+  assert.equal(lv16Badge.textContent, 'LV.16');
   assert.equal(lv16Badge.getAttribute('data-max-level'), 'false');
 
   const lv100Badge = screen.getByTestId('team-card-level-_friday');
-  assert.equal(lv100Badge.textContent, 'Lv.100');
+  assert.equal(lv100Badge.textContent, 'LV.100');
   assert.equal(lv100Badge.getAttribute('data-max-level'), 'true');
 
   const expBar = screen.getByTestId('team-card-exp-bar-eng-1');
@@ -228,13 +228,14 @@ test('TeamBoard and SidebarAgentsPanel render Lv badges (including Lv.100 gold),
 
   // 2) SidebarAgentsPanel compact rows
   render(<SidebarAgentsPanel />);
-  assert.equal(screen.getByTestId('sidebar-agent-level-eng-1').textContent, 'Lv.16');
-  assert.equal(screen.getByTestId('sidebar-agent-level-_friday').textContent, 'Lv.100');
+  assert.equal(screen.getByTestId('sidebar-agent-level-eng-1').textContent, 'LV.16');
+  assert.equal(screen.getByTestId('sidebar-agent-level-_friday').textContent, 'LV.100');
   assert.equal(
     screen.getByTestId('sidebar-agent-level-_friday').getAttribute('data-max-level'),
     'true',
   );
-  assert.equal(screen.getByTestId('sidebar-agent-exp-bar-eng-1').getAttribute('aria-valuenow'), '50');
+  // Decluttered SidebarAgentsPanel removes the 2px per-row EXP bar.
+  assert.equal(screen.queryByTestId('sidebar-agent-exp-bar-eng-1'), null);
   assert.ok(screen.getByTestId('sidebar-agent-evolve-eng-1'));
   assert.equal(screen.queryByTestId('sidebar-agent-evolve-_friday'), null);
 });
@@ -274,7 +275,7 @@ test('AgentDetailDrawer locks partner avatar, hides evolution previews when belo
   const progressionCard = screen.getByTestId('agent-drawer-progression');
   assert.equal(screen.getByTestId('agent-drawer-partner-name').textContent, '杰尼龟');
   assert.equal(progressionCard.textContent?.includes('伙伴养成'), false);
-  assert.equal(screen.getByTestId('agent-drawer-level').textContent, 'Lv.5');
+  assert.equal(screen.getByTestId('agent-drawer-level').textContent, 'LV.5');
   assert.equal(screen.getByTestId('agent-drawer-exp-bar').getAttribute('aria-valuenow'), '27');
   assert.ok(screen.getByTestId('agent-drawer-exp-summary').textContent?.includes('150 / 216 EXP'));
   assert.ok(screen.getByTestId('agent-drawer-exp-tokens').textContent?.includes('1.50M'));

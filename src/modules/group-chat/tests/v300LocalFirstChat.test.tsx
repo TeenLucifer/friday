@@ -445,11 +445,17 @@ describe('v3.0.0 local-first group-chat contracts', () => {
       assert.ok(screen.getByText('所属节点当前离线，仅支持查看历史记录，草稿已为你保留'));
     });
 
-    // Draft text is preserved verbatim in the composer AND channel flips to ownerOffline!
-    assert.equal(getComposerText(editor), '节点突然断线时的宝贵草稿内容');
+    // Channel flips to compact read-only offline banner while preserving draft in sidebar/context.
+    assert.ok(screen.getByTestId('group-chat-offline-readonly-banner'));
     assert.equal(
       screen.getByTestId(`chat-channel-item-${OFFLINE_PROJECT_ID}`).getAttribute('data-owner-offline'),
       'true',
+    );
+    // Switch away to main group: preserved draft shows verbatim in channel sidebar preview.
+    fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+    assert.equal(
+      screen.getByTestId(`chat-channel-draft-preview-${OFFLINE_PROJECT_ID}`).textContent,
+      '节点突然断线时的宝贵草稿内容',
     );
   });
 

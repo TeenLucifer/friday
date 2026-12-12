@@ -20,6 +20,10 @@ describe('v3.1.0 Gate 1 Track B Settings UX Remediation', () => {
     fireEvent.click(nodesTabBtn);
     assert.deepEqual(onChange.mock.calls, [['nodes']]);
 
+    // v3.4.2: About tab removed and folded into footer version + AGPL-3.0-or-later
+    assert.equal(screen.queryByTestId('settings-tab-about'), null);
+    assert.ok(screen.getByTestId('settings-footer-version').textContent?.includes('AGPL-3.0-or-later'));
+
     assert.equal(zhSettings.mainTabs.nodes, '远程机器');
     assert.equal(zhSettings.appearanceSettings.codeEditor.vimMode.label, 'Vim 快捷键');
     assert.equal(zhSettings.appearanceSettings.codeEditor.vimMode.label.includes('keybindings'), false);

@@ -139,7 +139,8 @@ test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to col
   const drawer = screen.getByTestId('sidebar-drawer');
   expect(rail.className.includes('w-11')).toBe(true);
   expect(within(rail).getByTestId('pixel-dino-mark')).toBeTruthy();
-  expect(within(rail).getByTestId('friday-online-dot')).toBeTruthy();
+  // Online node stays quiet (no green dot on top-left Poké Ball; dot only appears when offline).
+  expect(within(rail).queryByTestId('friday-online-dot')).toBeNull();
   expect(within(rail).getByTestId('rail-chat-unread-badge').textContent).toBe('4');
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(drawer.style.width).toBe('0px');
@@ -148,7 +149,8 @@ test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to col
   expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
   expect(screen.queryByTestId('rail-quota-alert-dot')).toBeNull();
   expect(mockUseQuotaSnapshot).not.toHaveBeenCalled();
-  expect(screen.getByTestId('rail-toggle-sidebar').getAttribute('aria-label')).toBe('展开侧边栏');
+  // v3.4.2 removed duplicate >> / << collapse buttons in favor of clicking the active icon or Cmd+B.
+  expect(screen.queryByTestId('rail-toggle-sidebar')).toBeNull();
 
   // Ctrl+B inside xterm (tmux prefix on macOS) MUST NOT toggle drawer or call preventDefault!
   const xtermTextarea = screen.getByTestId('mock-xterm-textarea');
@@ -164,7 +166,7 @@ test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to col
   expect(ctrlB.defaultPrevented).toBe(false);
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
 
-  // Cmd+B expands desktop drawer cleanly to 236px and hides the duplicate bottom-left toggle.
+  // Cmd+B expands desktop chat drawer cleanly to 248px.
   const cmdBExpand = new KeyboardEvent('keydown', {
     key: 'b',
     metaKey: true,
@@ -176,8 +178,7 @@ test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to col
   });
   expect(cmdBExpand.defaultPrevented).toBe(true);
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(drawer.style.width).toBe('236px');
-  expect(screen.queryByTestId('rail-toggle-sidebar')).toBeNull();
+  expect(drawer.style.width).toBe('248px');
 
   // Cmd+B again collapses desktop drawer cleanly to 0px (overflow-hidden, no right border) while 44px Activity Rail stays mounted.
   const cmdBCollapse = new KeyboardEvent('keydown', {
@@ -195,10 +196,10 @@ test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to col
   expect(drawer.className.includes('overflow-hidden')).toBe(true);
   expect(drawer.className.includes('border-r')).toBe(false);
   expect(screen.getByTestId('sidebar-activity-rail')).toBeTruthy();
-  expect(screen.getByTestId('rail-toggle-sidebar').getAttribute('aria-label')).toBe('展开侧边栏');
+  expect(screen.queryByTestId('rail-toggle-sidebar')).toBeNull();
 });
 
-test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search/slash, Kanban, and New Terminal actions', () => {
+test('Activity Rail expands left drawer ONLY in Chat mode and keeps Workbench/Quota/Pokédex full-width', () => {
   render(
     <UiPreferencesProvider>
       <ProjectSidebarRegion isMobile={false} />
@@ -212,162 +213,56 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
 
-  // Clicking Tasks expands the drawer into Tasks mode and opens Kanban; re-clicking collapses it.
-  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(inner.getAttribute('data-mode')).toBe('tasks');
-  expect(screen.getByTestId('rail-active-bar-tasks')).toBeTruthy();
-  expect(mockOpenKanban).toHaveBeenCalledTimes(1);
-
+  // Clicking Workbench opens Kanban full-width with left drawer staying collapsed (0px).
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
-  expect(drawer.style.width).toBe('0px');
-  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(mockOpenKanban).toHaveBeenCalledTimes(1);
 
-  // Clicking Chat icon while collapsed expands drawer, switches to Chat mode, and opens GroupChat.
+  // Clicking Chat icon expands left chat drawer and opens GroupChat.
   fireEvent.click(screen.getByTestId('rail-mode-chat'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(inner.getAttribute('data-mode')).toBe('chat');
   expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
   expect(mockOpenGroupChat).toHaveBeenCalledTimes(1);
 
-  // Re-clicking Chat while Dockview is NOT on 'groupChat' focuses GroupChat instead of collapsing drawer.
-  fireEvent.click(screen.getByTestId('rail-mode-chat'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenGroupChat).toHaveBeenCalledTimes(2);
-
-  // Once Dockview is already on 'groupChat', re-clicking Chat icon collapses the drawer while keeping only Chat active.
+  // Once Dockview is on 'groupChat', re-clicking Chat icon collapses the drawer while keeping Chat highlighted.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
   });
   fireEvent.click(screen.getByTestId('rail-mode-chat'));
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
-  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 
-  // Unified 'kanban' (Workbench) Dockview tab syncs drawer mode to 'tasks' and highlights rail-mode-tasks.
-  expect(screen.queryByTestId('rail-mode-agents')).toBeNull();
+  // Switching to Workbench, Quota, or Pokédex automatically keeps left drawer collapsed for full-width display.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
   });
-  expect(inner.getAttribute('data-mode')).toBe('tasks');
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(screen.getByTestId('rail-active-bar-tasks')).toBeTruthy();
-  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 
-  // Activity Rail omits the standalone Search button (pure core nav icons: Chat / Workbench / Quota / Terminal / Pokédex).
-  expect(screen.queryByTestId('rail-toggle-search')).toBeNull();
-  expect(screen.queryByTestId('rail-action-search')).toBeNull();
-
-  // Global "/" while collapsed auto-expands the drawer and opens inline search.
-  expect(drawer.getAttribute('data-collapsed')).toBe('true');
-  act(() => {
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
-  });
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(inner.getAttribute('data-search-expanded')).toBe('true');
-
-  // Inline drawer search toggle collapses & re-expands search cleanly.
-  fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
-  expect(inner.getAttribute('data-search-expanded')).toBe('false');
-  fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
-  expect(inner.getAttribute('data-search-expanded')).toBe('true');
-
-  // Standalone Kanban icon is merged into Workbench: when activeDockPanel is already 'kanban', re-clicking collapses drawer.
-  expect(screen.queryByTestId('rail-open-kanban')).toBeNull();
-  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('true');
-
-  // When on terminal while collapsed, clicking Workbench expands drawer AND calls openKanban().
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
-  });
-  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(inner.getAttribute('data-mode')).toBe('tasks');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(2);
-
-  // Re-clicking Workbench while right pane is still on 'terminal' focuses Workbench instead of collapsing.
-  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(3);
-
-  fireEvent.click(screen.getByTestId('rail-new-terminal'));
-  expect(mockOpenNewTerminal).toHaveBeenCalledTimes(1);
-
-  // Clicking Quota opens the right Dockview 'quota-board' tab without changing the left drawer state,
-  // and activating 'quota-board' highlights rail-mode-quota without forcing the left drawer open/switched.
-  const drawerCollapsedBeforeQuota = drawer.getAttribute('data-collapsed');
-  const drawerModeBeforeQuota = inner.getAttribute('data-mode');
   fireEvent.click(screen.getByTestId('rail-mode-quota'));
   expect(mockOpenQuotaBoard).toHaveBeenCalledTimes(1);
-  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforeQuota);
-  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforeQuota);
-
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
   });
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
-  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  expect(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed')).toBe('false');
-  expect(screen.getByTestId('rail-mode-chat').getAttribute('aria-pressed')).toBe('false');
-  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforeQuota);
-  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforeQuota);
 
-  // Clicking Workbench while on quota-board (with drawer already in 'tasks' mode) focuses Workbench ONCE without collapsing drawer.
-  const kanbanCallsBefore = mockOpenKanban.mock.calls.length;
-  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanCallsBefore + 1);
-
-  // Same guarantee for Chat: when drawer is on 'chat' and right pane switches to 'quota-board',
-  // clicking Chat re-focuses GroupChat without collapsing drawer.
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
-  });
-  expect(inner.getAttribute('data-mode')).toBe('chat');
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
-  });
-  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
-  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  const groupChatCallsBefore = mockOpenGroupChat.mock.calls.length;
-  fireEvent.click(screen.getByTestId('rail-mode-chat'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenGroupChat).toHaveBeenCalledTimes(groupChatCallsBefore + 1);
-
-  // Clicking Pokédex opens the standalone 'pokedex-board' tab without altering drawer state,
-  // highlights ONLY rail-open-pokedex when active, and clicking Workbench focuses Workbench without collapsing.
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
-  });
-  const drawerCollapsedBeforePokedex = drawer.getAttribute('data-collapsed');
-  const drawerModeBeforePokedex = inner.getAttribute('data-mode');
   fireEvent.click(screen.getByTestId('rail-open-pokedex'));
   expect(mockOpenPokedexBoard).toHaveBeenCalledTimes(1);
-  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforePokedex);
-  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforePokedex);
-
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'pokedex-board' } }));
   });
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(screen.getByTestId('rail-active-bar-pokedex')).toBeTruthy();
-  expect(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed')).toBe('true');
-  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
-  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforePokedex);
-  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforePokedex);
 
-  const kanbanBeforeFromPokedex = mockOpenKanban.mock.calls.length;
-  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanBeforeFromPokedex + 1);
+  // Clicking Terminal rail button dispatches companion terminal toggle event cleanly.
+  const toggleListener = vi.fn();
+  window.addEventListener('friday:toggle-companion-terminal', toggleListener);
+  fireEvent.click(screen.getByTestId('rail-new-terminal'));
+  expect(toggleListener).toHaveBeenCalledTimes(1);
+  window.removeEventListener('friday:toggle-companion-terminal', toggleListener);
 });
 
 test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {
@@ -418,17 +313,19 @@ test('v3.2.1 Track 1C: activeDockPanel === "home" auto-collapses on boot, collap
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(drawer.style.width).toBe('0px');
 
-  // 2. User stays on 'home' and manually expands the left sidebar -> stays open even if a redundant 'home' event fires.
-  fireEvent.click(screen.getByTestId('rail-toggle-sidebar'));
+  // 2. User manually expands the chat drawer via Cmd+B while on 'home' -> stays open on redundant 'home' event.
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', metaKey: true, bubbles: true, cancelable: true }));
+  });
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(drawer.style.width).toBe('236px');
+  expect(drawer.style.width).toBe('248px');
 
   act(() => {
     dispatchActiveDockPanel({ component: 'home' });
   });
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
 
-  // 3. Open a business tab ('groupChat'), then close all tabs back to 'home' -> edge transition auto-collapses drawer!
+  // 3. Open 'groupChat', then close all tabs back to 'home' -> edge transition auto-collapses drawer!
   act(() => {
     dispatchActiveDockPanel({ component: 'groupChat' });
   });
@@ -441,25 +338,26 @@ test('v3.2.1 Track 1C: activeDockPanel === "home" auto-collapses on boot, collap
   expect(drawer.style.width).toBe('0px');
   expect(mockOpenRepoDrawer).toHaveBeenCalledWith(null);
 
-  // 4. Clicking a Home entry button next (dispatching 'kanban') auto-expands the drawer again cleanly.
+  // 4. Opening 'groupChat' auto-expands chat drawer, whereas 'kanban' keeps Workbench full-width.
+  act(() => {
+    dispatchActiveDockPanel({ component: 'groupChat' });
+  });
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
   act(() => {
     dispatchActiveDockPanel({ component: 'kanban' });
   });
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
 });
 
-test('v3.2.1 Track 1C: DockWatermark centers Poké Ball vertically above FRÍDAY logo with optical lift', () => {
+test('v3.4.2 DockWatermark renders quiet GBA card without 72 floating sprite images', () => {
   const { container } = render(
     <DockWatermark containerApi={{} as never} />,
   );
 
   const hero = screen.getByTestId('friday-home-hero');
-  expect(hero.className.includes('-translate-y-[18px]')).toBe(true);
-
+  expect(hero.className.includes('friday-gba-modal')).toBe(true);
+  expect(screen.queryByTestId('friday-home-sprite-backdrop')).toBeNull();
   const brandStack = screen.getByTestId('friday-home-brand-stack');
-  expect(brandStack.className.includes('flex-col')).toBe(true);
-  const pokeball = brandStack.querySelector('[data-testid="pixel-dino-mark"]');
-  expect(pokeball?.getAttribute('class')?.includes('h-12 w-12')).toBe(true);
-  expect(pokeball?.getAttribute('class')?.includes('sm:h-[52px] sm:w-[52px]')).toBe(true);
+  expect(brandStack.querySelector('[data-testid="pixel-dino-mark"]')).toBeTruthy();
   expect(container.querySelector('[data-testid="friday-home-watermark"]')).toBeTruthy();
 });

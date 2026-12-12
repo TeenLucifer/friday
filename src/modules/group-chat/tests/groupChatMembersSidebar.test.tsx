@@ -386,22 +386,34 @@ test('Main group groups members strictly by node (local first, coordinator pinne
   const localRows = within(localGroup).getAllByTestId(/^chat-member-row-/);
   assert.equal(localRows.length, 3);
   assert.ok(localRows[0]!.textContent?.includes('星期五 · high'));
-  assert.ok(localRows[0]!.textContent?.includes('创世神'));
+  assert.equal(localRows[0]!.textContent?.includes('创世神'), false);
   assert.ok(localRows[1]!.textContent?.includes('工程 1 号'));
   assert.equal(localRows[1]!.getAttribute('data-member-status'), 'busy');
   assert.ok(localRows[2]!.textContent?.includes('工程 2 号'));
   assert.equal(localRows[2]!.getAttribute('data-member-status'), 'offline');
 
-  // Win group: coordinator '星期五 · Win' pinned above online 'Win 工程 4 号' (who has '不会飞' easter egg badge).
+  // Win group: coordinator '星期五 · Win' pinned above online 'Win 工程 4 号' (decluttered easter-egg badge in v3.4.2).
   const winGroup = screen.getByTestId('chat-members-node-group-node-win');
   const winRows = within(winGroup).getAllByTestId(/^chat-member-row-/);
   assert.equal(winRows.length, 2);
   assert.ok(winRows[0]!.textContent?.includes('星期五 · Win'));
   assert.ok(winRows[1]!.textContent?.includes('Win 工程 4 号'));
-  assert.ok(winRows[1]!.textContent?.includes('不会飞'));
+  assert.equal(winRows[1]!.textContent?.includes('不会飞'), false);
 
-  // Clicking row opens terminal and hover DM triggers onStartDm.
-  fireEvent.click(within(localRows[1]!).getByRole('button', { name: '打开 工程 1 号 终端' }));
+  // Left-clicking row opens full-page agent profile; right-clicking -> 打开终端 opens terminal; hover DM triggers onStartDm.
+  const detailEvents: Array<Record<string, unknown>> = [];
+  const onDetail = (e: Event) => detailEvents.push((e as CustomEvent<Record<string, unknown>>).detail);
+  window.addEventListener('friday:open-workbench-detail', onDetail);
+  try {
+    fireEvent.click(within(localRows[1]!).getByRole('button', { name: '查看 工程 1 号 员工档案' }));
+    assert.equal(detailEvents.length, 1);
+    assert.equal(detailEvents[0]?.kind, 'agent');
+    assert.equal(detailEvents[0]?.id, 'eng-1');
+  } finally {
+    window.removeEventListener('friday:open-workbench-detail', onDetail);
+  }
+  fireEvent.contextMenu(localRows[1]!);
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('打开终端'));
   assert.equal(onOpenTerminal.mock.calls.length, 1);
   fireEvent.click(within(localRows[1]!).getByRole('button', { name: '与 工程 1 号 单聊' }));
   assert.equal(onStartDm.mock.calls.length, 1);
@@ -460,7 +472,7 @@ test('Project group keeps flat member list intact while benefiting from left-edg
   assert.ok(screen.getByText('工程 1 号'));
 });
 
-test('Archived project group keeps readonly badge in header without online-count badge', () => {
+test('Archived project group renders 历史成员 heading without redundant readonly or online-count badges', () => {
   render(
     <GroupChatMembersSidebar
       activeChannel={{ ...makeProjectGroupChannel(), projectStatus: 'archived' }}
@@ -474,6 +486,6 @@ test('Archived project group keeps readonly badge in header without online-count
   );
 
   assert.equal(screen.getByTestId('project-group-members-heading').textContent, '历史成员 2');
-  assert.equal(screen.getByTestId('project-group-members-readonly-badge').textContent, '只读');
+  assert.equal(screen.queryByTestId('project-group-members-readonly-badge'), null);
   assert.equal(screen.queryByTestId('chat-members-online-count'), null);
 });

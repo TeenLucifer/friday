@@ -91,8 +91,14 @@ export function TaskMembersSection({
           <button
             type="button"
             data-testid="drawer-add-member-toggle"
+            disabled={unboundAgentsCount === 0 && !addMemberOpen && activeMembers.length > 0 && agentById.size > 0}
+            title={
+              unboundAgentsCount === 0 && !addMemberOpen && activeMembers.length > 0 && agentById.size > 0
+                ? '所有活跃成员均已加入'
+                : '添加成员'
+            }
             onClick={onToggleAddMember}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
+            className="friday-gba-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
           >
             <UserPlus className="h-3 w-3" />
             <span>添加成员</span>
@@ -103,7 +109,7 @@ export function TaskMembersSection({
       {addMemberOpen && !readOnly && (
         <div
           data-testid="drawer-add-member-form"
-          className="rounded-xl bg-[var(--surface-bubble)] p-2.5"
+          className="friday-gba-card p-2.5"
         >
           {unboundAgentsCount === 0 ? (
             <span className="text-[11px] text-muted-foreground">所有活跃成员均已加入该项目</span>
@@ -113,7 +119,7 @@ export function TaskMembersSection({
               data-testid="drawer-add-member-agent-select"
               size="sm"
               value=""
-              placeholder="选择要添加的成员..."
+              placeholder="选择成员…"
               defaultOpen
               disabled={memberActionBusy}
               options={unboundAgentOptions}
@@ -164,7 +170,7 @@ export function TaskMembersSection({
                 key={`${member.agentNodeId}:${member.agentId}`}
                 data-testid={`drawer-member-row-${member.agentId}`}
                 data-member-node-id={normalizedMemberNode}
-                className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2"
+                className="friday-gba-card group flex items-center justify-between gap-2 px-3 py-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <PokemonAvatar
@@ -183,7 +189,7 @@ export function TaskMembersSection({
                       {showNodeBadge && (
                         <span
                           data-testid={`drawer-member-node-badge-${normalizedMemberNode}-${member.agentId}`}
-                          className="max-w-[110px] truncate rounded bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                          className="max-w-[110px] truncate rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                           title={nodeLabel}
                         >
                           {nodeLabel}
@@ -192,23 +198,18 @@ export function TaskMembersSection({
                       {isPm && (
                         <span
                           data-testid={`drawer-member-pm-badge-${member.agentId}`}
-                          className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
+                          className="font-pixel rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[9px] uppercase leading-none text-amber-600 dark:text-amber-300"
                         >
                           PM
                         </span>
                       )}
                       <span
                         data-testid={`drawer-member-role-badge-${member.agentId}`}
-                        className="rounded bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                        className="rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                       >
                         {roleLabel}
                       </span>
                     </div>
-                    {agent?.provider && (
-                      <span className="font-mono text-[10px] uppercase text-muted-foreground/75">
-                        {agent.provider}
-                      </span>
-                    )}
                   </div>
                 </div>
 
@@ -221,10 +222,10 @@ export function TaskMembersSection({
                     title={readOnly ? '离线只读' : (isPm ? '当前项目 PM（点击取消）' : '设为项目 PM')}
                     aria-label={isPm ? `取消「${memberName}」的 PM 身份` : `将「${memberName}」设为项目 PM`}
                     onClick={() => onToggleMemberPm(member)}
-                    className={`rounded p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                    className={`rounded-sm p-1 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
                       isPm
-                        ? 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/25'
-                        : 'text-muted-foreground hover:bg-amber-500/15 hover:text-amber-500'
+                        ? 'opacity-0 text-amber-500 hover:bg-amber-500/20 group-hover:opacity-100 group-focus-within:opacity-100'
+                        : 'opacity-0 text-muted-foreground hover:bg-amber-500/15 hover:text-amber-500 group-hover:opacity-100 group-focus-within:opacity-100'
                     }`}
                   >
                     <Crown className="h-3.5 w-3.5" />
@@ -232,10 +233,10 @@ export function TaskMembersSection({
                   <button
                     type="button"
                     disabled={!hasSession || readOnly}
-                    title={readOnly ? '离线只读' : (hasSession ? `打开 ${memberName} 终端` : '请先在左侧团队面板启动该人员终端')}
+                    title={readOnly ? '离线只读' : (hasSession ? `打开 ${memberName} 终端` : '请先启动该人员终端')}
                     aria-label={`打开「${memberName}」终端`}
                     onClick={() => onOpenMemberTerminal(member)}
-                    className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+                    className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
                   >
                     <PixelTerminalIcon className="h-3.5 w-3.5" />
                   </button>
@@ -245,7 +246,7 @@ export function TaskMembersSection({
                       title={`单聊 ${memberName}`}
                       aria-label={`单聊「${memberName}」`}
                       onClick={() => onStartMemberDm(member)}
-                      className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     >
                       <MessageCircle className="h-3.5 w-3.5" />
                     </button>
@@ -256,7 +257,7 @@ export function TaskMembersSection({
                     title={readOnly ? '离线只读' : `解绑 ${memberName}`}
                     aria-label={`解绑「${memberName}」`}
                     onClick={() => onUnbindMember(member)}
-                    className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
+                    className="rounded-sm p-1 text-muted-foreground opacity-0 transition-all hover:bg-destructive/15 hover:text-destructive group-hover:opacity-100 group-focus-within:opacity-100 disabled:opacity-40"
                   >
                     <UserMinus className="h-3.5 w-3.5" />
                   </button>

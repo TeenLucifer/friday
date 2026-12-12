@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 
 import FridayBrandLogo from '@/modules/sidebar/FridayBrandLogo';
-import { Input, PixelChevronsLeftIcon, PixelCloseIcon, PixelSearchIcon } from '@/shared/ui';
+import { Input, PixelCloseIcon, PixelSearchIcon } from '@/shared/ui';
 
 type SidebarHeaderProps = {
   isPWA: boolean;
@@ -56,7 +56,7 @@ export default function SidebarHeader({
   onCollapseSidebar,
   headerRightSlot,
   modeSwitcher,
-  searchPlaceholder = '搜索任务 / 会话…',
+  searchPlaceholder = '搜索…',
   searchExpanded = false,
   onSearchExpandedChange,
   showSearch = true,
@@ -163,32 +163,14 @@ export default function SidebarHeader({
               title="搜索 (/)"
               onMouseDown={(event) => event.preventDefault()}
               onClick={handleToggleSearch}
-              className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+              className={`relative flex h-7 w-7 items-center justify-center transition-colors ${
                 isSearchVisible || hasActiveSearchQuery
-                  ? 'bg-primary/15 text-primary'
+                  ? 'bg-[var(--gba-cta)] text-primary'
                   : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
+              style={{ clipPath: 'var(--gba-cut-sm)' }}
             >
               <PixelSearchIcon className="h-3.5 w-3.5" />
-              {hasActiveSearchQuery && (
-                <span
-                  data-testid="sidebar-search-active-dot"
-                  aria-hidden="true"
-                  className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary"
-                />
-              )}
-            </button>
-          )}
-          {!isMobile && Boolean(onCollapseSidebar) && (
-            <button
-              type="button"
-              data-testid="sidebar-header-collapse-button"
-              aria-label="收起侧边栏"
-              title="收起列表"
-              onClick={onCollapseSidebar}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-            >
-              <PixelChevronsLeftIcon className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
@@ -224,11 +206,11 @@ export default function SidebarHeader({
                       onSearchExpandedChange?.(false);
                     }
                   }}
-                  className={`h-8 rounded-lg border-0 bg-[var(--surface-bubble)] pl-8 text-xs text-foreground shadow-none transition-colors placeholder:text-muted-foreground/55 focus-visible:ring-1 focus-visible:ring-primary/30 focus-visible:ring-offset-0 ${
-                    searchFilter ? 'pr-7' : searchShortcutHint ? 'pr-11' : 'pr-3'
+                  className={`h-8 pl-8 text-xs text-foreground placeholder:text-muted-foreground/55 ${
+                    searchFilter ? 'pr-7' : 'pr-3'
                   }`}
                 />
-                {searchFilter ? (
+                {searchFilter && (
                   <button
                     type="button"
                     onMouseDown={(event) => event.preventDefault()}
@@ -237,19 +219,11 @@ export default function SidebarHeader({
                       inputRef.current?.focus();
                     }}
                     aria-label={t('tooltips.clearSearch')}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-0.5 hover:bg-[var(--surface-hover)]"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 hover:bg-[var(--surface-hover)]"
                   >
                     <PixelCloseIcon className="h-3 w-3 text-muted-foreground" />
                   </button>
-                ) : searchShortcutHint ? (
-                  <kbd
-                    data-testid="sidebar-search-shortcut-hint"
-                    aria-hidden="true"
-                    className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded px-1 py-0.5 font-sans text-[10px] font-medium text-muted-foreground/50"
-                  >
-                    {searchShortcutHint}
-                  </kbd>
-                ) : null}
+                )}
               </div>
             </div>
           )}

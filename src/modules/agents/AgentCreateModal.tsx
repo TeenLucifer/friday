@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
+  formatReasoningEffortLabel,
   normalizeProviderProbeList,
+  type AgentProviderProbeWithModels,
   type AgentRecord,
   type ProjectMemberRole,
-  type ProviderInstallProbe,
   type SupportedAgentProvider,
 } from '@/modules/agents/types';
 import {
@@ -37,7 +38,6 @@ import {
   PixelBusyMatrix,
   PixelCloseIcon,
   PixelDinoMark,
-  PixelUsersIcon,
   type FridaySelectOption,
 } from '@/shared/ui';
 
@@ -110,7 +110,7 @@ export default function AgentCreateModal({
   onCreated,
 }: AgentCreateModalProps) {
   const agentsCtx = useAgentsOptional();
-  const { nodes, activeNodeId, selfPeerId } = useNodes();
+  const { nodes, activeNodeId, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
   const tasksCtx = useTasks() as ReturnType<typeof useTasks> & {
     snapshotsByNode?: Record<string, NodeTaskSnapshot>;
   };
@@ -123,10 +123,21 @@ export default function AgentCreateModal({
     return filtered.length > 0 ? filtered : nodes;
   }, [nodes, selfPeerId]);
 
-  const initialNodeId = normalizePeerId(
-    defaultNodeId ?? defaultProjectNodeId ?? activeNodeId ?? selfPeerId,
+  // Lock the outer active node at modal open time so background disconnects never redirect creation to local/another node.
+  const [lockedActiveNodeId] = useState<string>(() => activeNodeId ?? selfPeerId);
+  const effectiveHostNodeId = normalizePeerId(
+    defaultNodeId ?? defaultProjectNodeId ?? lockedActiveNodeId,
     selfPeerId,
   );
+
+  const isHostNodeOffline = useMemo(() => {
+    if (isLocalNode(effectiveHostNodeId, selfPeerId)) return false;
+    const matched = nodes.find((node) => normalizePeerId(node.id, selfPeerId) === effectiveHostNodeId);
+    if (matched) {
+      return !matched.isLocal && matched.status !== 'online';
+    }
+    return typeof contextIsNodeOffline === 'function' ? contextIsNodeOffline(effectiveHostNodeId) : false;
+  }, [contextIsNodeOffline, effectiveHostNodeId, nodes, selfPeerId]);
 
   const [name, setName] = useState('');
   const [avatarPokemonId, setAvatarPokemonId] = useState<number | null>(null);
@@ -137,9 +148,12 @@ export default function AgentCreateModal({
     return '工程全栈';
   });
   const [provider, setProvider] = useState<SupportedAgentProvider>('agy');
-  const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
+  const providerRef = useRef<SupportedAgentProvider>(provider);
+  providerRef.current = provider;
+  const [model, setModel] = useState<string>('');
+  const [reasoningEffort, setReasoningEffort] = useState<string>('');
   const [providerProbeMap, setProviderProbeMap] = useState<
-    Partial<Record<SupportedAgentProvider, ProviderInstallProbe>> | null
+    Partial<Record<SupportedAgentProvider, AgentProviderProbeWithModels>> | null
   >(null);
   const [remoteTemplatesState, setRemoteTemplatesState] = useState<{
     nodeId: string;
@@ -177,15 +191,10 @@ export default function AgentCreateModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose, open, starterPickerOpen, submitting]);
 
-  const effectiveHostNodeId = useMemo(() => {
-    const normalized = normalizePeerId(hostNodeId, selfPeerId);
-    if (onlineNodes.length === 0) return normalized;
-    if (onlineNodes.some((node) => normalizePeerId(node.id, selfPeerId) === normalized)) {
-      return normalized;
-    }
-    const localNode = onlineNodes.find((node) => node.isLocal || isLocalNode(node.id, selfPeerId));
-    return normalizePeerId(localNode?.id ?? onlineNodes[0]?.id ?? selfPeerId, selfPeerId);
-  }, [hostNodeId, onlineNodes, selfPeerId]);
+  const effectiveHostNodeLabel = useMemo(() => {
+    const matched = nodes.find((node) => normalizePeerId(node.id, selfPeerId) === effectiveHostNodeId);
+    return matched?.displayName?.trim() || (isLocalNode(effectiveHostNodeId, selfPeerId) ? '本机' : effectiveHostNodeId);
+  }, [effectiveHostNodeId, nodes, selfPeerId]);
 
   const roleTemplates = useMemo(() => {
     if (
@@ -239,15 +248,6 @@ export default function AgentCreateModal({
     [availableRoleOptions],
   );
 
-  const nodeSelectOptions = useMemo<readonly FridaySelectOption[]>(
-    () =>
-      onlineNodes.map((node) => ({
-        value: node.id,
-        label: `${node.displayName} ${node.isLocal ? '(本机)' : '(在线)'}`,
-      })),
-    [onlineNodes],
-  );
-
   const matchedRoleTemplate = useMemo(() => {
     const trimmed = effectiveRole.trim();
     if (!trimmed) return null;
@@ -272,10 +272,12 @@ export default function AgentCreateModal({
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || isHostNodeOffline) return;
     const seq = ++providerProbeSeqRef.current;
     let cancelled = false;
     setProviderProbeMap(null);
+    setModel('');
+    setReasoningEffort('');
 
     const targetNode = normalizePeerId(effectiveHostNodeId, selfPeerId);
     void (async () => {
@@ -294,7 +296,7 @@ export default function AgentCreateModal({
         if (probes.length === 0) {
           return;
         }
-        const nextMap: Partial<Record<SupportedAgentProvider, ProviderInstallProbe>> = {};
+        const nextMap: Partial<Record<SupportedAgentProvider, AgentProviderProbeWithModels>> = {};
         for (const entry of probes) {
           nextMap[entry.provider] = entry;
         }
@@ -310,8 +312,10 @@ export default function AgentCreateModal({
           ?? probes.find((entry) => entry.installed && entry.supportsManagedAgent)?.provider
           ?? defaultProvider;
 
-        if (preferredFallback) {
-          setProvider((current) => (!isSelectable(current) ? preferredFallback : current));
+        if (preferredFallback && !isSelectable(providerRef.current)) {
+          setProvider(preferredFallback);
+          setModel('');
+          setReasoningEffort('');
         }
       } catch {
         // Offline or unreachable nodes may fail /api/providers/available: degrade gracefully.
@@ -321,11 +325,11 @@ export default function AgentCreateModal({
     return () => {
       cancelled = true;
     };
-  }, [effectiveHostNodeId, open, selfPeerId]);
+  }, [effectiveHostNodeId, isHostNodeOffline, open, selfPeerId]);
 
   // Fetch templates for the selected remote host node so role options & AGENTS.md preview match that node.
   useEffect(() => {
-    if (!open) return;
+    if (!open || isHostNodeOffline) return;
     const targetNode = normalizePeerId(effectiveHostNodeId, selfPeerId);
     if (!isRemoteNode(targetNode, selfPeerId)) return;
     const seq = ++templatesProbeSeqRef.current;
@@ -351,7 +355,7 @@ export default function AgentCreateModal({
     return () => {
       cancelled = true;
     };
-  }, [effectiveHostNodeId, open, selfPeerId]);
+  }, [effectiveHostNodeId, isHostNodeOffline, open, selfPeerId]);
 
   const activeProjects = useMemo(() => {
     const items: Array<{
@@ -421,6 +425,65 @@ export default function AgentCreateModal({
     });
   }, [providerProbeMap]);
 
+  const currentProviderModels = useMemo(
+    () => providerProbeMap?.[provider]?.models ?? [],
+    [provider, providerProbeMap],
+  );
+
+  const selectedModelOption = useMemo(
+    () => (model ? currentProviderModels.find((entry) => entry.id === model) ?? null : null),
+    [currentProviderModels, model],
+  );
+
+  const currentSupportedEfforts = useMemo(
+    () => selectedModelOption?.supportedReasoningEfforts ?? [],
+    [selectedModelOption],
+  );
+
+  const modelSelectOptions = useMemo<readonly FridaySelectOption[]>(
+    () => [
+      { value: '', label: '默认（跟随引擎）' },
+      ...currentProviderModels.map((entry) => ({
+        value: entry.id,
+        label: entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id,
+      })),
+    ],
+    [currentProviderModels],
+  );
+
+  const reasoningEffortSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    const defaultLabel = selectedModelOption?.defaultReasoningEffort
+      ? `默认（${formatReasoningEffortLabel(selectedModelOption.defaultReasoningEffort)}）`
+      : '默认（跟随模型）';
+    return [
+      { value: '', label: defaultLabel },
+      ...currentSupportedEfforts.map((effort) => ({
+        value: effort,
+        label: formatReasoningEffortLabel(effort),
+      })),
+    ];
+  }, [currentSupportedEfforts, selectedModelOption]);
+
+  const handleSelectProvider = (nextProvider: SupportedAgentProvider) => {
+    if (nextProvider === provider) return;
+    setProvider(nextProvider);
+    setModel('');
+    setReasoningEffort('');
+  };
+
+  const handleSelectModel = (nextModel: string) => {
+    setModel(nextModel);
+    if (!nextModel) {
+      setReasoningEffort('');
+      return;
+    }
+    const nextOption = currentProviderModels.find((entry) => entry.id === nextModel);
+    const nextEfforts = nextOption?.supportedReasoningEfforts ?? [];
+    if (!nextEfforts.includes(reasoningEffort)) {
+      setReasoningEffort('');
+    }
+  };
+
   if (!open) return null;
 
   const toggleProjectBinding = (projectId: string, projectNodeId: string) => {
@@ -469,6 +532,10 @@ export default function AgentCreateModal({
       setErrorMessage('请填写人员姓名');
       return;
     }
+    if (isHostNodeOffline) {
+      setErrorMessage(`目标节点「${effectiveHostNodeLabel}」当前离线，无法新建人员`);
+      return;
+    }
     if (!agentsCtx) {
       setErrorMessage('团队上下文未就绪');
       return;
@@ -479,11 +546,19 @@ export default function AgentCreateModal({
     try {
       const initialProjects = Object.values(selectedProjects);
       const trimmedExtra = extraInstructions.trim();
+      const effectiveModel =
+        model && currentProviderModels.some((entry) => entry.id === model) ? model : '';
+      const effectiveReasoningEffort =
+        effectiveModel && reasoningEffort && currentSupportedEfforts.includes(reasoningEffort)
+          ? reasoningEffort
+          : '';
       const created = await agentsCtx.createAgent(
         {
           name: trimmedName,
           role: trimmedRole,
           provider,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
           avatarPokemonId,
           ...(initialProjects.length > 0 ? { initialProjects } : {}),
           ...(trimmedExtra ? { extraInstructions: trimmedExtra } : {}),
@@ -511,19 +586,26 @@ export default function AgentCreateModal({
         onClick={onClose}
       >
       <div
-        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <PixelUsersIcon className="h-4 w-4 text-primary" />
+          <div className="flex min-w-0 items-center gap-2">
             <h2 className="text-sm font-semibold text-foreground">新建人员</h2>
+            {nodes.length > 1 && (
+              <span
+                data-testid="agent-create-host-node-badge"
+                className="truncate rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+              >
+                {effectiveHostNodeLabel}
+              </span>
+            )}
           </div>
           <button
             type="button"
             aria-label="关闭新建人员弹窗"
             onClick={onClose}
-            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+            className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
@@ -534,18 +616,31 @@ export default function AgentCreateModal({
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-            {/* Mandatory Starter Pokémon Partner (Professor Oak's Lab) */}
+            {isHostNodeOffline && (
+              <div
+                role="alert"
+                data-testid="agent-create-node-offline-banner"
+                className="rounded-sm bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+              >
+                目标节点「{effectiveHostNodeLabel}」当前离线，无法新建人员，请待节点恢复在线后重试。
+              </div>
+            )}
+
+            {/* Mandatory Starter Pokémon Partner */}
             <div data-testid="agent-create-starter-section" className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="text-xs font-medium text-foreground">
                   选择初始伙伴精灵 <span className="text-destructive">*</span>
                 </span>
               </div>
-              <div
-                className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 transition-colors ${
+              <button
+                type="button"
+                data-testid={selectedStarterSpec ? 'agent-create-pick-starter' : 'agent-create-starter-placeholder'}
+                onClick={() => setStarterPickerOpen(true)}
+                className={`friday-gba-card flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors ${
                   selectedStarterSpec
-                    ? 'bg-primary/10'
-                    : 'bg-[var(--surface-bubble)]'
+                    ? 'bg-primary/10 hover:bg-primary/15'
+                    : 'bg-[var(--surface-bubble)] hover:bg-[var(--surface-hover)]'
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-3">
@@ -557,15 +652,9 @@ export default function AgentCreateModal({
                       boxClassName="h-12 w-12"
                     />
                   ) : (
-                    <button
-                      type="button"
-                      data-testid="agent-create-starter-placeholder"
-                      aria-label="挑选伙伴"
-                      onClick={() => setStarterPickerOpen(true)}
-                      className="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-[var(--surface-active)] text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
-                    >
+                    <span className="flex h-12 w-12 shrink-0 items-center justify-center bg-[var(--surface-active)] text-muted-foreground/75">
                       <PixelDinoMark className="h-6 w-6 opacity-75" />
-                    </button>
+                    </span>
                   )}
 
                   {selectedStarterSpec && (
@@ -576,26 +665,24 @@ export default function AgentCreateModal({
                       >
                         {selectedStarterSpec.name}
                       </span>
-                      <span className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        #{String(selectedStarterSpec.id).padStart(4, '0')}
+                      <span className="font-pixel shrink-0 bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        NO.{String(selectedStarterSpec.id).padStart(4, '0')}
                       </span>
                     </div>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  data-testid="agent-create-pick-starter"
-                  onClick={() => setStarterPickerOpen(true)}
-                  className={`inline-flex h-8 shrink-0 items-center rounded-lg px-3 text-xs font-medium transition-colors ${
+                <span
+                  data-testid={selectedStarterSpec ? undefined : 'agent-create-pick-starter'}
+                  className={`inline-flex h-7 shrink-0 items-center px-3 text-xs font-medium ${
                     selectedStarterSpec
-                      ? 'bg-[var(--surface-sidebar)] text-foreground hover:bg-[var(--surface-hover)]'
-                      : 'bg-primary/15 text-primary hover:bg-primary/25'
+                      ? 'bg-[var(--surface-sidebar)] text-foreground'
+                      : 'bg-primary/15 text-primary'
                   }`}
                 >
                   {selectedStarterSpec ? '重选伙伴' : '挑选伙伴'}
-                </button>
-              </div>
+                </span>
+              </button>
             </div>
 
             {/* Name */}
@@ -610,8 +697,8 @@ export default function AgentCreateModal({
                 autoFocus
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                placeholder="例如：前端工程师、算法全栈专家…"
-                className="h-8 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                placeholder="输入姓名"
+                className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
               />
             </div>
 
@@ -633,27 +720,10 @@ export default function AgentCreateModal({
               />
             </div>
 
-            {/* Host Node & 6-Engine CLI Provider Selector */}
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <label htmlFor="agent-create-node" className="block text-xs font-medium text-foreground">
-                  节点
-                </label>
-                <FridaySelect
-                  id="agent-create-node"
-                  ariaLabel="选择节点"
-                  data-testid="agent-create-node-select"
-                  size="md"
-                  value={effectiveHostNodeId}
-                  options={nodeSelectOptions}
-                  onChange={setHostNodeId}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <span className="block text-xs font-medium text-foreground">底层引擎</span>
-                <div className="grid grid-cols-3 gap-1.5" data-testid="agent-create-provider-grid">
+            {/* 6-Engine CLI Provider Selector (inherits outer host node) */}
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-foreground">底层引擎</span>
+              <div className="grid grid-cols-3 gap-1.5" data-testid="agent-create-provider-grid">
                   {PROVIDER_OPTIONS.map((opt) => {
                     const selected = provider === opt.id;
                     const probe = providerProbeMap?.[opt.id];
@@ -675,7 +745,7 @@ export default function AgentCreateModal({
                         disabled={unavailable}
                         title={tooltip}
                         onClick={() => {
-                          if (!unavailable) setProvider(opt.id);
+                          if (!unavailable) handleSelectProvider(opt.id);
                         }}
                         className={`flex min-h-9 flex-col items-center justify-center gap-0.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
                           unavailable
@@ -700,17 +770,50 @@ export default function AgentCreateModal({
                       </button>
                     );
                   })}
-                </div>
-                {hasNoAvailableProviders && (
-                  <p
-                    role="alert"
-                    data-testid="agent-create-no-providers"
-                    className="rounded-xl bg-amber-500/15 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
-                  >
-                    当前节点暂未检测到已安装的可用 CLI 引擎，请先安装对应工具或切换其他在线节点。
-                  </p>
-                )}
               </div>
+              {hasNoAvailableProviders && (
+                <p
+                  role="alert"
+                  data-testid="agent-create-no-providers"
+                  className="rounded-xl bg-amber-500/15 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+                >
+                  当前节点暂未检测到已安装的可用 CLI 引擎，请先安装对应工具或在外层切换其他在线节点。
+                </p>
+              )}
+
+              {!isHostNodeOffline && currentProviderModels.length > 0 && (
+                <div
+                  data-testid="agent-create-model-section"
+                  className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2"
+                >
+                  <div className="space-y-1">
+                    <span className="block text-xs font-medium text-foreground">模型</span>
+                    <FridaySelect
+                      ariaLabel="选择模型"
+                      data-testid="agent-create-model-select"
+                      size="md"
+                      value={selectedModelOption ? model : ''}
+                      options={modelSelectOptions}
+                      onChange={handleSelectModel}
+                      className="w-full"
+                    />
+                  </div>
+                  {selectedModelOption && currentSupportedEfforts.length > 0 && (
+                    <div className="space-y-1">
+                      <span className="block text-xs font-medium text-foreground">推理强度</span>
+                      <FridaySelect
+                        ariaLabel="选择推理强度"
+                        data-testid="agent-create-reasoning-select"
+                        size="md"
+                        value={currentSupportedEfforts.includes(reasoningEffort) ? reasoningEffort : ''}
+                        options={reasoningEffortSelectOptions}
+                        onChange={setReasoningEffort}
+                        className="w-full"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Optional initial project bindings (visible immediately when pre-bound via defaultProjectId) */}
@@ -760,7 +863,7 @@ export default function AgentCreateModal({
                                 : 'bg-[var(--surface-active)] text-muted-foreground hover:text-foreground'
                             }`}
                           >
-                            {binding.memberRole === 'pm' ? 'PM' : 'MEMBER'}
+                            {binding.memberRole === 'pm' ? 'PM' : '成员'}
                           </button>
                         )}
                       </div>
@@ -840,7 +943,7 @@ export default function AgentCreateModal({
                                       : 'bg-[var(--surface-active)] text-muted-foreground hover:text-foreground'
                                   }`}
                                 >
-                                  {binding.memberRole === 'pm' ? 'PM' : 'MEMBER'}
+                                  {binding.memberRole === 'pm' ? 'PM' : '成员'}
                                 </button>
                               )}
                             </div>
@@ -861,8 +964,8 @@ export default function AgentCreateModal({
                       rows={3}
                       value={extraInstructions}
                       onChange={(event) => setExtraInstructions(event.target.value)}
-                      placeholder="补充该人员的专属职责边界、常用仓库或交接偏好…"
-                      className="w-full resize-none rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                      placeholder="补充职责或偏好…"
+                      className="friday-gba-input w-full resize-none border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                     />
                   </div>
                 </div>
@@ -870,13 +973,13 @@ export default function AgentCreateModal({
             </div>
 
             {/* Collapsible live AGENTS.md preview */}
-            <div className="rounded-xl bg-[var(--surface-bubble)]">
+            <div className="friday-gba-card bg-[var(--surface-bubble)]">
               <button
                 type="button"
                 data-testid="agent-create-preview-toggle"
                 aria-expanded={previewExpanded}
                 onClick={() => setPreviewExpanded((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
               >
                 <span className="inline-flex items-center gap-1.5">
                   {previewExpanded ? (
@@ -884,11 +987,7 @@ export default function AgentCreateModal({
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
                   )}
-                  <FileText className="h-3.5 w-3.5 text-muted-foreground" />
-                  <span>预览即将生成的 AGENTS.md</span>
-                </span>
-                <span className="text-[10px] font-normal text-muted-foreground">
-                  通用模板 + {effectiveRole}模板
+                  <span>预览 AGENTS.md</span>
                 </span>
               </button>
               {previewExpanded && (
@@ -912,22 +1011,24 @@ export default function AgentCreateModal({
             <button
               type="button"
               onClick={onClose}
-              className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="friday-gba-btn-secondary h-8 px-3.5 text-xs font-medium"
             >
               取消
             </button>
             <button
               type="submit"
               data-testid="agent-create-submit"
-              disabled={submitting || avatarPokemonId === null || hasNoAvailableProviders}
+              disabled={submitting || avatarPokemonId === null || hasNoAvailableProviders || isHostNodeOffline}
               title={
-                hasNoAvailableProviders
-                  ? '当前节点暂无已安装的可用 CLI 引擎'
-                  : avatarPokemonId === null
-                    ? '请先选择初始伙伴精灵'
-                    : undefined
+                isHostNodeOffline
+                  ? `目标节点「${effectiveHostNodeLabel}」当前离线，无法新建人员`
+                  : hasNoAvailableProviders
+                    ? '当前节点暂无已安装的可用 CLI 引擎'
+                    : avatarPokemonId === null
+                      ? '请先选择初始伙伴精灵'
+                      : undefined
               }
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
+              className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 px-4 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
             >
               {submitting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
               <span>创建人员</span>

@@ -1,6 +1,7 @@
-import { type MutableRefObject, useCallback, useState } from 'react';
+import { type MutableRefObject, useEffect, useRef, useState } from 'react';
 import {
   Clipboard,
+  Ellipsis,
   ArrowDownToLine,
   ArrowUp,
   ArrowDown,
@@ -10,32 +11,15 @@ import {
 import { useTranslation } from 'react-i18next';
 import type { Terminal } from '@xterm/xterm';
 
+import { ConfirmDialog } from '@/shared/ui';
 import { sendSocketMessage } from '@/modules/shell/utils/socket';
 
-type Shortcut =
-  | { type: 'key'; id: string; label: string; sequence: string }
-  | { type: 'modifier'; id: string; label: string; modifier: 'ctrl' | 'alt' }
-  | { type: 'arrow'; id: string; sequence: string; icon: 'up' | 'down' | 'left' | 'right' };
-
-const MOBILE_KEYS: Shortcut[] = [
-  { type: 'key', id: 'esc', label: 'Esc', sequence: '\x1b' },
-  { type: 'key', id: 'tab', label: 'Tab', sequence: '\t' },
-  { type: 'key', id: 'shift-tab', label: '\u21e7Tab', sequence: '\x1b[Z' },
-  { type: 'modifier', id: 'ctrl', label: 'CTRL', modifier: 'ctrl' },
-  { type: 'modifier', id: 'alt', label: 'ALT', modifier: 'alt' },
-  { type: 'arrow', id: 'arrow-up', sequence: '\x1b[A', icon: 'up' },
-  { type: 'arrow', id: 'arrow-down', sequence: '\x1b[B', icon: 'down' },
-  { type: 'arrow', id: 'arrow-left', sequence: '\x1b[D', icon: 'left' },
-  { type: 'arrow', id: 'arrow-right', sequence: '\x1b[C', icon: 'right' },
-  { type: 'key', id: 'ctrl-c', label: 'Ctrl+C', sequence: '\x03' },
-];
-
-const ARROW_ICONS = {
-  up: ArrowUp,
-  down: ArrowDown,
-  left: ArrowLeft,
-  right: ArrowRight,
-} as const;
+type PasteRequest = {
+  request: number;
+  socket: WebSocket;
+  terminal: Terminal;
+  text: string;
+};
 
 type TerminalShortcutsPanelProps = {
   wsRef: MutableRefObject<WebSocket | null>;
@@ -47,13 +31,23 @@ type TerminalShortcutsPanelProps = {
 const preventFocusSteal = (e: React.PointerEvent) => e.preventDefault();
 
 const KEY_BTN =
-  'shrink-0 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors select-none hover:bg-[var(--surface-hover)] active:bg-primary active:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40';
-const KEY_BTN_ACTIVE =
-  'shrink-0 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground transition-colors select-none disabled:cursor-not-allowed disabled:opacity-40';
-const ICON_BTN =
-  'shrink-0 rounded-lg bg-[var(--surface-bubble)] p-1.5 text-foreground transition-colors select-none hover:bg-[var(--surface-hover)] active:bg-primary active:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40';
+  'friday-gba-btn-secondary flex min-h-[44px] min-w-0 select-none items-center justify-center gap-1 bg-[var(--surface-bubble)] text-xs font-medium text-foreground active:bg-primary active:text-primary-foreground disabled:opacity-40';
 
-/** Rendered by Shell's full and minimal views to send keys a mobile keyboard cannot produce, such as Esc, Tab, Ctrl and the arrows. */
+const EXTRA_KEYS = [
+  ['⇧ Tab', '\x1b[Z'],
+  ['Alt + Tab', '\x1b\t'],
+  ['Alt + Esc', '\x1b\x1b'],
+  ['Alt + Ctrl+C', '\x1b\x03'],
+] as const;
+
+const DIRECTIONS = [
+  ['←', ArrowLeft, '\x1b[D'],
+  ['↑', ArrowUp, '\x1b[A'],
+  ['↓', ArrowDown, '\x1b[B'],
+  ['→', ArrowRight, '\x1b[C'],
+] as const;
+
+/** Shell uses these touch controls for keys missing from the software keyboard. */
 export default function TerminalShortcutsPanel({
   wsRef,
   terminalRef,
@@ -61,133 +55,116 @@ export default function TerminalShortcutsPanel({
   bottomOffset = 'bottom-0',
 }: TerminalShortcutsPanelProps) {
   const { t } = useTranslation('settings');
-  const [ctrlActive, setCtrlActive] = useState(false);
-  const [altActive, setAltActive] = useState(false);
+  // Keep the auxiliary row out of the way until explicitly requested.
+  const [expanded, setExpanded] = useState(false);
 
-  const sendInput = useCallback(
-    (data: string) => {
-      sendSocketMessage(wsRef.current, { type: 'input', data });
-    },
-    [wsRef],
-  );
+  // Keep a multi-line preview bound to its original terminal until confirmation.
+  const [pendingPaste, setPendingPaste] = useState<PasteRequest | null>(null);
 
-  const scrollToBottom = useCallback(() => {
-    terminalRef.current?.scrollToBottom();
-  }, [terminalRef]);
+  // Invalidate delayed clipboard callbacks when the panel disconnects or unmounts.
+  const pasteSequence = useRef(0);
+  useEffect(() => () => {
+    pasteSequence.current += 1;
+    setPendingPaste(null);
+  }, [isConnected, wsRef, terminalRef]);
 
-  const pasteFromClipboard = useCallback(async () => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
-      return;
-    }
+  function canPaste({ request, socket, terminal }: PasteRequest) {
+    return isConnected && request === pasteSequence.current
+      && socket === wsRef.current && socket.readyState === WebSocket.OPEN
+      && terminal === terminalRef.current && !terminal.options.disableStdin;
+  }
 
+  function settlePaste(item: PasteRequest, confirmed: boolean) {
+    if (item.request !== pasteSequence.current) return;
+    const write = confirmed && canPaste(item);
+    pasteSequence.current += 1;
+    setPendingPaste(null);
+    // xterm handles bracketed paste, line endings and the existing onData transport.
+    if (write) item.terminal.paste(item.text);
+  }
+
+  function send(sequence: string) {
+    if (!isConnected || terminalRef.current?.options?.disableStdin) return;
+    sendSocketMessage(wsRef.current, { type: 'input', data: sequence });
+    setExpanded(false);
+  }
+
+  async function paste() {
+    const request = ++pasteSequence.current;
+    const socket = wsRef.current;
+    const terminal = terminalRef.current;
+    setExpanded(false);
+    if (!socket || !terminal || terminal.options.disableStdin) return;
     try {
-      const text = await navigator.clipboard.readText();
-      if (text.length > 0) {
-        sendInput(text);
-      }
+      const text = await navigator.clipboard?.readText();
+      if (!text) return;
+      const item = { request, socket, terminal, text };
+      if (!canPaste(item)) return;
+      // Even one trailing Enter can execute the previous line.
+      if (/[\r\n]/.test(text)) setPendingPaste(item);
+      else settlePaste(item, true);
     } catch {
-      // Ignore clipboard permission errors.
+      // Clipboard unavailable or permission denied. No input should be sent.
     }
-  }, [sendInput]);
+  }
 
-  const handleKeyPress = useCallback(
-    (seq: string) => {
-      let finalSeq = seq;
-      if (ctrlActive && seq.length === 1) {
-        const code = seq.toLowerCase().charCodeAt(0);
-        if (code >= 97 && code <= 122) {
-          finalSeq = String.fromCharCode(code - 96);
-        }
-        setCtrlActive(false);
-      }
-      if (altActive && seq.length === 1) {
-        finalSeq = '\x1b' + finalSeq;
-        setAltActive(false);
-      }
-      sendInput(finalSeq);
-    },
-    [ctrlActive, altActive, sendInput],
-  );
+  // Bound the rendered preview while preserving the original clipboard payload.
+  const preview = pendingPaste?.text.slice(0, 500).split(/\r\n|[\r\n]/, 8).join('\n') ?? '';
+  const truncated = pendingPaste && (pendingPaste.text.length > 500 || pendingPaste.text.replace(/\r\n?/g, '\n') !== preview);
+  const common = {
+    type: 'button' as const,
+    disabled: !isConnected,
+    onPointerDown: preventFocusSteal,
+    className: KEY_BTN,
+  };
 
   return (
-    <div className={`pointer-events-none fixed inset-x-0 ${bottomOffset} z-20 px-2 md:hidden`}>
-      <div className="pointer-events-auto flex items-center gap-1 overflow-x-auto rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-1.5 py-1.5 shadow-xl [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <button
-          type="button"
-          onPointerDown={preventFocusSteal}
-          onClick={() => {
-            void pasteFromClipboard();
-          }}
-          disabled={!isConnected}
-          className={ICON_BTN}
-          title={t('terminalShortcuts.paste', { defaultValue: 'Paste' })}
-          aria-label={t('terminalShortcuts.paste', { defaultValue: 'Paste' })}
-        >
-          <Clipboard className="h-4 w-4" />
-        </button>
-
-        {MOBILE_KEYS.map((key) => {
-          if (key.type === 'modifier') {
-            const isActive = key.modifier === 'ctrl' ? ctrlActive : altActive;
-            const toggle =
-              key.modifier === 'ctrl'
-                ? () => setCtrlActive((v) => !v)
-                : () => setAltActive((v) => !v);
-            return (
-              <button
-                type="button"
-                key={key.id}
-                onPointerDown={preventFocusSteal}
-                onClick={toggle}
-                disabled={!isConnected}
-                className={isActive ? KEY_BTN_ACTIVE : KEY_BTN}
-              >
-                {key.label}
-              </button>
-            );
+    <div className={'pointer-events-none fixed inset-x-0 z-20 md:hidden ' + bottomOffset}>
+      {pendingPaste && isConnected && (
+        <ConfirmDialog
+          open
+          testId="touch-paste-confirm"
+          title="确认粘贴多行内容"
+          description={
+            <>
+              换行可能执行命令。{truncated ? '仅预览部分内容，确认后粘贴全文。' : ''}
+              <pre className="mt-2 max-h-[35dvh] overflow-auto whitespace-pre-wrap break-all bg-muted p-3 font-mono text-xs text-foreground">
+                {preview}{truncated ? '…' : ''}
+              </pre>
+            </>
           }
-
-          if (key.type === 'arrow') {
-            const Icon = ARROW_ICONS[key.icon];
-            return (
-              <button
-                type="button"
-                key={key.id}
-                onPointerDown={preventFocusSteal}
-                onClick={() => sendInput(key.sequence)}
-                disabled={!isConnected}
-                className={ICON_BTN}
-              >
-                <Icon className="h-4 w-4" />
-              </button>
-            );
-          }
-
-          return (
-            <button
-              type="button"
-              key={key.id}
-              onPointerDown={preventFocusSteal}
-              onClick={() => handleKeyPress(key.sequence)}
-              disabled={!isConnected}
-              className={KEY_BTN}
-            >
-              {key.label}
+          confirmLabel="确认粘贴"
+          onOpenChange={(open) => { if (!open) settlePaste(pendingPaste, false); }}
+          onConfirm={() => settlePaste(pendingPaste, true)}
+        />
+      )}
+      <div className="pointer-events-auto bg-[var(--surface-sidebar)] px-1 py-1">
+        {expanded && isConnected && (
+          <div className="friday-gba-modal friday-gba-step-enter mb-1 grid grid-cols-3 gap-1 p-1">
+            <button {...common} onClick={() => void paste()}>
+              <Clipboard size={15} />{t('terminalShortcuts.paste', { defaultValue: '粘贴' })}
             </button>
-          );
-        })}
-
-        <button
-          type="button"
-          onPointerDown={preventFocusSteal}
-          onClick={scrollToBottom}
-          disabled={!isConnected}
-          className={ICON_BTN}
-          title={t('terminalShortcuts.scrollDown')}
-          aria-label={t('terminalShortcuts.scrollDown')}
-        >
-          <ArrowDownToLine className="h-4 w-4" />
-        </button>
+            <button {...common} onClick={() => { terminalRef.current?.scrollToBottom(); setExpanded(false); }}>
+              <ArrowDownToLine size={15} />{t('terminalShortcuts.scrollDown', { defaultValue: '回到底部' })}
+            </button>
+            {EXTRA_KEYS.map(([label, sequence]) => (
+              <button key={label} {...common} onClick={() => send(sequence)}>{label}</button>
+            ))}
+          </div>
+        )}
+        <div className="grid grid-cols-[1fr_1fr_1.4fr_repeat(5,1fr)] gap-0.5">
+          <button {...common} onClick={() => send('\x1b')}>Esc</button>
+          <button {...common} onClick={() => send('\t')}>Tab</button>
+          <button {...common} onClick={() => send('\x03')}>Ctrl+C</button>
+          {DIRECTIONS.map(([label, Icon, sequence]) => (
+            <button key={label} {...common} aria-label={label} onClick={() => send(sequence)}>
+              <Icon size={16} />
+            </button>
+          ))}
+          <button {...common} aria-label="更多快捷键" aria-expanded={isConnected && expanded} onClick={() => setExpanded(!expanded)}>
+            <Ellipsis size={18} />
+          </button>
+        </div>
       </div>
     </div>
   );

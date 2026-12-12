@@ -1,7 +1,11 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
+import { clsx, type ClassValue } from 'clsx';
+import { twMerge } from 'tailwind-merge';
 
-import { cn } from '@/shared/utils';
+function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
 
 type DialogContextValue = {
   open: boolean;
@@ -176,7 +180,7 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
     if (!open) return null;
 
     return createPortal(
-      <div className={cn('fixed inset-0 z-50', wrapperClassName)}>
+      <div className={cn('fixed inset-0 z-50 flex items-center justify-center p-4', wrapperClassName)}>
         {/* Overlay */}
         <div
           className="fixed inset-0 animate-dialog-overlay-show bg-black/50 backdrop-blur-sm"
@@ -196,9 +200,9 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
           role="dialog"
           aria-modal="true"
           className={cn(
-            'fixed left-1/2 top-1/2 z-50 w-full max-w-lg -translate-x-1/2 -translate-y-1/2',
-            'rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-popover-foreground shadow-2xl',
-            animationClassName ?? 'animate-dialog-content-show',
+            'relative z-10 w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto',
+            'friday-gba-modal text-popover-foreground shadow-2xl',
+            animationClassName ?? 'friday-gba-step-enter',
             className
           )}
           {...props}
@@ -219,4 +223,93 @@ export const DialogTitle = React.forwardRef<HTMLHeadingElement, React.HTMLAttrib
   )
 );
 DialogTitle.displayName = 'DialogTitle';
+
+export type ConfirmDialogProps = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description?: React.ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  loading?: boolean;
+  disabled?: boolean;
+  onConfirm: () => void | Promise<void>;
+  children?: React.ReactNode;
+  testId?: string;
+};
+
+/**
+ * Unified 5-in-1 GBA confirmation dialog (L3 pixel-cut container + top 3px blue bar,
+ * clean title + concise description + bottom-right Cancel / Confirm or red Delete button,
+ * zero 48px alert icon and zero redundant top-right close button).
+ */
+export function ConfirmDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  confirmLabel = '确认',
+  cancelLabel = '取消',
+  danger = false,
+  loading = false,
+  disabled = false,
+  onConfirm,
+  children,
+  testId = 'confirm-dialog',
+}: ConfirmDialogProps) {
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!loading) onOpenChange(next); }}>
+      <DialogContent
+        data-testid={testId}
+        wrapperClassName="z-[1000]"
+        className="max-w-[440px] p-0"
+        onEscapeKeyDown={() => {
+          if (!loading) onOpenChange(false);
+        }}
+        onPointerDownOutside={() => {
+          if (!loading) onOpenChange(false);
+        }}
+      >
+        <div className="px-5 pt-5 pb-4">
+          <h2 className="text-base font-semibold text-foreground">{title}</h2>
+          {description && (
+            <div className="mt-2 text-sm leading-relaxed text-muted-foreground">
+              {description}
+            </div>
+          )}
+          {children && <div className="mt-3">{children}</div>}
+        </div>
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--surface-hairline)] px-5 py-3">
+          <button
+            type="button"
+            disabled={loading}
+            data-testid={`${testId}-cancel`}
+            onClick={() => onOpenChange(false)}
+            className="px-3 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+          >
+            {cancelLabel}
+          </button>
+          <button
+            type="button"
+            disabled={loading || disabled}
+            data-testid={`${testId}-confirm`}
+            onClick={() => {
+              void onConfirm();
+            }}
+            className={cn(
+              'px-4 py-1.5 text-sm font-medium text-white transition-all active:translate-y-px disabled:opacity-50',
+              danger
+                ? 'bg-[#C62C3B] hover:bg-[#B22533]'
+                : 'friday-gba-btn-primary',
+            )}
+            style={{ clipPath: 'var(--gba-cut-sm)' }}
+          >
+            {loading ? '处理中…' : confirmLabel}
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
 

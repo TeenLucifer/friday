@@ -17,7 +17,6 @@ import {
   LLMProviderLogo,
   PixelBusyMatrix,
   PixelCloseIcon,
-  PixelUsersIcon,
 } from '@/shared/ui';
 
 export type AgentEditModalProps = {
@@ -204,19 +203,16 @@ export default function AgentEditModal({
         onClick={onClose}
       >
         <div
-          className="flex max-h-[88vh] w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
+          className="friday-gba-modal friday-gba-step-enter flex max-h-[88vh] w-full max-w-sm flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl"
           onClick={(event) => event.stopPropagation()}
         >
           <div className="flex shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] px-5 py-3.5">
-            <div className="flex items-center gap-2">
-              <PixelUsersIcon className="h-4 w-4 text-primary" />
-              <h2 className="text-sm font-semibold text-foreground">编辑人员</h2>
-            </div>
+            <h2 className="text-sm font-semibold text-foreground">编辑人员</h2>
             <button
               type="button"
               aria-label="关闭编辑人员弹窗"
               onClick={onClose}
-              className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <PixelCloseIcon className="h-3.5 w-3.5" />
             </button>
@@ -225,56 +221,29 @@ export default function AgentEditModal({
           <form onSubmit={(event) => void handleSubmit(event)} className="space-y-4 overflow-y-auto px-5 py-4">
             <div
               data-testid="agent-edit-partner-readonly"
-              className="flex items-center justify-between gap-2.5 rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5"
+              className="friday-gba-card flex items-center justify-between gap-2.5 bg-[var(--surface-bubble)] px-3 py-2.5"
             >
               <div className="flex min-w-0 items-center gap-2.5">
-                {canPickInitialPokemon ? (
-                  <button
-                    type="button"
-                    data-testid="agent-edit-avatar-btn"
-                    aria-label="选择伙伴宝可梦"
-                    title="点击选择伙伴宝可梦"
-                    disabled={busyAction}
-                    onClick={() => setPokemonPickerOpen(true)}
-                    className="shrink-0 cursor-pointer rounded-lg ring-1 ring-primary/40 transition-all hover:ring-2 hover:ring-primary disabled:opacity-50"
-                  >
-                    <PokemonAvatar
-                      taskId={agent.id}
-                      nodeId={agent.nodeId}
-                      sessionId={agent.sessionId}
-                      label={name.trim() || agent.name}
-                      spec={pokemonSpec}
-                      size="md"
-                      boxClassName="h-10 w-10"
-                    />
-                  </button>
-                ) : (
-                  <PokemonAvatar
-                    taskId={agent.id}
-                    nodeId={agent.nodeId}
-                    sessionId={agent.sessionId}
-                    label={name.trim() || agent.name}
-                    spec={pokemonSpec}
-                    size="md"
-                    boxClassName="h-10 w-10"
-                  />
-                )}
+                <PokemonAvatar
+                  taskId={agent.id}
+                  nodeId={agent.nodeId}
+                  sessionId={agent.sessionId}
+                  label={name.trim() || agent.name}
+                  spec={pokemonSpec}
+                  size="md"
+                  boxClassName="h-10 w-10"
+                />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                     <span className="truncate">
-                      {canPickInitialPokemon ? '未选定伙伴宝可梦' : pokemonSpec.name}
+                      {canPickInitialPokemon ? '未选定伙伴' : pokemonSpec.name}
                     </span>
                     {!canPickInitialPokemon && (
-                      <span className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        #{String(pokemonSpec.id).padStart(4, '0')}
+                      <span className="font-pixel shrink-0 bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        NO.{String(pokemonSpec.id).padStart(4, '0')}
                       </span>
                     )}
                   </div>
-                  {canPickInitialPokemon && (
-                    <div className="text-[10px] text-muted-foreground">
-                      首次可自由挑选任意伙伴（含神兽）
-                    </div>
-                  )}
                 </div>
               </div>
               {canPickInitialPokemon && (
@@ -283,9 +252,9 @@ export default function AgentEditModal({
                   data-testid="agent-edit-pick-pokemon-btn"
                   disabled={busyAction}
                   onClick={() => setPokemonPickerOpen(true)}
-                  className="inline-flex h-7 shrink-0 items-center rounded-lg bg-primary/15 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/25 disabled:opacity-50"
+                  className="friday-gba-btn-secondary inline-flex h-7 shrink-0 items-center bg-primary/15 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/25 disabled:opacity-50"
                 >
-                  选择伙伴宝可梦
+                  挑选伙伴
                 </button>
               )}
             </div>
@@ -301,8 +270,8 @@ export default function AgentEditModal({
                 autoFocus
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                placeholder="输入人员姓名…"
-                className="h-8 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                placeholder="姓名"
+                className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
               />
             </div>
 
@@ -316,8 +285,8 @@ export default function AgentEditModal({
                 type="text"
                 value={role}
                 onChange={(event) => setRole(event.target.value)}
-                placeholder="例如：前端、核心算法、测试团队…"
-                className="h-8 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                placeholder="输入或选择职能"
+                className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
               />
               <div className="flex flex-wrap gap-1 pt-0.5">
                 {roleChoices.map((choice) => {
@@ -328,7 +297,7 @@ export default function AgentEditModal({
                       type="button"
                       data-testid={`agent-edit-role-chip-${choice}`}
                       onClick={() => setRole(choice)}
-                      className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                      className={`friday-gba-card px-2 py-0.5 text-[11px] transition-colors ${
                         selected
                           ? 'bg-primary/15 font-medium text-primary'
                           : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
@@ -341,19 +310,19 @@ export default function AgentEditModal({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <span className="block text-xs font-medium text-foreground">底层引擎</span>
-              <div
-                data-testid="agent-edit-provider-readonly"
-                className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-                    <LLMProviderLogo provider={currentProvider} className="h-3.5 w-3.5 shrink-0" />
-                    <span>{getProviderDisplayLabel(currentProvider)}</span>
-                  </span>
-                </div>
-                {onRequestSwitchProvider ? (
+            {onRequestSwitchProvider && (
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-foreground">底层引擎</span>
+                <div
+                  data-testid="agent-edit-provider-readonly"
+                  className="friday-gba-card flex items-center justify-between gap-2 bg-[var(--surface-bubble)] px-3 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <LLMProviderLogo provider={currentProvider} className="h-3.5 w-3.5 shrink-0" />
+                      <span>{getProviderDisplayLabel(currentProvider)}</span>
+                    </span>
+                  </div>
                   <button
                     type="button"
                     data-testid="agent-edit-switch-provider-link"
@@ -362,27 +331,23 @@ export default function AgentEditModal({
                       onClose();
                       onRequestSwitchProvider(agent);
                     }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    className="friday-gba-btn-secondary inline-flex shrink-0 items-center gap-1 bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <ArrowLeftRight className="h-3 w-3 shrink-0" />
                     <span>切换引擎</span>
                   </button>
-                ) : (
-                  <span className="text-[10px] text-muted-foreground">
-                    可在人员详情抽屉热切
-                  </span>
-                )}
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Low-frequency lifecycle & danger controls collapsed by default for active agents */}
-            <div className="rounded-xl bg-[var(--surface-bubble)]">
+            <div className="friday-gba-card bg-[var(--surface-bubble)]">
               <button
                 type="button"
                 data-testid="agent-edit-advanced-toggle"
                 aria-expanded={advancedOpen}
                 onClick={() => setAdvancedOpen((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
               >
                 <span className="inline-flex items-center gap-1.5">
                   {advancedOpen ? (
@@ -392,20 +357,14 @@ export default function AgentEditModal({
                   )}
                   <span>更多管理选项</span>
                 </span>
-                <span className="text-[10px] font-normal text-muted-foreground">
-                  {isArchived ? '已归档 · 恢复或删除' : hasActiveSession ? '会话重置 · 归档' : '归档状态'}
-                </span>
               </button>
 
               {advancedOpen && (
-                <div className="space-y-2.5 border-t border-[var(--surface-hairline)] p-3">
+                <div className="space-y-2 border-t border-[var(--surface-hairline)] p-3">
                   {hasActiveSession && (
-                    <div className="space-y-2 rounded-lg bg-[var(--surface-sidebar)] px-3 py-2">
+                    <div className="space-y-2 bg-[var(--surface-sidebar)] px-3 py-2">
                       <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-xs font-medium text-foreground">会话管理</div>
-                          <div className="text-[10px] text-muted-foreground">清空绑定会话并以全新对话重启</div>
-                        </div>
+                        <span className="text-xs font-medium text-foreground">会话管理</span>
                         <button
                           type="button"
                           data-testid="agent-edit-reset-session-btn"
@@ -414,7 +373,7 @@ export default function AgentEditModal({
                             setConfirmResetOpen((prev) => !prev);
                             setConfirmDeleteOpen(false);
                           }}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-300"
+                          className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-300"
                         >
                           <RotateCcw className="h-3 w-3" />
                           <span>重置会话</span>
@@ -424,10 +383,10 @@ export default function AgentEditModal({
                       {confirmResetOpen && (
                         <div
                           data-testid="agent-edit-reset-confirm"
-                          className="space-y-2 rounded-lg bg-amber-500/10 p-2.5 text-[11px] text-foreground"
+                          className="space-y-2 bg-amber-500/10 p-2.5 text-[11px] text-foreground"
                         >
                           <p className="leading-relaxed text-amber-800 dark:text-amber-200">
-                            将清空当前对话会话绑定并结束旧终端，下次对话开启全新会话，但会完整保留员工档案、记忆与等级。
+                            清空会话并结束旧终端，保留档案与等级。
                           </p>
                           <div className="flex items-center justify-end gap-1.5">
                             <button
@@ -435,7 +394,7 @@ export default function AgentEditModal({
                               data-testid="agent-edit-reset-cancel-btn"
                               disabled={resettingSession}
                               onClick={() => setConfirmResetOpen(false)}
-                              className="h-6 rounded-md bg-[var(--surface-bubble)] px-2 text-[11px] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
+                              className="h-6 bg-[var(--surface-bubble)] px-2 text-[11px] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
                             >
                               取消
                             </button>
@@ -444,7 +403,7 @@ export default function AgentEditModal({
                               data-testid="agent-edit-reset-confirm-btn"
                               disabled={resettingSession}
                               onClick={() => void handleConfirmResetSession()}
-                              className="inline-flex h-6 items-center gap-1 rounded-md bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                              className="friday-gba-btn-primary inline-flex h-6 items-center gap-1 bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
                             >
                               {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                               <span>确认重置</span>
@@ -455,15 +414,10 @@ export default function AgentEditModal({
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between rounded-lg bg-[var(--surface-sidebar)] px-3 py-2">
-                    <div>
-                      <div className="text-xs font-medium text-foreground">
-                        {isArchived ? '已归档' : '活跃状态'}
-                      </div>
-                      <div className="text-[10px] text-muted-foreground">
-                        {isArchived ? '将移至团队底部「已归档人员」折叠区' : '正常显示在对应分类分组中'}
-                      </div>
-                    </div>
+                  <div className="flex items-center justify-between bg-[var(--surface-sidebar)] px-3 py-2">
+                    <span className="text-xs font-medium text-foreground">
+                      {isArchived ? '已归档' : '活跃状态'}
+                    </span>
                     <button
                       type="button"
                       data-testid="agent-edit-archive-toggle"
@@ -472,7 +426,7 @@ export default function AgentEditModal({
                         setStatus((prev) => (prev === 'archived' ? 'active' : 'archived'));
                         setConfirmDeleteOpen(false);
                       }}
-                      className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                      className={`friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium transition-colors ${
                         isArchived
                           ? 'bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-400'
                           : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
@@ -495,13 +449,10 @@ export default function AgentEditModal({
                   {isArchived && (
                     <div
                       data-testid="agent-edit-delete-section"
-                      className="space-y-2 rounded-lg bg-destructive/10 px-3 py-2"
+                      className="space-y-2 bg-destructive/10 px-3 py-2"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-xs font-medium text-destructive">彻底删除员工</div>
-                          <div className="text-[10px] text-muted-foreground">永久移除记录，保留本地文档目录</div>
-                        </div>
+                        <span className="text-xs font-medium text-destructive">彻底删除员工</span>
                         <button
                           type="button"
                           data-testid="agent-edit-delete-btn"
@@ -510,7 +461,7 @@ export default function AgentEditModal({
                             setConfirmDeleteOpen((prev) => !prev);
                             setConfirmResetOpen(false);
                           }}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg bg-destructive/15 px-2.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive hover:text-destructive-foreground disabled:opacity-50"
+                          className="inline-flex h-7 items-center gap-1 bg-destructive/15 px-2.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive hover:text-destructive-foreground disabled:opacity-50"
                         >
                           <Trash2 className="h-3 w-3" />
                           <span>删除</span>
@@ -520,10 +471,10 @@ export default function AgentEditModal({
                       {confirmDeleteOpen && (
                         <div
                           data-testid="agent-edit-delete-confirm"
-                          className="space-y-2 rounded-lg bg-destructive/10 p-2.5 text-[11px]"
+                          className="space-y-2 bg-destructive/10 p-2.5 text-[11px]"
                         >
                           <p className="leading-relaxed text-destructive">
-                            永久移除该已归档员工记录，本地文档目录保留不删。
+                            永久移除员工记录，保留本地目录。
                           </p>
                           <div className="flex items-center justify-end gap-1.5">
                             <button
@@ -531,7 +482,7 @@ export default function AgentEditModal({
                               data-testid="agent-edit-delete-cancel-btn"
                               disabled={deletingAgent}
                               onClick={() => setConfirmDeleteOpen(false)}
-                              className="h-6 rounded-md bg-[var(--surface-sidebar)] px-2 text-[11px] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
+                              className="h-6 bg-[var(--surface-sidebar)] px-2 text-[11px] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
                             >
                               取消
                             </button>
@@ -540,7 +491,7 @@ export default function AgentEditModal({
                               data-testid="agent-edit-delete-confirm-btn"
                               disabled={deletingAgent}
                               onClick={() => void handleConfirmDelete()}
-                              className="inline-flex h-6 items-center gap-1 rounded-md bg-destructive px-2.5 text-[11px] font-medium text-destructive-foreground hover:opacity-90 disabled:opacity-50"
+                              className="inline-flex h-6 items-center gap-1 bg-destructive px-2.5 text-[11px] font-medium text-destructive-foreground hover:opacity-90 disabled:opacity-50"
                             >
                               {deletingAgent && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                               <span>确认删除</span>

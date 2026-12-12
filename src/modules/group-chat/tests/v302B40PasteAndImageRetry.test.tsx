@@ -282,11 +282,11 @@ describe('v3.0.2 Track 3B (B40-F1/F2/F3): image upload cap, outer paste fallback
       />,
     );
 
-    // Initial 404 shows retry button ("图片同步中 · 点击重试") instead of broken "在工作区打开 /Users/..."
+    // Initial 404 shows concise retry button ("图片加载失败 · 重试") instead of broken "在工作区打开 /Users/..."
     // and never calls local `/api/assets/images/...` for a remote-origin attachment.
     const retryBtn = await screen.findByTestId('group-chat-image-retry');
-    assert.ok(retryBtn.textContent?.includes('图片同步中'));
-    assert.ok(retryBtn.textContent?.includes('点击重试'));
+    assert.ok(retryBtn.textContent?.includes('图片加载失败'));
+    assert.ok(retryBtn.textContent?.includes('重试'));
     assert.equal(retryBtn.getAttribute('title')?.includes('/Users/macuser'), false);
     assert.equal(mockAssetImage.mock.calls.length, 0);
 

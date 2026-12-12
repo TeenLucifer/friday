@@ -102,7 +102,7 @@ export const MobileObserverListView = memo(function MobileObserverListView({
       >
         {observerChannels.length === 0 ? (
           <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">
-            暂无员工协作记录
+            暂无协作记录
           </div>
         ) : (
           <ul>
@@ -127,7 +127,7 @@ export const MobileObserverListView = memo(function MobileObserverListView({
                     onClick={() => onSelectChannel(channel.id)}
                     className="flex min-h-[70px] w-full items-stretch pl-4 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05]"
                   >
-                    <div className="my-auto flex h-[46px] w-[46px] shrink-0 items-center justify-center overflow-hidden rounded-xl bg-black/[0.04] dark:bg-[#171B24]">
+                    <div className="my-auto flex h-[46px] w-[46px] shrink-0 items-center justify-center overflow-hidden bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#171B24]">
                       <div className="scale-[1.22]">
                         <GroupChannelAvatar
                           channel={channel}

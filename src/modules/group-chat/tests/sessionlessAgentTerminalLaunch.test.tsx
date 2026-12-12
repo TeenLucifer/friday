@@ -207,7 +207,8 @@ test('GroupChatPanel launches a new terminal via launchTaskTerminal (instead of 
   mockSetFocusedTask.mockClear();
 
   const memberRow = screen.getByTestId('chat-member-row-local-task-management-agent-2037e8');
-  fireEvent.click(within(memberRow).getByRole('button', { name: '打开 帕路奇亚 终端' }));
+  fireEvent.contextMenu(memberRow);
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('打开终端'));
 
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
   assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
@@ -320,7 +321,8 @@ test('named agent with active sessionId and personal launchCwd/workspaceDir open
 
   const { unmount } = render(<GroupChatPanel isActive />);
   const memberRow = screen.getByTestId('chat-member-row-local-task-management-01a26b19-5a89-7850-85cf-9487b203d60e');
-  fireEvent.click(within(memberRow).getByRole('button', { name: '打开 代欧奇希斯 终端' }));
+  fireEvent.contextMenu(memberRow);
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('打开终端'));
 
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.deepEqual(mockOpenTaskSession.mock.calls[0], [

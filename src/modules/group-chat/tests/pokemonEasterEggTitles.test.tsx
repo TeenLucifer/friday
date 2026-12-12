@@ -27,8 +27,8 @@ afterEach(() => {
   cleanup();
 });
 
-test('POKEMON_EASTER_EGG_TITLES and getPokemonEasterEggTitle cover all 30 legendaries/memes and return null for ordinary Pokémon', () => {
-  assert.equal(Object.keys(POKEMON_EASTER_EGG_TITLES).length, 30);
+test('POKEMON_EASTER_EGG_TITLES and getPokemonEasterEggTitle cover all 31 legendaries/memes and return null for ordinary Pokémon', () => {
+  assert.equal(Object.keys(POKEMON_EASTER_EGG_TITLES).length, 31);
 
   // Legendaries / Mythicals
   assert.equal(getPokemonEasterEggTitle(493), '创世神');
@@ -45,6 +45,7 @@ test('POKEMON_EASTER_EGG_TITLES and getPokemonEasterEggTitle cover all 30 legend
   assert.equal(getPokemonEasterEggTitle(491), '噩梦神');
   assert.equal(getPokemonEasterEggTitle(888), '剑之王');
   assert.equal(getPokemonEasterEggTitle(385), '许愿星');
+  assert.equal(getPokemonEasterEggTitle(386), '外星人');
 
   // Popular / Memes
   assert.equal(getPokemonEasterEggTitle(25), '皮神');
@@ -385,31 +386,28 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-904')), false);
   assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-905')), false);
 
-  // Members sidebar: #483 -> 时间神, #1 -> no badge, #143 -> 躺平之王, #7 -> no badge.
+  // Members sidebar: preserves exact custom Pokémon avatar IDs (#483 Dialga, #1 Bulbasaur) while decluttering easter-egg pills in v3.4.2.
   const winMemberRow = screen.getByTestId('chat-member-row-node-win-_friday-win-sess');
   assert.equal(winMemberRow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '483');
-  assert.equal(screen.getByTestId('member-easter-egg-badge-node-win-_friday-win-sess').textContent, '时间神');
+  assert.equal(screen.queryByTestId('member-easter-egg-badge-node-win-_friday-win-sess'), null);
   assert.equal(screen.queryByTestId('member-easter-egg-badge-node-linux-_friday-linux-sess'), null);
-  assert.equal(screen.getByTestId('member-easter-egg-badge-local-proj-a-snorlax-sess').textContent, '躺平之王');
+  assert.equal(screen.queryByTestId('member-easter-egg-badge-local-proj-a-snorlax-sess'), null);
   assert.equal(screen.queryByTestId('member-easter-egg-badge-local-proj-a-squirtle-sess'), null);
 
-  // Mention menu: #483 -> 时间神, #493 -> 创世神, #1 -> no badge, #143 -> 躺平之王, #7 -> no badge.
+  // Mention menu (L2 GBA menu): keeps easter-egg searchability on candidate metadata while decluttering pills from rows.
   const mentionMenu = screen.getByTestId('group-chat-mention-menu');
-  assert.equal(within(mentionMenu).getByTestId('mention-option-easter-egg-node-win:_friday:win-sess').textContent, '时间神');
-  assert.equal(within(mentionMenu).getByTestId('mention-option-easter-egg-local:_friday:mac-sess').textContent, '创世神');
-  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-node-linux:_friday:linux-sess'), null);
-  assert.equal(within(mentionMenu).getByTestId('mention-option-easter-egg-local:proj-a:snorlax-sess').textContent, '躺平之王');
-  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-local:proj-a:squirtle-sess'), null);
+  assert.ok(mentionMenu.className.includes('friday-gba-menu'));
+  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-node-win:_friday:win-sess'), null);
+  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-local:_friday:mac-sess'), null);
+  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-local:proj-a:snorlax-sess'), null);
 
-  // New DM picker: #483 -> 时间神, #493 -> 创世神, #143 -> 躺平之王, #1 & #7 -> no badge, zero 群主.
+  // New DM picker (unified GBA Dialog): zero 群主 and zero easter-egg pill noise.
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
   const dmPopover = screen.getByTestId('chat-new-dm-popover');
   assert.equal(within(dmPopover).queryByText('群主'), null);
-  assert.equal(within(dmPopover).getByTestId('chat-dm-candidate-easter-egg-node-win:_friday:win-sess').textContent, '时间神');
-  assert.equal(within(dmPopover).getByTestId('chat-dm-candidate-easter-egg-local:_friday:mac-sess').textContent, '创世神');
-  assert.equal(within(dmPopover).getByTestId('chat-dm-candidate-easter-egg-local:proj-a:snorlax-sess').textContent, '躺平之王');
-  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-node-linux:_friday:linux-sess'), null);
-  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-local:proj-a:squirtle-sess'), null);
+  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-node-win:_friday:win-sess'), null);
+  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-local:_friday:mac-sess'), null);
+  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-local:proj-a:snorlax-sess'), null);
 });
 
 test('PokemonAvatarPickerModal exposes #493 Arceus and all legendaries for search (including by Easter-egg title) and selection', () => {

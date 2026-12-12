@@ -871,7 +871,14 @@ export function resolveAuthoritativeAgentForShell(options: {
   projectPath?: string | null;
   peerId?: string;
   resolveAgentForShell?: ShellWebSocketDependencies['resolveAgentForShell'];
-}): { peerId: string; agentId: string; role: string } | null {
+}): {
+  peerId: string;
+  agentId: string;
+  role: string;
+  provider?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+} | null {
   const peerId = options.peerId?.trim() || resolveLocalSelfPeerIdForPty();
   const candidateProvider = options.provider?.trim() || '';
   const cleanSessionIds = Array.from(
@@ -891,6 +898,9 @@ export function resolveAuthoritativeAgentForShell(options: {
           peerId: custom.nodeId?.trim() && custom.nodeId !== 'local' ? custom.nodeId.trim() : peerId,
           agentId: custom.id.trim(),
           role: custom.role?.trim() || (custom.id.trim() === COORDINATOR_TASK_ID ? '总控' : 'member'),
+          provider: custom.provider ?? null,
+          model: custom.model ?? null,
+          reasoningEffort: custom.reasoningEffort ?? null,
         };
       }
     } catch {
@@ -987,7 +997,14 @@ function resolveActorIdentityForManagedPty(options: {
   resumeSessionId?: string | null;
   resolvedProjectPath?: string | null;
   resolveAgentForShell?: ShellWebSocketDependencies['resolveAgentForShell'];
-}): { peerId: string; agentId: string; role: string } | null {
+}): {
+  peerId: string;
+  agentId: string;
+  role: string;
+  provider?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+} | null {
   const peerId = resolveLocalSelfPeerIdForPty();
   const explicitAgentId = options.agentId?.trim() || '';
   const candidateTaskId = options.taskId?.trim() || '';
@@ -1100,6 +1117,34 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     if (actorIdentity) {
       effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
       effectiveTaskId = effectiveTaskId || actorIdentity.agentId;
+      // Resolve persisted model & reasoningEffort for this agent (only when provider matches).
+      try {
+        const persistedAgent = workbenchAgentsDb.getAgent(actorIdentity.agentId);
+        const matchesProvider =
+          !persistedAgent?.provider
+          || persistedAgent.provider.trim().toLowerCase() === provider.trim().toLowerCase();
+        if (persistedAgent && matchesProvider) {
+          if (persistedAgent.model) {
+            internalBuildOptions.model = persistedAgent.model;
+          }
+          if (persistedAgent.reasoningEffort) {
+            internalBuildOptions.reasoningEffort = persistedAgent.reasoningEffort;
+          }
+        }
+      } catch {
+        // Isolated tests without an initialized DB fall through safely.
+      }
+      const mockMatchesProvider =
+        !actorIdentity.provider
+        || actorIdentity.provider.trim().toLowerCase() === provider.trim().toLowerCase();
+      if (mockMatchesProvider) {
+        if (!internalBuildOptions.model && actorIdentity.model) {
+          internalBuildOptions.model = actorIdentity.model;
+        }
+        if (!internalBuildOptions.reasoningEffort && actorIdentity.reasoningEffort) {
+          internalBuildOptions.reasoningEffort = actorIdentity.reasoningEffort;
+        }
+      }
       try {
         const dispatchSecret = getOrCreateLocalDispatchToken();
         actorToken = mintMcpActorToken(actorIdentity, dispatchSecret);
@@ -1119,6 +1164,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
             cwd: resolvedProjectPath,
             workspaceDir: resolvedProjectPath,
             sessionId: effectivePiSessionId,
+            model: internalBuildOptions.model ?? null,
+            reasoningEffort: internalBuildOptions.reasoningEffort ?? null,
             bypassPermissions: readBoolean(message.bypassPermissions),
             colorScheme,
             platform: os.platform(),
@@ -1166,7 +1213,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   const hasInternalBuildOptions = Boolean(
     internalBuildOptions.claudeMcpConfigPath
     || internalBuildOptions.piExtensionPath
-    || internalBuildOptions.piSessionFilePath,
+    || internalBuildOptions.piSessionFilePath
+    || internalBuildOptions.model
+    || internalBuildOptions.reasoningEffort,
   );
   const {
     command: shellCommand,

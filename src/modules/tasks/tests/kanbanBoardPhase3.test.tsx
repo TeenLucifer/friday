@@ -80,6 +80,38 @@ let mockNodesList: Array<{
 
 vi.mock('@/modules/nodes', () => ({
   isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
+  NodePillSwitcher: ({
+    selectedNodeId,
+    onSelectNode,
+    containerTestId = 'node-pill-switcher',
+    testIdPrefix = 'node-pill-tab',
+  }: {
+    selectedNodeId: string;
+    onSelectNode: (id: string) => void;
+    containerTestId?: string;
+    testIdPrefix?: string;
+  }) => {
+    const ordered = [...mockNodesList].sort((a, b) => {
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
+      return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
+    });
+    if (ordered.length <= 1) return null;
+    return (
+      <div role="group" data-testid={containerTestId}>
+        {ordered.map((node) => (
+          <button
+            key={node.id}
+            type="button"
+            data-testid={`${testIdPrefix}-${node.id}`}
+            aria-pressed={selectedNodeId === node.id}
+            onClick={() => onSelectNode(node.id)}
+          >
+            {node.displayName}
+          </button>
+        ))}
+      </div>
+    );
+  },
   useNodes: () => ({
     selfPeerId: 'local',
     nodes: mockNodesList,
@@ -475,7 +507,7 @@ test('KanbanBoard renders flat project capsule grid (no swimlanes) with status p
   assert.ok(membersRow.className.includes('flex-wrap'));
   assert.ok(membersRow.className.includes('gap-1.5'));
   const pmBadge = screen.getByTestId('kanban-member-badge-proj-alpha-_friday');
-  assert.ok(pmBadge.className.includes('ring-amber-500'));
+  assert.equal(pmBadge.getAttribute('data-member-role'), 'pm');
   assert.equal(pmBadge.getAttribute('title'), '星期五 (PM) · 点击打开终端');
   assert.equal(pmBadge.textContent?.trim(), '');
   assert.equal(screen.getByTestId('kanban-subtask-progress-proj-alpha').textContent, '1/2');
@@ -633,13 +665,11 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   fireEvent.click(card);
 
   const drawer = await screen.findByTestId('task-detail-drawer');
-  assert.ok(drawer.className.includes('w-[460px]'));
-  assert.ok(drawer.className.includes('rounded-none'));
+  assert.equal(drawer.getAttribute('data-summary-page'), 'project');
 
   // Zero native <select> elements and zero legacy "拉人进组" copy remain inside TaskDetailDrawer.
   assert.equal(drawer.querySelectorAll('select').length, 0);
   assert.equal(drawer.textContent?.includes('拉人进组'), false);
-  assert.equal(screen.getByTestId('drawer-add-member-toggle').textContent, '添加成员');
 
   // Top-level project status dropdown offers 3 active states + archived (no 'done'), while subtasks keep all 4 states including 'done'.
   fireEvent.click(screen.getByTestId('drawer-status-select'));
@@ -654,8 +684,18 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   selectFridayOption('drawer-priority-select', 'high');
   assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-alpha', { priority: 'high' }, 'local']);
 
-  // Wait for members & agents load, verify PM + real role badges on bound members (PM shows both PM + agent.role; non-PM shows agent.role),
-  // then test one-click "添加成员" (auto-opened FridaySelect, NO role dropdown, NO confirm button).
+  // Inline description edit on default 说明 tab (click description block directly; save button labeled 保存).
+  const descSection = screen.getByTestId('drawer-description-section');
+  fireEvent.click(within(descSection).getByRole('button'));
+  fireEvent.change(screen.getByLabelText('编辑任务描述'), { target: { value: '更新后的验收标准' } });
+  fireEvent.click(within(descSection).getByRole('button', { name: '保存' }));
+  await waitFor(() => {
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { description: '更新后的验收标准' }, 'local']);
+  });
+
+  // Switch to 成员 tab: verify PM + real role badges, add member, terminal/DM/unbind actions.
+  fireEvent.click(screen.getByTestId('task-summary-tab-members'));
+  assert.equal(screen.getByTestId('drawer-add-member-toggle').textContent, '添加成员');
   await waitFor(() => {
     assert.ok(screen.getByTestId('drawer-member-row-agent-dev'));
   });
@@ -688,7 +728,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     assert.equal(Boolean(screen.queryByTestId('drawer-add-member-form')), false);
   });
 
-  // Member terminal & DM quick buttons inside drawer.
+  // Member terminal & DM quick buttons inside 成员 tab.
   const drawerOpenDevBtn = within(drawer).getByRole('button', { name: '打开「小火龙前端」终端' });
   fireEvent.click(drawerOpenDevBtn);
   assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 2);
@@ -696,14 +736,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   // Member WITHOUT sessionId has terminal button disabled with guidance tooltip and never calls launchTaskTerminal.
   const drawerDisabledNewBtn = within(drawer).getByRole('button', { name: '打开「妙蛙种子新兵」终端' }) as HTMLButtonElement;
   assert.equal(drawerDisabledNewBtn.disabled, true);
-  assert.equal(drawerDisabledNewBtn.getAttribute('title'), '请先在左侧团队面板启动该人员终端');
-
-  // Drawer subtasks: sub-1 (assignee has sessionId) shows open terminal button; sub-orphan has no terminal button.
-  fireEvent.click(within(drawer).getByRole('button', { name: '打开子任务「写前端单测」终端' }));
-  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 3);
-  assert.equal(within(drawer).queryByRole('button', { name: '打开子任务「待分配子任务」终端' }), null);
-  assert.equal(within(drawer).queryByRole('button', { name: '启动子任务「待分配子任务」终端' }), null);
-  assert.equal(mockTasksContext.workspaceActions.launchTaskTerminal.mock.calls.length, 0);
+  assert.equal(drawerDisabledNewBtn.getAttribute('title'), '请先启动该人员终端');
 
   fireEvent.click(screen.getByRole('button', { name: '单聊「小火龙前端」' }));
   await waitFor(() => {
@@ -720,16 +753,14 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     assert.ok(deleteCall);
   });
 
-  // Inline description edit saves updated text via updateTask.
-  const descSection = screen.getByTestId('drawer-description-section');
-  fireEvent.click(within(descSection).getByRole('button', { name: '编辑' }));
-  fireEvent.change(screen.getByLabelText('编辑任务描述'), { target: { value: '更新后的验收标准' } });
-  fireEvent.click(within(descSection).getByRole('button', { name: '保存描述' }));
-  await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { description: '更新后的验收标准' }, 'local']);
-  });
+  // Switch to 进度 tab: subtasks terminal button, FridaySelect status/assignee, inline create.
+  fireEvent.click(screen.getByTestId('task-summary-tab-progress'));
+  fireEvent.click(within(drawer).getByRole('button', { name: '打开子任务「写前端单测」终端' }));
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 3);
+  assert.equal(within(drawer).queryByRole('button', { name: '打开子任务「待分配子任务」终端' }), null);
+  assert.equal(within(drawer).queryByRole('button', { name: '启动子任务「待分配子任务」终端' }), null);
+  assert.equal(mockTasksContext.workspaceActions.launchTaskTerminal.mock.calls.length, 0);
 
-  // Subtask status & assignee dropdowns use FridaySelect.
   selectFridayOption('drawer-subtask-status-sub-1', 'in_progress');
   assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls.at(-1), ['sub-1', 'in_progress', 'local']);
 
@@ -757,7 +788,8 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     ]);
   });
 
-  // Linked repos manager toggles repo bindings via updateTask.
+  // Switch to 产物 tab: linked repos manager & project docs.
+  fireEvent.click(screen.getByTestId('task-summary-tab-artifacts'));
   fireEvent.click(screen.getByTestId('drawer-edit-repos-toggle'));
   fireEvent.click(screen.getByTestId('drawer-repo-option-claudecodeui'));
   await waitFor(() => {
@@ -958,17 +990,12 @@ test('KanbanBoard shows xs ProjectAvatar on all top-level projects for baseline 
 
   render(<KanbanBoard />);
 
-  // Top-level project with explicit avatar renders xs ProjectAvatar on card.
-  const cardAvatarWrap = screen.getByTestId('kanban-project-avatar-proj-avatar');
-  const cardAvatar = cardAvatarWrap.querySelector('[data-project-avatar]');
-  assert.equal(cardAvatar?.getAttribute('data-project-avatar'), 'ball:master');
-
-  // Top-level project without explicit avatar renders a deterministic default ProjectAvatar badge for title alignment; subtasks do not.
-  const plainAvatarWrap = screen.getByTestId('kanban-project-avatar-proj-plain');
-  assert.ok(plainAvatarWrap.querySelector('[data-project-avatar]'));
+  // Decluttered GBA KanbanBoard cards omit redundant left ProjectAvatar badges; ProjectAvatar lives in full-page TaskDetailDrawer.
+  assert.equal(screen.queryByTestId('kanban-project-avatar-proj-avatar'), null);
+  assert.equal(screen.queryByTestId('kanban-project-avatar-proj-plain'), null);
   assert.equal(Boolean(screen.queryByTestId('kanban-project-avatar-sub-child')), false);
 
-  // Open top-level project drawer -> click ProjectAvatar -> pick "pokemon:150" -> PATCH & refresh.
+  // Open top-level project summary -> click ProjectAvatar -> pick "pokemon:150" -> PATCH & refresh.
   fireEvent.click(document.querySelector('[data-kanban-card="proj-avatar"]') as HTMLElement);
   const drawer = screen.getByTestId('task-detail-drawer');
   const changeAvatarBtn = within(drawer).getByTestId('task-detail-change-avatar');
@@ -998,7 +1025,8 @@ test('KanbanBoard shows xs ProjectAvatar on all top-level projects for baseline 
   const updatedPokemonAvatar = changeAvatarBtn.querySelector('[data-pokemon-id]');
   assert.equal(updatedPokemonAvatar?.getAttribute('data-pokemon-id'), '150');
 
-  // Navigating to a subtask hides the project avatar picker button.
+  // Navigating to a subtask from 进度 tab hides the project avatar picker button.
+  fireEvent.click(within(drawer).getByTestId('task-summary-tab-progress'));
   fireEvent.click(within(drawer).getByText('子任务不展示项目头像'));
   await waitFor(() => {
     assert.equal(Boolean(screen.queryByTestId('task-detail-change-avatar')), false);
@@ -1114,9 +1142,10 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   );
   fireEvent.keyDown(document, { key: 'Escape' });
 
-  // Open project detail drawer -> click「添加成员」-> dropdown auto-opens (defaultOpen) with MAC before WIN, Pokémon icons, and role badges.
+  // Open project summary -> 成员 tab -> click「添加成员」-> dropdown auto-opens (defaultOpen) with MAC before WIN.
   fireEvent.click(document.querySelector('[data-kanban-card="proj-group-select"]') as HTMLElement);
   const drawer = screen.getByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('task-summary-tab-members'));
   fireEvent.click(within(drawer).getByTestId('drawer-add-member-toggle'));
 
   await within(drawer).findByTestId('drawer-add-member-agent-select');
@@ -1138,7 +1167,8 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   );
   fireEvent.keyDown(document, { key: 'Escape' });
 
-  // Subtask assignee dropdown in drawer also groups by MAC -> WIN with Pokémon avatars + role badges.
+  // Subtask assignee dropdown in 进度 tab also groups by MAC -> WIN with Pokémon avatars + role badges.
+  fireEvent.click(within(drawer).getByTestId('task-summary-tab-progress'));
   fireEvent.click(within(drawer).getByTestId('drawer-new-subtask-assignee-select'));
   const assigneeMenu = screen.getByTestId('drawer-new-subtask-assignee-select-menu');
   const assigneeGroups = Array.from(assigneeMenu.querySelectorAll('[data-select-group]')).map((el) =>
@@ -1199,6 +1229,7 @@ test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previ
   render(<KanbanBoard />);
   fireEvent.click(document.querySelector('[data-kanban-card="proj-pm"]') as HTMLElement);
   const drawer = await screen.findByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('task-summary-tab-members'));
 
   // Initial state: _friday is PM (shows both PM + 总控 badges), agent-dev is regular member (only 前端开发 badge).
   const fridayPmBtn = await within(drawer).findByTestId('drawer-toggle-pm-_friday');
@@ -1430,7 +1461,8 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
     />,
   );
 
-  // Even though `local:shared-eng` is already bound, `node-win:shared-eng` MUST still appear in unbound add-member list.
+  // Switch to 成员 tab: even though `local:shared-eng` is already bound, `node-win:shared-eng` MUST still appear in unbound add-member list.
+  fireEvent.click(screen.getByTestId('task-summary-tab-members'));
   fireEvent.click(screen.getByTestId('drawer-add-member-toggle'));
   const menu = await screen.findByTestId('drawer-add-member-agent-select-menu');
   const winOption = within(menu).getByTestId('drawer-add-member-agent-select-option-node-win:shared-eng');
@@ -1479,9 +1511,10 @@ test('Kanban archived drawer cards display 已结项 badge and dimmed project av
   fireEvent.click(screen.getByTestId('kanban-archived-toggle'));
 
   const card = await screen.findByTestId('kanban-archived-card-archived-proj');
-  const badge = within(card).getByTestId('kanban-archived-badge-archived-proj');
-  assert.equal(badge.textContent, '已结项');
-  assert.ok(card.querySelector('[data-avatar-archived="true"]'));
+  assert.ok(card.className.includes('friday-gba-card'));
+  // Decluttered GBA archived cards omit redundant 已结项 badge & left project avatar.
+  assert.equal(within(card).queryByTestId('kanban-archived-badge-archived-proj'), null);
+  assert.equal(card.querySelector('[data-avatar-archived="true"]'), null);
 });
 
 test('KanbanBoard renders remote-node projects by canonical nodeId including offline paired nodes', () => {
@@ -1571,16 +1604,55 @@ test('TaskDetailDrawer subtasks section supports "仅看未完成" toggle to hid
 
   fireEvent.click(document.querySelector('[data-kanban-card="proj-subfilter"]') as HTMLElement);
   const drawer = screen.getByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('task-summary-tab-progress'));
   assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-open'));
   assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-closed'));
 
   const filterToggle = within(drawer).getByTestId('subtasks-filter-incomplete');
   assert.equal(filterToggle.getAttribute('aria-pressed'), 'false');
-  assert.ok(filterToggle.textContent?.includes('仅看未完成'));
+  assert.ok(filterToggle.textContent?.includes('隐藏已完成'));
   assert.ok(filterToggle.textContent?.includes('1'));
 
   fireEvent.click(filterToggle);
   assert.equal(filterToggle.getAttribute('aria-pressed'), 'true');
   assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-open'));
   assert.equal(Boolean(within(drawer).queryByTestId('drawer-subtask-row-sub-closed')), false);
+});
+
+test('KanbanBoard opens project summary on friday:open-workbench-detail and dispatches friday:workbench-detail-return when returning', async () => {
+  const proj = makeBoardTask({
+    id: 'proj-cross-jump',
+    title: '跨页跳转项目',
+    status: 'in_progress',
+  });
+  mockTasksContext = createContext([proj]);
+  const returnEvents: unknown[] = [];
+  const onReturn = (event: Event) => {
+    returnEvents.push((event as CustomEvent).detail);
+  };
+  window.addEventListener('friday:workbench-detail-return', onReturn);
+
+  try {
+    render(<KanbanBoard embedded />);
+
+    window.dispatchEvent(
+      new CustomEvent('friday:open-workbench-detail', {
+        detail: {
+          kind: 'project',
+          id: 'proj-cross-jump',
+          nodeId: 'local',
+          returnTo: { panel: 'chat' },
+        },
+      }),
+    );
+
+    const drawer = await screen.findByTestId('task-detail-drawer');
+    assert.equal(drawer.getAttribute('data-summary-page'), 'project');
+
+    fireEvent.click(within(drawer).getByTestId('task-detail-back-btn'));
+    assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+    assert.deepEqual(returnEvents, [{ returnTo: { panel: 'chat' } }]);
+  } finally {
+    window.removeEventListener('friday:workbench-detail-return', onReturn);
+  }
 });

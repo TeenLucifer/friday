@@ -259,9 +259,9 @@ test('SidebarTaskList right-click menu supports cross-node Win actions, subtask 
   // 4. Right-click remote Win project -> Archive requires 2-step confirm and forwards `node-win`.
   fireEvent.contextMenu(winRow, { clientX: 90, clientY: 160 });
   fireEvent.click(within(screen.getByTestId('sidebar-project-context-menu')).getByText('归档项目'));
-  assert.equal(screen.getByTestId('project-context-confirm-modal').getAttribute('data-confirm-kind'), 'archive');
+  assert.ok(screen.getByTestId('project-context-confirm-modal').querySelector('[data-confirm-kind="archive"]'));
   assert.equal(mockUpdateTask.mock.calls.length, 0);
-  fireEvent.click(screen.getByTestId('project-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('project-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockUpdateTask.mock.calls.length, 1);
   });
@@ -274,7 +274,7 @@ test('SidebarTaskList right-click menu supports cross-node Win actions, subtask 
   const archivedMenu = screen.getByTestId('sidebar-project-context-menu');
   assert.equal(within(archivedMenu).queryByText('新建子任务'), null);
   fireEvent.click(within(archivedMenu).getByText('取消归档'));
-  fireEvent.click(screen.getByTestId('project-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('project-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockUpdateTask.mock.calls.length, 2);
   });
@@ -282,7 +282,7 @@ test('SidebarTaskList right-click menu supports cross-node Win actions, subtask 
 
   fireEvent.contextMenu(archivedWinRow, { clientX: 100, clientY: 220 });
   fireEvent.click(within(screen.getByTestId('sidebar-project-context-menu')).getByText('删除项目'));
-  fireEvent.click(screen.getByTestId('project-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('project-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockDeleteTask.mock.calls.length, 1);
   });

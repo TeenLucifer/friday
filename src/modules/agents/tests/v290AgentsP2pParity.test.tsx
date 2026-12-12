@@ -353,18 +353,13 @@ test('AgentCreateModal filters offline host nodes, lists all online node project
 
   render(
     <AgentsProvider>
-      <AgentCreateModal open onClose={vi.fn()} />
+      <AgentCreateModal open defaultNodeId="node-win" onClose={vi.fn()} />
     </AgentsProvider>,
   );
 
-  // 1. Offline node-linux is excluded from host node select options.
-  fireEvent.click(screen.getByTestId('agent-create-node-select'));
-  assert.ok(screen.getByTestId('agent-create-node-select-option-local'));
-  assert.ok(screen.getByTestId('agent-create-node-select-option-node-win'));
-  assert.equal(screen.queryByTestId('agent-create-node-select-option-node-linux'), null);
-
-  // Switch host node to node-win -> fetches node-win templates and updates preview.
-  fireEvent.click(screen.getByTestId('agent-create-node-select-option-node-win'));
+  // 1. In-modal host-node dropdown is removed; outer defaultNodeId="node-win" is inherited & badged, fetching node-win templates.
+  assert.equal(screen.queryByTestId('agent-create-node-select'), null);
+  assert.equal(screen.getByTestId('agent-create-host-node-badge').textContent, 'Win机');
   fireEvent.click(screen.getByTestId('agent-create-preview-toggle'));
   await waitFor(() => {
     assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('WIN_GLOBAL_RULE'));

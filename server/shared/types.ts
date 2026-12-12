@@ -1493,6 +1493,8 @@ export type WorkbenchAgentDbRecord = {
   name: string;
   role: string;
   provider: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId: string | null;
   avatarPokemonId: number | null;
   expTokens?: number;

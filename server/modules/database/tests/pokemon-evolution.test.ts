@@ -24,12 +24,12 @@ import {
 
 describe('Pokémon agent progression, offline 1..1025 evolution catalog, and workbench_agents DB persistence', () => {
   it('computes Medium-Fast L^3 level curve accurately across all 1..100 level boundaries', () => {
-    assert.equal(TOKENS_PER_EXP, 10_000);
+    assert.equal(TOKENS_PER_EXP, 2_000);
     assert.equal(calcExpFromTokens(-50_000), 0);
     assert.equal(calcExpFromTokens(0), 0);
-    assert.equal(calcExpFromTokens(9_999), 0);
-    assert.equal(calcExpFromTokens(10_000), 1);
-    assert.equal(calcExpFromTokens(26_970_000), 2_697);
+    assert.equal(calcExpFromTokens(1_999), 0);
+    assert.equal(calcExpFromTokens(2_000), 1);
+    assert.equal(calcExpFromTokens(5_394_000), 2_697);
     assert.equal(calcExpFromTokens(Number.NaN), 0);
 
     // Lv.1 starts at 0 EXP, Lv.2 starts at 8 EXP, Lv.100 caps at 1,000,000 EXP
@@ -122,9 +122,9 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
   });
 
   it('calcAgentProgression handles unlocking evolutions, Eevee staged unlocks, everstone locking, and Lv.100 cap', () => {
-    // Squirtle (#7) at 26.97M tokens -> Lv.13 (below 16 -> not ready to evolve)
-    const lv13 = calcAgentProgression(26_970_000, 7, false);
-    assert.equal(lv13.expTokens, 26_970_000);
+    // Squirtle (#7) at 5.394M tokens -> 2,697 EXP -> Lv.13 (below 16 -> not ready to evolve)
+    const lv13 = calcAgentProgression(5_394_000, 7, false);
+    assert.equal(lv13.expTokens, 5_394_000);
     assert.equal(lv13.exp, 2_697);
     assert.equal(lv13.level, 13);
     assert.equal(lv13.currentLevelExp, 2_197);
@@ -133,13 +133,13 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
     assert.equal(lv13.everstone, false);
     assert.deepEqual(lv13.availableEvolutions, []);
 
-    // Squirtle (#7) at 40.96M tokens -> Lv.16 -> unlocks Wartortle (#8)
-    const lv16 = calcAgentProgression(40_960_000, 7, false);
+    // Squirtle (#7) at 8.192M tokens -> 4,096 EXP -> Lv.16 -> unlocks Wartortle (#8)
+    const lv16 = calcAgentProgression(8_192_000, 7, false);
     assert.equal(lv16.level, 16);
     assert.deepEqual(lv16.availableEvolutions, [{ to: 8, minLevel: 16, trigger: 'level-up' }]);
 
     // Everstone locks evolution even above required level
-    const locked = calcAgentProgression(640_000_000, 7, true);
+    const locked = calcAgentProgression(128_000_000, 7, true);
     assert.equal(locked.everstone, true);
     assert.deepEqual(locked.availableEvolutions, []);
 
@@ -268,6 +268,52 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
       } finally {
         freshDb.close();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('idempotently recalculates replicated_agents level & exp from total_tokens on migration without bumping rev', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+
+      // Seed stale 10,000-tokens/EXP rows (online & offline cached remote agents)
+      db.prepare(
+        `INSERT INTO replicated_agents (
+           owner_peer_id, agent_id, name, role, avatar_pokemon_id,
+           level, exp, total_tokens, everstone, status, rev, updated_hlc
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run('peer-remote', 'remote-squirtle', '远端杰尼龟', '工程全栈', 7, 9, 819, 8_192_000, 0, 'active', 7, 'hlc-7');
+
+      db.prepare(
+        `INSERT INTO replicated_agents (
+           owner_peer_id, agent_id, name, role, avatar_pokemon_id,
+           level, exp, total_tokens, everstone, status, rev, updated_hlc
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run('peer-offline', 'offline-zero', '零经验缓存', '测试', 1, 5, 125, 0, 0, 'active', 3, 'hlc-3');
+
+      // Run migrations twice: both rows recalculate accurately and preserve rev / updated_hlc.
+      runMigrations(db);
+      runMigrations(db);
+
+      const sq = db
+        .prepare('SELECT level, exp, total_tokens, rev, updated_hlc FROM replicated_agents WHERE agent_id = ?')
+        .get('remote-squirtle') as { level: number; exp: number; total_tokens: number; rev: number; updated_hlc: string };
+      assert.equal(sq.exp, 4_096);
+      assert.equal(sq.level, 16);
+      assert.equal(sq.total_tokens, 8_192_000);
+      assert.equal(sq.rev, 7);
+      assert.equal(sq.updated_hlc, 'hlc-7');
+
+      const zero = db
+        .prepare('SELECT level, exp, rev, updated_hlc FROM replicated_agents WHERE agent_id = ?')
+        .get('offline-zero') as { level: number; exp: number; rev: number; updated_hlc: string };
+      assert.equal(zero.exp, 0);
+      assert.equal(zero.level, 1);
+      assert.equal(zero.rev, 3);
+      assert.equal(zero.updated_hlc, 'hlc-3');
     } finally {
       db.close();
     }

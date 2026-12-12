@@ -169,6 +169,7 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     assert.equal(onClose.mock.calls.length, 1);
 
     onClose.mockClear();
+    fireEvent.click(screen.getByTestId('task-summary-tab-artifacts'));
     fireEvent.click(screen.getByRole('button', { name: '项目目录' }));
     assert.equal(onToggleRepoDrawer.mock.calls.length, 1);
     assert.equal(onClose.mock.calls.length, 1);
@@ -230,7 +231,7 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     const membersList = screen.getByTestId('task-form-members-list');
     const duplicateChip = within(membersList).getByTestId('task-form-member-chip-friday-xiaoxin');
     assert.ok(duplicateChip.textContent?.includes('星期五 (小新)'));
-    assert.ok(screen.getByText(/共 7 人 · 可滚动选择/));
+    assert.equal(screen.queryByText(/共 7 人 · 可滚动选择/), null);
 
     fireEvent.keyDown(window, { key: 'Escape' });
     assert.equal(onClose.mock.calls.length, 1);

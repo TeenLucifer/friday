@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { FRIDAY_ACTOR_TOKEN_ENV } from '@/modules/auth/index.js';
 import { registerGeminiWorkbenchMcps } from '@/modules/group-chat/index.js';
 import type {
@@ -7,12 +11,16 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderMcpInjectionPlan,
+  ProviderModelOption,
+  ProviderModelProbeOptions,
 } from '@/modules/providers/adapter.types.js';
 import {
+  buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   probeCliProviderBinary,
   resolveTranscriptViaCollector,
   runRegisteredHandoffExtractor,
+  sanitizeSafeModelId,
   syncManagedRulesMirror,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
@@ -38,6 +46,43 @@ export class GeminiProviderAdapter implements AgentProviderAdapter {
       env,
       platform,
     });
+  }
+
+  async probeModels(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]> {
+    const env = options?.env ?? process.env;
+    const homeDir = options?.homeDir ?? os.homedir();
+    const geminiHome = env.GEMINI_CLI_HOME?.trim() || homeDir;
+    const settingsPath = path.join(geminiHome, '.gemini', 'settings.json');
+
+    const models: ProviderModelOption[] = [];
+    const seen = new Set<string>();
+    const addModel = (rawId: unknown, label?: string) => {
+      const id = sanitizeSafeModelId(rawId);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      models.push({ id, label: label?.trim() || id });
+    };
+
+    try {
+      const stat = fs.statSync(settingsPath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 2 * 1024 * 1024) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+        const modelSection = parsed.model;
+        if (typeof modelSection === 'string') {
+          addModel(modelSection);
+        } else if (modelSection && typeof modelSection === 'object' && !Array.isArray(modelSection)) {
+          addModel((modelSection as Record<string, unknown>).name);
+        }
+      }
+    } catch {
+      // Missing or unreadable ~/.gemini/settings.json is fine.
+    }
+
+    addModel('auto', 'Auto (自动)');
+    addModel('pro', 'Pro');
+    addModel('flash', 'Flash');
+    addModel('flash-lite', 'Flash Lite');
+    return models;
   }
 
   syncWorkspaceRulesFile(workspaceDir: string): void {
@@ -73,6 +118,7 @@ export class GeminiProviderAdapter implements AgentProviderAdapter {
     if (ctx.bypassPermissions) {
       args.push('--yolo');
     }
+    args.push(...buildProviderModelLaunchArgs('gemini', ctx));
 
     return {
       command: 'gemini',

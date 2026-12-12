@@ -110,6 +110,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
       name: typeof body.name === 'string' ? body.name : '',
       role: typeof body.role === 'string' ? body.role : undefined,
       provider: typeof body.provider === 'string' ? body.provider : undefined,
+      model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
+      reasoningEffort:
+        body.reasoningEffort === null
+          ? null
+          : (typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined),
       sessionId: body.sessionId === null ? null : (typeof body.sessionId === 'string' ? body.sessionId : undefined),
       avatarPokemonId: body.avatarPokemonId === null
         ? null
@@ -150,6 +155,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
       name: typeof body.name === 'string' ? body.name : undefined,
       role: typeof body.role === 'string' ? body.role : undefined,
       provider: typeof body.provider === 'string' ? body.provider : undefined,
+      model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
+      reasoningEffort:
+        body.reasoningEffort === null
+          ? null
+          : (typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined),
       sessionId: body.sessionId === null ? null : (typeof body.sessionId === 'string' ? body.sessionId : undefined),
       avatarPokemonId: body.avatarPokemonId === null
         ? null
@@ -198,6 +208,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     }
     const result = await service.switchAgentProvider(String(request.params.agentId), {
       targetProvider,
+      model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
+      reasoningEffort:
+        body.reasoningEffort === null
+          ? null
+          : (typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined),
       generateHandoff: typeof body.generateHandoff === 'boolean' ? body.generateHandoff : undefined,
       wakeForHandoff: typeof body.wakeForHandoff === 'boolean' ? body.wakeForHandoff : undefined,
       forceInterrupt: typeof body.forceInterrupt === 'boolean' ? body.forceInterrupt : undefined,

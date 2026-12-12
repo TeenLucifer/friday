@@ -164,6 +164,15 @@ vi.mock('@/modules/agents/AgentDetailDrawer', () => ({
             编辑
           </button>
         )}
+        {typeof props.onClose === 'function' && (
+          <button
+            type="button"
+            data-testid="mock-drawer-close-btn"
+            onClick={() => (props.onClose as () => void)()}
+          >
+            返回
+          </button>
+        )}
       </div>
     );
   },
@@ -627,7 +636,7 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
 
   render(
     <AgentsProvider>
-      <AgentCreateModal open onClose={onClose} defaultProjectId="proj-alpha" onCreated={onCreated} />
+      <AgentCreateModal open onClose={onClose} defaultNodeId="node-win" defaultProjectId="proj-alpha" onCreated={onCreated} />
     </AgentsProvider>,
   );
 
@@ -670,13 +679,13 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
   assert.ok(screen.getByTestId('agent-create-error').textContent?.includes('姓名'));
   assert.equal(mockAgentsCreate.mock.calls.length, 0);
 
-  // Select DB role 项目验收 via FridaySelect, Codex provider, Win node via FridaySelect, personal extraInstructions (folded under 更多选项 by default).
+  // Select DB role 项目验收 via FridaySelect, Codex provider, personal extraInstructions (host node inherited from defaultNodeId="node-win").
   fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '验收同学' } });
   fireEvent.click(roleSelect);
   fireEvent.click(screen.getByTestId('agent-create-role-select-option-项目验收'));
   fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
-  fireEvent.click(screen.getByTestId('agent-create-node-select'));
-  fireEvent.click(screen.getByTestId('agent-create-node-select-option-node-win'));
+  assert.equal(screen.queryByTestId('agent-create-node-select'), null);
+  assert.equal(screen.getByTestId('agent-create-host-node-badge').textContent, 'Win工作机');
   assert.equal(screen.queryByTestId('agent-create-agents-md-input'), null);
   fireEvent.click(screen.getByTestId('agent-create-advanced-toggle'));
   fireEvent.change(screen.getByTestId('agent-create-agents-md-input'), { target: { value: '负责回归测试' } });
@@ -967,12 +976,12 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   assert.equal(screen.queryByText('本机部门'), null);
   assert.equal(screen.queryByText('远程部门'), null);
 
-  // Slimmed agent card omits duplicate MAC/WIN badge, provider text label, placeholder text, zero counts, and 4 footer buttons.
+  // Slimmed GBA agent card omits duplicate MAC/WIN badge, 12px provider icon, placeholder text, zero counts, and 4 footer buttons.
   assert.equal(screen.queryByTestId('team-card-node-agent-fe'), null);
   assert.equal(screen.queryByTestId('team-card-node-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-detail-agent-fe'), null);
   assert.equal(screen.queryByTestId('team-card-edit-agent-fe'), null);
-  assert.equal(screen.getByTestId('team-card-provider-agent-fe').textContent?.trim(), '');
+  assert.equal(screen.queryByTestId('team-card-provider-agent-fe'), null);
   assert.equal(screen.queryByText('暂未绑定活跃项目'), null);
 
   // Subtask / archived project metrics footer row is omitted from TeamBoard cards.
@@ -1086,7 +1095,7 @@ test('AgentEditModal keeps partner Pokémon read-only (lifetime binding) and nev
   const modal = screen.getByTestId('agent-edit-modal');
   assert.equal(Boolean(within(modal).queryByTestId('agent-edit-change-avatar')), false);
   const partnerCard = within(modal).getByTestId('agent-edit-partner-readonly');
-  assert.match(partnerCard.textContent ?? '', /#\d{4}/);
+  assert.match(partnerCard.textContent ?? '', /NO\.\d{4}/);
   assert.equal(partnerCard.textContent?.includes('终身绑定'), false);
 
   await act(async () => {
@@ -1659,10 +1668,10 @@ test('AgentEditModal reset session requires two-step confirmation, calls resetSe
   const resetBtn = await screen.findByTestId('agent-edit-reset-session-btn');
   assert.equal(screen.queryByTestId('agent-edit-delete-section'), null);
 
-  // Step 1: clicking opens inline confirmation with warning copy without calling API yet.
+  // Step 1: clicking opens inline confirmation without calling API yet.
   fireEvent.click(resetBtn);
   const confirmBox = await screen.findByTestId('agent-edit-reset-confirm');
-  assert.ok(confirmBox.textContent?.includes('将清空当前对话会话绑定并结束旧终端'));
+  assert.ok(within(confirmBox).getByTestId('agent-edit-reset-confirm-btn'));
   assert.equal(mockAgentsResetSession.mock.calls.length, 0);
 
   // Cancelling hides confirmation and does not call API.
@@ -1718,7 +1727,7 @@ test('Archived agent permanent delete requires two-step confirmation in both Age
   const editDeleteBtn = await screen.findByTestId('agent-edit-delete-btn');
   fireEvent.click(editDeleteBtn);
   const editConfirmBox = await screen.findByTestId('agent-edit-delete-confirm');
-  assert.ok(editConfirmBox.textContent?.includes('永久移除该已归档员工记录，本地文档目录保留不删'));
+  assert.ok(editConfirmBox.textContent?.includes('永久移除员工记录'));
   assert.equal(mockAgentsDelete.mock.calls.length, 0);
 
   fireEvent.click(screen.getByTestId('agent-edit-delete-confirm-btn'));
@@ -1744,16 +1753,16 @@ test('Archived agent permanent delete requires two-step confirmation in both Age
   const cardDeleteBtn = await screen.findByTestId('team-card-delete-agent-retired');
   fireEvent.click(cardDeleteBtn);
 
-  const modal = await screen.findByTestId('team-delete-agent-modal');
-  assert.ok(modal.textContent?.includes('永久移除该已归档员工记录，本地文档目录保留不删'));
+  const modal = await screen.findByTestId('agent-context-confirm-modal');
+  assert.ok(modal.textContent?.includes('永久移除'));
   assert.equal(mockAgentsDelete.mock.calls.length, 0);
 
-  fireEvent.click(screen.getByTestId('team-delete-agent-confirm'));
+  fireEvent.click(screen.getByTestId('agent-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.deepEqual(mockAgentsDelete.mock.calls, [['agent-retired', 'node-win']]);
   });
   await waitFor(() => {
-    assert.equal(screen.queryByTestId('team-delete-agent-modal'), null);
+    assert.equal(screen.queryByTestId('agent-context-confirm-modal'), null);
   });
 });
 
@@ -1883,15 +1892,22 @@ test('AgentCreateModal probes available providers per node, auto-switches to cla
 
   const firstRender = render(
     <AgentsProvider>
-      <AgentCreateModal open onClose={vi.fn()} />
+      <AgentCreateModal open defaultNodeId="local" onClose={vi.fn()} />
     </AgentsProvider>,
   );
 
   await screen.findByTestId('agent-create-modal');
+  // Redundant host-node dropdown is removed; target node inherits outer selection and shows a light badge next to title.
+  assert.equal(screen.queryByTestId('agent-create-node-select'), null);
+  assert.ok(screen.getByTestId('agent-create-host-node-badge'));
 
-  // Switch node to remote claude-only node ('node-win') before 'local' resolves.
-  fireEvent.click(screen.getByTestId('agent-create-node-select'));
-  fireEvent.click(await screen.findByRole('option', { name: /Win工作机/ }));
+  // Re-render targeting remote claude-only node ('node-win') before slow 'local' response resolves.
+  firstRender.rerender(
+    <AgentsProvider>
+      <AgentCreateModal open defaultNodeId="node-win" onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+  assert.equal(screen.getByTestId('agent-create-host-node-badge').textContent, 'Win工作机');
 
   // Auto-switches from default 'agy' to 'claude', disables agy/codex and labels them 未安装.
   await waitFor(() => {
@@ -1986,8 +2002,8 @@ test('AgentEditModal displays read-only 6-engine badge and never bypasses switch
     </AgentsProvider>,
   );
 
-  const readonlyBox = screen.getByTestId('agent-edit-provider-readonly');
-  assert.ok(readonlyBox.textContent?.includes('Gemini CLI'));
+  // When onRequestSwitchProvider is not supplied, the read-only provider placeholder block is hidden, and PATCH never submits provider.
+  assert.equal(screen.queryByTestId('agent-edit-provider-readonly'), null);
   assert.equal(screen.queryByTestId('agent-edit-provider-claude'), null);
 
   fireEvent.click(screen.getByTestId('agent-edit-submit'));
@@ -2088,11 +2104,9 @@ test('SidebarAgentsPanel supports embedded flow mode and shows 空闲 badge only
   const innerList = panel.firstElementChild as HTMLElement;
   assert.equal(innerList.className.includes('overflow-y-auto'), false);
 
-  // Active non-coordinators with 0 active projects show '空闲' badge.
-  assert.equal(screen.getByTestId('sidebar-agent-idle-badge-agent-gpu').textContent?.trim(), '空闲');
-  assert.equal(screen.getByTestId('sidebar-agent-idle-badge-agent-idle-only-archived').textContent?.trim(), '空闲');
-
-  // Coordinator (even with 0 projects) and busy/bound engineer do NOT show '空闲' badge.
+  // Decluttered SidebarAgentsPanel omits redundant '空闲' badges on all rows.
+  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-gpu'), null);
+  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-idle-only-archived'), null);
   assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-_friday'), null);
   assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-friday-win'), null);
   assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-fe'), null);
@@ -2144,8 +2158,8 @@ test('TeamBoard supports embedded workbench mode (external search & node filters
   assert.ok(screen.getByTestId('team-agent-card-agent-gpu'));
   assert.ok(screen.getByTestId('team-agent-card-friday-win'));
 
-  // '空闲' badge appears on active non-coordinator with 0 active projects, NOT on coordinator or archived.
-  assert.equal(screen.getByTestId('team-card-idle-badge-agent-gpu').textContent?.trim(), '空闲');
+  // Decluttered GBA TeamBoard omits redundant '空闲' badge on all cards.
+  assert.equal(screen.queryByTestId('team-card-idle-badge-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-idle-badge-friday-win'), null);
   firstRender.unmount();
 
@@ -2254,7 +2268,9 @@ test('SidebarAgentsPanel keeps paired offline remote nodes and their agents visi
   assert.ok(screen.getByTestId('agents-dept-toggle-node-linux-off'));
   assert.ok(screen.getByTestId('agents-dept-offline-node-linux-off'));
   assert.ok(screen.getByTestId('agent-row-agent-linux-offline'));
-  assert.ok(screen.getByTestId('sidebar-agent-offline-badge-agent-linux-offline'));
+  // Per-row 离线只读 badge is deduplicated in favor of the node-level 离线 badge + row data-node-offline="true".
+  assert.equal(screen.getByTestId('agent-row-agent-linux-offline').getAttribute('data-node-offline'), 'true');
+  assert.equal(screen.queryByTestId('sidebar-agent-offline-badge-agent-linux-offline'), null);
 });
 
 test('SidebarAgentsPanel and TeamBoard pass agent targetCwd to openTaskSession when workspaceDir is not a git repo', async () => {
@@ -2314,4 +2330,202 @@ test('SidebarAgentsPanel and TeamBoard pass agent targetCwd to openTaskSession w
     'task-management',
     'local',
   ]);
+});
+
+test('TeamBoard opens agent detail on friday:open-workbench-detail and dispatches friday:workbench-detail-return on close', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+  const returnEvents: unknown[] = [];
+  const onReturn = (event: Event) => {
+    returnEvents.push((event as CustomEvent).detail);
+  };
+  window.addEventListener('friday:workbench-detail-return', onReturn);
+
+  try {
+    render(
+      <AgentsProvider>
+        <TeamBoard embedded />
+      </AgentsProvider>,
+    );
+    await screen.findByTestId('team-agent-card-agent-fe');
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('friday:open-workbench-detail', {
+          detail: {
+            kind: 'agent',
+            id: 'agent-fe',
+            nodeId: 'local',
+            returnTo: { panel: 'pokedex-board' },
+          },
+        }),
+      );
+    });
+
+    const drawer = await screen.findByTestId('mock-agent-detail-drawer');
+    assert.equal(drawer.getAttribute('data-agent-id'), 'agent-fe');
+
+    fireEvent.click(screen.getByTestId('mock-drawer-close-btn'));
+    assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
+    assert.deepEqual(returnEvents, [{ returnTo: { panel: 'pokedex-board' } }]);
+  } finally {
+    window.removeEventListener('friday:workbench-detail-return', onReturn);
+  }
+});
+
+test('AgentCreateModal locks target node at open time and blocks submission without falling back to local when target node goes offline', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+  mockNodesState = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
+  ];
+
+  const { rerender } = render(
+    <AgentsProvider>
+      <AgentCreateModal open defaultNodeId="node-win" onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-create-modal');
+  assert.equal(screen.getByTestId('agent-create-host-node-badge').textContent, 'Win工作机');
+  assert.equal(screen.queryByTestId('agent-create-node-offline-banner'), null);
+
+  // Pick starter & fill name while node-win is still online -> submit button becomes enabled.
+  fireEvent.click(screen.getByTestId('agent-create-pick-starter'));
+  fireEvent.click(await screen.findByTestId('mock-picker-select-squirtle'));
+  fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '掉线测试员' } });
+  const submitBtn = screen.getByTestId('agent-create-submit') as HTMLButtonElement;
+  assert.equal(submitBtn.disabled, false);
+
+  // Target node disconnects while modal is open -> MUST stay locked on node-win, show offline banner, disable submit, and NEVER submit to local.
+  mockNodesState = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline', platform: 'win32' },
+  ];
+  rerender(
+    <AgentsProvider>
+      <AgentCreateModal open defaultNodeId="node-win" onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  assert.equal(screen.getByTestId('agent-create-host-node-badge').textContent, 'Win工作机');
+  assert.ok(screen.getByTestId('agent-create-node-offline-banner').textContent?.includes('Win工作机'));
+  assert.equal((screen.getByTestId('agent-create-submit') as HTMLButtonElement).disabled, true);
+
+  fireEvent.submit(screen.getByTestId('agent-create-submit').closest('form') as HTMLFormElement);
+  await act(async () => {
+    await Promise.resolve();
+  });
+  assert.equal(mockAgentsCreate.mock.calls.length, 0);
+});
+
+test('AgentCreateModal dynamically lists models and reasoning efforts per engine, clears old options on engine switch, and forwards model/reasoningEffort on submit', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+  mockProvidersAvailable.mockImplementation(async () =>
+    makeJsonResponse({
+      success: true,
+      data: {
+        probedAt: '2026-12-12T18:45:00.000Z',
+        cached: false,
+        providers: [
+          {
+            provider: 'agy',
+            installed: true,
+            binaryPath: '/usr/local/bin/agy',
+            version: '1.0.0',
+            supportsManagedAgent: true,
+            models: [],
+          },
+          {
+            provider: 'codex',
+            installed: true,
+            binaryPath: '/usr/local/bin/codex',
+            version: '0.118.0',
+            supportsManagedAgent: true,
+            models: [
+              {
+                id: 'gpt-5.4',
+                label: 'GPT-5.4',
+                defaultReasoningEffort: 'medium',
+                supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+              },
+            ],
+          },
+          {
+            provider: 'claude',
+            installed: true,
+            binaryPath: '/usr/local/bin/claude',
+            version: '2.1.0',
+            supportsManagedAgent: true,
+            models: [
+              {
+                id: 'claude-sonnet-4-6',
+                label: 'Claude Sonnet 4.6',
+                defaultReasoningEffort: 'medium',
+                supportedReasoningEfforts: ['low', 'medium', 'high'],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  mockAgentsCreate.mockResolvedValueOnce(
+    makeJsonResponse({
+      agent: {
+        ...SAMPLE_AGENTS[1],
+        id: 'agent-codex-model',
+        name: '强推理全栈',
+        provider: 'codex',
+        model: 'gpt-5.4',
+        reasoningEffort: 'xhigh',
+      },
+    }, 201),
+  );
+
+  render(
+    <AgentsProvider>
+      <AgentCreateModal open defaultNodeId="local" onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-create-modal');
+  // AGY advertises models: [] -> model selector stays hidden.
+  await waitFor(() => {
+    assert.equal(mockProvidersAvailable.mock.calls.length >= 1, true);
+  });
+  assert.equal(screen.queryByTestId('agent-create-model-select'), null);
+
+  // Switch to Codex -> pick gpt-5.4 + xhigh.
+  fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
+  const modelSelect = await screen.findByTestId('agent-create-model-select');
+  fireEvent.click(modelSelect);
+  fireEvent.click(screen.getByTestId('agent-create-model-select-option-gpt-5.4'));
+  fireEvent.click(screen.getByTestId('agent-create-reasoning-select'));
+  fireEvent.click(screen.getByTestId('agent-create-reasoning-select-option-xhigh'));
+  assert.equal(screen.getByTestId('agent-create-model-select').getAttribute('data-value'), 'gpt-5.4');
+  assert.equal(screen.getByTestId('agent-create-reasoning-select').getAttribute('data-value'), 'xhigh');
+
+  // Switch to Claude -> old model (gpt-5.4) and reasoningEffort (xhigh) MUST be cleared immediately.
+  fireEvent.click(screen.getByTestId('agent-create-provider-claude'));
+  assert.equal(screen.getByTestId('agent-create-model-select').getAttribute('data-value'), '');
+  assert.equal(screen.queryByTestId('agent-create-reasoning-select'), null);
+
+  // Switch back to Codex, pick gpt-5.4 + xhigh, pick starter & name, and submit.
+  fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
+  fireEvent.click(screen.getByTestId('agent-create-model-select'));
+  fireEvent.click(screen.getByTestId('agent-create-model-select-option-gpt-5.4'));
+  fireEvent.click(screen.getByTestId('agent-create-reasoning-select'));
+  fireEvent.click(screen.getByTestId('agent-create-reasoning-select-option-xhigh'));
+  fireEvent.click(screen.getByTestId('agent-create-pick-starter'));
+  fireEvent.click(await screen.findByTestId('mock-picker-select-squirtle'));
+  fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '强推理全栈' } });
+  fireEvent.click(screen.getByTestId('agent-create-submit'));
+
+  await waitFor(() => {
+    assert.equal(mockAgentsCreate.mock.calls.length, 1);
+  });
+  const payload = mockAgentsCreate.mock.calls[0]?.[0] as Record<string, unknown>;
+  assert.equal(payload.provider, 'codex');
+  assert.equal(payload.model, 'gpt-5.4');
+  assert.equal(payload.reasoningEffort, 'xhigh');
 });

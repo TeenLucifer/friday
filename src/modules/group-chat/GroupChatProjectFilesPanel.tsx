@@ -9,7 +9,6 @@ import {
   File,
   FileCode2,
   FileJson,
-  FilePlus2,
   FileText,
   Folder,
   GitBranch,
@@ -20,11 +19,16 @@ import {
 } from 'lucide-react';
 
 import { useTasksSafe } from '@/modules/group-chat/chatContextMenuHelpers';
+import {
+  isImageArtifactPath,
+  loadAuthenticatedChatImageUrl,
+} from '@/modules/group-chat/chatImageAssets';
 import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks';
 import { api, fetchDeduplicatedGitStatus } from '@/shared/api';
 import { buildGitDecorations } from '@/shared/gitDecorations';
 import { isLocalNode, normalizePathKey, normalizePeerId } from '@/shared/nodeRouting';
 import type { FileGitDecoration, GitStatusResponse, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
+import { FridaySelect, type FridaySelectOption, type LightboxImageItem } from '@/shared/ui';
 
 export type ProjectFilesRootItem = {
   id: string;
@@ -368,21 +372,9 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
   const [rootMenuOpen, setRootMenuOpen] = useState(false);
   const rootMenuRef = useRef<HTMLDivElement | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortModeByRoot, setSortModeByRoot] = useState<Record<string, FileSortMode>>({});
   const [gitScope, setGitScope] = useState<GitScopeMode>('all');
-  const [isCreatingReadme, setIsCreatingReadme] = useState(false);
 
-  const sortMode: FileSortMode = activeRoot
-    ? (sortModeByRoot[activeRootKey] ?? (activeRoot.kind === 'project-dir' ? 'recent' : 'name'))
-    : 'recent';
-
-  const handleSelectSortMode = useCallback(
-    (nextMode: FileSortMode) => {
-      if (!activeRootKey) return;
-      setSortModeByRoot((prev) => ({ ...prev, [activeRootKey]: nextMode }));
-    },
-    [activeRootKey],
-  );
+  const sortMode: FileSortMode = activeRoot?.kind === 'project-dir' ? 'recent' : 'name';
 
   const handleSelectRoot = useCallback(
     (root: ProjectFilesRootItem) => {
@@ -724,35 +716,57 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
     [activeRootKey, activeRootNodeId, activeRootPath, childrenByDirKey, effectiveRefreshVersion, expandedDirs, isNodeOffline, loadingDirs],
   );
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const isCurrentRootSynced = entriesState.rootKey === activeRootKey;
+
+  const rootEntries = useMemo(() => {
+    const raw = isCurrentRootSynced ? entriesState.entries : [];
+    return sortDirectoryEntries(raw, sortMode);
+  }, [entriesState.entries, isCurrentRootSynced, sortMode]);
+
   const handleOpenFile = useCallback(
-    (filePath: string) => {
+    (filePath: string, siblingEntries?: readonly DirectoryEntry[]) => {
       if (!activeRootPath || isNodeOffline) return;
+      if (isImageArtifactPath(filePath)) {
+        const imageEntries = (siblingEntries ?? rootEntries).filter(
+          (entry) => entry.type === 'file' && isImageArtifactPath(entry.path),
+        );
+        const queue = imageEntries.some((entry) => entry.path === filePath)
+          ? imageEntries
+          : [{ name: filePath.split(/[\\/]/).pop() || filePath, path: filePath, type: 'file' as const }];
+        void Promise.all(
+          queue.map(async (entry) => {
+            const url = await loadAuthenticatedChatImageUrl(entry.path, activeRootNodeId);
+            return url ? { path: entry.path, src: url, filename: entry.name } : null;
+          }),
+        ).then((resolved) => {
+          const valid = resolved.filter(
+            (item): item is { path: string; src: string; filename: string } => Boolean(item),
+          );
+          if (valid.length === 0) return;
+          const initialIndex = Math.max(
+            0,
+            valid.findIndex((item) => item.path === filePath),
+          );
+          const items: LightboxImageItem[] = valid.map(({ src, filename }) => ({ src, filename }));
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('friday:open-image-lightbox', {
+                detail: { items, initialIndex },
+              }),
+            );
+          }
+        });
+        return;
+      }
       if (onOpenTaskFile) {
         onOpenTaskFile(filePath, activeRootNodeId);
         return;
       }
       tasksCtx?.workspaceActions?.openTaskFile?.(filePath, activeRootNodeId);
     },
-    [activeRootNodeId, activeRootPath, isNodeOffline, onOpenTaskFile, tasksCtx?.workspaceActions],
+    [activeRootNodeId, activeRootPath, isNodeOffline, onOpenTaskFile, rootEntries, tasksCtx?.workspaceActions],
   );
-
-  const handleCreateMissingReadme = useCallback(async () => {
-    if (!activeRootPath || isNodeOffline || isReadOnly || isCreatingReadme) return;
-    const readmePath = joinRepoFilePath(activeRootPath, 'README.md');
-    setIsCreatingReadme(true);
-    try {
-      if (workbenchProjectId && typeof api.saveFile === 'function') {
-        const heading = selectedTask?.title?.trim() || projectTaskId || '项目说明';
-        await api.saveFile(workbenchProjectId, readmePath, `# ${heading}\n\n`, activeRootNodeId);
-        setLocalRefreshTick((tick) => tick + 1);
-      }
-      handleOpenFile(readmePath);
-    } catch {
-      handleOpenFile(readmePath);
-    } finally {
-      setIsCreatingReadme(false);
-    }
-  }, [activeRootNodeId, activeRootPath, handleOpenFile, isCreatingReadme, isNodeOffline, isReadOnly, projectTaskId, selectedTask?.title, workbenchProjectId]);
 
   const handleCopyPath = useCallback(async (filePath: string) => {
     const ok = await copyTextToClipboard(filePath);
@@ -802,29 +816,26 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
     [activeRootKey, activeRootNodeId, activeRootPath, gitProjectId, gitStatusPath, gitSummary, isSwitchingBranch],
   );
 
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  const isCurrentRootSynced = entriesState.rootKey === activeRootKey;
-
-  const rootEntries = useMemo(() => {
-    const raw = isCurrentRootSynced ? entriesState.entries : [];
-    return sortDirectoryEntries(raw, sortMode);
-  }, [entriesState.entries, isCurrentRootSynced, sortMode]);
-
-  const hasProjectReadme = useMemo(
-    () => rootEntries.some((entry) => entry.type === 'file' && entry.name.toLowerCase() === 'readme.md'),
-    [rootEntries],
-  );
-  const showCreateReadmeCta = Boolean(
-    activeRoot?.kind === 'project-dir'
-    && !adHocRoot
-    && !isReadOnly
-    && !isNodeOffline
-    && isCurrentRootSynced
-    && !entriesState.isLoading
-    && !entriesState.error
-    && !normalizedQuery
-    && !hasProjectReadme,
-  );
+  const branchSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    const opts: FridaySelectOption[] = [];
+    const current = gitSummary?.branch || '';
+    const hasCurrentInLists = Boolean(
+      activeBranches
+      && (activeBranches.local.includes(current) || activeBranches.remote.includes(current)),
+    );
+    if (!hasCurrentInLists) {
+      opts.push({ value: current, label: current || 'HEAD' });
+    }
+    if (activeBranches) {
+      for (const branch of activeBranches.local) {
+        opts.push({ value: branch, label: branch });
+      }
+      for (const branch of activeBranches.remote) {
+        opts.push({ value: branch, label: `origin/${branch}` });
+      }
+    }
+    return opts;
+  }, [activeBranches, gitSummary?.branch]);
 
   const searchFilteredEntries = useMemo(() => {
     if (!normalizedQuery) return null;
@@ -963,7 +974,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
         >
           <button
             type="button"
-            onClick={() => handleOpenFile(entry.path)}
+            onClick={() => handleOpenFile(entry.path, entries)}
             title={entry.path}
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus:outline-none"
           >
@@ -1024,10 +1035,10 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
       data-active-root-path={activeRoot.path}
       className="flex min-h-0 flex-1 flex-col"
     >
-      {/* Row 2: frameless light toolbar — root switcher + pure-text sort + frameless light search */}
+      {/* Row 2: single unified root switcher + GBA search input */}
       <div className="shrink-0 space-y-1.5 border-b border-[var(--surface-hairline)] px-2.5 py-2">
         <div className="flex items-center justify-between gap-2">
-          <div ref={rootMenuRef} className="relative min-w-0">
+          <div ref={rootMenuRef} className="relative min-w-0 flex-1">
             {roots.length > 1 ? (
               <>
                 <button
@@ -1037,7 +1048,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                   aria-expanded={rootMenuOpen}
                   title={activeRoot.path}
                   onClick={() => setRootMenuOpen((prev) => !prev)}
-                  className="inline-flex max-w-full items-center gap-1 rounded py-0.5 text-left text-xs font-medium text-foreground/90 transition-colors hover:text-primary focus:outline-none"
+                  className="inline-flex max-w-full items-center gap-1 py-0.5 text-left text-xs font-medium text-foreground/90 transition-colors hover:text-primary focus:outline-none"
                 >
                   <span className="truncate">{activeRoot.label}</span>
                   <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground/75" />
@@ -1047,7 +1058,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                     data-testid="chat-files-root-menu"
                     role="listbox"
                     aria-label="切换目录"
-                    className="absolute left-0 top-full z-30 mt-1 min-w-[168px] max-w-[240px] rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 shadow-xl"
+                    className="friday-gba-menu friday-gba-step-enter absolute left-0 top-full z-30 mt-1 min-w-[168px] max-w-[240px] p-1.5"
                   >
                     {roots.map((root) => {
                       const isSelected = `${root.nodeId}::${normalizePathKey(root.path)}` === activeRootKey;
@@ -1060,12 +1071,14 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                           data-testid={`chat-files-root-option-${root.id}`}
                           title={root.path}
                           onClick={() => handleSelectRoot(root)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--surface-hover)] ${
-                            isSelected ? 'bg-[var(--surface-active)] font-medium text-primary' : 'text-foreground/90'
+                          className={`flex w-full items-center gap-2 px-2 py-1.5 text-left text-xs transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] ${
+                            isSelected ? 'bg-[var(--gba-cta)] font-medium text-foreground' : 'text-foreground/90'
                           }`}
                         >
-                          <span className="truncate">{root.label}</span>
-                          {isSelected && <Check className="h-3 w-3 shrink-0" />}
+                          <span aria-hidden="true" className="flex w-2 shrink-0 items-center justify-center">
+                            {isSelected ? <span className="friday-gba-cursor" /> : null}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{root.label}</span>
                         </button>
                       );
                     })}
@@ -1082,48 +1095,15 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
               </span>
             )}
           </div>
-
-          <div
-            data-testid="chat-files-sort-toggle"
-            className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground/70"
-          >
-            <button
-              type="button"
-              data-testid="chat-files-sort-recent"
-              aria-pressed={sortMode === 'recent'}
-              onClick={() => handleSelectSortMode('recent')}
-              className={`transition-colors ${
-                sortMode === 'recent'
-                  ? 'font-medium text-foreground'
-                  : 'text-muted-foreground/70 hover:text-foreground'
-              }`}
-            >
-              最近
-            </button>
-            <span aria-hidden="true" className="text-muted-foreground/40">/</span>
-            <button
-              type="button"
-              data-testid="chat-files-sort-name"
-              aria-pressed={sortMode === 'name'}
-              onClick={() => handleSelectSortMode('name')}
-              className={`transition-colors ${
-                sortMode === 'name'
-                  ? 'font-medium text-foreground'
-                  : 'text-muted-foreground/70 hover:text-foreground'
-              }`}
-            >
-              名称
-            </button>
-          </div>
         </div>
 
-        <div className="flex h-7 items-center gap-1.5 rounded-full bg-[var(--surface-bubble)] px-2.5">
+        <div className="friday-gba-input flex h-7 items-center gap-1.5 px-2.5">
           <Search className="h-3 w-3 shrink-0 text-muted-foreground/70" />
           <input
             type="text"
             data-testid="chat-files-search-input"
             aria-label="搜索文件"
-            placeholder="搜索…"
+            placeholder="搜索文件…"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/65 focus:outline-none"
@@ -1148,52 +1128,28 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
           className="shrink-0 border-b border-[var(--surface-hairline)] px-2.5 py-1.5"
         >
           <div className="flex items-center justify-between gap-2 text-[11px]">
-            <label className="inline-flex min-w-0 flex-1 items-center gap-1 font-mono text-muted-foreground">
+            <div className="inline-flex min-w-0 flex-1 items-center gap-1 font-mono text-muted-foreground">
               {isSwitchingBranch ? (
                 <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
               ) : (
                 <GitBranch className="h-3 w-3 shrink-0" />
               )}
-              <select
+              <FridaySelect
                 data-testid="chat-files-branch-select"
-                aria-label="切换 Git 分支"
-                title={gitSummary.branch || 'HEAD'}
+                ariaLabel="切换 Git 分支"
+                size="xs"
                 value={gitSummary.branch || ''}
+                options={branchSelectOptions}
                 disabled={isSwitchingBranch}
-                onChange={(event) => void handleSwitchBranch(event.target.value)}
-                className="min-w-0 max-w-full cursor-pointer truncate bg-transparent py-0 font-mono text-[11px] text-foreground/90 focus:outline-none disabled:cursor-wait disabled:opacity-60"
-              >
-                {(!activeBranches || (!activeBranches.local.includes(gitSummary.branch) && !activeBranches.remote.includes(gitSummary.branch))) && (
-                  <option value={gitSummary.branch || ''} className="bg-background text-foreground">
-                    {gitSummary.branch || 'HEAD'}
-                  </option>
-                )}
-                {activeBranches && activeBranches.local.length > 0 && (
-                  <optgroup label="本地分支" className="bg-background text-foreground">
-                    {activeBranches.local.map((branch) => (
-                      <option key={`local:${branch}`} value={branch} className="bg-background text-foreground">
-                        {branch}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {activeBranches && activeBranches.remote.length > 0 && (
-                  <optgroup label="远程分支" className="bg-background text-foreground">
-                    {activeBranches.remote.map((branch) => (
-                      <option key={`remote:${branch}`} value={branch} className="bg-background text-foreground">
-                        origin/{branch}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </label>
+                onChange={(nextBranch) => void handleSwitchBranch(nextBranch)}
+                className="min-w-0 max-w-full border-0 bg-transparent px-1 font-mono text-[11px]"
+              />
+            </div>
 
             <div
               data-testid="chat-files-git-scope"
               className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground/75"
             >
-              <span aria-hidden="true" className="text-muted-foreground/45">·</span>
               <button
                 type="button"
                 data-testid="chat-files-git-scope-all"
@@ -1272,7 +1228,16 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                     <button
                       type="button"
                       disabled={isDeleted}
-                      onClick={() => handleOpenFile(absPath)}
+                      onClick={() =>
+                        handleOpenFile(
+                          absPath,
+                          filteredChangedEntries.map((item) => ({
+                            name: item.fileName,
+                            path: joinRepoFilePath(gitSummary.rootPath, item.relativePath),
+                            type: 'file',
+                          })),
+                        )
+                      }
                       title={`${badge.title} · ${entry.relativePath}`}
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus:outline-none disabled:cursor-default"
                     >
@@ -1337,7 +1302,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                         if (isDir) {
                           void handleToggleDirectory(entry);
                         } else {
-                          handleOpenFile(entry.path);
+                          handleOpenFile(entry.path, searchFilteredEntries);
                         }
                       }}
                       title={entry.path}
@@ -1382,34 +1347,10 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
         ) : rootEntries.length === 0 ? (
           <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-[11px] text-muted-foreground">
             <span>目录为空</span>
-            {showCreateReadmeCta && (
-              <button
-                type="button"
-                data-testid="chat-files-create-readme-btn"
-                disabled={isCreatingReadme}
-                onClick={() => void handleCreateMissingReadme()}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 disabled:opacity-50"
-              >
-                <FilePlus2 className="h-3.5 w-3.5" />
-                <span>{isCreatingReadme ? '创建中…' : '新建 README.md'}</span>
-              </button>
-            )}
           </div>
         ) : (
           <div className="space-y-0.5">
             {renderDirectoryTreeRows(rootEntries, 0)}
-            {showCreateReadmeCta && (
-              <button
-                type="button"
-                data-testid="chat-files-create-readme-btn"
-                disabled={isCreatingReadme}
-                onClick={() => void handleCreateMissingReadme()}
-                className="mt-1 flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-primary disabled:opacity-50"
-              >
-                <FilePlus2 className="h-3.5 w-3.5 shrink-0" />
-                <span>{isCreatingReadme ? '正在创建 README.md…' : '新建 README.md'}</span>
-              </button>
-            )}
           </div>
         )}
       </div>

@@ -80,6 +80,7 @@ type GroupMessageRow = {
   mentions_json: string;
   needs_user_attention: number;
   created_at: string;
+  deleted_at?: string | null;
 };
 
 function parseStringArrayJson(raw: string | null | undefined): string[] {
@@ -267,6 +268,23 @@ function mapChannelRow(row: GroupChannelRow, replicatedStatus?: WorkbenchTaskSta
 
 const V310_STRIP_SESSION_ID_MIGRATION_KEY = 'migration_v310_strip_channel_participant_session_id';
 const v310MigratedDatabases = new WeakSet<Database>();
+const v342GroupMessagesSchemaEnsured = new WeakSet<Database>();
+
+function ensureV342GroupMessagesSchema(db: Database): void {
+  if (v342GroupMessagesSchemaEnsured.has(db)) return;
+  try {
+    const columns = db
+      .prepare('PRAGMA table_info(group_messages)')
+      .all() as Array<{ name: string }>;
+    if (columns.length === 0) return;
+    if (!columns.some((col) => col.name === 'deleted_at')) {
+      db.exec('ALTER TABLE group_messages ADD COLUMN deleted_at TEXT');
+    }
+    v342GroupMessagesSchemaEnsured.add(db);
+  } catch {
+    // Allow isolated unit tests with minimal schemas to proceed without crashing.
+  }
+}
 
 function stripSessionIdsFromParticipantsJson(raw: string): { changed: boolean; nextJson: string } {
   try {
@@ -516,6 +534,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   const resolveDb = (): Database => {
     const db = resolveDbRaw();
     ensureV310GroupChannelsSchemaAndMigrate(db);
+    ensureV342GroupMessagesSchema(db);
     return db;
   };
   const getDb = resolveDb;
@@ -812,11 +831,40 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     ).run(timestamp, timestamp, id);
   };
 
-  const getMessageByUid = (msgUid: string): GroupMessageRecord | null => {
+  const getMessageByUid = (
+    msgUid: string,
+    options?: { includeDeleted?: boolean },
+  ): GroupMessageRecord | null => {
+    const querySql = options?.includeDeleted
+      ? 'SELECT * FROM group_messages WHERE msg_uid = ?'
+      : 'SELECT * FROM group_messages WHERE msg_uid = ? AND deleted_at IS NULL';
     const row = resolveDb()
-      .prepare('SELECT * FROM group_messages WHERE msg_uid = ?')
+      .prepare(querySql)
       .get(msgUid) as GroupMessageRow | undefined;
     return row ? mapMessageRow(row) : null;
+  };
+
+  const softDeleteMessage = (
+    msgUid: string,
+    deletedAt?: string,
+  ): { msgUid: string; channelId: string; deletedAt: string } | null => {
+    const db = resolveDb();
+    const cleanUid = msgUid.trim();
+    if (!cleanUid) return null;
+    const row = db
+      .prepare('SELECT channel_id, deleted_at FROM group_messages WHERE msg_uid = ? LIMIT 1')
+      .get(cleanUid) as { channel_id: string | null; deleted_at: string | null } | undefined;
+    if (!row || row.deleted_at) return null;
+    const effectiveDeletedAt = deletedAt?.trim() || new Date().toISOString();
+    const res = db
+      .prepare('UPDATE group_messages SET deleted_at = ? WHERE msg_uid = ? AND deleted_at IS NULL')
+      .run(effectiveDeletedAt, cleanUid);
+    if (res.changes === 0) return null;
+    return {
+      msgUid: cleanUid,
+      channelId: row.channel_id?.trim() || MAIN_GROUP_CHANNEL_ID,
+      deletedAt: effectiveDeletedAt,
+    };
   };
 
   const insertMessage = (
@@ -824,7 +872,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   ): { message: GroupMessageRecord; deduplicated: boolean } => {
     const db = resolveDb();
     const msgUid = input.msgUid?.trim() || crypto.randomUUID();
-    const existing = getMessageByUid(msgUid);
+    const existing = getMessageByUid(msgUid, { includeDeleted: true });
     if (existing) {
       return { message: existing, deduplicated: true };
     }
@@ -905,11 +953,11 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       const rows = scopedChannelId
         ? (db
             .prepare(
-              'SELECT * FROM group_messages WHERE channel_id = ? AND sort_key > ? ORDER BY sort_key ASC, id ASC LIMIT ?',
+              'SELECT * FROM group_messages WHERE channel_id = ? AND deleted_at IS NULL AND sort_key > ? ORDER BY sort_key ASC, id ASC LIMIT ?',
             )
             .all(scopedChannelId, afterCursor, limit + 1) as GroupMessageRow[])
         : (db
-            .prepare('SELECT * FROM group_messages WHERE sort_key > ? ORDER BY sort_key ASC, id ASC LIMIT ?')
+            .prepare('SELECT * FROM group_messages WHERE deleted_at IS NULL AND sort_key > ? ORDER BY sort_key ASC, id ASC LIMIT ?')
             .all(afterCursor, limit + 1) as GroupMessageRow[]);
       const hasMore = rows.length > limit;
       return {
@@ -923,11 +971,11 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       const rows = scopedChannelId
         ? (db
             .prepare(
-              'SELECT * FROM group_messages WHERE channel_id = ? AND sort_key < ? ORDER BY sort_key DESC, id DESC LIMIT ?',
+              'SELECT * FROM group_messages WHERE channel_id = ? AND deleted_at IS NULL AND sort_key < ? ORDER BY sort_key DESC, id DESC LIMIT ?',
             )
             .all(scopedChannelId, beforeCursor, limit + 1) as GroupMessageRow[])
         : (db
-            .prepare('SELECT * FROM group_messages WHERE sort_key < ? ORDER BY sort_key DESC, id DESC LIMIT ?')
+            .prepare('SELECT * FROM group_messages WHERE deleted_at IS NULL AND sort_key < ? ORDER BY sort_key DESC, id DESC LIMIT ?')
             .all(beforeCursor, limit + 1) as GroupMessageRow[]);
       const hasMore = rows.length > limit;
       return {
@@ -938,10 +986,10 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
 
     const rows = scopedChannelId
       ? (db
-          .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY sort_key DESC, id DESC LIMIT ?')
+          .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND deleted_at IS NULL ORDER BY sort_key DESC, id DESC LIMIT ?')
           .all(scopedChannelId, limit + 1) as GroupMessageRow[])
       : (db
-          .prepare('SELECT * FROM group_messages ORDER BY sort_key DESC, id DESC LIMIT ?')
+          .prepare('SELECT * FROM group_messages WHERE deleted_at IS NULL ORDER BY sort_key DESC, id DESC LIMIT ?')
           .all(limit + 1) as GroupMessageRow[]);
     const hasMore = rows.length > limit;
     return {
@@ -970,7 +1018,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     if (!cleanUid) return null;
 
     const anchorRow = db
-      .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND msg_uid = ? LIMIT 1')
+      .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND msg_uid = ? AND deleted_at IS NULL LIMIT 1')
       .get(channelId, cleanUid) as GroupMessageRow | undefined;
     if (!anchorRow) return null;
 
@@ -983,6 +1031,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
           .prepare(
             `SELECT * FROM group_messages
              WHERE channel_id = ?
+               AND deleted_at IS NULL
                AND (sort_key < ? OR (sort_key = ? AND id < ?))
              ORDER BY sort_key DESC, id DESC
              LIMIT ?`,
@@ -995,6 +1044,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
           .prepare(
             `SELECT * FROM group_messages
              WHERE channel_id = ?
+               AND deleted_at IS NULL
                AND (sort_key > ? OR (sort_key = ? AND id > ?))
              ORDER BY sort_key ASC, id ASC
              LIMIT ?`,
@@ -1041,7 +1091,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       options.kind === 'image' || options.kind === 'file' ? options.kind : 'all';
 
     const placeholders = allowedChannels.map(() => '?').join(', ');
-    const clauses: string[] = [`channel_id IN (${placeholders})`];
+    const clauses: string[] = [`channel_id IN (${placeholders})`, 'deleted_at IS NULL'];
     const params: unknown[] = [...allowedChannels];
 
     const cleanQuery = options.query?.trim() || '';
@@ -1137,12 +1187,12 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     const db = resolveDb();
     if (channelId) {
       const row = db
-        .prepare("SELECT COALESCE(MAX(sort_key), '') AS latest_key FROM group_messages WHERE channel_id = ?")
+        .prepare("SELECT COALESCE(MAX(sort_key), '') AS latest_key FROM group_messages WHERE channel_id = ? AND deleted_at IS NULL")
         .get(normalizeChannelId(channelId)) as { latest_key: string } | undefined;
       return row?.latest_key ?? '';
     }
     const row = db
-      .prepare("SELECT COALESCE(MAX(sort_key), '') AS latest_key FROM group_messages")
+      .prepare("SELECT COALESCE(MAX(sort_key), '') AS latest_key FROM group_messages WHERE deleted_at IS NULL")
       .get() as { latest_key: string } | undefined;
     return row?.latest_key ?? '';
   };
@@ -1155,7 +1205,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   }): number => {
     const db = resolveDb();
     const channelId = normalizeChannelId(options.channelId);
-    const clauses: string[] = ['channel_id = ?'];
+    const clauses: string[] = ['channel_id = ?', 'deleted_at IS NULL'];
     const params: unknown[] = [channelId];
 
     if (options.afterCursor?.trim()) {
@@ -1254,7 +1304,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       ? parseCanonicalAgentKey(normalizedReader)
       : null;
 
-    const clauses: string[] = ['channel_id = ?', 'sort_key > ?'];
+    const clauses: string[] = ['channel_id = ?', 'deleted_at IS NULL', 'sort_key > ?'];
     const params: unknown[] = [channelId, cursor.lastReadSortKey];
 
     if (excluded.length > 0) {
@@ -1329,7 +1379,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     const excludeTask = options.excludeSenderTaskId?.trim() || null;
     const excludeNode = options.excludeSenderNodeId?.trim() || null;
 
-    const clauses: string[] = ['channel_id = ?', 'sort_key > ?'];
+    const clauses: string[] = ['channel_id = ?', 'deleted_at IS NULL', 'sort_key > ?'];
     const params: unknown[] = [channelId, cursor.lastReadSortKey];
 
     if (excluded.length > 0) {
@@ -1355,7 +1405,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     userReaderId: string,
   ): GroupChannelSummary => {
     const latestRow = resolveDb()
-      .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY sort_key DESC LIMIT 1')
+      .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND deleted_at IS NULL ORDER BY sort_key DESC LIMIT 1')
       .get(channel.id) as GroupMessageRow | undefined;
     const latestMessage = latestRow ? mapMessageRow(latestRow) : null;
     const normalizedReader = userReaderId.trim();
@@ -1424,6 +1474,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     const isBossReader = normalizedReader === USER_GLOBAL_ID;
     const parsedAgent = !isBossReader ? parseCanonicalAgentKey(normalizedReader) : null;
     const unreadFilterClauses: string[] = [
+      'm.deleted_at IS NULL',
       "m.sort_key > COALESCE(rc.last_read_sort_key, '')",
       isBossReader ? "m.sender_type NOT IN ('user', 'system')" : "m.sender_type != 'system'",
     ];
@@ -1445,6 +1496,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
               ORDER BY sort_key DESC
             ) AS rn
           FROM group_messages
+          WHERE deleted_at IS NULL
         ),
         latest_uids AS (
           SELECT channel_id, msg_uid
@@ -1548,7 +1600,8 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
               MAX(created_at) AS last_message_at,
               COUNT(*) AS message_count
             FROM group_messages
-            WHERE task_id IS NOT NULL
+            WHERE deleted_at IS NULL
+              AND task_id IS NOT NULL
               AND TRIM(task_id) != ''
               AND node_id = ?
             GROUP BY node_id, task_id, NULLIF(TRIM(COALESCE(session_id, '')), '')
@@ -1563,7 +1616,8 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
               MAX(created_at) AS last_message_at,
               COUNT(*) AS message_count
             FROM group_messages
-            WHERE task_id IS NOT NULL
+            WHERE deleted_at IS NULL
+              AND task_id IS NOT NULL
               AND TRIM(task_id) != ''
             GROUP BY node_id, task_id, NULLIF(TRIM(COALESCE(session_id, '')), '')
           `)
@@ -1626,6 +1680,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
           SELECT MAX(sort_key) AS max_sort_key, channel_id
           FROM group_messages
           WHERE channel_id IN (${placeholders})
+            AND deleted_at IS NULL
             AND sender_type IN ('owner', 'member')
           GROUP BY
             channel_id,
@@ -1637,6 +1692,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
               sender_name
             )
         ) latest ON latest.channel_id = m.channel_id AND latest.max_sort_key = m.sort_key
+        WHERE m.deleted_at IS NULL
         ORDER BY m.sort_key DESC
       `)
       .all(...normalizedIds) as HistoricalSenderRow[];
@@ -1679,6 +1735,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     listChannelsWithSummaries,
     insertMessage,
     getMessageByUid,
+    softDeleteMessage,
     listMessages,
     listMessagesAroundUid,
     searchMessages,

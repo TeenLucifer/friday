@@ -314,13 +314,15 @@ test('GroupChatMembersSidebar displays historical participants in read-only mode
   assert.equal(sidebar.getAttribute('data-members-scope'), 'project');
   assert.equal(sidebar.getAttribute('data-members-readonly'), 'true');
   assert.equal(within(sidebar).getByTestId('project-group-members-heading').textContent, '历史成员 2');
-  assert.equal(within(sidebar).getByTestId('project-group-members-readonly-badge').textContent, '只读');
+  assert.equal(within(sidebar).queryByTestId('project-group-members-readonly-badge'), null);
 
   // Both active coordinator AND archived historical engineer are visible!
   assert.ok(within(sidebar).getByText('阿尔宙斯'));
   assert.ok(within(sidebar).getByText('退休功臣'));
 
-  // Zero write/action buttons inside the historical member list (pure read-only review).
+  // Archived historical members allow read-only profile inspection (zero DM / write / terminal action buttons).
   const listEl = within(sidebar).getByTestId('project-members-list');
-  assert.equal(listEl.querySelectorAll('button').length, 0);
+  const buttons = Array.from(listEl.querySelectorAll('button'));
+  assert.equal(buttons.length, 2);
+  assert.ok(buttons.every((btn) => btn.getAttribute('aria-label')?.endsWith('员工档案')));
 });

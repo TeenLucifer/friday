@@ -43,7 +43,10 @@ import {
   getProviderAdapter,
   listProviderAdapters,
   probeAvailableProviders,
+  sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
   type CollectSessionNonCachedTokensInput,
+  type ProviderModelOption,
 } from '@/modules/providers/index.js';
 import type { SyncService } from '@/modules/sync/index.js';
 import {
@@ -119,6 +122,8 @@ export type CreateAgentInput = {
   name: string;
   role?: string;
   provider?: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   initialProjects?: InitialProjectAssignment[];
@@ -176,6 +181,8 @@ export type UpdateAgentInput = {
   name?: string;
   role?: string;
   provider?: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   everstone?: boolean;
@@ -258,6 +265,8 @@ export type SupportedAgentProviderId = 'agy' | 'claude' | 'codex' | 'opencode' |
 
 export type SwitchAgentProviderInput = {
   targetProvider: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   generateHandoff?: boolean;
   wakeForHandoff?: boolean;
   forceInterrupt?: boolean;
@@ -311,6 +320,7 @@ export type AvailableProviderItem = {
   label: string;
   installed: boolean;
   supported: true;
+  models?: ProviderModelOption[];
 };
 
 export type AvailableProvidersPayload = {
@@ -1521,6 +1531,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
             label: spec.label,
             installed: Boolean(hit?.installed && hit.supportsManagedAgent),
             supported: true,
+            ...(hit?.models !== undefined ? { models: hit.models } : {}),
           };
         });
       } catch {
@@ -2481,6 +2492,34 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return hydrateAgentRecord(refreshed, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession);
   };
 
+  const normalizeAgentModelInput = (raw: string | null | undefined): string | null => {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const safe = sanitizeSafeModelId(trimmed);
+    if (!safe) {
+      throw new AppError(`Invalid model identifier "${raw}"`, {
+        code: 'INVALID_AGENT_MODEL',
+        statusCode: 400,
+      });
+    }
+    return safe;
+  };
+
+  const normalizeAgentReasoningEffortInput = (raw: string | null | undefined): string | null => {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const safe = sanitizeSafeReasoningEffort(trimmed);
+    if (!safe) {
+      throw new AppError(`Invalid reasoningEffort "${raw}"`, {
+        code: 'INVALID_REASONING_EFFORT',
+        statusCode: 400,
+      });
+    }
+    return safe;
+  };
+
   const createAgent = async (input: CreateAgentInput): Promise<AgentRecord> => {
     const name = input.name?.trim() || '';
     if (!name) {
@@ -2489,6 +2528,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
     const role = input.role?.trim() || '工程全栈';
     const provider = normalizeProvider(input.provider, 'agy');
+    const model = normalizeAgentModelInput(input.model);
+    const reasoningEffort = normalizeAgentReasoningEffortInput(input.reasoningEffort);
     const sessionId = input.sessionId?.trim() || null;
 
     let id = input.id?.trim() ? assertValidAgentId(input.id) : slugifyAgentId(name);
@@ -2552,6 +2593,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
       name,
       role,
       provider,
+      model,
+      reasoningEffort,
       sessionId,
       avatarPokemonId,
       workspaceDir,
@@ -2634,6 +2677,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const nextProvider = patch.provider !== undefined
       ? normalizeProvider(patch.provider, existing.provider)
       : existing.provider;
+    const providerChanged = nextProvider !== existing.provider;
+    const nextModel = patch.model !== undefined
+      ? normalizeAgentModelInput(patch.model)
+      : (providerChanged ? null : (existing.model ?? null));
+    const nextReasoningEffort = patch.reasoningEffort !== undefined
+      ? normalizeAgentReasoningEffortInput(patch.reasoningEffort)
+      : (providerChanged ? null : (existing.reasoningEffort ?? null));
     const nextSessionId = patch.sessionId !== undefined
       ? (patch.sessionId?.trim() || null)
       : existing.sessionId;
@@ -2675,6 +2725,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
       name: nextName,
       role: nextRole,
       provider: nextProvider,
+      model: nextModel,
+      reasoningEffort: nextReasoningEffort,
       sessionId: nextSessionId,
       avatarPokemonId: effectivePokemonId,
       ...(patch.everstone !== undefined ? { everstone: Boolean(patch.everstone) } : {}),
@@ -2984,6 +3036,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
           statusCode: 400,
         });
       }
+      // Validate requested target model/effort up front before stopping any live PTY.
+      // When omitted on provider switch, always clear stale cross-engine model & reasoningEffort to null.
+      const nextModel = input.model !== undefined ? normalizeAgentModelInput(input.model) : null;
+      const nextReasoningEffort =
+        input.reasoningEffort !== undefined ? normalizeAgentReasoningEffortInput(input.reasoningEffort) : null;
 
       const ptyIndex = buildLivePtyIndex();
       const livePty =
@@ -3152,6 +3209,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
       const nowIso = new Date().toISOString();
       agentsRepository.updateAgent(safeId, {
         provider: targetProvider,
+        model: nextModel,
+        reasoningEffort: nextReasoningEffort,
         sessionId: null,
         updatedAt: nowIso,
       });

@@ -370,8 +370,7 @@ export function AppContextMenu({
       data-escape-layer
       tabIndex={-1}
       className={cn(
-        'fixed z-[10000] min-w-[184px] max-w-[280px] select-none rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 text-popover-foreground shadow-xl outline-none',
-        'animate-in fade-in-0 zoom-in-95 duration-100',
+        'fixed z-[10000] min-w-[184px] max-w-[280px] select-none friday-gba-menu friday-gba-step-enter p-2 text-popover-foreground outline-none',
       )}
       style={{ left: position.left, top: position.top }}
       onMouseDown={(event) => event.preventDefault()}
@@ -414,6 +413,7 @@ export function AppContextMenu({
             disabled={item.disabled}
             data-menu-item-id={item.id}
             data-danger={item.danger ? 'true' : undefined}
+            data-active={isActive ? 'true' : undefined}
             tabIndex={-1}
             onMouseEnter={() => {
               if (!item.disabled) {
@@ -422,14 +422,21 @@ export function AppContextMenu({
             }}
             onClick={() => triggerItem(item)}
             className={cn(
-              'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium outline-none transition-colors',
+              'relative flex w-full items-center gap-2 py-1.5 pl-5 pr-2.5 text-left text-xs font-medium outline-none transition-colors',
               item.disabled
                 ? 'cursor-not-allowed opacity-45'
                 : item.danger
                   ? cn('text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10', isActive && 'bg-destructive/10')
-                  : cn('text-popover-foreground hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:bg-[var(--surface-hover)]', isActive && 'bg-[var(--surface-active)] text-foreground'),
+                  : cn('text-popover-foreground hover:bg-[var(--gba-cta)] hover:text-foreground focus-visible:bg-[var(--gba-cta)]', isActive && 'bg-[var(--gba-cta)] text-foreground'),
             )}
+            style={isActive ? { clipPath: 'var(--gba-cut-sm)' } : undefined}
           >
+            {isActive && (
+              <span
+                aria-hidden="true"
+                className="friday-gba-cursor absolute left-1.5 top-1/2 -translate-y-1/2"
+              />
+            )}
             {item.icon !== undefined && (
               <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center opacity-85">
                 {item.icon}

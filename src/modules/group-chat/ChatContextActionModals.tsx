@@ -1,6 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, ArchiveRestore, RotateCcw, UserMinus } from 'lucide-react';
 
 import type { AgentRecord } from '@/modules/agents';
 import {
@@ -17,7 +16,28 @@ import {
   toSupportedProvider,
 } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
-import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
+import { ConfirmDialog } from '@/shared/ui';
+
+export type WorkbenchDetailEventDetail = {
+  kind: 'project' | 'agent';
+  id: string;
+  nodeId?: string;
+  returnTo?: {
+    panel: 'chat';
+    channelId?: string | null;
+    msgUid?: string | null;
+  };
+};
+
+/** Dispatches the cross-module GBA full-page workbench detail navigation event (`friday:open-workbench-detail`). */
+export function dispatchOpenWorkbenchDetail(detail: WorkbenchDetailEventDetail): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent('friday:open-workbench-detail', {
+      detail,
+    }),
+  );
+}
 
 const LazyTaskDetailDrawer = lazy(async () => {
   const mod = await import('@/modules/tasks');
@@ -376,7 +396,7 @@ type ChatConfirmActionModalProps = {
   onClose: () => void;
 };
 
-/** Unified React 2-step confirmation dialog replacing native browser `window.confirm` in chat menus. */
+/** Unified GBA confirmation dialog backed by shared `ConfirmDialog` replacing legacy custom modals in chat menus. */
 export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionModalProps) {
   const [submitting, setSubmitting] = useState(false);
   const [errorState, setErrorState] = useState<{
@@ -385,31 +405,7 @@ export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionMod
   }>({ action: null, message: null });
   const errorMessage = errorState.action === action ? errorState.message : null;
 
-  useEffect(() => {
-    if (!action) return undefined;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !submitting) {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [action, onClose, submitting]);
-
   if (!action) return null;
-
-  const icon: ReactNode =
-    action.kind === 'restore-project' ? (
-      <ArchiveRestore className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-    ) : action.kind === 'remove-member' ? (
-      <UserMinus className="h-4 w-4 text-amber-500" />
-    ) : action.kind === 'reset-session' ? (
-      <RotateCcw className="h-4 w-4 text-amber-500" />
-    ) : (
-      <AlertTriangle className="h-4 w-4 text-amber-500" />
-    );
 
   const handleConfirm = async () => {
     if (submitting) return;
@@ -428,78 +424,26 @@ export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionMod
     }
   };
 
-  const modalNode = (
-    <div
-      data-escape-layer
-      data-testid="chat-context-confirm-modal"
-      data-confirm-kind={action.kind}
-      role="dialog"
-      aria-modal="true"
-      aria-label={action.title}
-      className="fixed inset-0 z-[9700] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
-      onClick={() => {
-        if (!submitting) onClose();
+  return (
+    <ConfirmDialog
+      open
+      onOpenChange={(next) => {
+        if (!next && !submitting) onClose();
       }}
+      title={action.title}
+      description={action.description || action.headline}
+      confirmLabel={action.confirmLabel}
+      cancelLabel="取消"
+      danger={Boolean(action.danger)}
+      loading={submitting}
+      onConfirm={handleConfirm}
+      testId="chat-context-confirm-modal"
     >
-      <div
-        className="w-full max-w-sm overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
-          <div className={`flex items-center gap-2 ${action.danger ? 'text-destructive' : 'text-foreground'}`}>
-            {icon}
-            <h2 className="text-sm font-semibold">{action.title}</h2>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭确认弹窗"
-            disabled={submitting}
-            onClick={onClose}
-            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
-          >
-            <PixelCloseIcon className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        <div className="space-y-3 p-4 text-xs">
-          <p className="font-medium text-foreground">{action.headline}</p>
-          <p className="leading-relaxed text-muted-foreground">{action.description}</p>
-          {errorMessage && (
-            <p data-testid="chat-context-confirm-error" className="text-destructive">
-              {errorMessage}
-            </p>
-          )}
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              data-testid="chat-context-confirm-cancel"
-              disabled={submitting}
-              onClick={onClose}
-              className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="chat-context-confirm-submit"
-              disabled={submitting}
-              onClick={() => void handleConfirm()}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-50 ${
-                action.danger
-                  ? 'bg-destructive text-destructive-foreground'
-                  : 'bg-primary text-primary-foreground'
-              }`}
-            >
-              {submitting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
-              <span>{action.confirmLabel}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+      {errorMessage ? (
+        <p data-testid="chat-context-confirm-error" className="text-xs text-destructive">
+          {errorMessage}
+        </p>
+      ) : null}
+    </ConfirmDialog>
   );
-
-  return typeof document !== 'undefined' && document.body
-    ? createPortal(modalNode, document.body)
-    : modalNode;
 }

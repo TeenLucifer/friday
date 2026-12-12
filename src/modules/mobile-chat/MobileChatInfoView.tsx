@@ -5,9 +5,6 @@ import {
   ChevronRight,
   FileCode2,
   FileText,
-  Loader2,
-  Pin,
-  Search,
 } from 'lucide-react';
 
 import {
@@ -19,6 +16,7 @@ import {
   readAvatarPokemonId,
   useGroupChat,
   usePinnedDmChannels,
+  PixelBusyMatrix,
 } from '@/modules/group-chat';
 import {
   extractMessageFileRefs,
@@ -380,7 +378,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
         <section
           aria-label="聊天成员"
           data-testid="mobile-chat-info-members-card"
-          className="rounded-2xl bg-[#FFFFFF] px-3.5 pb-3.5 pt-4 dark:bg-[#171B24]"
+          className="friday-gba-card bg-[#FFFFFF] px-3.5 pb-3.5 pt-4 dark:bg-[#171B24]"
         >
           {memberGridItems.length > 0 ? (
             <div
@@ -396,9 +394,9 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                     data-testid={`mobile-info-member-${member.agentId || member.taskId}`}
                     disabled={Boolean(startingDmKey)}
                     onClick={() => void handleMemberTap(member)}
-                    className="flex min-w-0 flex-col items-center gap-1.5 rounded-xl py-1 transition-opacity active:opacity-70 disabled:opacity-60"
+                    className="flex min-w-0 flex-col items-center gap-1.5 py-1 transition-opacity [clip-path:var(--gba-cut)] active:opacity-70 disabled:opacity-60"
                   >
-                    <span className="relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-[#F4F5F7] dark:bg-[#1D222E]">
+                    <span className="friday-gba-card relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-[#F4F5F7] dark:bg-[#1D222E]">
                       <PokemonAvatar
                         taskId={member.isOwner ? COORDINATOR_TASK_ID : member.taskId}
                         nodeId={member.nodeId}
@@ -409,7 +407,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                       />
                       {isBusyStarting && (
                         <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-white">
-                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <PixelBusyMatrix className="h-4 w-4" />
                         </span>
                       )}
                     </span>
@@ -421,7 +419,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
               })}
             </div>
           ) : (
-            <div className="py-4 text-center text-[13px] text-[#7C8598]">暂无其他成员</div>
+            <div className="py-4 text-center text-[13px] text-[#7C8598]">暂无成员</div>
           )}
 
           {dmError && (
@@ -434,18 +432,13 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
             </p>
           )}
 
-          {isGroupChannel && memberGridItems.length > 0 && (
-            <p className="mt-3.5 text-center text-[12px] text-[#8E96A4] dark:text-[#6B7280]">
-              点击任意成员头像直接发起私聊
-            </p>
-          )}
         </section>
 
         {/* Bottom iOS grouped action list card */}
         <section
           aria-label="聊天功能"
           data-testid="mobile-chat-info-actions-card"
-          className="mt-3.5 overflow-hidden rounded-2xl bg-[#FFFFFF] dark:bg-[#171B24]"
+          className="friday-gba-card mt-3.5 overflow-hidden bg-[#FFFFFF] dark:bg-[#171B24]"
         >
           {/* Row 1: Search chat history */}
           <button
@@ -454,7 +447,6 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
             onClick={() => onOpenSearch(channelId)}
             className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05]"
           >
-            <Search className="h-[19px] w-[19px] shrink-0 text-[#7C8598]" />
             <span className="min-w-0 flex-1 text-[15px] font-medium">查找聊天记录</span>
             <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
           </button>
@@ -469,12 +461,11 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
             onClick={() => setFilesExpanded((prev) => !prev)}
             className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05]"
           >
-            <FileText className="h-[19px] w-[19px] shrink-0 text-[#7C8598]" />
             <span className="min-w-0 flex-1 text-[15px] font-medium">
               聊天文件{chatFiles.length > 0 ? ` (${chatFiles.length})` : ''}
             </span>
             {loadingFiles && chatFiles.length === 0 ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#9CA3AF]" />
+              <PixelBusyMatrix className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
             ) : filesExpanded ? (
               <ChevronDown className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
             ) : (
@@ -489,12 +480,12 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
             >
               {loadingFiles && chatFiles.length === 0 ? (
                 <div className="flex items-center justify-center gap-1.5 py-4 text-[13px] text-[#7C8598]">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>正在加载聊天文件…</span>
+                  <PixelBusyMatrix className="h-4 w-4" />
+                  <span>加载中…</span>
                 </div>
               ) : chatFiles.length === 0 ? (
                 <div className="py-4 text-center text-[13px] text-[#7C8598]">
-                  本会话暂无聊天文件
+                  暂无文件
                 </div>
               ) : (
                 <div className="flex flex-col gap-1.5">
@@ -511,7 +502,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                           channelId,
                         })
                       }
-                      className="flex min-h-[48px] w-full items-center gap-2.5 rounded-xl bg-[#FFFFFF] px-3 py-2 text-left transition-colors active:bg-[#ECEFF4] dark:bg-[#1D222E] dark:active:bg-[#252B3B]"
+                      className="flex min-h-[48px] w-full items-center gap-2.5 bg-[#FFFFFF] px-3 py-2 text-left transition-colors [clip-path:var(--gba-cut)] active:bg-[#ECEFF4] dark:bg-[#1D222E] dark:active:bg-[#252B3B]"
                     >
                       {isCodeFile(file.title) ? (
                         <FileCode2 className="h-4 w-4 shrink-0 text-[#60A5FA]" />
@@ -522,7 +513,6 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                         <div className="truncate text-[14px] font-medium text-[#111827] dark:text-[#E5E7EB]">
                           {file.title}
                         </div>
-                        <div className="truncate text-[11px] text-[#7C8598]">{file.filePath}</div>
                       </div>
                       <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
                     </button>
@@ -538,7 +528,6 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
               <div className="mx-4 h-px bg-black/[0.04] dark:bg-white/[0.05]" />
               <div className="flex min-h-[52px] items-center justify-between gap-3 px-4 py-3">
                 <div className="flex items-center gap-3">
-                  <Pin className="h-[19px] w-[19px] shrink-0 text-[#7C8598]" />
                   <span className="text-[15px] font-medium">置顶会话</span>
                 </div>
                 <button

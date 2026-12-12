@@ -9,6 +9,10 @@ import {
   type IDockviewPanelHeaderProps,
 } from 'dockview-react';
 
+import CompanionTerminalDockHost, {
+  type CompanionDockMode,
+  FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
+} from '@/modules/project-workspace/CompanionTerminalDockHost';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import {
@@ -26,6 +30,16 @@ import {
   TerminalDockPanel,
   WorkspaceDefaultDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
+import {
+  bufferPendingWorkbenchDetail,
+  consumeActiveWorkbenchReturnTo,
+  FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT,
+  FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT,
+  isWorkbenchHostMounted,
+  parseWorkbenchDetailNavEvent,
+  setActiveWorkbenchReturnTo,
+  type WorkbenchDetailReturnTarget,
+} from '@/modules/project-workspace/workbenchDetailNav';
 import '@/modules/project-workspace/workspaceDock.css';
 import { useTheme } from '@/shared/context/ThemeContext';
 import { ACTIVE_DOCK_PANEL_EVENT, parseActiveDockPanelEvent } from '@/shared/hooks/useActiveDockPanel';
@@ -151,6 +165,10 @@ function WorkspaceMain({
   } = manager;
 
   const [hideTabBar, setHideTabBar] = useState(false);
+  const [companionOpen, setCompanionOpen] = useState(false);
+  const [companionDockMode, setCompanionDockMode] = useState<CompanionDockMode>('bottom');
+  const [companionBottomPct, setCompanionBottomPct] = useState(42);
+  const [companionRightPx, setCompanionRightPx] = useState(540);
   const chromeContainerRef = useRef<HTMLDivElement | null>(null);
   const chromeDockApiRef = useRef<DockviewApi | null>(null);
   const chromeDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
@@ -265,13 +283,41 @@ function WorkspaceMain({
       preferred?.api?.setActive?.();
       syncDockChromeState('terminal');
     };
+    const handleOpenWorkbenchDetail = (event: Event) => {
+      const parsed = parseWorkbenchDetailNavEvent((event as CustomEvent<unknown>).detail);
+      if (parsed?.__replayed) return;
+      if (parsed) {
+        setActiveWorkbenchReturnTo(parsed.returnTo ?? null);
+        if (!isWorkbenchHostMounted()) {
+          bufferPendingWorkbenchDetail(parsed);
+        }
+      }
+      openKanban();
+    };
+    const handleWorkbenchDetailReturn = (event: Event) => {
+      const explicit = (event as CustomEvent<{ returnTo?: WorkbenchDetailReturnTarget | null }>).detail?.returnTo;
+      const stored = consumeActiveWorkbenchReturnTo();
+      const target = explicit ?? stored;
+      if (!target) return;
+      if (target.panel === 'chat') {
+        openGroupChat();
+      } else if (target.panel === 'pokedex-board') {
+        openPokedexBoard();
+      } else if (target.panel === 'quota-board') {
+        openQuotaBoard();
+      }
+    };
     window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
     window.addEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
+    window.addEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
+    window.addEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
     return () => {
       window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
       window.removeEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
+      window.removeEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
+      window.removeEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
     };
-  }, [openNewTerminal, syncDockChromeState]);
+  }, [openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
 
   // StrictMode-safe subscription lifecycle: dockview-react preserves its instance across React 18's
   // simulated unmount/remount without re-firing `onReady`, so Mount 2 re-attaches listeners to the
@@ -337,18 +383,33 @@ function WorkspaceMain({
     [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTabContextMenu],
   );
 
+  const isSideDocked = companionOpen && companionDockMode === 'right';
+  const openCompanionPlainShell = useCallback(() => {
+    window.dispatchEvent(
+      new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+        detail: { isPlainShell: true, focus: true },
+      }),
+    );
+  }, []);
+
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)]">
+    <div
+      data-testid="workspace-main-layout"
+      data-companion-dock={companionOpen ? companionDockMode : 'closed'}
+      className={`relative flex h-full w-full overflow-hidden bg-[var(--surface-chat)] ${
+        isSideDocked ? 'flex-row' : 'flex-col'
+      }`}
+    >
       <div
         ref={chromeContainerRef}
         data-testid="workspace-dockview-container"
         data-mobile={isMobile ? 'true' : 'false'}
         data-tabs-hidden={hideTabBar ? 'true' : 'false'}
-        className={`workspace-dockview min-h-0 flex-1 overflow-hidden ${
+        className={`workspace-dockview min-h-0 min-w-0 flex-1 overflow-hidden ${
           hideTabBar ? 'workspace-dockview--tabs-hidden' : ''
         }`}
       >
-        <DockActionsProvider value={dockActions}>
+        <DockActionsProvider value={{ ...dockActions, openNewTerminal: openCompanionPlainShell }}>
           <DockviewReact
             theme={isDarkMode ? themeDracula : themeLight}
             components={DOCK_COMPONENTS}
@@ -367,6 +428,22 @@ function WorkspaceMain({
           testId="workspace-tab-context-menu"
         />
       </div>
+
+      {!isMobile && (
+        <CompanionTerminalDockHost
+          projects={projects}
+          selectedProject={selectedProject}
+          open={companionOpen}
+          dockMode={companionDockMode}
+          bottomHeightPct={companionBottomPct}
+          rightWidthPx={companionRightPx}
+          onOpenChange={setCompanionOpen}
+          onDockModeChange={setCompanionDockMode}
+          onBottomHeightPctChange={setCompanionBottomPct}
+          onRightWidthPxChange={setCompanionRightPx}
+          onOpenFile={manager.handleOpenTerminalFile}
+        />
+      )}
     </div>
   );
 }

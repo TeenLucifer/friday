@@ -1,22 +1,17 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   ArchiveRestore,
   CheckCheck,
   ChevronDown,
   ChevronRight,
   EyeOff,
-  FolderOpen,
   Info,
   MessageSquarePlus,
   Pin,
   PinOff,
-  Terminal,
-  UserRound,
 } from 'lucide-react';
 
-import { compareHlc, parseCanonicalAgentKey, parseCanonicalDmChannelId } from '@shared/sync-contract';
-import type { AgentRecord } from '@/modules/agents';
+import { compareHlc } from '@shared/sync-contract';
 import {
   isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
@@ -37,32 +32,19 @@ import {
   stripMarkdownForPreview,
 } from '@/modules/group-chat/channelDisplay';
 import {
-  ChatAgentDetailDrawerHost,
-  ChatAgentEditModalHost,
   ChatConfirmActionModal,
-  ChatProjectDetailDrawerHost,
+  dispatchOpenWorkbenchDetail,
   type ChatConfirmActionSpec,
-  type ChatProjectDetailTarget,
 } from '@/modules/group-chat/ChatContextActionModals';
-import {
-  findMatchingAgentRecord,
-  resolveProjectDirectoryPath,
-  usePublishedAgentsSnapshot,
-  useTasksSafe,
-} from '@/modules/group-chat/chatContextMenuHelpers';
+import { useTasksSafe } from '@/modules/group-chat/chatContextMenuHelpers';
 import {
   GroupChannelAvatar,
   PokemonAvatar,
   readAvatarPokemonId,
 } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
-import {
-  getPokemonAvatarById,
-  getPokemonAvatarForTask,
-  getPokemonEasterEggTitle,
-} from '@/modules/group-chat/pokemonAvatars';
 import { useNodes } from '@/modules/nodes';
-import { api, readApiJson } from '@/shared/api';
+import { api } from '@/shared/api';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
@@ -70,14 +52,13 @@ import {
   isLocalNode,
   isRemoteNode,
   normalizePeerId,
-  toSupportedProvider,
 } from '@/shared/nodeRouting';
 import {
   AppContextMenu,
+  Dialog,
+  DialogContent,
   PixelCloseIcon,
-  PixelDinoMark,
   PixelPinIcon,
-  PixelPinOffIcon,
   PixelSearchIcon,
   useContextMenu,
   type ContextMenuItem,
@@ -458,12 +439,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const draftsContext = useGroupChatDraftsOptional();
   const groupChatContext = useGroupChatOptional();
   const tasksCtx = useTasksSafe();
-  const publishedAgents = usePublishedAgentsSnapshot();
   const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const channelContextMenu = useContextMenu<GroupChannelSummary>();
-  const [projectDetailTarget, setProjectDetailTarget] = useState<ChatProjectDetailTarget | null>(null);
-  const [detailAgent, setDetailAgent] = useState<AgentRecord | null>(null);
-  const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+  const [pickerHighlightedIndex, setPickerHighlightedIndex] = useState(0);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<ChatConfirmActionSpec | null>(null);
   const effectiveDraftsByChannel = draftsByChannel ?? draftsContext?.draftsByChannel;
   const effectiveNodes = useMemo(
@@ -520,7 +498,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
-  const pickerDialogRef = useRef<HTMLDivElement | null>(null);
 
   // Debounced global message search across accessible channels when the sidebar search query is non-empty.
   useEffect(() => {
@@ -572,39 +549,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   useEffect(() => () => messageSearchAbortRef.current?.abort(), []);
 
   useEffect(() => {
-    if (!pickerOpen) return undefined;
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target && typeof target.closest === 'function' && target.closest('[data-testid="chat-new-dm-button"]')) {
-        return;
-      }
-      if (pickerDialogRef.current?.contains(event.target as Node)) {
-        return;
-      }
-      if (!pickerContainerRef.current || !pickerContainerRef.current.contains(event.target as Node)) {
-        if (onPickerOpenChange) {
-          onPickerOpenChange(false);
-        } else {
-          setInternalPickerOpen(false);
-        }
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        if (onPickerOpenChange) {
-          onPickerOpenChange(false);
-        } else {
-          setInternalPickerOpen(false);
-        }
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [onPickerOpenChange, pickerOpen]);
+    if (!pickerOpen) {
+      setPickerHighlightedIndex(0);
+    }
+  }, [pickerOpen]);
 
   const normalizedSearch = effectiveSearchQuery.trim();
   const filteredChannels = useMemo(() => {
@@ -1058,41 +1006,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       if (!target) return;
       const nodeId = normalizePeerId(target.nodeId, selfPeerId);
       tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
-      setProjectDetailTarget({ taskId: target.taskId, nodeId });
+      dispatchOpenWorkbenchDetail({
+        kind: 'project',
+        id: target.taskId,
+        nodeId,
+        returnTo: { panel: 'chat', channelId: activeChannelId || channel.id },
+      });
     },
-    [selfPeerId, tasksCtx],
-  );
-
-  const handleOpenProjectDirectoryFromChannel = useCallback(
-    (channel: GroupChannelSummary) => {
-      const target = resolveProjectChannelTarget(channel);
-      if (!target) return;
-      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
-      const snapshot = tasksCtx?.snapshotsByNode?.[nodeId] ?? tasksCtx?.getNodeSnapshot?.(nodeId);
-      const matchedTask = snapshot?.tasks.find((t) => t.id === target.taskId) ?? null;
-      const dirPath = resolveProjectDirectoryPath(target.taskId, matchedTask, snapshot);
-      tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
-      if (!dirPath) return;
-      if (groupChatContext?.requestChatFilesDrawer) {
-        groupChatContext.requestChatFilesDrawer({
-          channelId: channel.id,
-          path: dirPath,
-          label: '项目目录',
-          nodeId,
-          mode: 'project',
-        });
-        return;
-      }
-      if (tasksCtx?.openRepoDrawer) {
-        const display = resolveChannelDisplay(channel, agentAvatarIndex);
-        tasksCtx.openRepoDrawer({
-          name: matchedTask?.title?.trim() || display.title,
-          path: dirPath,
-          ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
-        });
-      }
-    },
-    [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
+    [activeChannelId, selfPeerId, tasksCtx],
   );
 
   const handleRestoreProjectFromChannel = useCallback(
@@ -1124,140 +1045,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
   );
 
-  const resolveDmPeerDescriptor = useCallback(
-    (channel: GroupChannelSummary) => {
-      const display = resolveChannelDisplay(channel, agentAvatarIndex);
-      const peer =
-        display.focusAgent
-        ?? display.primaryAgent
-        ?? channel.participants.find((participant) => participant.kind !== 'user')
-        ?? null;
-      const peerMeta = peer as ParticipantWithAgentId | null;
-      const nodeId = resolveChannelOwnerNodeId(channel);
-      const parsedDmKeys = parseCanonicalDmChannelId(channel.id);
-      const parsedDmAgent = parsedDmKeys
-        ? parsedDmKeys
-            .map((key) => parseCanonicalAgentKey(key))
-            .find((parsed) => Boolean(parsed?.agentId))
-        : null;
-      const parsedPeerKey = peer?.key ? parseCanonicalAgentKey(peer.key) : null;
-      const rawAgentId =
-        peerMeta?.agentId?.trim()
-        || parsedPeerKey?.agentId?.trim()
-        || parsedDmAgent?.agentId?.trim()
-        || null;
-      const isOwner = Boolean(peer?.kind === 'owner' || peer?.taskId === COORDINATOR_TASK_ID);
-      const rawTaskId = isOwner ? COORDINATOR_TASK_ID : (peer?.taskId?.trim() || null);
-      const rawSessionId = peer?.sessionId?.trim() || null;
-      const authMeta = lookupAuthoritativeAgentMeta(
-        {
-          nodeId,
-          agentId: rawAgentId,
-          taskId: rawTaskId,
-          sessionId: rawSessionId,
-        },
-        agentAvatarIndex,
-      );
-      const matchedAgent = findMatchingAgentRecord(publishedAgents, {
-        nodeId,
-        agentId: rawAgentId || authMeta?.id,
-        sessionId: rawSessionId || authMeta?.sessionId,
-        taskId: rawTaskId,
-        isOwner,
-      });
-      const resolvedAgentId = rawAgentId || matchedAgent?.id || authMeta?.id?.trim() || null;
-      const resolvedSessionId =
-        rawSessionId
-        || matchedAgent?.sessionId?.trim()
-        || authMeta?.sessionId?.trim()
-        || members.find(
-          (m) =>
-            normalizeAvatarNodeId(m.nodeId) === nodeId
-            && ((resolvedAgentId && m.agentId === resolvedAgentId) || (rawTaskId && m.taskId === rawTaskId)),
-        )?.sessionId?.trim()
-        || null;
-      const resolvedTaskId = rawTaskId || matchedAgent?.projects?.[0]?.projectId || authMeta?.primaryProjectId || resolvedAgentId;
-      const resolvedProvider = matchedAgent?.provider || authMeta?.provider || null;
-      const resolvedLabel =
-        matchedAgent?.name?.trim()
-        || authMeta?.name?.trim()
-        || display.title;
-      return {
-        nodeId,
-        agentId: resolvedAgentId,
-        sessionId: resolvedSessionId,
-        taskId: resolvedTaskId,
-        provider: resolvedProvider,
-        label: resolvedLabel,
-        matchedAgent,
-        launchCwd: matchedAgent?.launchCwd || matchedAgent?.workspaceDir || authMeta?.workspaceDir || undefined,
-      };
-    },
-    [agentAvatarIndex, members, publishedAgents],
-  );
-
-  const handleOpenDmTerminal = useCallback(
-    (channel: GroupChannelSummary) => {
-      const peer = resolveDmPeerDescriptor(channel);
-      const snapshot = tasksCtx?.snapshotsByNode?.[peer.nodeId] ?? tasksCtx?.getNodeSnapshot?.(peer.nodeId);
-      const matchedTask = peer.taskId ? snapshot?.tasks.find((t) => t.id === peer.taskId) : undefined;
-      const preferredRepo = matchedTask?.repos?.[0];
-      if (peer.sessionId && peer.taskId && tasksCtx?.workspaceActions?.openTaskSession) {
-        tasksCtx.workspaceActions.openTaskSession(
-          {
-            provider: toSupportedProvider(peer.provider, 'claude'),
-            id: peer.sessionId,
-            label: peer.label,
-          },
-          preferredRepo,
-          peer.taskId,
-          peer.nodeId,
-        );
-        return;
-      }
-      if (peer.taskId && tasksCtx?.workspaceActions?.launchTaskTerminal) {
-        tasksCtx.workspaceActions.launchTaskTerminal({
-          taskId: peer.taskId,
-          repoName: preferredRepo,
-          provider: toSupportedProvider(peer.provider, 'claude'),
-          nodeId: peer.nodeId,
-          agentId: peer.agentId ?? undefined,
-          cwd: peer.launchCwd,
-          label: peer.label,
-        });
-        return;
-      }
-      if (peer.taskId) {
-        tasksCtx?.setFocusedTask?.(peer.taskId, peer.nodeId);
-      }
-    },
-    [resolveDmPeerDescriptor, tasksCtx],
-  );
-
-  const handleViewDmAgentDetail = useCallback(
-    async (channel: GroupChannelSummary) => {
-      const peer = resolveDmPeerDescriptor(channel);
-      if (peer.matchedAgent) {
-        setDetailAgent(peer.matchedAgent);
-        return;
-      }
-      if (peer.agentId && api.agents?.get) {
-        try {
-          const response = await api.agents.get(peer.agentId, peer.nodeId);
-          if (response.ok) {
-            const payload = await readApiJson<{ agent?: AgentRecord }>(response);
-            if (payload.agent) {
-              setDetailAgent(payload.agent);
-            }
-          }
-        } catch {
-          // Ignore non-fatal fetch failures for deleted/unreachable agents.
-        }
-      }
-    },
-    [resolveDmPeerDescriptor],
-  );
-
+  // Locked v3.4.2 channel context menus (strictly NO channel/chat delete anywhere):
+  // - Main group: 标为已读 (when unread)
+  // - Active project group: 置顶 / 标为已读 (if unread) / 项目详情 / 不显示
+  // - Archived project group: 项目详情 / 取消归档 / 不显示
+  // - DM (1v1 & oversight): 置顶 / 标为已读 (if unread & non-oversight) / 不显示
   const channelContextMenuItems = useMemo<ContextMenuItem[]>(() => {
     const channel = channelContextMenu.state?.data;
     if (!channel) return [];
@@ -1276,46 +1068,42 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         || Boolean(tasksCtx?.getNodeSnapshot?.(ownerNodeId)?.isOffline)
       );
 
-    // 1. Main work group (`group`): keep only high-frequency mark-read action when unread.
     if (isMainGroup) {
       if (!hasUnread) return [];
       return [
         {
           id: 'mark-read',
-          label: '标记为已读',
+          label: '标为已读',
           icon: <CheckCheck className="h-3.5 w-3.5" />,
           onSelect: () => handleMarkChannelRead(channel),
         },
       ];
     }
 
-    // 2. Archived project group
     if (isArchivedProject) {
       return [
         {
           id: 'open-project-detail',
-          label: isNodeOffline ? '打开项目详情（离线只读）' : '打开项目详情',
+          label: '项目详情',
           icon: <Info className="h-3.5 w-3.5" />,
           onSelect: () => handleOpenProjectDetailFromChannel(channel),
         },
         {
           id: 'restore-project',
-          label: isNodeOffline ? '取消归档（节点离线）' : '取消归档',
+          label: '取消归档',
           icon: <ArchiveRestore className="h-3.5 w-3.5" />,
           disabled: isNodeOffline,
           onSelect: () => handleRestoreProjectFromChannel(channel),
         },
-        { type: 'separator', id: 'sep-archived-hide' },
         {
           id: 'hide-channel',
-          label: '从列表隐藏',
+          label: '不显示',
           icon: <EyeOff className="h-3.5 w-3.5" />,
           onSelect: () => handleHideChannelRow(channel),
         },
       ];
     }
 
-    // 3. Active project group (low-frequency badge edit & project archive live in header / project detail / workspace)
     if (isProjectGroup) {
       const items: ContextMenuItem[] = [
         {
@@ -1330,7 +1118,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       if (hasUnread) {
         items.push({
           id: 'mark-read',
-          label: '标记为已读',
+          label: '标为已读',
           icon: <CheckCheck className="h-3.5 w-3.5" />,
           onSelect: () => handleMarkChannelRead(channel),
         });
@@ -1338,21 +1126,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       items.push(
         {
           id: 'open-project-detail',
-          label: isNodeOffline ? '打开项目详情（离线只读）' : '打开项目详情',
+          label: '项目详情',
           icon: <Info className="h-3.5 w-3.5" />,
           onSelect: () => handleOpenProjectDetailFromChannel(channel),
         },
         {
-          id: 'open-project-dir',
-          label: isNodeOffline ? '打开项目目录（节点离线）' : '打开项目目录',
-          icon: <FolderOpen className="h-3.5 w-3.5" />,
-          disabled: isNodeOffline,
-          onSelect: () => handleOpenProjectDirectoryFromChannel(channel),
-        },
-        { type: 'separator', id: 'sep-project-hide' },
-        {
           id: 'hide-channel',
-          label: '从列表隐藏',
+          label: '不显示',
           icon: <EyeOff className="h-3.5 w-3.5" />,
           onSelect: () => handleHideChannelRow(channel),
         },
@@ -1360,7 +1140,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       return items;
     }
 
-    // 4. Direct message (DM): owner 1v1 DM vs oversight agent-to-agent DM
     const isOversightDm = isAgentToAgentDmChannel(channel);
     const items: ContextMenuItem[] = [
       {
@@ -1375,53 +1154,26 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     if (hasUnread && !isOversightDm) {
       items.push({
         id: 'mark-read',
-        label: '标记为已读',
+        label: '标为已读',
         icon: <CheckCheck className="h-3.5 w-3.5" />,
         onSelect: () => handleMarkChannelRead(channel),
       });
     }
-    if (!isOversightDm) {
-      const peer = resolveDmPeerDescriptor(channel);
-      const canInspectOfflineOrOnline = Boolean(peer.matchedAgent || (!isNodeOffline && peer.agentId));
-      items.push(
-        {
-          id: 'open-agent-terminal',
-          label: isNodeOffline ? '打开员工终端（节点离线）' : '打开员工终端',
-          icon: <Terminal className="h-3.5 w-3.5" />,
-          disabled: isNodeOffline,
-          onSelect: () => handleOpenDmTerminal(channel),
-        },
-        {
-          id: 'view-agent-detail',
-          label: isNodeOffline ? '查看员工详情（离线只读）' : '查看员工详情',
-          icon: <UserRound className="h-3.5 w-3.5" />,
-          disabled: !canInspectOfflineOrOnline,
-          onSelect: () => handleViewDmAgentDetail(channel),
-        },
-      );
-    }
-    items.push(
-      { type: 'separator', id: 'sep-dm-hide' },
-      {
-        id: 'hide-channel',
-        label: '从列表隐藏',
-        icon: <EyeOff className="h-3.5 w-3.5" />,
-        onSelect: () => handleHideChannelRow(channel),
-      },
-    );
+    items.push({
+      id: 'hide-channel',
+      label: '不显示',
+      icon: <EyeOff className="h-3.5 w-3.5" />,
+      onSelect: () => handleHideChannelRow(channel),
+    });
     return items;
   }, [
     channelContextMenu.state?.data,
     handleHideChannelRow,
     handleMarkChannelRead,
-    handleOpenDmTerminal,
     handleOpenProjectDetailFromChannel,
-    handleOpenProjectDirectoryFromChannel,
     handleRestoreProjectFromChannel,
-    handleViewDmAgentDetail,
     offlineRemoteNodeIds,
     pinnedSet,
-    resolveDmPeerDescriptor,
     tasksCtx,
     togglePin,
   ]);
@@ -1487,9 +1239,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const subtitle = formattedLastMessagePreview
       ? (shouldPrefixSender ? `${resolvedLastSender}: ${formattedLastMessagePreview}` : formattedLastMessagePreview)
       : isMainGroup
-        ? (onlineMemberCount > 0 ? `${onlineMemberCount} 位在线` : '全员协作总群')
+        ? (onlineMemberCount > 0 ? `${onlineMemberCount} 位在线` : '暂无消息')
         : isProjectGroup
-          ? (projectAgentCount > 0 ? `${projectAgentCount} 位项目成员` : '项目专属群聊')
+          ? (projectAgentCount > 0 ? `${projectAgentCount} 位成员` : '暂无消息')
           : '暂无消息';
     const channelDraft = !isActive ? effectiveDraftsByChannel?.[channel.id] : undefined;
     const trimmedDraftText = channelDraft?.text.trim()
@@ -1540,9 +1292,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             }
             onSelectChannel(channel.id);
           }}
-          className={`group flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors ${
+          className={`group flex w-full items-center gap-2 px-2 py-2 text-left transition-colors [clip-path:var(--gba-cut-sm)] ${
             isActive
-              ? 'bg-[var(--surface-active)] text-foreground'
+              ? 'bg-[var(--gba-cta)] text-foreground'
               : isArchivedProject || isChannelOwnerOffline
                 ? 'text-muted-foreground opacity-75 hover:bg-[var(--surface-hover)] hover:text-foreground/90'
                 : isPinned
@@ -1550,6 +1302,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                   : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
           }`}
         >
+          <span aria-hidden="true" className="flex w-2 shrink-0 items-center justify-center">
+            {isActive ? <span className="friday-gba-cursor" /> : null}
+          </span>
+
           <GroupChannelAvatar
             channel={channel}
             members={members}
@@ -1565,11 +1321,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           />
 
           <div className="min-w-0 flex-1">
-            <div
-              className={`flex items-center justify-between gap-1.5 ${
-                !isMainGroup ? 'group-focus-within/row:pr-11 group-hover/row:pr-11' : ''
-              }`}
-            >
+            <div className="flex items-center justify-between gap-1.5">
               <span className="flex min-w-0 items-center gap-1.5 truncate text-[13px] font-medium">
                 <span className="truncate" title={display.title}>{sidebarTitle}</span>
                 {remoteNodeTag && (
@@ -1588,14 +1340,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                     离线
                   </span>
                 )}
-                {isArchivedProject && (
-                  <span
-                    data-testid={`chat-channel-archived-badge-${channel.id}`}
-                    className="shrink-0 text-[10px] font-medium text-muted-foreground/60"
-                  >
-                    已结项
-                  </span>
-                )}
                 {display.badge && (
                   <span className="shrink-0 text-[10px] font-normal text-muted-foreground/60">
                     {display.badge}
@@ -1604,17 +1348,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 {channel.autoWakePausedAt && (
                   <span
                     data-testid={`chat-channel-paused-badge-${channel.id}`}
-                    className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
+                    className="shrink-0 bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 [clip-path:var(--gba-cut-sm)] dark:text-amber-300"
                   >
                     已暂停
                   </span>
                 )}
               </span>
-              <span
-                className={`flex shrink-0 items-center gap-1 transition-opacity ${
-                  !isMainGroup ? 'group-focus-within/row:opacity-0 group-hover/row:opacity-0' : ''
-                }`}
-              >
+              <span className="flex shrink-0 items-center gap-1">
                 {isPinned && (
                   <PixelPinIcon
                     data-testid={`chat-channel-pinned-indicator-${channel.id}`}
@@ -1659,203 +1399,180 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             </div>
           </div>
         </button>
-
-        {!isMainGroup && (
-          <div className="absolute right-1.5 top-2 flex items-center gap-0.5 rounded-md bg-[var(--surface-active)] px-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-focus-within/row:opacity-100 group-hover/row:opacity-100">
-            <button
-              type="button"
-              data-testid={`chat-channel-pin-${channel.id}`}
-              aria-label={isPinned ? `取消置顶「${display.title}」` : `置顶「${display.title}」`}
-              aria-pressed={isPinned}
-              title={isPinned ? '取消置顶' : '置顶'}
-              onClick={(event) => {
-                event.stopPropagation();
-                togglePin(channel.id);
-              }}
-              className={`flex h-5 w-5 items-center justify-center rounded transition-colors ${
-                isPinned
-                  ? 'text-primary hover:bg-primary/15'
-                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-              }`}
-            >
-              {isPinned ? <PixelPinOffIcon className="h-3 w-3" /> : <PixelPinIcon className="h-3 w-3" />}
-            </button>
-            <button
-              type="button"
-              data-testid={`chat-channel-close-${channel.id}`}
-              aria-label={`从列表隐藏「${display.title}」`}
-              title="从列表隐藏"
-              onClick={(event) => {
-                event.stopPropagation();
-                handleHideChannelRow(channel);
-              }}
-              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
-            >
-              <PixelCloseIcon className="h-3 w-3" />
-            </button>
-          </div>
-        )}
       </div>
     );
   };
 
-  const dmPickerDialogNode = pickerOpen ? (
-    <div className="fixed inset-0 z-[9899] flex items-start justify-center bg-black/25 px-3 pt-[11vh] backdrop-blur-[1px]">
-      <div
-        ref={pickerDialogRef}
-        data-testid="chat-new-dm-popover"
-        role="dialog"
-        aria-modal="true"
-        aria-label="选择成员发起单聊"
-        className="w-[400px] max-w-[92vw] overflow-hidden rounded-xl border border-border/80 bg-popover shadow-2xl backdrop-blur-md"
-      >
-      <div className="border-b border-border/60 p-2">
-        <div className="mb-1.5 flex items-center justify-between px-1">
-          <span className="text-[11px] font-semibold text-foreground">
-            {filteredCandidates.length > 0 ? `发起单聊 · ${filteredCandidates.length} 人` : '发起单聊'}
-          </span>
-          <button
-            type="button"
-            aria-label="关闭单聊选择"
-            onClick={() => setPickerOpen(false)}
-            className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            <PixelCloseIcon className="h-3 w-3" />
-          </button>
-        </div>
-        <input
-          type="text"
-          autoFocus
-          aria-label="筛选单聊成员"
-          value={pickerQuery}
-          onChange={(event) => setPickerQuery(event.target.value)}
-          placeholder="筛选人名、职能、项目或节点..."
-          className="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-primary/50 focus:outline-none"
-        />
-      </div>
+  const safePickerHighlightIndex =
+    filteredCandidates.length > 0
+      ? Math.max(0, Math.min(filteredCandidates.length - 1, pickerHighlightedIndex))
+      : 0;
 
-      <div className="friday-chat-channel-scroll max-h-80 space-y-0.5 overflow-y-auto overflow-x-hidden p-1.5 [scrollbar-gutter:stable]">
-        {filteredCandidates.length === 0 ? (
-          <div className="px-2 py-4 text-center text-[11px] text-muted-foreground">
-            暂无可发起单聊的成员
+  const dmPickerPopover = (
+    <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
+      <DialogContent
+        data-testid="chat-new-dm-popover"
+        aria-label="选择成员发起单聊"
+        wrapperClassName="z-[9899]"
+        className="w-[400px] max-w-[92vw] overflow-hidden p-0"
+      >
+        <div className="border-b border-[var(--surface-hairline)] p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-foreground">发起单聊</h2>
+            <button
+              type="button"
+              aria-label="关闭单聊选择"
+              onClick={() => setPickerOpen(false)}
+              className="flex h-6 w-6 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground"
+            >
+              <PixelCloseIcon className="h-3 w-3" />
+            </button>
           </div>
-        ) : (
-          filteredCandidates.map((candidate) => {
-            const statusLabel = getTaskStatusLabel(candidate.status);
-            const candidateAuthMeta = lookupAuthoritativeAgentMeta(
-              {
-                nodeId: candidate.nodeId,
-                agentId: candidate.agentId,
-                taskId: candidate.isOwner ? COORDINATOR_TASK_ID : candidate.taskId,
-                sessionId: candidate.sessionId,
-              },
-              agentAvatarIndex,
-            );
-            const labelText =
-              candidateAuthMeta?.name?.trim()
-              || (candidate.isOwner
-                ? formatOwnerDisplayName(candidate.displayName)
-                : candidate.displayName);
-            const roleOrProject = candidate.isOwner
-              ? null
-              : (candidate.agentRole?.trim() || (labelText !== candidate.taskTitle ? candidate.taskTitle : null));
-            const subtitle = [roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ');
-            const candidateNodeBadge = resolveNodeMachineBadge(
-              candidate.nodeId,
-              candidate.nodeName,
-              effectiveNodes,
-            );
-            const showCandidateNodeBadge = Boolean(
-              candidateNodeBadge
-              && (!isLocalNode(candidate.nodeId, selfPeerId) || hasMultipleNodes),
-            );
-            const testIdSuffix =
-              candidate.sessionId
-              || (candidate.agentId && candidate.agentId !== candidate.taskId ? candidate.agentId : 'task');
-            const candidateAvatarId = (() => {
-              const authoritative = lookupAuthoritativeAvatarPokemonId(
+          <input
+            type="text"
+            autoFocus
+            aria-label="筛选单聊成员"
+            value={pickerQuery}
+            onChange={(event) => {
+              setPickerQuery(event.target.value);
+              setPickerHighlightedIndex(0);
+            }}
+            onKeyDown={(event) => {
+              if (filteredCandidates.length === 0) return;
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                setPickerHighlightedIndex((prev) => (prev + 1) % filteredCandidates.length);
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                setPickerHighlightedIndex(
+                  (prev) => (prev - 1 + filteredCandidates.length) % filteredCandidates.length,
+                );
+              } else if (event.key === 'Enter') {
+                const chosen = filteredCandidates[safePickerHighlightIndex];
+                if (chosen) {
+                  event.preventDefault();
+                  void handlePickDmCandidate(chosen);
+                }
+              }
+            }}
+            placeholder="搜索成员…"
+            className="friday-gba-input h-8 w-full px-2.5 text-xs text-foreground placeholder:text-muted-foreground/65"
+          />
+        </div>
+
+        <div className="friday-chat-channel-scroll max-h-80 space-y-0.5 overflow-y-auto overflow-x-hidden p-2 [scrollbar-gutter:stable]">
+          {filteredCandidates.length === 0 ? (
+            <div className="px-2 py-4 text-center text-[11px] text-muted-foreground">
+              暂无可发起单聊的成员
+            </div>
+          ) : (
+            filteredCandidates.map((candidate, index) => {
+              const isHighlighted = index === safePickerHighlightIndex;
+              const statusLabel = candidate.status === 'idle' ? null : getTaskStatusLabel(candidate.status);
+              const candidateAuthMeta = lookupAuthoritativeAgentMeta(
                 {
                   nodeId: candidate.nodeId,
                   agentId: candidate.agentId,
-                  taskId: candidate.taskId,
+                  taskId: candidate.isOwner ? COORDINATOR_TASK_ID : candidate.taskId,
                   sessionId: candidate.sessionId,
                 },
                 agentAvatarIndex,
               );
-              if (authoritative !== null) return authoritative;
-              const candNode = normalizeAvatarNodeId(candidate.nodeId);
-              const matched = members.find(
-                (m) =>
-                  normalizeAvatarNodeId(m.nodeId) === candNode
-                  && m.taskId === candidate.taskId
-                  && (!candidate.sessionId || m.sessionId === candidate.sessionId),
+              const labelText =
+                candidateAuthMeta?.name?.trim()
+                || (candidate.isOwner
+                  ? formatOwnerDisplayName(candidate.displayName)
+                  : candidate.displayName);
+              const roleOrProject = candidate.isOwner
+                ? null
+                : (candidate.agentRole?.trim() || (labelText !== candidate.taskTitle ? candidate.taskTitle : null));
+              const candidateNodeBadge = resolveNodeMachineBadge(
+                candidate.nodeId,
+                candidate.nodeName,
+                effectiveNodes,
               );
-              return readAvatarPokemonId(matched as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
-            })();
-            const candidateResolvedPokemon =
-              getPokemonAvatarById(candidateAvatarId)
-              ?? getPokemonAvatarForTask(candidate.taskId, candidate.nodeId, labelText, candidate.sessionId);
-            const candidateEasterEggTitle = getPokemonEasterEggTitle(candidateResolvedPokemon.id);
-            return (
-              <button
-                key={candidate.key}
-                type="button"
-                data-testid={`chat-dm-candidate-${candidate.nodeId}-${candidate.taskId}-${testIdSuffix}`}
-                data-candidate-status={candidate.status}
-                title={[labelText, candidateEasterEggTitle, roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ')}
-                disabled={startingKey === candidate.key}
-                onClick={() => void handlePickDmCandidate(candidate)}
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/75 disabled:opacity-50"
-              >
-                <PokemonAvatar
-                  taskId={candidate.taskId}
-                  nodeId={candidate.nodeId}
-                  sessionId={candidate.sessionId}
-                  avatarPokemonId={candidateAvatarId}
-                  label={labelText}
-                  size="sm"
-                  status={candidate.status}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1">
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {labelText}
-                    </span>
-                    {candidateEasterEggTitle && (
-                      <span
-                        data-testid={`chat-dm-candidate-easter-egg-${candidate.key}`}
-                        className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
-                      >
-                        {candidateEasterEggTitle}
+              const showCandidateNodeBadge = Boolean(
+                candidateNodeBadge
+                && (!isLocalNode(candidate.nodeId, selfPeerId) || hasMultipleNodes),
+              );
+              const subtitle = [roleOrProject, statusLabel].filter(Boolean).join(' · ');
+              const testIdSuffix =
+                candidate.sessionId
+                || (candidate.agentId && candidate.agentId !== candidate.taskId ? candidate.agentId : 'task');
+              const candidateAvatarId = (() => {
+                const authoritative = lookupAuthoritativeAvatarPokemonId(
+                  {
+                    nodeId: candidate.nodeId,
+                    agentId: candidate.agentId,
+                    taskId: candidate.taskId,
+                    sessionId: candidate.sessionId,
+                  },
+                  agentAvatarIndex,
+                );
+                if (authoritative !== null) return authoritative;
+                const candNode = normalizeAvatarNodeId(candidate.nodeId);
+                const matched = members.find(
+                  (m) =>
+                    normalizeAvatarNodeId(m.nodeId) === candNode
+                    && m.taskId === candidate.taskId
+                    && (!candidate.sessionId || m.sessionId === candidate.sessionId),
+                );
+                return readAvatarPokemonId(matched as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
+              })();
+              return (
+                <button
+                  key={candidate.key}
+                  type="button"
+                  data-testid={`chat-dm-candidate-${candidate.nodeId}-${candidate.taskId}-${testIdSuffix}`}
+                  data-candidate-status={candidate.status}
+                  title={[labelText, roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ')}
+                  disabled={startingKey === candidate.key}
+                  onMouseEnter={() => setPickerHighlightedIndex(index)}
+                  onClick={() => void handlePickDmCandidate(candidate)}
+                  className={`flex w-full items-center gap-2 px-2 py-1.5 text-left transition-colors [clip-path:var(--gba-cut-sm)] disabled:opacity-50 ${
+                    isHighlighted ? 'bg-[var(--gba-cta)] text-foreground' : 'hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  <span aria-hidden="true" className="flex w-2 shrink-0 items-center justify-center">
+                    {isHighlighted ? <span className="friday-gba-cursor" /> : null}
+                  </span>
+                  <PokemonAvatar
+                    taskId={candidate.taskId}
+                    nodeId={candidate.nodeId}
+                    sessionId={candidate.sessionId}
+                    avatarPokemonId={candidateAvatarId}
+                    label={labelText}
+                    size="sm"
+                    status={candidate.status}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {labelText}
                       </span>
-                    )}
-                    {showCandidateNodeBadge && (
-                      <span
-                        data-testid={`chat-dm-candidate-node-badge-${candidate.key}`}
-                        className="font-pixel shrink-0 rounded bg-muted px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
-                      >
-                        {candidateNodeBadge}
-                      </span>
+                      {showCandidateNodeBadge && (
+                        <span
+                          data-testid={`chat-dm-candidate-node-badge-${candidate.key}`}
+                          className="font-pixel shrink-0 text-[9px] font-normal uppercase leading-none text-muted-foreground/70"
+                        >
+                          {candidateNodeBadge}
+                        </span>
+                      )}
+                    </div>
+                    {subtitle && (
+                      <div className="truncate text-[10px] text-muted-foreground">
+                        {subtitle}
+                      </div>
                     )}
                   </div>
-                  <div className="truncate text-[10px] text-muted-foreground">
-                    {subtitle}
-                  </div>
-                </div>
-              </button>
-            );
-          })
-        )}
-      </div>
-      </div>
-    </div>
-  ) : null;
-
-  const dmPickerPopover = dmPickerDialogNode
-    ? (typeof document !== 'undefined' && document.body
-        ? createPortal(dmPickerDialogNode, document.body)
-        : dmPickerDialogNode)
-    : null;
+                </button>
+              );
+            })
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
 
   const isArchivedOpen = archivedExpanded || (Boolean(normalizedSearch) && archivedChannels.length > 0);
   const isOversightOpen = oversightExpanded || (Boolean(normalizedSearch) && oversightDmChannels.length > 0);
@@ -1888,8 +1605,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               aria-label="搜索会话"
               value={effectiveSearchQuery}
               onChange={(event) => setInternalSearchQuery(event.target.value)}
-              placeholder="搜索"
-              className="h-8 w-full rounded-lg border-0 bg-[var(--surface-bubble)] pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/55 focus:outline-none focus:ring-1 focus:ring-primary/30"
+              placeholder="搜索会话…"
+              className="friday-gba-input h-8 w-full pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/55"
             />
             {effectiveSearchQuery && (
               <button
@@ -1965,8 +1682,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         && !hasVisibleMatchedChannels
         && !messageSearchLoading
         && messageSearchSummary.length === 0 ? (
-          <div className="flex flex-col items-center gap-1.5 px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
-            <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
+          <div className="px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
             <span>没有匹配的会话</span>
           </div>
         ) : (
@@ -2084,7 +1800,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           >
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="truncate text-[12px] font-medium text-muted-foreground/80">
-                员工协作（旁观 · {oversightDmChannels.length}）
+                员工协作 ({oversightDmChannels.length})
               </span>
               {oversightPausedCount > 0 && (
                 <span
@@ -2121,34 +1837,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         onClose={channelContextMenu.close}
         ariaLabel="频道操作菜单"
         testId="chat-channel-context-menu"
-      />
-
-      <ChatProjectDetailDrawerHost
-        target={projectDetailTarget}
-        onClose={() => setProjectDetailTarget(null)}
-        onSelectTarget={setProjectDetailTarget}
-        onMutated={() => {
-          void groupChatContext?.refreshChannels?.();
-          void groupChatContext?.refreshMembers?.();
-        }}
-      />
-
-      <ChatAgentDetailDrawerHost
-        agent={detailAgent}
-        onClose={() => setDetailAgent(null)}
-        onEditAgent={(agent) => {
-          setDetailAgent(null);
-          setEditingAgent(agent);
-        }}
-      />
-
-      <ChatAgentEditModalHost
-        agent={editingAgent}
-        onClose={() => setEditingAgent(null)}
-        onMutated={() => {
-          void groupChatContext?.refreshChannels?.();
-          void groupChatContext?.refreshMembers?.();
-        }}
       />
 
       <ChatConfirmActionModal

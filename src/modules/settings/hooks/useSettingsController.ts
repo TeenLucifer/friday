@@ -26,7 +26,7 @@ type ClaudeSettingsStorage = {
 
 export type SettingsTabId = SettingsMainTab | 'nodes';
 
-const KNOWN_MAIN_TABS: SettingsTabId[] = ['appearance', 'nodes', 'im', 'about'];
+const KNOWN_MAIN_TABS: SettingsTabId[] = ['appearance', 'nodes', 'im'];
 
 function normalizeMainTab(tab: string): SettingsTabId {
   return KNOWN_MAIN_TABS.includes(tab as SettingsTabId) ? (tab as SettingsTabId) : 'appearance';

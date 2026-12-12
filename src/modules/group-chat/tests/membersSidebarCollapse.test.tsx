@@ -157,20 +157,18 @@ afterEach(() => {
   window.localStorage.removeItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY);
 });
 
-test('GroupChatPanel toggles right unified sidebar via single ⋯ button & sidebar close button and persists in localStorage', () => {
+test('GroupChatPanel toggles right unified sidebar via single ⋯ button (no duplicate × button) and persists in localStorage', () => {
   const { unmount } = render(<GroupChatPanel isActive />);
 
-  // 1. Expanded by default on group channels: single `⋯` toggle is active (`aria-pressed="true"`) and sidebar has close button.
+  // 1. Expanded by default on group channels: single `⋯` toggle is active (`aria-pressed="true"`) and duplicate sidebar × button is removed.
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
-  const collapseBtn = screen.getByTestId('group-chat-members-sidebar-collapse');
-  assert.equal(collapseBtn.getAttribute('title'), '收起侧栏 (Esc)');
+  assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
   const headerToggle = screen.getByTestId('chat-header-more-menu-trigger');
   assert.equal(headerToggle.getAttribute('aria-pressed'), 'true');
 
-  // 2. Clicking close button collapses right sidebar, persists to localStorage, and sets header toggle inactive.
-  fireEvent.click(collapseBtn);
+  // 2. Clicking `⋯` collapses right sidebar, persists to localStorage, and sets header toggle inactive.
+  fireEvent.click(headerToggle);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
-  assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
   assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('aria-pressed'), 'false');
   assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('title'), '展开右侧栏');
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), 'true');
@@ -178,12 +176,11 @@ test('GroupChatPanel toggles right unified sidebar via single ⋯ button & sideb
   // 3. Clicking `⋯` expands right sidebar and clears persisted flag.
   fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
-  assert.ok(screen.getByTestId('group-chat-members-sidebar-collapse'));
   assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('aria-pressed'), 'true');
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), null);
 
   // 4. Remounting with persisted collapsed flag starts collapsed.
-  fireEvent.click(screen.getByTestId('group-chat-members-sidebar-collapse'));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), 'true');
   unmount();
   render(<GroupChatPanel isActive />);

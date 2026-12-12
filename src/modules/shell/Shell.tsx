@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowDownToLine, Loader2, RefreshCw } from 'lucide-react';
+import { ArrowDownToLine, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import '@xterm/xterm/css/xterm.css';
@@ -8,6 +8,7 @@ import { useShellRuntime } from '@/modules/shell/hooks/useShellRuntime';
 import { useShellImages } from '@/modules/shell/hooks/useShellImages';
 import { sendSocketMessage } from '@/modules/shell/utils/socket';
 import type { TerminalFileLinkTarget } from '@/modules/shell/utils/terminalLinks';
+import { ConfirmDialog, PixelBusyMatrix } from '@/shared/ui';
 import { getSessionTitle, resolveSessionProvider } from '@/shared/utils';
 import { readUserPreference } from '@/shared/userSettings';
 import ShellConnectionOverlay from '@/modules/shell/ShellConnectionOverlay';
@@ -40,6 +41,8 @@ type ShellProps = {
   minimal?: boolean;
   autoConnect?: boolean;
   isActive?: boolean;
+  /** When false (default), activating the terminal does not steal focus from active chat drafts. */
+  autoFocusOnActivate?: boolean;
 };
 
 /** Exported through the shell barrel: the standalone-shell module renders it as a full-page terminal. */
@@ -58,8 +61,10 @@ export default function Shell({
   minimal = false,
   autoConnect = false,
   isActive = true,
+  autoFocusOnActivate = false,
 }: ShellProps) {
   const { t } = useTranslation('chat');
+  const [forceLockConfirmOpen, setForceLockConfirmOpen] = useState(false);
   // Keep the persisted Claude permission setting for this CLI launch.
   const [bypassPermissions] = useState(
     () => Boolean(readUserPreference<{ skipPermissions?: boolean }>('claudePermissions', {}).skipPermissions),
@@ -207,7 +212,7 @@ export default function Shell({
   }, [isActive, isInitialized, syncTerminalLayout]);
 
   useEffect(() => {
-    if (!isActive || !isInitialized || !isConnected) {
+    if (!autoFocusOnActivate || !isActive || !isInitialized || !isConnected) {
       return;
     }
 
@@ -232,7 +237,7 @@ export default function Shell({
       window.cancelAnimationFrame(animationFrameId);
       window.clearTimeout(timeoutId);
     };
-  }, [isActive, isConnected, isInitialized, terminalContainerRef, terminalRef]);
+  }, [autoFocusOnActivate, isActive, isConnected, isInitialized, terminalContainerRef, terminalRef]);
 
   const sendInput = useCallback(
     (data: string) => {
@@ -312,12 +317,14 @@ export default function Shell({
       data-testid="shell-starting-indicator"
       className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4"
     >
-      <div className="inline-flex items-center gap-2 rounded-md border border-border/70 bg-card/90 px-3 py-1.5 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur-sm">
-        <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
-        <span>正在启动终端会话…</span>
+      <div className="friday-gba-card inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-muted-foreground shadow-sm">
+        <PixelBusyMatrix className="h-3 w-3 shrink-0" />
+        <span>正在建立会话…</span>
       </div>
     </div>
   ) : null;
+
+  const pasteSessionKey = `${selectedProject?.projectId ?? ''}:${selectedSession?.id ?? ''}:${terminalId ?? ''}:${nodeId ?? ''}:${isConnected ? '1' : '0'}`;
 
   if (minimal) {
     return (
@@ -327,28 +334,42 @@ export default function Shell({
           overlay={connectionOverlayNode}
           startingIndicator={startingIndicatorNode}
         />
-        {isActive && <ShellContextMenu containerRef={terminalContainerRef} terminalRef={terminalRef} />}
-        <TerminalShortcutsPanel
-          wsRef={wsRef}
-          terminalRef={terminalRef}
-          isConnected={isConnected}
-          bottomOffset="bottom-0"
-        />
+        {isActive && (
+          <ShellContextMenu
+            containerRef={terminalContainerRef}
+            terminalRef={terminalRef}
+            sessionKey={pasteSessionKey}
+          />
+        )}
+        {isActive && (
+          <TerminalShortcutsPanel
+            wsRef={wsRef}
+            terminalRef={terminalRef}
+            isConnected={isConnected}
+            bottomOffset="bottom-0"
+          />
+        )}
       </>
     );
   }
 
   return (
-    <div className="flex h-full w-full flex-col bg-card">
-      {isActive && <ShellContextMenu containerRef={terminalContainerRef} terminalRef={terminalRef} />}
+    <div className="flex h-full w-full flex-col bg-[var(--surface-rail)]">
+      {isActive && (
+        <ShellContextMenu
+          containerRef={terminalContainerRef}
+          terminalRef={terminalRef}
+          sessionKey={pasteSessionKey}
+        />
+      )}
       {imageStatus.error && (
-        <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1.5 text-xs text-destructive">
+        <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-hairline)] px-4 py-1.5 text-xs text-destructive">
           <span>{imageStatus.message}</span>
           <button type="button" onClick={clearImageStatus} className="shrink-0 underline">×</button>
         </div>
       )}
       {imageStatus.busy && (
-        <div role="status" className="shrink-0 border-b border-border px-4 py-1 text-xs text-muted-foreground">
+        <div role="status" className="shrink-0 border-b border-[var(--surface-hairline)] px-4 py-1 text-xs text-muted-foreground">
           {imageStatus.message}
         </div>
       )}
@@ -367,7 +388,7 @@ export default function Shell({
                 type="button"
                 onClick={scrollToBottom}
                 title="回到底部"
-                className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border/80 bg-card/90 px-2.5 py-1 text-[11px] text-foreground shadow-sm backdrop-blur-sm transition-colors hover:border-primary/50 hover:bg-accent"
+                className="friday-gba-btn-secondary pointer-events-auto inline-flex items-center gap-1 px-2.5 py-1 text-[11px] text-foreground shadow-sm"
               >
                 <ArrowDownToLine className="h-3 w-3" />
                 回到底部
@@ -378,7 +399,7 @@ export default function Shell({
               onClick={() => syncTerminalLayout({ forceSendResize: true, nudgePtyRedraw: !isPlainShell, scrollToBottom: true })}
               title="重新适配终端尺寸并重绘"
               aria-label="重新适配终端尺寸并重绘"
-              className="pointer-events-auto inline-flex h-6 w-6 items-center justify-center rounded-full border border-border/60 bg-card/75 text-muted-foreground opacity-45 shadow-sm backdrop-blur-sm transition-all hover:border-primary/50 hover:bg-accent hover:text-foreground hover:opacity-100"
+              className="friday-gba-btn-secondary pointer-events-auto inline-flex h-6 w-6 items-center justify-center text-muted-foreground opacity-55 shadow-sm transition-opacity hover:text-foreground hover:opacity-100"
             >
               <RefreshCw className="h-3 w-3" />
             </button>
@@ -388,67 +409,80 @@ export default function Shell({
         {externalLock && (
           <div
             role="alert"
-            className="absolute inset-0 z-20 flex items-center justify-center bg-background/90 p-4 backdrop-blur-sm"
+            data-testid="shell-external-lock-overlay"
+            className="absolute inset-0 z-20 flex items-center justify-center bg-[var(--surface-rail)] p-4"
           >
-            <div className="w-full max-w-lg rounded-lg border border-amber-500/40 bg-card p-5 shadow-lg">
-              <div className="flex items-start gap-3">
-                <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-500">
-                  <AlertTriangle className="h-4 w-4" />
+            <div className="friday-gba-modal friday-gba-step-enter w-full max-w-lg p-5">
+              <div className="space-y-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">会话正在其他终端使用</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    {externalLock.message}
+                  </p>
                 </div>
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-foreground">该会话正在外部运行</h3>
-                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                      {externalLock.message}
+                {(externalLock.title || externalLock.sessionId) && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                    {externalLock.title && (
+                      <span className="font-medium text-foreground">{externalLock.title}</span>
+                    )}
+                    {externalLock.sessionId && (
+                      <code className="bg-[var(--surface-bubble)] px-1.5 py-0.5 font-mono text-[10px]">
+                        {externalLock.sessionId}
+                      </code>
+                    )}
+                  </div>
+                )}
+                {externalLock.summary && (
+                  <div className="bg-[var(--gba-cta)] p-2.5 text-xs text-foreground">
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>最近记录</span>
+                      {externalLock.lastModifiedAt && (
+                        <span>{new Date(externalLock.lastModifiedAt).toLocaleTimeString()}</span>
+                      )}
+                    </div>
+                    <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed">
+                      {externalLock.summary}
                     </p>
                   </div>
-                  {(externalLock.title || externalLock.sessionId) && (
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                      {externalLock.title && (
-                        <span className="font-medium text-foreground/90">{externalLock.title}</span>
-                      )}
-                      {externalLock.sessionId && (
-                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                          {externalLock.sessionId}
-                        </code>
-                      )}
-                    </div>
-                  )}
-                  {externalLock.summary && (
-                    <div className="rounded-md border border-border/70 bg-muted/40 p-2.5">
-                      <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
-                        <span>最新 transcript 摘要</span>
-                        {externalLock.lastModifiedAt && (
-                          <span>{new Date(externalLock.lastModifiedAt).toLocaleTimeString()}</span>
-                        )}
-                      </div>
-                      <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground/90">
-                        {externalLock.summary}
-                      </p>
-                    </div>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => retryExternalLock()}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      重试接管
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => retryExternalLock({ forceRestart: true })}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-                    >
-                      强制尝试连接
-                    </button>
-                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    data-testid="shell-force-connect-btn"
+                    onClick={() => setForceLockConfirmOpen(true)}
+                    className="friday-gba-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
+                  >
+                    强制尝试连接
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="shell-retry-lock-btn"
+                    onClick={() => retryExternalLock()}
+                    className="friday-gba-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    重试接管
+                  </button>
                 </div>
               </div>
             </div>
           </div>
         )}
+
+        <ConfirmDialog
+          open={forceLockConfirmOpen}
+          onOpenChange={setForceLockConfirmOpen}
+          title="强制尝试连接"
+          description="该会话正在其他终端使用。强制连接可能中断已有会话，确认继续？"
+          confirmLabel="强制连接"
+          cancelLabel="取消"
+          danger
+          onConfirm={() => {
+            setForceLockConfirmOpen(false);
+            retryExternalLock({ forceRestart: true });
+          }}
+          testId="shell-force-lock-confirm"
+        />
 
         {startingIndicatorNode}
         {connectionOverlayNode}
@@ -488,11 +522,13 @@ export default function Shell({
         )}
       </div>
 
-      <TerminalShortcutsPanel
-        wsRef={wsRef}
-        terminalRef={terminalRef}
-        isConnected={isConnected}
-      />
+      {isActive && (
+        <TerminalShortcutsPanel
+          wsRef={wsRef}
+          terminalRef={terminalRef}
+          isConnected={isConnected}
+        />
+      )}
 
     </div>
   );

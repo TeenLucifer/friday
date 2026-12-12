@@ -118,13 +118,13 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           }`}
         >
           <PixelPokeBallBrandMark variant="color" className="h-[22px] w-[22px] shrink-0" />
-          <span
-            data-testid="friday-online-dot"
-            aria-hidden="true"
-            className={`absolute bottom-1.5 right-1.5 h-1.5 w-1.5 rounded-[1px] ring-1 ring-background ${
-              resolvedActiveNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
-            }`}
-          />
+          {resolvedActiveNode.status !== 'online' && (
+            <span
+              data-testid="friday-online-dot"
+              aria-hidden="true"
+              className="absolute bottom-1.5 right-1.5 h-1.5 w-1.5 rounded-[1px] bg-destructive ring-1 ring-background"
+            />
+          )}
         </button>
       ) : isRail ? (
         <button
@@ -188,10 +188,10 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-label="选择工作机器"
           className={
             isRailBrand
-              ? 'absolute left-[calc(100%+6px)] top-1 z-50 w-56 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1.5 shadow-2xl'
+              ? 'friday-gba-menu friday-gba-step-enter absolute left-[calc(100%+6px)] top-1 z-50 w-56 p-2'
               : isRail
-                ? 'absolute bottom-0 left-full z-50 ml-1.5 w-56 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1.5 shadow-2xl'
-                : 'absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1.5 shadow-2xl'
+                ? 'friday-gba-menu friday-gba-step-enter absolute bottom-0 left-full z-50 ml-1.5 w-56 p-2'
+                : 'friday-gba-menu friday-gba-step-enter absolute right-0 top-full z-40 mt-1.5 w-56 p-2'
           }
         >
           <div className="space-y-0.5">
@@ -208,13 +208,19 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                     setActiveNodeId(node.id);
                     setMenuOpen(false);
                   }}
-                  className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                  className={`group relative flex w-full items-center gap-2 py-1.5 pl-5 pr-2 text-left text-xs transition-colors ${
                     isActive
-                      ? 'bg-[var(--surface-active)] font-medium text-foreground'
-                      : 'text-foreground/85 hover:bg-[var(--surface-hover)]'
+                      ? 'bg-[var(--gba-cta)] font-medium text-foreground'
+                      : 'text-foreground/85 hover:bg-[var(--gba-cta)]'
                   }`}
+                  style={isActive ? { clipPath: 'var(--gba-cut-sm)' } : undefined}
                 >
-                  <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span
+                    aria-hidden="true"
+                    className={`friday-gba-cursor pointer-events-none absolute left-1.5 top-1/2 -translate-y-1/2 ${
+                      isActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                    }`}
+                  />
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-[1px] ${
                       node.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
@@ -222,12 +228,12 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                   />
                   <span className="min-w-0 flex-1 truncate">{node.displayName}</span>
                   {node.isLocal && (
-                    <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
+                    <span className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
                       本机
                     </span>
                   )}
                   {!node.isLocal && node.status !== 'online' && (
-                    <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
+                    <span className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
                       离线
                     </span>
                   )}
@@ -245,10 +251,14 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                 setMenuOpen(false);
                 setNodeModalOpen(true);
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="group relative flex w-full items-center gap-2 py-1.5 pl-5 pr-2 text-left text-xs text-muted-foreground transition-colors hover:bg-[var(--gba-cta)] hover:text-foreground"
             >
+              <span
+                aria-hidden="true"
+                className="friday-gba-cursor pointer-events-none absolute left-1.5 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100"
+              />
               <Server className="h-3.5 w-3.5 shrink-0" />
-              <span>管理远程机器…</span>
+              <span>管理机器…</span>
             </button>
           </div>
         </div>

@@ -1,14 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Archive,
+  ArrowLeft,
   ArrowLeftRight,
-  BookOpen,
   ChevronDown,
   ChevronRight,
-  ExternalLink,
   FileText,
-  FolderKanban,
-  History,
   MessageCircle,
   Pencil,
   RotateCcw,
@@ -61,7 +57,7 @@ import {
   getProviderDisplayLabel,
   LLMProviderLogo,
   PixelBusyMatrix,
-  PixelCloseIcon,
+  PixelExpBar,
   PixelFolderIcon,
   PixelTerminalIcon,
   PokemonTypeBadge,
@@ -237,6 +233,7 @@ function AgentDetailDrawerContent({
     [contextIsNodeOffline, nodes, selfPeerId],
   );
 
+  const [activeTab, setActiveTab] = useState<'profile' | 'projects' | 'history'>('profile');
   const [fetchedProfile, setFetchedProfile] = useState<AgentFullProfileRecord | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [archivedOpen, setArchivedOpen] = useState(true);
@@ -244,7 +241,6 @@ function AgentDetailDrawerContent({
   const [resettingSession, setResettingSession] = useState(false);
   const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
   const [switchProviderOpen, setSwitchProviderOpen] = useState(false);
-  const [sessionHistoryOpen, setSessionHistoryOpen] = useState(false);
   const [sessionHistory, setSessionHistory] = useState<AgentSessionHistoryEntry[]>([]);
   const [loadingSessionHistory, setLoadingSessionHistory] = useState(false);
   const [sessionHistoryError, setSessionHistoryError] = useState<string | null>(null);
@@ -286,9 +282,9 @@ function AgentDetailDrawerContent({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [evolutionModal, onClose, pokemonPickerOpen, switchProviderOpen]);
 
-  // Lazily fetch archived engine & session history when the collapsible panel is expanded or refreshed.
+  // Lazily fetch archived engine & session history when the History tab is opened or refreshed.
   useEffect(() => {
-    if (!sessionHistoryOpen) return;
+    if (activeTab !== 'history') return;
     if (agentNodeOffline) {
       setLoadingSessionHistory(false);
       return;
@@ -320,7 +316,7 @@ function AgentDetailDrawerContent({
     return () => {
       cancelled = true;
     };
-  }, [agent.id, agentNodeOffline, nodeId, selfPeerId, sessionHistoryOpen, sessionHistoryVersion]);
+  }, [activeTab, agent.id, agentNodeOffline, nodeId, selfPeerId, sessionHistoryVersion]);
 
   // Silently refresh full profile (`projects`, `archivedProjects`) on drawer open and on live updates.
   // When the owning node is offline, stay strictly read-only on the local mirror without hitting remote proxy routes.
@@ -387,6 +383,8 @@ function AgentDetailDrawerContent({
             name: liveAgentFromContext.name,
             role: liveAgentFromContext.role,
             provider: liveAgentFromContext.provider,
+            model: liveAgentFromContext.model,
+            reasoningEffort: liveAgentFromContext.reasoningEffort,
             status: liveAgentFromContext.status,
             avatarPokemonId: liveAgentFromContext.avatarPokemonId,
             sessionId: liveAgentFromContext.sessionId,
@@ -505,641 +503,691 @@ function AgentDetailDrawerContent({
     }
   };
 
+  const paddedDexNo = String(currentPokemonId).padStart(4, '0');
+  const workspacePath = displayAgent.workspaceDir || displayAgent.launchCwd || '';
+
   return (
     <div
       data-escape-layer
       data-testid="agent-detail-drawer-backdrop"
-      className="fixed inset-0 z-[9500] flex justify-end bg-black/30 backdrop-blur-[1px]"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+      className="friday-gba-page-enter fixed inset-y-0 left-0 right-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
     >
-      <aside
+      <div
         role="dialog"
         aria-modal="true"
         aria-label={`人员档案：${displayAgent.name}`}
         data-testid="agent-detail-drawer"
-        className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
+        data-summary-page="agent"
+        className="flex h-full w-full flex-col overflow-hidden"
       >
-        {/* Drawer Header: Read-only Lifetime-Bound Partner Avatar + Identity + Platform/Provider + Quick Actions */}
-        <div className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-4">
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-3">
-              {canPickInitialPokemon ? (
-                <button
-                  type="button"
-                  data-testid="agent-detail-avatar"
-                  aria-label="选择伙伴宝可梦"
-                  title="点击选择伙伴宝可梦"
-                  onClick={() => setPokemonPickerOpen(true)}
-                  className="relative shrink-0 cursor-pointer rounded-lg ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
-                >
-                  <PokemonAvatar
-                    taskId={displayAgent.id}
-                    nodeId={nodeId}
-                    sessionId={displayAgent.sessionId}
-                    label={displayAgent.name}
-                    spec={pokemonSpec}
-                    size="md"
-                    boxClassName="h-10 w-10"
-                    status={liveStatus}
-                  />
-                </button>
+        {/* Full-Page Summary Top Bar */}
+        <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              data-testid="agent-detail-back-btn"
+              aria-label="返回"
+              onClick={onClose}
+              className="friday-gba-btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-xs font-medium"
+            >
+              <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+              <span>返回</span>
+            </button>
+            <h2 className="truncate text-[15px] font-semibold text-foreground">
+              {displayAgent.name}
+            </h2>
+            <span
+              data-testid="agent-drawer-live-status"
+              className={`inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ${liveStatusMeta.textClass}`}
+            >
+              {liveStatus === 'busy' ? (
+                <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
               ) : (
-                <div
-                  data-testid="agent-detail-avatar"
-                  title={partnerName}
-                  className={`relative shrink-0 rounded-lg ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
-                >
-                  <PokemonAvatar
-                    taskId={displayAgent.id}
-                    nodeId={nodeId}
-                    sessionId={displayAgent.sessionId}
-                    label={displayAgent.name}
-                    spec={pokemonSpec}
-                    size="md"
-                    boxClassName="h-10 w-10"
-                    status={liveStatus}
-                  />
-                </div>
+                <span className={`h-1.5 w-1.5 rounded-full ${liveStatusMeta.dotClass}`} />
               )}
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="truncate text-base font-semibold text-foreground">
-                    {displayAgent.name}
-                  </h2>
-                  <span
-                    data-testid="agent-drawer-live-status"
-                    className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${liveStatusMeta.textClass}`}
+              <span>{liveStatusMeta.label}</span>
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+            <span
+              data-testid="agent-drawer-platform-badge"
+              className="font-pixel rounded-sm bg-[var(--surface-bubble)] px-2 py-0.5 text-[10px] uppercase leading-none text-muted-foreground"
+            >
+              {platformTag}
+            </span>
+          </div>
+        </header>
+
+        {agentNodeOffline && (
+          <div
+            data-testid="agent-drawer-offline-banner"
+            className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-6 py-2 text-[11px] text-muted-foreground"
+          >
+            所属节点当前离线（离线只读），仅可查看本地镜像档案与历史单聊记录。
+          </div>
+        )}
+
+        {actionError && (
+          <div
+            data-testid="agent-drawer-action-error"
+            role="alert"
+            className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-6 py-2 text-[11px] text-destructive"
+          >
+            {actionError}
+          </div>
+        )}
+
+        {/* Full-Page 2-Column GBA Summary Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto grid w-full max-w-[1280px] grid-cols-1 gap-6 lg:grid-cols-[360px_minmax(0,1fr)]">
+            {/* Left Fixed Identity Stage (~360px) */}
+            <aside
+              data-testid="agent-drawer-progression"
+              className="friday-gba-card flex flex-col gap-4 self-start p-5"
+            >
+              {/* NO. & LV. Header */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-pixel text-[11px] tracking-wide text-muted-foreground">
+                  {displayAgent.avatarPokemonId == null ? 'NO.----' : `NO.${paddedDexNo}`}
+                </span>
+                <span
+                  data-testid="agent-drawer-level"
+                  data-max-level={progression.isMaxLevel ? 'true' : 'false'}
+                  className="font-pixel text-[11px] leading-none tabular-nums text-amber-600 dark:text-amber-300"
+                >
+                  LV.{progression.level}
+                  {progression.isMaxLevel ? ' MAX' : ''}
+                </span>
+              </div>
+
+              {/* Sprite Stage + Name + Genus-only Subtitle */}
+              <div className="flex flex-col items-center gap-2.5 py-2 text-center">
+                {canPickInitialPokemon ? (
+                  <button
+                    type="button"
+                    data-testid="agent-detail-avatar"
+                    aria-label="选择伙伴宝可梦"
+                    title="点击选择伙伴宝可梦"
+                    onClick={() => setPokemonPickerOpen(true)}
+                    className="relative cursor-pointer rounded-sm p-1 ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
                   >
-                    <span className={`h-1.5 w-1.5 rounded-full ${liveStatusMeta.dotClass}`} />
-                    {liveStatusMeta.label}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <span
-                    data-testid="agent-drawer-role-badge"
-                    className="font-medium text-foreground/80"
-                  >
-                    {displayAgent.role || '成员'}
-                  </span>
-                  <span aria-hidden="true" className="opacity-40">·</span>
-                  <span
-                    data-testid="agent-drawer-platform-badge"
-                    className="font-mono text-[10px] uppercase leading-none text-muted-foreground"
-                  >
-                    {platformTag}
-                  </span>
-                  <span aria-hidden="true" className="opacity-40">·</span>
-                  <span
-                    data-testid="agent-drawer-provider-badge"
-                    className="inline-flex items-center gap-1 font-mono text-[11px] text-foreground/85"
-                  >
-                    <LLMProviderLogo
-                      provider={toSupportedProvider(displayAgent.provider)}
-                      className="h-3 w-3 shrink-0"
+                    <PokemonAvatar
+                      taskId={displayAgent.id}
+                      nodeId={nodeId}
+                      sessionId={displayAgent.sessionId}
+                      label={displayAgent.name}
+                      spec={pokemonSpec}
+                      size="lg"
+                      boxClassName="h-20 w-20"
+                      status={liveStatus}
                     />
-                    <span>{displayAgent.provider || 'agy'}</span>
-                  </span>
-                  {displayAgent.status !== 'archived' && (
-                    <button
-                      type="button"
-                      data-testid="agent-drawer-switch-provider-btn"
-                      disabled={agentNodeOffline}
-                      title={agentNodeOffline ? '节点离线不可切换' : '切换底层 CLI 引擎'}
-                      onClick={() => {
-                        setActionError(null);
-                        setSwitchProviderOpen(true);
-                      }}
-                      className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                  </button>
+                ) : (
+                  <div
+                    data-testid="agent-detail-avatar"
+                    title={partnerName}
+                    className={`relative ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
+                  >
+                    <PokemonAvatar
+                      taskId={displayAgent.id}
+                      nodeId={nodeId}
+                      sessionId={displayAgent.sessionId}
+                      label={displayAgent.name}
+                      spec={pokemonSpec}
+                      size="lg"
+                      boxClassName="h-20 w-20"
+                      status={liveStatus}
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <div
+                    data-testid="agent-drawer-partner-name"
+                    className="text-base font-semibold text-foreground"
+                  >
+                    {displayAgent.avatarPokemonId == null ? '未选定伙伴宝可梦' : partnerName}
+                  </div>
+                  {partnerDexMeta?.genus && (
+                    <div
+                      data-testid="agent-drawer-pokemon-genus"
+                      className="text-xs text-muted-foreground"
                     >
-                      <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
-                      <span>切换</span>
-                    </button>
+                      {partnerDexMeta.genus}
+                    </div>
                   )}
                 </div>
-              </div>
-            </div>
 
-            <button
-              type="button"
-              aria-label="关闭人员详情抽屉"
-              onClick={onClose}
-              className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-            >
-              <PixelCloseIcon className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          {/* Quick Actions Bar */}
-          <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              data-testid="agent-drawer-action-terminal"
-              disabled={agentNodeOffline}
-              title={agentNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
-              onClick={() => onOpenTerminal(displayAgent)}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary px-3 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <PixelTerminalIcon className="h-3.5 w-3.5" />
-              <span>终端</span>
-            </button>
-            {onOpenDm && (
-              <button
-                type="button"
-                data-testid="agent-drawer-action-dm"
-                title={agentNodeOffline ? '查看历史单聊记录（离线只读）' : '发起单聊'}
-                onClick={() => onOpenDm(displayAgent)}
-                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
-              >
-                <MessageCircle className="h-3.5 w-3.5 text-muted-foreground" />
-                <span>{agentNodeOffline ? '单聊历史' : '单聊'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="agent-drawer-action-workspace"
-              disabled={agentNodeOffline}
-              title={agentNodeOffline ? '所属节点离线，无法访问远端目录' : '打开工作目录'}
-              onClick={() => {
-                onOpenWorkspace(displayAgent);
-                onClose();
-              }}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <PixelFolderIcon className="h-3.5 w-3.5 text-muted-foreground" />
-              <span>打开目录</span>
-            </button>
-            {onEditAgent && (
-              <button
-                type="button"
-                data-testid="agent-drawer-action-edit"
-                disabled={agentNodeOffline}
-                title={agentNodeOffline ? '所属节点离线，暂不支持编辑' : '编辑人员'}
-                onClick={() => onEditAgent(displayAgent)}
-                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Pencil className="h-3 w-3 text-muted-foreground" />
-                <span>编辑</span>
-              </button>
-            )}
-            {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && !agentNodeOffline && (
-              <button
-                type="button"
-                data-testid="agent-drawer-action-reset-session"
-                onClick={() => {
-                  setActionError(null);
-                  setConfirmResetOpen((prev) => !prev);
-                }}
-                className="ml-auto inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-amber-600 dark:hover:text-amber-300"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>重置会话</span>
-              </button>
-            )}
-          </div>
-
-          {agentNodeOffline && (
-            <div
-              data-testid="agent-drawer-offline-banner"
-              className="mt-2.5 rounded-xl bg-[var(--surface-bubble)] px-3 py-2 text-[11px] text-muted-foreground"
-            >
-              所属节点当前离线（离线只读），仅可查看本地镜像档案与历史单聊记录。
-            </div>
-          )}
-
-          {confirmResetOpen && !agentNodeOffline && (
-            <div
-              data-testid="agent-drawer-reset-confirm"
-              className="mt-2.5 space-y-2 rounded-xl bg-amber-500/10 p-3 text-[11px]"
-            >
-              <p className="leading-relaxed text-amber-800 dark:text-amber-200">
-                将清空当前对话会话绑定并结束旧终端，下次对话开启全新会话，但会完整保留员工档案、记忆与等级。
-              </p>
-              <div className="flex items-center justify-end gap-1.5">
-                <button
-                  type="button"
-                  data-testid="agent-drawer-reset-cancel"
-                  disabled={resettingSession}
-                  onClick={() => setConfirmResetOpen(false)}
-                  className="h-6 rounded-md bg-[var(--surface-bubble)] px-2.5 text-[11px] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  data-testid="agent-drawer-reset-confirm-btn"
-                  disabled={resettingSession}
-                  onClick={() => void handleConfirmResetSession()}
-                  className="inline-flex h-6 items-center gap-1 rounded-md bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
-                >
-                  {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
-                  <span>确认重置</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {actionError && (
-            <p data-testid="agent-drawer-action-error" className="mt-2 text-[11px] text-destructive">
-              {actionError}
-            </p>
-          )}
-        </div>
-
-        {/* Scrollable Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
-          {/* Section 0: Compact Partner Level & EXP */}
-          <section
-            data-testid="agent-drawer-progression"
-            className="space-y-2.5 rounded-xl bg-[var(--surface-bubble)] p-3.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <span
-                  data-testid="agent-drawer-partner-name"
-                  className="truncate text-xs font-semibold text-foreground"
-                >
-                  {displayAgent.avatarPokemonId == null ? '未选定伙伴宝可梦' : partnerName}
-                </span>
                 {canPickInitialPokemon && agentsCtx && (
                   <button
                     type="button"
                     data-testid="agent-drawer-pick-pokemon-btn"
                     onClick={() => setPokemonPickerOpen(true)}
-                    className="inline-flex h-6 shrink-0 items-center rounded-md bg-primary/15 px-2 text-[10px] font-medium text-primary transition-colors hover:bg-primary/25"
+                    className="friday-gba-btn-secondary inline-flex h-7 items-center px-2.5 text-[11px] font-medium text-primary"
                   >
                     选择伙伴宝可梦
                   </button>
                 )}
-              </div>
-              <span
-                data-testid="agent-drawer-level"
-                data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold leading-none tabular-nums ${
-                  progression.isMaxLevel
-                    ? 'bg-amber-400/20 text-amber-600 dark:text-amber-300'
-                    : 'bg-[var(--surface-active)] text-foreground/85'
-                }`}
-              >
-                Lv.{progression.level}
-                {progression.isMaxLevel ? ' MAX' : ''}
-              </span>
-            </div>
 
-            {/* Official Pokédex Meta (only shown after a partner Pokémon is bound) */}
-            {partnerDexMeta && (
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
-                  {partnerDexMeta.genus && (
-                    <span data-testid="agent-drawer-pokemon-genus">{partnerDexMeta.genus}</span>
-                  )}
-                  {partnerDexMeta.types.length > 0 && (
-                    <span
-                      data-testid="agent-drawer-pokemon-types"
-                      className="inline-flex items-center gap-1"
-                    >
-                      {partnerDexMeta.types.map((type) => (
-                        <PokemonTypeBadge key={type} type={type} />
-                      ))}
-                    </span>
-                  )}
-                  {partnerDexMeta.abilities.length > 0 && (
-                    <span data-testid="agent-drawer-pokemon-abilities">
-                      特性：{partnerDexMeta.abilities.join(' / ')}
-                    </span>
-                  )}
-                </div>
-                {partnerDexMeta.flavorText && (
-                  <p
-                    data-testid="agent-drawer-pokemon-flavor"
-                    title={partnerDexMeta.flavorText}
-                    className="line-clamp-2 text-[11px] leading-snug text-muted-foreground"
+                {!agentNodeOffline && progression.availableEvolutions.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="agent-drawer-evolve-btn"
+                    onClick={() =>
+                      setEvolutionModal({
+                        evolutions: progression.availableEvolutions,
+                        previewOnly: false,
+                      })
+                    }
+                    className="animate-pulse inline-flex h-7 items-center gap-1 rounded-sm bg-amber-400 px-3 text-[11px] font-bold text-slate-950 transition-colors hover:bg-amber-300"
                   >
-                    {partnerDexMeta.flavorText}
-                  </p>
+                    <Zap className="h-3 w-3" />
+                    <span>立即进化</span>
+                  </button>
                 )}
               </div>
-            )}
 
-            {/* EXP Progress Bar & Numeric Readout */}
-            <div className="space-y-1">
-              <div
-                role="progressbar"
-                aria-label="伙伴经验进度"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={progression.levelProgressPct}
-                data-testid="agent-drawer-exp-bar"
-                className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-active)]"
-              >
+              {/* 2×2 Capability Grid: 职能 / 引擎 / 属性 / 特性 */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
+                  <div className="text-[10px] text-muted-foreground">职能</div>
+                  <div
+                    data-testid="agent-drawer-role-badge"
+                    className="mt-1 truncate text-xs font-medium text-foreground"
+                  >
+                    {displayAgent.role || '成员'}
+                  </div>
+                </div>
+
+                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] text-muted-foreground">引擎</span>
+                    {displayAgent.status !== 'archived' && (
+                      <button
+                        type="button"
+                        data-testid="agent-drawer-switch-provider-btn"
+                        disabled={agentNodeOffline}
+                        title={agentNodeOffline ? '节点离线不可切换' : '切换底层 CLI 引擎'}
+                        onClick={() => {
+                          setActionError(null);
+                          setSwitchProviderOpen(true);
+                        }}
+                        className="inline-flex items-center gap-0.5 text-[10px] font-medium text-primary transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
+                        <span>切换</span>
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    data-testid="agent-drawer-provider-badge"
+                    className="mt-1 inline-flex max-w-full items-center gap-1.5 font-mono text-xs text-foreground"
+                  >
+                    <LLMProviderLogo
+                      provider={toSupportedProvider(displayAgent.provider)}
+                      className="h-3.5 w-3.5 shrink-0"
+                    />
+                    <span className="truncate">{displayAgent.provider || 'agy'}</span>
+                  </div>
+                  {(displayAgent.model || displayAgent.reasoningEffort) && (
+                    <div
+                      data-testid="agent-drawer-model-badge"
+                      title={[displayAgent.model, displayAgent.reasoningEffort].filter(Boolean).join(' · ')}
+                      className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground"
+                    >
+                      {[displayAgent.model, displayAgent.reasoningEffort].filter(Boolean).join(' · ')}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
+                  <div className="text-[10px] text-muted-foreground">属性</div>
+                  <div
+                    data-testid="agent-drawer-pokemon-types"
+                    className="mt-1 flex flex-wrap items-center gap-1"
+                  >
+                    {partnerDexMeta && partnerDexMeta.types.length > 0 ? (
+                      partnerDexMeta.types.map((type) => (
+                        <PokemonTypeBadge key={type} type={type} />
+                      ))
+                    ) : (
+                      <span className="text-xs text-muted-foreground">—</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
+                  <div className="text-[10px] text-muted-foreground">特性</div>
+                  <div
+                    data-testid="agent-drawer-pokemon-abilities"
+                    className="mt-1 truncate text-xs text-foreground"
+                    title={partnerDexMeta?.abilities.join(' / ') || undefined}
+                  >
+                    {partnerDexMeta && partnerDexMeta.abilities.length > 0
+                      ? partnerDexMeta.abilities.join(' / ')
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+
+              {/* GBA Segmented EXP Gauge & Readout */}
+              <div className="space-y-1.5">
                 <div
-                  className={`h-full rounded-full transition-all duration-300 ${
-                    progression.isMaxLevel
-                      ? 'bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500'
-                      : 'bg-gradient-to-r from-sky-500 to-blue-500'
-                  }`}
-                  style={{ width: `${progression.levelProgressPct}%` }}
-                />
+                  data-testid="agent-drawer-exp-bar"
+                  aria-label="伙伴经验进度"
+                  aria-valuenow={progression.levelProgressPct}
+                >
+                  <PixelExpBar
+                    progress={progression.levelProgressPct}
+                    isMaxLevel={progression.isMaxLevel}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums text-muted-foreground">
+                  <span data-testid="agent-drawer-exp-summary">
+                    {progression.isMaxLevel
+                      ? `MAX · ${progression.exp.toLocaleString('en-US')} EXP`
+                      : `${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`}
+                  </span>
+                  <span data-testid="agent-drawer-exp-tokens">
+                    累计非缓存 Token：{formatCompactTokens(progression.expTokens)}
+                  </span>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums text-muted-foreground">
-                <span data-testid="agent-drawer-exp-summary">
-                  {progression.isMaxLevel
-                    ? `MAX · ${progression.exp.toLocaleString('en-US')} EXP`
-                    : `${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`}
-                </span>
-                <span data-testid="agent-drawer-exp-tokens">
-                  累计非缓存 Token：{formatCompactTokens(progression.expTokens)}
-                </span>
-              </div>
-            </div>
 
-            {/* Live Evolve Action (only shown when partner has reached evolution threshold and owning node is online) */}
-            {!agentNodeOffline && progression.availableEvolutions.length > 0 && (
-              <div className="flex justify-end pt-0.5">
+              {/* Bottom 4 Quick Actions */}
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                {onOpenDm && (
+                  <button
+                    type="button"
+                    data-testid="agent-drawer-action-dm"
+                    title={agentNodeOffline ? '查看历史单聊记录（离线只读）' : '发起单聊'}
+                    onClick={() => onOpenDm(displayAgent)}
+                    className="friday-gba-btn-primary col-span-2 inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    <span>{agentNodeOffline ? '单聊历史' : '发起单聊'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  data-testid="agent-drawer-evolve-btn"
-                  onClick={() =>
-                    setEvolutionModal({
-                      evolutions: progression.availableEvolutions,
-                      previewOnly: false,
-                    })
-                  }
-                  className="animate-pulse inline-flex h-7 items-center gap-1 rounded-lg bg-amber-400 px-3 text-[11px] font-bold text-slate-950 transition-colors hover:bg-amber-300"
+                  data-testid="agent-drawer-action-terminal"
+                  disabled={agentNodeOffline}
+                  title={agentNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
+                  onClick={() => onOpenTerminal(displayAgent)}
+                  className={`${
+                    onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary col-span-2'
+                  } inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45`}
                 >
-                  <Zap className="h-3 w-3" />
-                  <span>立即进化</span>
+                  <PixelTerminalIcon className="h-3.5 w-3.5" />
+                  <span>终端</span>
                 </button>
+                <button
+                  type="button"
+                  data-testid="agent-drawer-action-workspace"
+                  disabled={agentNodeOffline}
+                  title={agentNodeOffline ? '所属节点离线，无法访问远端目录' : '打开工作目录'}
+                  onClick={() => {
+                    onOpenWorkspace(displayAgent);
+                    onClose();
+                  }}
+                  className="friday-gba-btn-secondary inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <PixelFolderIcon className="h-3.5 w-3.5" />
+                  <span>目录</span>
+                </button>
+                {onEditAgent && (
+                  <button
+                    type="button"
+                    data-testid="agent-drawer-action-edit"
+                    disabled={agentNodeOffline}
+                    title={agentNodeOffline ? '所属节点离线，暂不支持编辑' : '编辑人员'}
+                    onClick={() => onEditAgent(displayAgent)}
+                    className="friday-gba-btn-secondary col-span-2 inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>编辑</span>
+                  </button>
+                )}
               </div>
-            )}
-          </section>
+            </aside>
 
-          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
-
-          {/* Section 1: Active Projects */}
-          <section data-testid="agent-drawer-active-projects" className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <FolderKanban className="h-3.5 w-3.5 text-muted-foreground" />
-                <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  活跃项目
-                </h3>
-                <span className="text-[11px] tabular-nums text-muted-foreground/75">
-                  {activeProjects.length}
-                </span>
-                {loadingProfile && <PixelBusyMatrix className="h-2.5 w-2.5" />}
-              </div>
-            </div>
-
-            {activeProjects.length === 0 ? (
-              <p className="py-1.5 text-[11px] text-muted-foreground/75">
-                暂未参与活跃项目
-              </p>
-            ) : (
-              <div className="space-y-1.5">
-                {activeProjects.map((proj) => {
-                  const isPm = String(proj.memberRole).toLowerCase() === 'pm';
-                  const statusMeta = STATUS_BADGE_META[proj.projectStatus] ?? STATUS_BADGE_META.in_progress;
+            {/* Right 3-Tab Summary Content: 档案 | 项目 | 记录 */}
+            <div className="flex min-w-0 flex-col gap-4">
+              <div
+                role="tablist"
+                aria-label="人员档案页签"
+                className="flex items-center gap-1 border-b border-[var(--surface-hairline)]"
+              >
+                {(
+                  [
+                    { id: 'profile', label: '档案' },
+                    { id: 'projects', label: '项目', count: activeProjects.length },
+                    { id: 'history', label: '记录' },
+                  ] as const
+                ).map((tab) => {
+                  const isActive = activeTab === tab.id;
                   return (
                     <button
-                      key={`${proj.projectNodeId}:${proj.projectId}`}
+                      key={tab.id}
                       type="button"
-                      data-testid={`agent-drawer-project-${proj.projectId}`}
-                      onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
-                      className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2 text-left transition-colors hover:bg-[var(--surface-hover)]"
+                      role="tab"
+                      aria-selected={isActive}
+                      data-testid={`agent-summary-tab-${tab.id}`}
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`inline-flex h-9 items-center gap-1.5 border-b-2 px-3.5 text-xs font-medium transition-colors ${
+                        isActive
+                          ? 'border-primary text-foreground'
+                          : 'border-transparent text-muted-foreground hover:text-foreground'
+                      }`}
                     >
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate font-medium text-foreground">
-                          {proj.projectTitle || proj.projectId}
+                      <span>{tab.label}</span>
+                      {'count' in tab && tab.count > 0 && (
+                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                          {tab.count}
                         </span>
-                        <span
-                          className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-semibold leading-none ${
-                            isPm
-                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                              : 'bg-[var(--surface-active)] text-muted-foreground'
-                          }`}
-                        >
-                          {getMemberRoleLabel(proj.memberRole)}
-                        </span>
-                      </div>
-                      <span
-                        className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none ${statusMeta.className}`}
-                      >
-                        {statusMeta.label}
-                      </span>
+                      )}
                     </button>
                   );
                 })}
               </div>
-            )}
-          </section>
 
-          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
+              {/* Tab 1: 档案 */}
+              {activeTab === 'profile' && (
+                <div className="space-y-4 text-xs">
+                  {workspacePath && (
+                    <section className="friday-gba-card space-y-1.5 p-4">
+                      <h3 className="text-[11px] font-semibold text-muted-foreground">工作目录</h3>
+                      <p className="break-all font-mono text-xs text-foreground/90">
+                        {workspacePath}
+                      </p>
+                    </section>
+                  )}
 
-          {/* Section 2: Archived / Historical Projects */}
-          <section data-testid="agent-drawer-archived-projects" className="space-y-2">
-            <button
-              type="button"
-              aria-expanded={archivedOpen}
-              onClick={() => setArchivedOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 text-left"
-            >
-              <div className="flex items-center gap-1.5">
-                {archivedOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                )}
-                <Archive className="h-3.5 w-3.5 text-muted-foreground" />
-                <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  归档 / 历史项目
-                </h3>
-                <span className="text-[11px] tabular-nums text-muted-foreground/75">
-                  {archivedProjects.length}
-                </span>
-              </div>
-            </button>
-
-            {archivedOpen && (
-              archivedProjects.length === 0 ? (
-                <p className="py-1.5 text-[11px] text-muted-foreground/75">
-                  暂无历史归档或解绑项目
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {archivedProjects.map((proj) => {
-                    const isPm = String(proj.memberRole).toLowerCase() === 'pm';
-                    const dateText = formatShortDate(proj.unboundAt || proj.joinedAt);
-                    return (
-                      <button
-                        key={`arch:${proj.projectNodeId}:${proj.projectId}`}
-                        type="button"
-                        data-testid={`agent-drawer-archived-project-${proj.projectId}`}
-                        onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
-                        className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2 text-left opacity-80 transition-colors hover:bg-[var(--surface-hover)] hover:opacity-100"
-                      >
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate font-medium text-foreground/90">
-                            {proj.projectTitle || proj.projectId}
-                          </span>
-                          <span
-                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-semibold leading-none ${
-                              isPm
-                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                : 'bg-[var(--surface-active)] text-muted-foreground'
-                            }`}
-                          >
-                            {getMemberRoleLabel(proj.memberRole)}
-                          </span>
-                        </div>
-                        {dateText && (
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                            {dateText}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
+                  <section data-testid="agent-drawer-docs-section" className="space-y-2.5">
+                    <h3 className="text-[11px] font-semibold text-muted-foreground">个人文档</h3>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {DOC_TABS.map((tab) => (
+                        <button
+                          key={tab.filename}
+                          type="button"
+                          data-testid={`agent-drawer-doc-open-${tab.filename}`}
+                          disabled={agentNodeOffline}
+                          title={agentNodeOffline ? '所属节点离线，无法读取远端文档' : `打开 ${tab.label}`}
+                          onClick={() => onOpenFile?.(displayAgent, tab.filename)}
+                          className="friday-gba-card flex items-center gap-2 px-3.5 py-3 text-left font-mono text-xs text-foreground transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="truncate">{tab.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
                 </div>
-              )
-            )}
-          </section>
-
-          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
-
-          {/* Section 3: Personal Document Quick Links (opens in workspace editor tab) */}
-          <section data-testid="agent-drawer-docs-section" className="space-y-2">
-            <div className="flex items-center gap-1.5">
-              <BookOpen className="h-3.5 w-3.5 text-muted-foreground" />
-              <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                个人文档
-              </h3>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              {DOC_TABS.map((tab) => (
-                <button
-                  key={tab.filename}
-                  type="button"
-                  data-testid={`agent-drawer-doc-open-${tab.filename}`}
-                  disabled={agentNodeOffline}
-                  title={agentNodeOffline ? '所属节点离线，无法读取远端文档' : `打开 ${tab.label}`}
-                  onClick={() => onOpenFile?.(displayAgent, tab.filename)}
-                  className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5 text-left font-mono text-[11px] text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                    <span className="truncate">{tab.label}</span>
-                  </span>
-                  <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground/70" />
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
-
-          {/* Collapsible Engine & Session History */}
-          <section data-testid="agent-drawer-session-history" className="space-y-2">
-            <button
-              type="button"
-              data-testid="agent-drawer-session-history-toggle"
-              aria-expanded={sessionHistoryOpen}
-              onClick={() => setSessionHistoryOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 text-left text-xs font-semibold text-foreground transition-colors hover:text-primary"
-            >
-              <span className="flex items-center gap-1.5">
-                {sessionHistoryOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                )}
-                <History className="h-3.5 w-3.5 text-muted-foreground" />
-                <span>历史引擎与会话记录</span>
-              </span>
-              {sessionHistory.length > 0 && (
-                <span className="font-mono text-[10px] font-normal text-muted-foreground">
-                  {sessionHistory.length}
-                </span>
               )}
-            </button>
 
-            {sessionHistoryOpen && (
-              <div className="space-y-1.5">
-                {loadingSessionHistory ? (
-                  <p
-                    data-testid="agent-drawer-session-history-loading"
-                    className="py-2 text-[11px] text-muted-foreground"
-                  >
-                    正在读取历史切换记录…
-                  </p>
-                ) : agentNodeOffline && sessionHistory.length === 0 ? (
-                  <p
-                    data-testid="agent-drawer-session-history-offline"
-                    className="py-2 text-[11px] text-muted-foreground"
-                  >
-                    所属节点离线，暂无法读取远端历史切换记录
-                  </p>
-                ) : sessionHistoryError ? (
-                  <div
-                    data-testid="agent-drawer-session-history-error"
-                    className="rounded-xl bg-destructive/10 px-3 py-2 text-[11px] text-destructive"
-                  >
-                    {sessionHistoryError}
-                  </div>
-                ) : sessionHistory.length === 0 ? (
-                  <p
-                    data-testid="agent-drawer-session-history-empty"
-                    className="py-2 text-[11px] text-muted-foreground/75"
-                  >
-                    暂无历史引擎与会话归档记录
-                  </p>
-                ) : (
-                  <div className="space-y-1.5" data-testid="agent-drawer-session-history-list">
-                    {sessionHistory.map((entry) => (
-                      <div
-                        key={entry.id}
-                        data-testid={`agent-drawer-history-item-${entry.id}`}
-                        className="rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
-                            <LLMProviderLogo
-                              provider={toSupportedProvider(entry.provider)}
-                              className="h-3.5 w-3.5 shrink-0"
-                            />
-                            <span className="truncate">{getProviderDisplayLabel(entry.provider)}</span>
-                            <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
-                              {getSwitchReasonLabel(entry.switchReason)}
-                            </span>
-                          </span>
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                            {formatHistoryTimestamp(entry.endedAt)}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
-                          <span className="font-mono text-amber-600 dark:text-amber-300">
-                            {entry.expTokens > 0 ? `+${formatCompactTokens(entry.expTokens)} Token` : '0 Token'}
-                          </span>
-                          {entry.hasHandoff && (
-                            <span
-                              data-testid={`agent-drawer-history-handoff-${entry.id}`}
-                              className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300"
+              {/* Tab 2: 项目 */}
+              {activeTab === 'projects' && (
+                <div className="space-y-5 text-xs">
+                  <section data-testid="agent-drawer-active-projects" className="space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-[11px] font-semibold text-muted-foreground">活跃项目</h3>
+                      <span className="text-[11px] tabular-nums text-muted-foreground/75">
+                        {activeProjects.length}
+                      </span>
+                      {loadingProfile && <PixelBusyMatrix className="h-2.5 w-2.5" />}
+                    </div>
+
+                    {activeProjects.length === 0 ? (
+                      <p className="py-2 text-xs text-muted-foreground/75">暂未参与活跃项目</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {activeProjects.map((proj) => {
+                          const isPm = String(proj.memberRole).toLowerCase() === 'pm';
+                          const statusMeta = STATUS_BADGE_META[proj.projectStatus] ?? STATUS_BADGE_META.in_progress;
+                          return (
+                            <button
+                              key={`${proj.projectNodeId}:${proj.projectId}`}
+                              type="button"
+                              data-testid={`agent-drawer-project-${proj.projectId}`}
+                              onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
+                              className="friday-gba-card flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors"
                             >
-                              含交接单
-                            </span>
-                          )}
-                        </div>
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className="truncate font-medium text-foreground">
+                                  {proj.projectTitle || proj.projectId}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] leading-none ${
+                                    isPm
+                                      ? 'font-pixel bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                      : 'bg-[var(--surface-active)] font-medium text-muted-foreground'
+                                  }`}
+                                >
+                                  {getMemberRoleLabel(proj.memberRole)}
+                                </span>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] font-medium leading-none ${statusMeta.className}`}
+                              >
+                                {statusMeta.label}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
+                    )}
+                  </section>
+
+                  {archivedProjects.length > 0 && (
+                    <section
+                      data-testid="agent-drawer-archived-projects"
+                      className="space-y-2 border-t border-[var(--surface-hairline)] pt-4"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={archivedOpen}
+                        onClick={() => setArchivedOpen((prev) => !prev)}
+                        className="flex w-full items-center gap-1.5 text-left"
+                      >
+                        {archivedOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                        )}
+                        <h3 className="text-[11px] font-semibold text-muted-foreground">
+                          归档 / 历史项目
+                        </h3>
+                        <span className="text-[11px] tabular-nums text-muted-foreground/75">
+                          {archivedProjects.length}
+                        </span>
+                      </button>
+
+                      {archivedOpen && (
+                        <div className="space-y-2">
+                          {archivedProjects.map((proj) => {
+                            const isPm = String(proj.memberRole).toLowerCase() === 'pm';
+                            const dateText = formatShortDate(proj.unboundAt || proj.joinedAt);
+                            return (
+                              <button
+                                key={`arch:${proj.projectNodeId}:${proj.projectId}`}
+                                type="button"
+                                data-testid={`agent-drawer-archived-project-${proj.projectId}`}
+                                onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
+                                className="friday-gba-card flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left opacity-80 transition-colors hover:opacity-100"
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span className="truncate font-medium text-foreground/90">
+                                    {proj.projectTitle || proj.projectId}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] leading-none ${
+                                      isPm
+                                        ? 'font-pixel bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                        : 'bg-[var(--surface-active)] font-medium text-muted-foreground'
+                                    }`}
+                                  >
+                                    {getMemberRoleLabel(proj.memberRole)}
+                                  </span>
+                                </div>
+                                {dateText && (
+                                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                    {dateText}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </div>
+              )}
+
+              {/* Tab 3: 记录 */}
+              {activeTab === 'history' && (
+                <div className="space-y-5 text-xs">
+                  <section data-testid="agent-drawer-session-history" className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-[11px] font-semibold text-muted-foreground">
+                        历史引擎与会话记录
+                      </h3>
+                      {sessionHistory.length > 0 && (
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          {sessionHistory.length}
+                        </span>
+                      )}
+                    </div>
+
+                    {loadingSessionHistory ? (
+                      <p
+                        data-testid="agent-drawer-session-history-loading"
+                        className="py-2 text-xs text-muted-foreground"
+                      >
+                        正在读取历史切换记录…
+                      </p>
+                    ) : agentNodeOffline && sessionHistory.length === 0 ? (
+                      <p
+                        data-testid="agent-drawer-session-history-offline"
+                        className="py-2 text-xs text-muted-foreground"
+                      >
+                        所属节点离线，暂无法读取远端历史切换记录
+                      </p>
+                    ) : sessionHistoryError ? (
+                      <div
+                        data-testid="agent-drawer-session-history-error"
+                        className="rounded-sm bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                      >
+                        {sessionHistoryError}
+                      </div>
+                    ) : sessionHistory.length === 0 ? (
+                      <p
+                        data-testid="agent-drawer-session-history-empty"
+                        className="py-2 text-xs text-muted-foreground/75"
+                      >
+                        暂无历史引擎与会话归档记录
+                      </p>
+                    ) : (
+                      <div className="space-y-2" data-testid="agent-drawer-session-history-list">
+                        {sessionHistory.map((entry) => (
+                          <div
+                            key={entry.id}
+                            data-testid={`agent-drawer-history-item-${entry.id}`}
+                            className="friday-gba-card px-3.5 py-2.5 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                                <LLMProviderLogo
+                                  provider={toSupportedProvider(entry.provider)}
+                                  className="h-3.5 w-3.5 shrink-0"
+                                />
+                                <span className="truncate">{getProviderDisplayLabel(entry.provider)}</span>
+                                <span className="rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
+                                  {getSwitchReasonLabel(entry.switchReason)}
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                {formatHistoryTimestamp(entry.endedAt)}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+                              <span className="font-mono text-amber-600 dark:text-amber-300">
+                                {entry.expTokens > 0 ? `+${formatCompactTokens(entry.expTokens)} Token` : '0 Token'}
+                              </span>
+                              {entry.hasHandoff && (
+                                <span
+                                  data-testid={`agent-drawer-history-handoff-${entry.id}`}
+                                  className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300"
+                                >
+                                  含交接单
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Reset Session Action (safely placed in History tab) */}
+                  {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && !agentNodeOffline && (
+                    <section className="space-y-2.5 border-t border-[var(--surface-hairline)] pt-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-muted-foreground">会话维护</span>
+                        <button
+                          type="button"
+                          data-testid="agent-drawer-action-reset-session"
+                          onClick={() => {
+                            setActionError(null);
+                            setConfirmResetOpen((prev) => !prev);
+                          }}
+                          className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium text-amber-600 dark:text-amber-300"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>重置会话</span>
+                        </button>
+                      </div>
+
+                      {confirmResetOpen && (
+                        <div
+                          data-testid="agent-drawer-reset-confirm"
+                          className="space-y-2 rounded-sm bg-amber-500/10 p-3 text-[11px]"
+                        >
+                          <p className="leading-relaxed text-amber-800 dark:text-amber-200">
+                            将清空当前对话会话绑定并结束旧终端，下次对话开启全新会话，但会完整保留员工档案、记忆与等级。
+                          </p>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              data-testid="agent-drawer-reset-cancel"
+                              disabled={resettingSession}
+                              onClick={() => setConfirmResetOpen(false)}
+                              className="friday-gba-btn-secondary h-7 px-2.5 text-[11px]"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="agent-drawer-reset-confirm-btn"
+                              disabled={resettingSession}
+                              onClick={() => void handleConfirmResetSession()}
+                              className="inline-flex h-7 items-center gap-1 rounded-sm bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                            >
+                              {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
+                              <span>确认重置</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
-      </aside>
+      </div>
 
       {switchProviderOpen && (
         <AgentSwitchProviderModal
@@ -1151,6 +1199,8 @@ function AgentDetailDrawerContent({
               ...(prev ?? asFullAgentProfile(displayAgent)),
               ...result.agent,
               provider: result.agent.provider,
+              model: result.agent.model ?? null,
+              reasoningEffort: result.agent.reasoningEffort ?? null,
               sessionId: result.agent.sessionId ?? null,
               alive: result.agent.alive ?? false,
               busy: result.agent.busy ?? false,

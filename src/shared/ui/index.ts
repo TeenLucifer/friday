@@ -31,7 +31,14 @@ export {
   type ContextMenuSeparatorItem,
   type ContextMenuState,
 } from '@/shared/ui/ContextMenu';
-export { Dialog, DialogTrigger, DialogContent, DialogTitle } from '@/shared/ui/Dialog';
+export {
+  ConfirmDialog,
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogTrigger,
+  type ConfirmDialogProps,
+} from '@/shared/ui/Dialog';
 export {
   FridayPokemonLogo,
   type FridayPokemonLogoProps,
@@ -41,7 +48,11 @@ export {
   type FridaySelectOption,
   type FridaySelectProps,
 } from '@/shared/ui/FridaySelect';
-export { ImageLightboxModal, type ImageLightboxModalProps } from '@/shared/ui/ImageLightboxModal';
+export {
+  ImageLightboxModal,
+  type ImageLightboxModalProps,
+  type LightboxImageItem,
+} from '@/shared/ui/ImageLightboxModal';
 export { Input } from '@/shared/ui/Input';
 export {
   getProviderBadgeClass,
@@ -72,6 +83,8 @@ export {
   PixelChevronsLeftIcon,
   PixelChevronsRightIcon,
   PixelCloseIcon,
+  PixelCursor,
+  PixelExpBar,
   PixelFolderIcon,
   PixelImageIcon,
   PixelKanbanIcon,
@@ -81,11 +94,17 @@ export {
   PixelPokeBallIcon,
   PixelPokedexIcon,
   PixelQuotaIcon,
+  PixelRailBagIcon,
+  PixelRailChatIcon,
+  PixelRailDexIcon,
+  PixelRailGaugeIcon,
+  PixelRailTerminalIcon,
   PixelSearchIcon,
   PixelSendIcon,
   PixelTaskIcon,
   PixelTerminalIcon,
   PixelUsersIcon,
+  type PixelExpBarProps,
   type PixelIconProps,
 } from '@/shared/ui/PixelIcons';
 export { PokemonTypeBadge, type PokemonTypeBadgeProps } from '@/shared/ui/PokemonTypeBadge';

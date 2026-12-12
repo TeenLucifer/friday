@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, MessageSquare, Pencil } from 'lucide-react';
+import { ArrowLeft, MessageSquare, Pencil } from 'lucide-react';
 
 import {
   PokemonAvatar,
@@ -45,6 +45,7 @@ import {
 import { authenticatedFetch, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
+  formatPlatformBadge,
   isRemoteNode,
   normalizePeerId,
   withNodeApiPrefix,
@@ -57,7 +58,6 @@ import type {
 import {
   FridaySelect,
   PixelBusyMatrix,
-  PixelCloseIcon,
   type FridaySelectOption,
 } from '@/shared/ui';
 
@@ -146,6 +146,7 @@ export default function TaskDetailDrawer({
   const taskNodeId = normalizePeerId(activeNodeId, selfPeerId);
   const isNodeOffline = checkNodeOffline(taskNodeId);
 
+  const [activeTab, setActiveTab] = useState<'overview' | 'progress' | 'artifacts' | 'members'>('overview');
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [savingTitle, setSavingTitle] = useState(false);
 
@@ -788,80 +789,57 @@ export default function TaskDetailDrawer({
     }
   };
 
+  const nodeLabel = nodeNameById.get(taskNodeId) || (isRemoteNode(taskNodeId, selfPeerId) ? taskNodeId : '本机');
+  const nodePlatformBadge = formatPlatformBadge(
+    platformByNodeId.get(taskNodeId),
+    isRemoteNode(taskNodeId, selfPeerId),
+  );
+  const effectiveActiveTab =
+    !isTopLevelProject && (activeTab === 'progress' || activeTab === 'members')
+      ? 'overview'
+      : activeTab;
+
   return (
     <div
       data-escape-layer
       data-testid="task-detail-drawer-backdrop"
-      className="fixed inset-0 z-[9500] flex justify-end bg-background/45 backdrop-blur-[1px]"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+      className="friday-gba-page-enter fixed inset-y-0 left-0 right-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
     >
-      <aside
+      <div
         role="dialog"
         aria-modal="true"
         aria-label={`任务详情：${task.title}`}
         data-testid="task-detail-drawer"
-        className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
+        data-summary-page="project"
+        className="flex h-full w-full flex-col overflow-hidden"
       >
-        {/* Top bar: optional parent breadcrumb + editable title + status/priority controls */}
-        <div className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
-          {parentTask && (
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+        {/* Full-Page Top Bar: single ← 返回 + optional inline parent breadcrumb + editable title + status/priority */}
+        <header className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <button
+              type="button"
+              data-testid="task-detail-back-btn"
+              aria-label="返回"
+              onClick={onClose}
+              className="friday-gba-btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-xs font-medium"
+            >
+              <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+              <span>返回</span>
+            </button>
+
+            {parentTask && (
+              <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
                 <button
                   type="button"
                   onClick={() => onSelectTask(parentTask.id)}
-                  className="inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  className="max-w-[160px] truncate rounded-sm px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
-                  <ChevronLeft className="h-3 w-3 shrink-0" />
-                  <span className="truncate">{parentTask.title}</span>
+                  {parentTask.title}
                 </button>
+                <span aria-hidden="true" className="opacity-50">/</span>
               </div>
-              <button
-                type="button"
-                aria-label="关闭详情抽屉"
-                onClick={onClose}
-                className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-              >
-                <PixelCloseIcon className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
-
-          <div className="flex items-center gap-2.5">
-            {isTopLevelProject && (
-              <button
-                type="button"
-                data-testid="task-detail-change-avatar"
-                aria-label="更换项目头像"
-                title={isNodeOffline ? '离线只读' : '点击更换项目/项目群头像'}
-                disabled={savingAvatar || isNodeOffline}
-                onClick={() => {
-                  if (isNodeOffline) return;
-                  setActionError('');
-                  setAvatarPickerOpen(true);
-                }}
-                className="group/avatar relative shrink-0 cursor-pointer rounded-md transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:cursor-wait disabled:opacity-70"
-              >
-                <ProjectAvatar
-                  avatar={currentProjectAvatar}
-                  seed={task.id}
-                  size="md"
-                  label={task.title}
-                />
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
-                >
-                  {savingAvatar ? (
-                    <PixelBusyMatrix className="h-2.5 w-2.5" />
-                  ) : (
-                    <Pencil className="h-2.5 w-2.5" />
-                  )}
-                </span>
-              </button>
             )}
+
             <input
               type="text"
               aria-label="编辑任务标题"
@@ -874,21 +852,11 @@ export default function TaskDetailDrawer({
                   event.currentTarget.blur();
                 }
               }}
-              className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-base font-semibold text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:border-primary/50 focus:bg-[var(--surface-bubble)] focus:outline-none disabled:cursor-default disabled:hover:bg-transparent"
+              className="min-w-0 flex-1 rounded-sm border border-transparent bg-transparent px-1.5 py-0.5 text-[15px] font-semibold text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:border-primary/60 focus:bg-[var(--surface-bubble)] focus:outline-none disabled:cursor-default disabled:hover:bg-transparent"
             />
-            {!parentTask && (
-              <button
-                type="button"
-                aria-label="关闭详情抽屉"
-                onClick={onClose}
-                className="shrink-0 rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-              >
-                <PixelCloseIcon className="h-3.5 w-3.5" />
-              </button>
-            )}
           </div>
 
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <FridaySelect
               ariaLabel="切换详情状态"
               data-testid="drawer-status-select"
@@ -924,215 +892,340 @@ export default function TaskDetailDrawer({
                 }
               />
             )}
-
-            {isTopLevelProject && groupChat && (
-              <button
-                type="button"
-                data-testid="drawer-open-project-group"
-                onClick={() => {
-                  void openProjectGroupChatChannel(groupChat, task.id, taskNodeId);
-                  onClose();
-                }}
-                className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary/15 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/25"
-              >
-                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                <span>进入项目群</span>
-              </button>
-            )}
           </div>
-        </div>
+        </header>
 
         {isNodeOffline && (
           <div
             data-testid="drawer-offline-readonly-banner"
-            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-6 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
           >
             离线只读 · 该项目所属机器当前离线，可浏览本地镜像与成员/子任务，上线后恢复编辑。
           </div>
         )}
 
         {actionError && (
-          <div role="alert" className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-5 py-1.5 text-xs text-destructive">
+          <div role="alert" className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-6 py-1.5 text-xs text-destructive">
             {actionError}
           </div>
         )}
 
-        {/* Scrollable body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
-          {isTopLevelProject && (
-            <TaskMembersSection
-              activeMembers={activeMembers}
-              loadingMembers={loadingMembers}
-              addMemberOpen={addMemberOpen}
-              memberActionBusy={memberActionBusy}
-              unboundAgentsCount={unboundAgents.length}
-              unboundAgentOptions={unboundAgentOptions}
-              agentByCompositeKey={agentByCompositeKey}
-              agentById={agentById}
-              nodeNameById={nodeNameById}
-              selfPeerId={selfPeerId}
-              busySessionIds={busySessionIds}
-              canStartDm={Boolean(groupChat)}
-              readOnly={isNodeOffline}
-              onToggleAddMember={handleOpenAddMember}
-              onBindMember={(key) => void handleBindMember(key)}
-              onToggleMemberPm={(member) => void handleToggleMemberPm(member)}
-              onOpenMemberTerminal={handleOpenMemberTerminal}
-              onStartMemberDm={(member) => void handleStartMemberDm(member)}
-              onUnbindMember={(member) => void handleUnbindMember(member)}
-            />
-          )}
+        {/* Full-Page 2-Column GBA Summary Body */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto grid w-full max-w-[1280px] grid-cols-1 gap-6 lg:grid-cols-[320px_minmax(0,1fr)]">
+            {/* Left Fixed Identity Card (~320px) */}
+            <aside className="friday-gba-card flex flex-col gap-4 self-start p-5">
+              <div className="flex items-start justify-between gap-2">
+                <span className="font-pixel rounded-sm bg-[var(--surface-active)] px-2 py-0.5 text-[10px] uppercase leading-none text-muted-foreground">
+                  {nodePlatformBadge}
+                </span>
+                <span className="truncate text-[11px] text-muted-foreground" title={nodeLabel}>
+                  {nodeLabel}
+                </span>
+              </div>
 
-          <div aria-hidden="true" className="h-px bg-[var(--surface-hairline)]" />
+              {isTopLevelProject && (
+                <div className="flex flex-col items-center gap-2.5 py-2 text-center">
+                  <button
+                    type="button"
+                    data-testid="task-detail-change-avatar"
+                    aria-label="更换项目头像"
+                    title={isNodeOffline ? '离线只读' : '点击更换项目/项目群头像'}
+                    disabled={savingAvatar || isNodeOffline}
+                    onClick={() => {
+                      if (isNodeOffline) return;
+                      setActionError('');
+                      setAvatarPickerOpen(true);
+                    }}
+                    className="group/avatar relative shrink-0 cursor-pointer rounded-sm transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:cursor-wait disabled:opacity-70"
+                  >
+                    <ProjectAvatar
+                      avatar={currentProjectAvatar}
+                      seed={task.id}
+                      size="lg"
+                      label={task.title}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
+                    >
+                      {savingAvatar ? (
+                        <PixelBusyMatrix className="h-2.5 w-2.5" />
+                      ) : (
+                        <Pencil className="h-2.5 w-2.5" />
+                      )}
+                    </span>
+                  </button>
+                  <div className="font-mono text-[11px] text-muted-foreground">{task.id}</div>
+                </div>
+              )}
 
-          {/* Description Section */}
-          <section data-testid="drawer-description-section" className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                描述
-              </h4>
-              {!editingDescription && !isNodeOffline && (
+              {isTopLevelProject && (
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
+                    <div className="text-[10px] text-muted-foreground">进度</div>
+                    <div className="font-pixel mt-1 text-xs tabular-nums text-amber-600 dark:text-amber-300">
+                      {subtasks.length > 0 ? `${doneSubtasks}/${subtasks.length}` : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
+                    <div className="text-[10px] text-muted-foreground">成员</div>
+                    <div className="font-pixel mt-1 text-xs tabular-nums text-foreground">
+                      {activeMembers.length}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {isTopLevelProject && groupChat && (
                 <button
                   type="button"
-                  onClick={() => setEditingDescription(true)}
-                  className="text-[11px] text-muted-foreground hover:text-primary"
+                  data-testid="drawer-open-project-group"
+                  onClick={() => {
+                    void openProjectGroupChatChannel(groupChat, task.id, taskNodeId);
+                    onClose();
+                  }}
+                  className="friday-gba-btn-primary inline-flex h-8 w-full items-center justify-center gap-1.5 text-xs font-medium"
                 >
-                  编辑
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                  <span>进入项目群</span>
                 </button>
               )}
-            </div>
 
-            {editingDescription ? (
-              <div className="space-y-2">
-                <textarea
-                  aria-label="编辑任务描述"
-                  rows={4}
-                  value={descriptionDraft}
-                  onChange={(event) => setDescriptionDraft(event.target.value)}
-                  placeholder="补充项目目标、范围与验收标准…"
-                  className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-2 text-xs text-foreground focus:border-primary/50 focus:outline-none"
-                />
-                <div className="flex justify-end gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDescriptionDraft(task.description ?? '');
-                      setEditingDescription(false);
+              {!isFriday && (
+                <div className="border-t border-[var(--surface-hairline)] pt-3">
+                  <TaskFooterActions
+                    taskId={task.id}
+                    taskTitle={task.title}
+                    isTopLevelProject={isTopLevelProject}
+                    safeStatus={safeStatus}
+                    deleteConfirmOpen={deleteConfirmOpen}
+                    deletingTask={deletingTask}
+                    closePanelOpen={closePanelOpen}
+                    closingMode={closingMode}
+                    readOnly={isNodeOffline}
+                    onOpenDeleteConfirm={() => {
+                      setClosePanelOpen(false);
+                      setDeleteConfirmOpen(true);
                     }}
-                    className="rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingDescription}
-                    onClick={() => void handleSaveDescription()}
-                    className="rounded-lg bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
-                  >
-                    {savingDescription ? '保存中…' : '保存描述'}
-                  </button>
+                    onCancelDeleteConfirm={() => setDeleteConfirmOpen(false)}
+                    onConfirmDelete={() => void handleDeleteCurrentTask()}
+                    onOpenClosePanel={() => {
+                      setDeleteConfirmOpen(false);
+                      setClosePanelOpen(true);
+                    }}
+                    onCancelClosePanel={() => setClosePanelOpen(false)}
+                    onCloseProject={(mode) => void handleCloseProject(mode)}
+                    onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'in_progress')}
+                  />
                 </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={isNodeOffline}
-                onClick={() => {
-                  if (!isNodeOffline) setEditingDescription(true);
-                }}
-                className="block w-full rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5 text-left text-xs leading-relaxed text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-default disabled:hover:bg-[var(--surface-bubble)]"
+              )}
+            </aside>
+
+            {/* Right 4-Tab Content Area: 说明 | 进度 | 产物 | 成员 */}
+            <div className="flex min-w-0 flex-col gap-4">
+              <div
+                role="tablist"
+                aria-label="项目详情页签"
+                className="flex items-center gap-1 border-b border-[var(--surface-hairline)]"
               >
-                {task.description?.trim() ? (
-                  <span className="whitespace-pre-wrap">{task.description.trim()}</span>
-                ) : (
-                  <span className="text-muted-foreground/70">添加描述…</span>
-                )}
-              </button>
-            )}
-          </section>
+                {(
+                  [
+                    { id: 'overview', label: '说明', show: true },
+                    {
+                      id: 'progress',
+                      label: '进度',
+                      badge: subtasks.length > 0 ? `${doneSubtasks}/${subtasks.length}` : undefined,
+                      gold: true,
+                      show: isTopLevelProject,
+                    },
+                    { id: 'artifacts', label: '产物', show: true },
+                    {
+                      id: 'members',
+                      label: '成员',
+                      badge: activeMembers.length > 0 ? String(activeMembers.length) : undefined,
+                      gold: false,
+                      show: isTopLevelProject,
+                    },
+                  ] as const
+                )
+                  .filter((tab) => tab.show)
+                  .map((tab) => {
+                    const isActive = effectiveActiveTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        data-testid={`task-summary-tab-${tab.id}`}
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`inline-flex h-9 items-center gap-1.5 border-b-2 px-3.5 text-xs font-medium transition-colors ${
+                          isActive
+                            ? 'border-primary text-foreground'
+                            : 'border-transparent text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        {'badge' in tab && tab.badge && (
+                          <span
+                            className={
+                              tab.gold
+                                ? 'font-pixel text-[10px] tabular-nums text-amber-600 dark:text-amber-300'
+                                : 'text-[11px] tabular-nums text-muted-foreground'
+                            }
+                          >
+                            {tab.badge}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+              </div>
 
-          {isTopLevelProject && (
-            <>
-              <div aria-hidden="true" className="h-px bg-[var(--surface-hairline)]" />
-              <TaskSubtasksSection
-                parentRepos={task.repos}
-                subtasks={subtasks}
-                doneSubtasks={doneSubtasks}
-                activeNodeId={taskNodeId}
-                agentByCompositeKey={agentByCompositeKey}
-                agentById={agentById}
-                subtaskStatusOptions={subtaskStatusOptions}
-                subtaskAssigneeSelectOptions={taskAssigneeSelectOptions}
-                newSubtaskAssigneeOptions={newSubtaskAssigneeOptions}
-                newSubtaskTitle={newSubtaskTitle}
-                newSubtaskAssignee={newSubtaskAssignee}
-                addingSubtask={addingSubtask}
-                readOnly={isNodeOffline}
-                workspaceActions={workspaceActions}
-                onSelectTask={onSelectTask}
-                onUpdateTaskStatus={onUpdateTaskStatus}
-                onUpdateSubtaskAssignee={(childId, assignee) => onUpdateTask(childId, assignee)}
-                onNewSubtaskTitleChange={setNewSubtaskTitle}
-                onNewSubtaskAssigneeChange={setNewSubtaskAssignee}
-                onCreateSubtask={(event) => void handleCreateSubtask(event)}
-              />
-            </>
-          )}
+              {/* Tab 1: 说明 */}
+              {effectiveActiveTab === 'overview' && (
+                <section data-testid="drawer-description-section" className="space-y-2 text-xs">
+                  <h4 className="text-[11px] font-semibold text-muted-foreground">项目说明</h4>
 
-          <div aria-hidden="true" className="h-px bg-[var(--surface-hairline)]" />
+                  {editingDescription ? (
+                    <div className="space-y-2">
+                      <textarea
+                        aria-label="编辑任务描述"
+                        rows={6}
+                        autoFocus
+                        value={descriptionDraft}
+                        onChange={(event) => setDescriptionDraft(event.target.value)}
+                        placeholder="添加描述…"
+                        className="friday-gba-input w-full px-3 py-2 text-xs"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDescriptionDraft(task.description ?? '');
+                            setEditingDescription(false);
+                          }}
+                          className="friday-gba-btn-secondary px-3 py-1 text-[11px]"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingDescription}
+                          onClick={() => void handleSaveDescription()}
+                          className="friday-gba-btn-primary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+                        >
+                          {savingDescription ? '保存中…' : '保存'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isNodeOffline}
+                      onClick={() => {
+                        if (!isNodeOffline) setEditingDescription(true);
+                      }}
+                      className="friday-gba-card block w-full px-4 py-3 text-left text-xs leading-relaxed text-foreground/90 transition-colors disabled:cursor-default"
+                    >
+                      {task.description?.trim() ? (
+                        <span className="whitespace-pre-wrap">{task.description.trim()}</span>
+                      ) : (
+                        <span className="text-muted-foreground/70">添加描述…</span>
+                      )}
+                    </button>
+                  )}
+                </section>
+              )}
 
-          <TaskArtifactsSection
-            task={task}
-            taskNodeId={taskNodeId}
-            isTopLevelProject={isTopLevelProject}
-            availableRepos={availableRepos}
-            workbenchRoot={workbenchRoot}
-            activeRepoDrawer={activeRepoDrawer}
-            repoGitSummaries={repoGitSummaries}
-            editingRepos={editingRepos}
-            savingRepos={savingRepos}
-            readOnly={isNodeOffline}
-            workspaceActions={workspaceActions}
-            onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
-            onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
-            onToggleRepoByName={(repoName) => {
-              onToggleRepoByName(repoName);
-              onClose();
-            }}
-            onToggleRepoDrawer={(target) => {
-              onToggleRepoDrawer(target);
-              onClose();
-            }}
-          />
+              {/* Tab 2: 进度 */}
+              {effectiveActiveTab === 'progress' && isTopLevelProject && (
+                <div className="text-xs">
+                  <TaskSubtasksSection
+                    parentRepos={task.repos}
+                    subtasks={subtasks}
+                    doneSubtasks={doneSubtasks}
+                    activeNodeId={taskNodeId}
+                    agentByCompositeKey={agentByCompositeKey}
+                    agentById={agentById}
+                    subtaskStatusOptions={subtaskStatusOptions}
+                    subtaskAssigneeSelectOptions={taskAssigneeSelectOptions}
+                    newSubtaskAssigneeOptions={newSubtaskAssigneeOptions}
+                    newSubtaskTitle={newSubtaskTitle}
+                    newSubtaskAssignee={newSubtaskAssignee}
+                    addingSubtask={addingSubtask}
+                    readOnly={isNodeOffline}
+                    workspaceActions={workspaceActions}
+                    onSelectTask={onSelectTask}
+                    onUpdateTaskStatus={onUpdateTaskStatus}
+                    onUpdateSubtaskAssignee={(childId, assignee) => onUpdateTask(childId, assignee)}
+                    onNewSubtaskTitleChange={setNewSubtaskTitle}
+                    onNewSubtaskAssigneeChange={setNewSubtaskAssignee}
+                    onCreateSubtask={(event) => void handleCreateSubtask(event)}
+                  />
+                </div>
+              )}
+
+              {/* Tab 3: 产物 */}
+              {effectiveActiveTab === 'artifacts' && (
+                <div className="text-xs">
+                  <TaskArtifactsSection
+                    task={task}
+                    taskNodeId={taskNodeId}
+                    isTopLevelProject={isTopLevelProject}
+                    availableRepos={availableRepos}
+                    workbenchRoot={workbenchRoot}
+                    activeRepoDrawer={activeRepoDrawer}
+                    repoGitSummaries={repoGitSummaries}
+                    editingRepos={editingRepos}
+                    savingRepos={savingRepos}
+                    readOnly={isNodeOffline}
+                    workspaceActions={workspaceActions}
+                    onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
+                    onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
+                    onToggleRepoByName={(repoName) => {
+                      onToggleRepoByName(repoName);
+                      onClose();
+                    }}
+                    onToggleRepoDrawer={(target) => {
+                      onToggleRepoDrawer(target);
+                      onClose();
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Tab 4: 成员 */}
+              {effectiveActiveTab === 'members' && isTopLevelProject && (
+                <div className="text-xs">
+                  <TaskMembersSection
+                    activeMembers={activeMembers}
+                    loadingMembers={loadingMembers}
+                    addMemberOpen={addMemberOpen}
+                    memberActionBusy={memberActionBusy}
+                    unboundAgentsCount={unboundAgents.length}
+                    unboundAgentOptions={unboundAgentOptions}
+                    agentByCompositeKey={agentByCompositeKey}
+                    agentById={agentById}
+                    nodeNameById={nodeNameById}
+                    selfPeerId={selfPeerId}
+                    busySessionIds={busySessionIds}
+                    canStartDm={Boolean(groupChat)}
+                    readOnly={isNodeOffline}
+                    onToggleAddMember={handleOpenAddMember}
+                    onBindMember={(key) => void handleBindMember(key)}
+                    onToggleMemberPm={(member) => void handleToggleMemberPm(member)}
+                    onOpenMemberTerminal={handleOpenMemberTerminal}
+                    onStartMemberDm={(member) => void handleStartMemberDm(member)}
+                    onUnbindMember={(member) => void handleUnbindMember(member)}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
         </div>
-
-        {!isFriday && (
-          <TaskFooterActions
-            taskId={task.id}
-            taskTitle={task.title}
-            isTopLevelProject={isTopLevelProject}
-            safeStatus={safeStatus}
-            deleteConfirmOpen={deleteConfirmOpen}
-            deletingTask={deletingTask}
-            closePanelOpen={closePanelOpen}
-            closingMode={closingMode}
-            readOnly={isNodeOffline}
-            onOpenDeleteConfirm={() => {
-              setClosePanelOpen(false);
-              setDeleteConfirmOpen(true);
-            }}
-            onCancelDeleteConfirm={() => setDeleteConfirmOpen(false)}
-            onConfirmDelete={() => void handleDeleteCurrentTask()}
-            onOpenClosePanel={() => {
-              setDeleteConfirmOpen(false);
-              setClosePanelOpen(true);
-            }}
-            onCancelClosePanel={() => setClosePanelOpen(false)}
-            onCloseProject={(mode) => void handleCloseProject(mode)}
-            onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'in_progress')}
-          />
-        )}
-      </aside>
+      </div>
 
       {isTopLevelProject && (
         <PokemonAvatarPickerModal

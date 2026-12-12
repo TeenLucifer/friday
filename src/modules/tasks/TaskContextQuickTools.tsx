@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  FileText,
   Folder,
   FolderGit2,
   Pencil,
@@ -563,7 +562,9 @@ export function TaskContextQuickActions({
         onFolderSelected={handleFolderSelected}
       />
 
-      <span className="h-3.5 w-px shrink-0 bg-[var(--surface-hairline)]" />
+      {displayedRepos.length > 0 && (
+        <span className="h-3.5 w-px shrink-0 bg-[var(--surface-hairline)]" />
+      )}
 
       <div className="flex shrink-0 items-center gap-1">
         <button
@@ -615,7 +616,6 @@ export function TaskContextQuickActions({
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
               className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
               README
             </button>
           ) : null
@@ -631,7 +631,6 @@ export function TaskContextQuickActions({
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/AGENTS.md`}
               className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
             </button>
             <button
@@ -644,7 +643,6 @@ export function TaskContextQuickActions({
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/memory.md`}
               className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
               memory
             </button>
           </>
@@ -661,7 +659,6 @@ export function TaskContextQuickActions({
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/AGENTS.md`}
               className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
             </button>
             <button
@@ -674,7 +671,6 @@ export function TaskContextQuickActions({
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
               className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
               README
             </button>
           </>

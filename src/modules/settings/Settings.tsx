@@ -7,7 +7,6 @@ import { Button, PixelCloseIcon } from '@/shared/ui';
 import SettingsSidebar from '@/modules/settings/SettingsSidebar';
 import AppearanceSettingsTab from '@/modules/settings/tabs/AppearanceSettingsTab';
 import ImBridgeSettingsTab from '@/modules/settings/tabs/ImBridgeSettingsTab';
-import AboutTab from '@/modules/settings/tabs/AboutTab';
 import { useSettingsController } from '@/modules/settings/hooks/useSettingsController';
 
 type SettingsProps = {
@@ -83,7 +82,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
         aria-modal="true"
         aria-label={t('title')}
         data-testid="settings-modal-dialog"
-        className="flex h-full w-full flex-col overflow-hidden border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl md:h-[min(640px,82vh)] md:max-w-3xl md:rounded-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex h-full w-full flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl md:h-[min(640px,82vh)] md:max-w-3xl"
       >
         <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-4 py-3 md:px-5">
           <h2 className="text-base font-semibold text-foreground">{t('title')}</h2>
@@ -116,25 +115,17 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
               )}
 
               {activeTab === 'nodes' && (
-                <div data-testid="settings-nodes-tab" className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-semibold text-foreground">
-                        {t('mainTabs.nodes', { defaultValue: '远程机器' })}
-                      </h3>
-                      <p className="mt-0.5 text-xs text-muted-foreground">
-                        查看本机配对密钥、局域网发现并管理多台 FRIDAY 工作节点
-                      </p>
-                    </div>
+                <div data-testid="settings-nodes-tab" className="space-y-3">
+                  <div className="flex items-center justify-end">
                     <Button
                       variant="ghost"
                       size="sm"
                       onClick={() => setNodesRefreshTrigger((prev) => prev + 1)}
+                      title="刷新远程机器状态"
                       aria-label="刷新远程机器状态"
-                      className="h-8 gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                      className="friday-gba-btn-secondary h-7 w-7 bg-[var(--surface-bubble)] p-0 text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${nodesRefreshing ? 'animate-spin' : ''}`} />
-                      <span>刷新状态</span>
                     </Button>
                   </div>
                   <NodeManagerContent
@@ -146,8 +137,6 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
               )}
 
               {activeTab === 'im' && <ImBridgeSettingsTab />}
-
-              {activeTab === 'about' && <AboutTab />}
             </div>
           </main>
         </div>

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ChevronLeft, Loader2, MoreHorizontal } from 'lucide-react';
+import { ArrowDown, ChevronLeft, MoreHorizontal, X } from 'lucide-react';
 
 import {
   buildOfflineRemoteNodeIdSet,
@@ -17,9 +17,11 @@ import {
   resolveChannelDisplay,
   useGroupChat,
   useGroupChatDraftsOptional,
+  type ComposerBusyActor,
   type PendingChatImage,
   type ResolveStructuredMentionContext,
   type SelectedComposerMention,
+  PixelBusyMatrix,
 } from '@/modules/group-chat';
 import {
   MobileComposer,
@@ -31,7 +33,6 @@ import {
   MobileMessageBubble,
   shouldMergeConsecutiveMessages,
   shouldShowTimestampDivider,
-  type MobileMessageMentionTarget,
   type MobileMessageQuote,
 } from '@/modules/mobile-chat/MobileMessageBubble';
 import { useNodes } from '@/modules/nodes';
@@ -41,7 +42,8 @@ import type {
   GroupMessage,
   MobileFilePreviewTarget,
 } from '@/shared/types';
-import { ImageLightboxModal } from '@/shared/ui';
+import { useMobileGallery } from '@/modules/mobile-chat/hooks/useMobileGallery';
+import { ConfirmDialog, ImageLightboxModal } from '@/shared/ui';
 
 export type MobileConversationViewProps = {
   channelId: string;
@@ -99,9 +101,9 @@ function buildFallbackChannel(channelId: string): GroupChannelSummary {
 
 /**
  * Full-screen mobile IM conversation page:
- * - Single clean 48px + safe-area topbar (`‹` back, centered title + `<member> 正在输入…` busy subtitle, right `⋯` info)
- * - Soft borderless message stream with 5-min timestamp dividers, 3-min sender merging, long-press floating pill bar
- * - History browse mode for search jumps (cleanly exited on unmount) with floating「回到底部最新」pill
+ * - Single clean 48px + safe-area topbar (`‹` back, centered title, busy actors above the input, right `⋯` info)
+ * - Pixel-cut message stream with 5-min timestamp dividers, 3-min sender merging, long-press floating pill bar
+ * - History browse mode for search jumps (cleanly exited on unmount) with floating「回到底部」pill
  * - Scroll-height anchoring when prepending older messages, overlay back-button dismissal, and minimalist MobileComposer
  */
 export const MobileConversationView = memo(function MobileConversationView({
@@ -114,6 +116,7 @@ export const MobileConversationView = memo(function MobileConversationView({
   registerOverlayDismiss,
 }: MobileConversationViewProps) {
   const {
+    deleteMessage,
     channels,
     activeChannelId,
     activeChannel,
@@ -157,8 +160,13 @@ export const MobileConversationView = memo(function MobileConversationView({
   const [flashingState, setFlashingState] = useState<{ channelId: string; msgUid: string } | null>(null);
   const [toastState, setToastState] = useState<{ channelId: string; text: string } | null>(null);
   const [scrolledAwayChannelId, setScrolledAwayChannelId] = useState<string | null>(null);
-  // Active full-screen image lightbox payload.
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(null);
+  // Scope destructive actions to the conversation that opened the menu.
+  const [deleteTarget, setDeleteTarget] = useState<{ channelId: string; msgUid: string } | null>(null);
+  // Keep Back and repeated taps from dismissing or submitting a pending request twice.
+  const [deleting, setDeleting] = useState(false);
+  const deleteUid = deleteTarget?.channelId === channelId ? deleteTarget.msgUid : null;
+  const requestDelete = useCallback((msgUid: string) => setDeleteTarget({ channelId, msgUid }), [channelId]);
+  const { gallery, openGallery, closeGallery } = useMobileGallery();
   // Mirrors whether MobileComposer's `@` mention picker is open for shell back-button overlay dismissal.
   const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
 
@@ -218,8 +226,16 @@ export const MobileConversationView = memo(function MobileConversationView({
   // Register highest-priority overlay dismissal handler for mobile back button (M-P1-2).
   useEffect(() => {
     if (!registerOverlayDismiss) return undefined;
-    if (lightboxImage) {
-      registerOverlayDismiss(() => setLightboxImage(null));
+    if (deleteUid) {
+      // The shell clears its one-shot handler before calling it. Keep consuming Back
+      // until the request settles, including a second press on a slow connection.
+      const dismissDelete = () => {
+        if (deleting) registerOverlayDismiss(dismissDelete);
+        else setDeleteTarget(null);
+      };
+      registerOverlayDismiss(dismissDelete);
+    } else if (gallery) {
+      registerOverlayDismiss(closeGallery);
     } else if (activeActionMsgUid) {
       registerOverlayDismiss(() => setActionBarState(null));
     } else if (mentionPickerOpen) {
@@ -230,7 +246,7 @@ export const MobileConversationView = memo(function MobileConversationView({
     return () => {
       registerOverlayDismiss(null);
     };
-  }, [activeActionMsgUid, lightboxImage, mentionPickerOpen, registerOverlayDismiss]);
+  }, [activeActionMsgUid, closeGallery, deleteUid, deleting, gallery, mentionPickerOpen, registerOverlayDismiss]);
 
   const channel = useMemo<GroupChannelSummary>(() => {
     if (activeChannel?.id === channelId) return activeChannel;
@@ -280,14 +296,14 @@ export const MobileConversationView = memo(function MobileConversationView({
     [channel.participants],
   );
 
-  // Compute busy members scoped strictly to this channel for the topbar subtitle (`<name> 正在输入…`).
+  // Compute busy members scoped strictly to this channel for the perched composer row.
   const busyChannelByMember = useMemo(
     () => resolveBusyChannelByMember(channels, members, messagesByChannel),
     [channels, members, messagesByChannel],
   );
 
-  const busySubtitle = useMemo<string | null>(() => {
-    if (isArchivedProjectGroup) return null;
+  const busyActors = useMemo<ComposerBusyActor[]>(() => {
+    if (isArchivedProjectGroup) return [];
     const busyMembers = members.filter(
       (member) =>
         Boolean(member.alive && member.busy)
@@ -302,7 +318,7 @@ export const MobileConversationView = memo(function MobileConversationView({
           agentAvatarIndex,
         ),
     );
-    if (busyMembers.length === 0) return null;
+    if (busyMembers.length === 0) return [];
 
     const resolveName = (
       member: (typeof busyMembers)[number],
@@ -327,7 +343,18 @@ export const MobileConversationView = memo(function MobileConversationView({
       );
     };
 
-    const names: string[] = [];
+    const actors: ComposerBusyActor[] = [];
+    const addActor = (key: string, member: (typeof busyMembers)[number], label?: string | null) => {
+      actors.push({
+        key,
+        isOwner: member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID,
+        taskId: member.taskId,
+        nodeId: normalizePeerId(member.nodeId, selfPeerId),
+        sessionId: member.sessionId ?? null,
+        avatarPokemonId: readAvatarPokemonId(member),
+        displayName: resolveName(member, label),
+      });
+    };
     const seen = new Set<string>();
 
     if (isMainGroup) {
@@ -339,7 +366,7 @@ export const MobileConversationView = memo(function MobileConversationView({
           || `${normalizePeerId(member.nodeId, selfPeerId)}:${member.taskId}:${member.sessionId ?? ''}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        names.push(resolveName(member));
+        addActor(key, member);
       }
     } else {
       for (const participant of agentParticipants) {
@@ -360,18 +387,15 @@ export const MobileConversationView = memo(function MobileConversationView({
         });
         if (!found) continue;
         const attributed = busyChannelByMember.get(getMemberBusyKey(found));
-        if (isProjectGroup && attributed && attributed !== channel.id) continue;
+        if (attributed && attributed !== channel.id) continue;
         const key = found.memberId || `${pNode}:${found.taskId}:${found.sessionId ?? ''}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        names.push(resolveName(found, participant.label || participant.sessionLabel));
+        addActor(key, found, participant.label || participant.sessionLabel);
       }
     }
 
-    if (names.length === 0) return null;
-    if (names.length === 1) return `${names[0]} 正在输入…`;
-    if (names.length === 2) return `${names[0]}、${names[1]} 正在输入…`;
-    return `${names.slice(0, 2).join('、')} 等 ${names.length} 人正在输入…`;
+    return actors;
   }, [
     agentAvatarIndex,
     agentParticipants,
@@ -379,7 +403,6 @@ export const MobileConversationView = memo(function MobileConversationView({
     channel.id,
     isArchivedProjectGroup,
     isMainGroup,
-    isProjectGroup,
     members,
     selfPeerId,
   ]);
@@ -641,10 +664,23 @@ export const MobileConversationView = memo(function MobileConversationView({
     [showTransientToast],
   );
 
-  // Synchronous mention insertion keeps iOS Safari soft keyboard focus inside the tap gesture (M-P1-7).
-  const handleMentionSender = useCallback((target: MobileMessageMentionTarget) => {
-    composerRef.current?.insertMentionTarget(target);
-  }, []);
+  async function confirmDelete() {
+    if (!deleteUid || !deleteMessage || readOnlyReason || deleting) return;
+    setDeleting(true);
+    try {
+      const result = await deleteMessage(deleteUid, channelId);
+      if (!result.ok) {
+        showTransientToast(result.error || '删除失败，请重试');
+        return;
+      }
+      if (replyQuote?.msgUid === deleteUid) handleSetReplyQuote(null);
+    } catch {
+      showTransientToast('删除失败，请重试');
+    } finally {
+      setDeleting(false);
+      setDeleteTarget(null);
+    }
+  }
 
   // Tapping another member's avatar in group chat starts 1v1 DM with canonical agentId and pushes DM route (M-P1-5).
   const handleAvatarTap = useCallback(
@@ -802,14 +838,7 @@ export const MobileConversationView = memo(function MobileConversationView({
             >
               {channelDisplay.title}
             </h1>
-            {busySubtitle ? (
-              <div
-                data-testid="mobile-conversation-busy-subtitle"
-                className="max-w-full truncate text-[11px] font-medium leading-tight text-[#2563EB] dark:text-[#60A5FA]"
-              >
-                {busySubtitle}
-              </div>
-            ) : idleSubtitle ? (
+            {!readOnlyReason && idleSubtitle ? (
               <div
                 data-testid="mobile-conversation-idle-subtitle"
                 className="max-w-full truncate text-[11px] leading-tight text-[#7C8598]"
@@ -831,23 +860,6 @@ export const MobileConversationView = memo(function MobileConversationView({
         </div>
       </header>
 
-      {/* History browse mode indicator banner */}
-      {isHistoryBrowseMode && (
-        <div
-          data-testid="mobile-history-browse-banner"
-          className="flex shrink-0 items-center justify-between bg-[#E8EFFD] px-4 py-1.5 text-[12px] text-[#2563EB] dark:bg-[#192338] dark:text-[#93C5FD]"
-        >
-          <span>正在浏览历史消息</span>
-          <button
-            type="button"
-            onClick={handleJumpToLatest}
-            className="font-medium underline underline-offset-2"
-          >
-            返回最新
-          </button>
-        </div>
-      )}
-
       {/* Non-blocking send notice */}
       {activeSendNotice && (
         <div
@@ -858,9 +870,9 @@ export const MobileConversationView = memo(function MobileConversationView({
           <button
             type="button"
             onClick={clearSendNotice}
-            className="ml-2 shrink-0 text-[11px] font-medium opacity-80"
+            aria-label="关闭提示" className="ml-2 flex h-9 w-9 shrink-0 items-center justify-center"
           >
-            关闭
+            <X size={16} />
           </button>
         </div>
       )}
@@ -869,6 +881,8 @@ export const MobileConversationView = memo(function MobileConversationView({
       <div
         ref={scrollContainerRef}
         data-testid="mobile-conversation-messages"
+        data-mobile-gallery=""
+        data-media-channel={channelId}
         onScroll={handleScroll}
         onPointerDown={() => {
           if (activeActionMsgUid !== null) {
@@ -882,20 +896,19 @@ export const MobileConversationView = memo(function MobileConversationView({
       >
         {effectiveIsLoadingOlder && (
           <div className="flex items-center justify-center py-2 text-[12px] text-[#7C8598]">
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            <PixelBusyMatrix className="mr-1.5 h-3.5 w-3.5" />
             <span>加载更早消息…</span>
           </div>
         )}
 
         {isLoading && displayedMessages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[13px] text-[#7C8598]">
-            <Loader2 className="h-5 w-5 animate-spin" />
+            <PixelBusyMatrix className="h-5 w-5" />
             <span>加载消息中…</span>
           </div>
         ) : displayedMessages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center text-[13px] text-[#7C8598]">
             <span>暂无消息</span>
-            {!readOnlyReason && <span className="text-[12px] opacity-75">发条消息开始沟通吧</span>}
           </div>
         ) : (
           <div className="flex flex-col pb-2">
@@ -957,8 +970,8 @@ export const MobileConversationView = memo(function MobileConversationView({
                     onCloseActionBar={() => setActionBarState(null)}
                     onCopyMessage={handleCopyMessage}
                     onQuoteMessage={handleSetReplyQuote}
-                    onMentionSender={handleMentionSender}
-                    onPreviewImage={setLightboxImage}
+                    onDeleteMessage={deleteMessage && !readOnlyReason ? requestDelete : undefined}
+                    onPreviewImage={openGallery}
                     onOpenFile={onOpenFile}
                     onAvatarTap={handleAvatarTap}
                   />
@@ -975,10 +988,10 @@ export const MobileConversationView = memo(function MobileConversationView({
               type="button"
               data-testid="mobile-jump-to-latest"
               onClick={handleJumpToLatest}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#FFFFFF] px-3.5 py-1.5 text-[13px] font-medium text-[#2563EB] shadow-lg active:scale-95 dark:bg-[#1D222E] dark:text-[#60A5FA]"
+              className="friday-gba-card inline-flex min-h-[44px] items-center gap-1.5 bg-[#FFFFFF] px-3.5 py-1.5 text-[13px] font-medium text-[#2563EB] shadow-lg active:scale-95 dark:bg-[#1D222E] dark:text-[#60A5FA]"
             >
               <ArrowDown className="h-4 w-4" />
-              <span>回到底部最新</span>
+              <span>回到底部</span>
             </button>
           </div>
         )}
@@ -1005,9 +1018,11 @@ export const MobileConversationView = memo(function MobileConversationView({
         memberNodes={mergedNodeStatuses}
         agentAvatarIndex={agentAvatarIndex}
         isSending={isSending}
+        busyActors={busyActors}
         readOnlyReason={readOnlyReason}
         draftText={draftText}
         draftMentions={draftMentions}
+        onPreviewImage={openGallery}
         pendingImages={pendingImages}
         replyQuote={replyQuote}
         onDraftTextChange={handleDraftTextChange}
@@ -1018,11 +1033,26 @@ export const MobileConversationView = memo(function MobileConversationView({
         onSend={handleSend}
       />
 
-      {lightboxImage && (
+      {deleteUid && (
+        <ConfirmDialog
+          open
+          testId="mobile-delete-message"
+          title="删除这条消息？"
+          description="删除后无法恢复。"
+          confirmLabel="删除"
+          danger
+          loading={deleting}
+          disabled={!!readOnlyReason || !deleteMessage}
+          onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}
+          onConfirm={confirmDelete}
+        />
+      )}
+
+      {gallery && (
         <ImageLightboxModal
-          src={lightboxImage.src}
-          filename={lightboxImage.filename}
-          onClose={() => setLightboxImage(null)}
+          items={gallery.items}
+          initialIndex={gallery.initialIndex}
+          onClose={closeGallery}
         />
       )}
     </div>

@@ -1,11 +1,9 @@
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Archive,
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
   FileCode2,
-  FolderKanban,
   MessageCircle,
   Terminal,
   Trash2,
@@ -42,10 +40,8 @@ import { formatPlatformBadge, isLocalNode, isRemoteNode, normalizePeerId } from 
 import {
   AppContextMenu,
   FridaySelect,
-  LLMProviderLogo,
-  PixelBusyMatrix,
-  PixelCloseIcon,
   PixelDinoMark,
+  PixelExpBar,
   PixelPlusIcon,
   PixelPokeBallIcon,
   PixelSearchIcon,
@@ -71,14 +67,6 @@ const CANONICAL_ROLE_RANK = new Map<string, number>(
 const PRESET_ROLE_ORDER = new Map<string, number>(
   AGENT_ROLE_PRESETS.map((role, index) => [role, index]),
 );
-
-const PROVIDER_DISPLAY_LABELS: Record<string, string> = {
-  agy: 'AGY',
-  codex: 'Codex',
-  claude: 'Claude',
-  cursor: 'Cursor',
-  opencode: 'OpenCode',
-};
 
 function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): string | undefined {
   const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
@@ -107,6 +95,8 @@ type DepartmentBoardSection = DepartmentMeta & {
 export type TeamBoardProps = {
   /** When embedded inside the unified Workbench page, drops independent scroll container and top filter toolbar. */
   embedded?: boolean;
+  /** When embedded inside a tabbed Workbench host that hoists the action buttons, hides the embedded section header. */
+  hideEmbeddedHeader?: boolean;
   /** External search query controlled by the unified Workbench topbar. */
   externalSearchQuery?: string;
   /** External node filter list controlled by the unified Workbench topbar (empty = all nodes). */
@@ -116,6 +106,7 @@ export type TeamBoardProps = {
 /** Wide-screen FRIDAY 2.0 Team Board Dockview panel: single-row Linear-style toolbar, department & role sections, and minimalist agent cards. */
 function TeamBoard({
   embedded = false,
+  hideEmbeddedHeader = false,
   externalSearchQuery,
   externalSelectedNodeIds,
 }: TeamBoardProps = {}) {
@@ -155,17 +146,46 @@ function TeamBoard({
   const [templatesModalCreatingRole, setTemplatesModalCreatingRole] = useState(false);
 
   const [restoringAgentKey, setRestoringAgentKey] = useState<string | null>(null);
-  const [deletingTarget, setDeletingTarget] = useState<AgentRecord | null>(null);
-  const [deletingAgent, setDeletingAgent] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
+  const externalReturnToRef = useRef<unknown>(null);
+  const openedViaExternalNavRef = useRef(false);
   const contextMenu = useContextMenu<AgentRecord>();
 
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
 
+  useEffect(() => {
+    const handleOpenDetail = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ kind?: string; id?: string; nodeId?: string; returnTo?: unknown }>
+      ).detail;
+      if (detail?.kind !== 'agent' || !detail.id) return;
+      openedViaExternalNavRef.current = true;
+      externalReturnToRef.current = detail.returnTo ?? null;
+      const targetNode = detail.nodeId ? normalizePeerId(detail.nodeId, selfPeerId) : null;
+      const matched = allAgents.find(
+        (candidate) =>
+          candidate.id === detail.id
+          && (!targetNode || normalizePeerId(candidate.nodeId, selfPeerId) === targetNode),
+      );
+      if (matched) {
+        setDetailAgentKey(getAgentKey(matched, selfPeerId));
+      } else if (targetNode) {
+        setDetailAgentKey(`${targetNode}:${detail.id}`);
+      } else {
+        setDetailAgentKey(`:${detail.id}`);
+      }
+    };
+    window.addEventListener('friday:open-workbench-detail', handleOpenDetail);
+    return () => window.removeEventListener('friday:open-workbench-detail', handleOpenDetail);
+  }, [allAgents, selfPeerId]);
+
   const selectedDetailAgent = useMemo(() => {
     if (!detailAgentKey) return null;
+    if (detailAgentKey.startsWith(':')) {
+      const targetId = detailAgentKey.slice(1);
+      return allAgents.find((agent) => agent.id === targetId) ?? null;
+    }
     return allAgents.find((agent) => getAgentKey(agent, selfPeerId) === detailAgentKey) ?? null;
   }, [allAgents, detailAgentKey, selfPeerId]);
 
@@ -515,24 +535,6 @@ function TeamBoard({
     }
   };
 
-  const handleConfirmDeleteArchivedAgent = async () => {
-    if (!agentsCtx || !deletingTarget || isNodeOffline(deletingTarget.nodeId)) return;
-    setDeletingAgent(true);
-    setDeleteError(null);
-    const target = deletingTarget;
-    try {
-      await agentsCtx.deleteAgent(target.id, target.nodeId);
-      if (detailAgentKey === getAgentKey(target, selfPeerId)) {
-        setDetailAgentKey(null);
-      }
-      setDeletingTarget(null);
-    } catch (err) {
-      setDeleteError(err instanceof Error ? err.message : '删除员工失败，请重试');
-    } finally {
-      setDeletingAgent(false);
-    }
-  };
-
   const handleConfirmContextAction = async (action: AgentPendingConfirmAction) => {
     if (!agentsCtx) return;
     const { kind, agent } = action;
@@ -588,8 +590,6 @@ function TeamBoard({
     const liveStatus = isAgentOffline ? 'offline' : resolveAgentLiveStatus(agent, busySessionIds);
     const progression = resolveAgentProgression(agent);
     const canEvolve = !isArchivedCard && !isAgentOffline && progression.availableEvolutions.length > 0;
-    const provider = toAgentProvider(agent.provider);
-    const providerLabel = PROVIDER_DISPLAY_LABELS[provider] ?? provider.toUpperCase();
     const archivedProjectKeys = new Set(
       (agent.archivedProjects ?? []).map(
         (proj) => `${normalizePeerId(proj.projectNodeId, selfPeerId)}:${proj.projectId}`,
@@ -600,16 +600,10 @@ function TeamBoard({
         proj.projectStatus !== 'archived'
         && !archivedProjectKeys.has(`${normalizePeerId(proj.projectNodeId, selfPeerId)}:${proj.projectId}`),
     );
-    const isCoordinator = agent.id === '_friday' || agent.role === '总控';
-    const isIdleUnassigned =
-      !isArchivedCard
-      && !isAgentOffline
-      && agent.status !== 'archived'
-      && !isCoordinator
-      && activeProjects.length === 0;
     const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
     const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
     const cardKey = getAgentKey(agent, selfPeerId);
+    const isCardSelected = detailAgentKey === cardKey;
 
     return (
       <div
@@ -617,6 +611,7 @@ function TeamBoard({
         data-testid={`team-agent-card-${agent.id}`}
         data-agent-status={liveStatus}
         data-node-offline={isAgentOffline ? 'true' : 'false'}
+        data-selected={isCardSelected ? 'true' : 'false'}
         role="button"
         tabIndex={0}
         onClick={() => setDetailAgentKey(cardKey)}
@@ -627,11 +622,11 @@ function TeamBoard({
             setDetailAgentKey(cardKey);
           }
         }}
-        className={`group relative flex cursor-pointer flex-col gap-2.5 overflow-hidden rounded-xl bg-[var(--surface-bubble)] px-3.5 py-3 text-left transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+        className={`friday-gba-card group relative flex cursor-pointer flex-col gap-2.5 overflow-hidden px-3.5 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
           isArchivedCard || isAgentOffline ? 'opacity-70 hover:opacity-95' : ''
         }`}
       >
-        {/* Top identity: full-color avatar (live dot/matrix when online; grayed when node offline) + name + Lv + 12px provider icon */}
+        {/* Top identity: full-color sprite + name + gold/muted pixel LV badge */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <span className={isAgentOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
@@ -648,39 +643,22 @@ function TeamBoard({
               <span
                 data-testid={`team-card-level-${agent.id}`}
                 data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                title={`Lv.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
-                className={`shrink-0 text-[11px] font-medium leading-none tabular-nums ${
+                title={`LV.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
+                className={`font-pixel shrink-0 text-[10px] leading-none tabular-nums ${
                   progression.isMaxLevel
-                    ? 'font-semibold text-amber-600 dark:text-amber-300'
-                    : 'text-muted-foreground'
+                    ? 'text-amber-500 dark:text-amber-300'
+                    : 'text-amber-600 dark:text-amber-300'
                 }`}
               >
-                Lv.{progression.level}
-              </span>
-              <span
-                data-testid={`team-card-provider-${agent.id}`}
-                title={providerLabel}
-                aria-label={providerLabel}
-                className="inline-flex shrink-0 items-center opacity-70"
-              >
-                <LLMProviderLogo provider={provider} className="h-3 w-3 shrink-0" />
+                LV.{progression.level}
               </span>
               {isAgentOffline && (
                 <span
                   data-testid={`team-card-offline-badge-${agent.id}`}
                   title="所属节点当前离线，仅支持只读查看"
-                  className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                  className="shrink-0 rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                 >
                   离线只读
-                </span>
-              )}
-              {isIdleUnassigned && (
-                <span
-                  data-testid={`team-card-idle-badge-${agent.id}`}
-                  title="当前未绑定活跃项目"
-                  className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
-                >
-                  空闲
                 </span>
               )}
             </div>
@@ -734,10 +712,7 @@ function TeamBoard({
                     aria-label="删除员工"
                     title={isAgentOffline ? '所属节点离线，无法删除' : '永久删除已归档员工'}
                     disabled={isAgentOffline}
-                    onClick={() => {
-                      setDeleteError(null);
-                      setDeletingTarget(agent);
-                    }}
+                    onClick={() => setPendingConfirmAction({ kind: 'delete', agent })}
                     className="inline-flex h-6 w-6 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -796,11 +771,10 @@ function TeamBoard({
                   }`}
                 >
                   {isPm && (
-                    <span className="rounded px-1 text-[9px] font-semibold uppercase leading-tight text-amber-700 dark:text-amber-300">
+                    <span className="font-pixel text-[9px] uppercase leading-tight text-amber-600 dark:text-amber-300">
                       PM
                     </span>
                   )}
-                  <FolderKanban className="h-3 w-3 shrink-0 opacity-65" />
                   <span className="truncate">{proj.projectTitle}</span>
                 </button>
               );
@@ -813,28 +787,22 @@ function TeamBoard({
           </div>
         )}
 
-        {/* Slim RPG EXP bar flush at card bottom edge */}
+        {/* GBA Segmented Pixel EXP bar flush at card bottom edge */}
         <div
-          role="progressbar"
           aria-label={`${agent.name} 经验进度`}
-          aria-valuemin={0}
-          aria-valuemax={100}
           aria-valuenow={progression.levelProgressPct}
           title={
             progression.isMaxLevel
-              ? `Lv.${progression.level} MAX · ${progression.exp.toLocaleString('en-US')} EXP`
-              : `Lv.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`
+              ? `LV.${progression.level} MAX · ${progression.exp.toLocaleString('en-US')} EXP`
+              : `LV.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`
           }
           data-testid={`team-card-exp-bar-${agent.id}`}
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] overflow-hidden bg-[var(--surface-active)]"
+          className="pointer-events-none absolute inset-x-0 bottom-0"
         >
-          <div
-            className={`h-full transition-all duration-300 ${
-              progression.isMaxLevel
-                ? 'bg-gradient-to-r from-amber-400 to-yellow-300'
-                : 'bg-sky-500/85'
-            }`}
-            style={{ width: `${progression.levelProgressPct}%` }}
+          <PixelExpBar
+            progress={progression.levelProgressPct}
+            isMaxLevel={progression.isMaxLevel}
+            className="!h-[4px]"
           />
         </div>
       </div>
@@ -854,6 +822,7 @@ function TeamBoard({
       }
     >
       {embedded ? (
+        hideEmbeddedHeader ? null : (
         <div
           data-testid="team-embedded-header"
           className="mb-3 flex flex-wrap items-center justify-between gap-2"
@@ -880,7 +849,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-templates-button"
               onClick={() => openTemplatesModal('global', null, false)}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
             >
               <FileCode2 className="h-3.5 w-3.5" />
               <span>提示词模板</span>
@@ -890,13 +859,14 @@ function TeamBoard({
               type="button"
               data-testid="team-board-create-button"
               onClick={() => openCreateModalForRole(null)}
-              className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+              className="friday-gba-btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium"
             >
               <PixelPlusIcon className="h-3 w-3" />
               <span>新建人员</span>
             </button>
           </div>
         </div>
+        )
       ) : (
         /* Clean Linear-style Single-Row Top Toolbar */
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
@@ -956,8 +926,8 @@ function TeamBoard({
                 data-testid="team-board-search-input"
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}
-                placeholder="搜索人员、职能、项目…"
-                className="h-7 w-40 rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none sm:w-52"
+                placeholder="搜索人员…"
+                className="friday-gba-input h-7 w-40 pl-8 pr-2 text-xs sm:w-52"
               />
             </div>
           </div>
@@ -968,7 +938,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-templates-button"
               onClick={() => openTemplatesModal('global', null, false)}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
             >
               <FileCode2 className="h-3.5 w-3.5" />
               <span>模板</span>
@@ -978,7 +948,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-create-button"
               onClick={() => openCreateModalForRole(null)}
-              className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+              className="friday-gba-btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium"
             >
               <PixelPlusIcon className="h-3 w-3" />
               <span>人员</span>
@@ -1082,13 +1052,10 @@ function TeamBoard({
                         data-dept-id={dept.nodeId}
                         className="space-y-2.5"
                       >
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-2">
                           <h3 className="truncate text-xs font-medium text-muted-foreground">
                             {roleName}
                           </h3>
-                          <span aria-hidden="true" className="text-[11px] text-muted-foreground/45">
-                            ·
-                          </span>
                           <span className="text-xs tabular-nums text-muted-foreground/70">
                             {roleAgents.length}
                           </span>
@@ -1120,9 +1087,8 @@ function TeamBoard({
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                   )}
-                  <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
                   <span>已归档</span>
-                  <span className="rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
+                  <span className="rounded-sm bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
                     {archivedAgents.length}
                   </span>
                 </button>
@@ -1147,7 +1113,20 @@ function TeamBoard({
       <AgentDetailDrawer
         agent={selectedDetailAgent}
         open={Boolean(selectedDetailAgent)}
-        onClose={() => setDetailAgentKey(null)}
+        onClose={() => {
+          setDetailAgentKey(null);
+          const wasExternal = openedViaExternalNavRef.current;
+          const returnTo = externalReturnToRef.current;
+          openedViaExternalNavRef.current = false;
+          externalReturnToRef.current = null;
+          if (wasExternal || returnTo) {
+            window.dispatchEvent(
+              new CustomEvent('friday:workbench-detail-return', {
+                detail: returnTo ? { returnTo } : {},
+              }),
+            );
+          }
+        }}
         onOpenTerminal={handleOpenAgentTerminal}
         onOpenDm={groupChat ? handleOpenAgentDm : undefined}
         onOpenWorkspace={handleOpenAgentWorkspace}
@@ -1204,75 +1183,6 @@ function TeamBoard({
           }}
           onClose={() => setEditingAgent(null)}
         />
-      )}
-
-      {/* Permanent Delete Archived Agent Confirmation Modal */}
-      {deletingTarget && (
-        <div
-          data-testid="team-delete-agent-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`删除已归档员工「${deletingTarget.name}」`}
-          className="fixed inset-0 z-[9600] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
-          onClick={() => {
-            if (!deletingAgent) setDeletingTarget(null);
-          }}
-        >
-          <div
-            className="w-full max-w-sm overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
-              <div className="flex items-center gap-2 text-destructive">
-                <Trash2 className="h-4 w-4" />
-                <h2 className="text-sm font-semibold">删除已归档员工</h2>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭删除确认弹窗"
-                disabled={deletingAgent}
-                onClick={() => setDeletingTarget(null)}
-                className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
-              >
-                <PixelCloseIcon className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="space-y-3 p-4 text-xs">
-              <p className="font-medium text-foreground">
-                确认永久删除已归档员工「{deletingTarget.name}」？
-              </p>
-              <p className="leading-relaxed text-muted-foreground">
-                永久移除该已归档员工记录，本地文档目录保留不删。
-              </p>
-              {deleteError && (
-                <p data-testid="team-delete-agent-error" className="text-destructive">
-                  {deleteError}
-                </p>
-              )}
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  data-testid="team-delete-agent-cancel"
-                  disabled={deletingAgent}
-                  onClick={() => setDeletingTarget(null)}
-                  className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  data-testid="team-delete-agent-confirm"
-                  disabled={deletingAgent}
-                  onClick={() => void handleConfirmDeleteArchivedAgent()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-destructive px-3.5 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
-                >
-                  {deletingAgent && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
-                  <span>确认删除</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* GBA Pixel Evolution Cutscene Modal */}

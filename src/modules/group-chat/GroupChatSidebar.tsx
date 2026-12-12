@@ -76,9 +76,13 @@ import {
 } from '@/shared/nodeRouting';
 import type { GroupMessage } from '@/shared/types';
 import {
+  extractChannelImageDescriptors,
+  resolveLightboxGalleryFromDescriptors,
+} from '@/modules/group-chat/chatImageAssets';
+import {
   ImageLightboxModal,
   PixelBusyMatrix,
-  PixelDinoMark,
+  type LightboxImageItem,
 } from '@/shared/ui';
 
 const ALL_HISTORY_HINT_MIN_COUNT = 10;
@@ -191,6 +195,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     refreshMembers,
     loadOlderMessages,
     sendMessage,
+    deleteMessage,
     markRead,
     resumeAutoWakeup,
     pendingFilesDrawerRequest,
@@ -1271,15 +1276,31 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         authMeta?.name?.trim()
         || participantLabel
         || formatMentionDisplayName(taskTitle, member.sessionLabel, member.taskId);
+      const matchedAgent = findMatchingAgentRecord(publishedAgents, {
+        nodeId,
+        agentId: member.agentId || authMeta?.id,
+        sessionId: member.sessionId || authMeta?.sessionId,
+        taskId: member.taskId,
+        isOwner,
+      });
+      const resolvedAgentId = member.agentId?.trim() || matchedAgent?.id?.trim() || authMeta?.id?.trim() || null;
+      const resolvedCwd =
+        matchedAgent?.launchCwd?.trim()
+        || matchedAgent?.workspaceDir?.trim()
+        || authMeta?.workspaceDir?.trim()
+        || null;
       return {
         key: member.memberId || `${nodeId}:${member.taskId}:${member.sessionId ?? ''}`,
         taskId: member.taskId,
         nodeId,
+        agentId: resolvedAgentId,
         sessionId: member.sessionId ?? null,
+        provider: member.provider || matchedAgent?.provider || authMeta?.provider || null,
+        cwd: resolvedCwd,
         avatarPokemonId:
           authMeta?.avatarPokemonId
           ?? lookupAuthoritativeAvatarPokemonId(
-            { nodeId, agentId: member.agentId, taskId: member.taskId, sessionId: member.sessionId },
+            { nodeId, agentId: resolvedAgentId, taskId: member.taskId, sessionId: member.sessionId },
             agentAvatarIndex,
           )
           ?? readAvatarPokemonId(
@@ -1438,6 +1459,100 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     [activeChannel.participants, agentAvatarIndex, effectiveMemberNodes, members, resolvedUserDisplayName],
   );
 
+  const [activePeekingActorKey, setActivePeekingActorKey] = useState<string | null>(null);
+  const [channelLightbox, setChannelLightbox] = useState<{
+    items: LightboxImageItem[];
+    initialIndex: number;
+    galleryKey: number;
+  } | null>(null);
+  const channelLightboxSeqRef = useRef(0);
+  const channelLightboxUserNavigatedRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleCompanionState = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          open?: boolean;
+          activeAgentId?: string | null;
+          activeTabId?: string | null;
+        }>
+      ).detail;
+      if (!detail || !detail.open) {
+        setActivePeekingActorKey(null);
+        return;
+      }
+      setActivePeekingActorKey(detail.activeAgentId || detail.activeTabId || null);
+    };
+    window.addEventListener('friday:companion-terminal-state', handleCompanionState);
+    return () => {
+      window.removeEventListener('friday:companion-terminal-state', handleCompanionState);
+    };
+  }, []);
+
+  const handlePeekBusyActor = useCallback((actor: ComposerBusyActor) => {
+    setActivePeekingActorKey(actor.agentId || actor.sessionId || actor.key);
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('friday:open-companion-terminal', {
+        detail: {
+          nodeId: actor.nodeId,
+          taskId: actor.taskId,
+          agentId: actor.agentId ?? undefined,
+          sessionId: actor.sessionId ?? undefined,
+          provider: actor.provider ?? undefined,
+          cwd: actor.cwd ?? undefined,
+          label: actor.displayName,
+          avatarPokemonId: actor.avatarPokemonId ?? undefined,
+          focus: false,
+        },
+      }),
+    );
+  }, []);
+
+  const handlePreviewChannelImage = useCallback(
+    (clicked: { src: string; filename: string; key: string; msgUid: string }) => {
+      const seq = ++channelLightboxSeqRef.current;
+      channelLightboxUserNavigatedRef.current = false;
+      // Show clicked image immediately with zero perceived latency, then hydrate full channel gallery.
+      setChannelLightbox({
+        items: [{ src: clicked.src, filename: clicked.filename }],
+        initialIndex: 0,
+        galleryKey: seq * 2,
+      });
+      const descriptors = extractChannelImageDescriptors(displayedMessages, handleResolveArtifact);
+      if (descriptors.length <= 1) return;
+      void resolveLightboxGalleryFromDescriptors(descriptors, clicked).then((gallery) => {
+        if (channelLightboxSeqRef.current !== seq || channelLightboxUserNavigatedRef.current) return;
+        setChannelLightbox((prev) => (prev ? { ...gallery, galleryKey: seq * 2 + 1 } : null));
+      });
+    },
+    [displayedMessages, handleResolveArtifact],
+  );
+
+  const pendingLightboxGallery = useMemo(() => {
+    if (!composer.previewPendingImage) return null;
+    const items: LightboxImageItem[] = composer.pendingImages
+      .filter((img) => Boolean(img.previewUrl))
+      .map((img) => ({ src: img.previewUrl, filename: img.name }));
+    if (items.length === 0) {
+      return {
+        items: [
+          {
+            src: composer.previewPendingImage.src,
+            filename: composer.previewPendingImage.filename,
+          },
+        ],
+        initialIndex: 0,
+      };
+    }
+    const idx = items.findIndex((item) => item.src === composer.previewPendingImage?.src);
+    return {
+      items,
+      initialIndex: idx >= 0 ? idx : 0,
+    };
+  }, [composer.pendingImages, composer.previewPendingImage]);
+
   const handleRefreshMembersAndChannels = useCallback(() => {
     void refreshMembers();
     void refreshChannels();
@@ -1580,8 +1695,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   <span>正在加载消息…</span>
                 </div>
               ) : displayedMessages.length === 0 ? (
-                <div className="flex h-52 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/70 bg-card/40 px-6 text-center">
-                  <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
+                <div className="friday-gba-card flex h-44 flex-col items-center justify-center gap-1.5 px-6 text-center">
                   <p className="text-[13px] font-medium text-foreground">
                     {isProjectGroup
                       ? '项目群暂无消息'
@@ -1591,10 +1705,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   </p>
                   <p className="max-w-md text-xs text-muted-foreground">
                     {isProjectGroup
-                      ? '本项目成员的沟通与协作动态将实时同步在这里，输入 @ 可精准提及本项目群成员。'
+                      ? '输入 @ 可精准提及本项目群成员'
                       : isMainGroup
-                        ? '各任务 Agent 发送消息后将实时显示在这里，也可以在下方输入 @ 提及星期五或任意成员。'
-                        : '直接在下方输入消息即可开始沟通，所有对话全程透明同步。'}
+                        ? '输入 @ 可提及总控或任意成员'
+                        : '在下方输入消息即可开始沟通'}
                   </p>
                 </div>
               ) : (
@@ -1710,8 +1824,15 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             agentId: message.agentId ?? null,
                           })
                         }
+                        readOnly={isComposerReadOnly}
                         onQuoteMessage={isComposerReadOnly ? undefined : composer.setReplyQuote}
+                        onDeleteMessage={
+                          isComposerReadOnly || !deleteMessage
+                            ? undefined
+                            : (msgUid) => deleteMessage(msgUid, activeChannelId)
+                        }
                         onMentionSender={isComposerReadOnly ? undefined : composer.insertMentionIntoComposer}
+                        onPreviewImage={handlePreviewChannelImage}
                         highlighted={highlightedMsgUid === message.msgUid}
                       />
                     </Fragment>
@@ -1762,6 +1883,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           agentAvatarIndex={agentAvatarIndex}
           busyChannelByMember={busyChannelByMember}
           busyStatus={isArchivedProjectGroup || isOwnerOffline ? null : busyStatus}
+          activePeekingActorKey={activePeekingActorKey}
+          onPeekActor={handlePeekBusyActor}
           isTransparentAgentDm={isTransparentAgentDm}
           isReadOnly={isComposerReadOnly}
           readOnlyReason={composerReadOnlyReason}
@@ -1846,10 +1969,25 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         />
       )}
 
-      {composer.previewPendingImage && (
+      {channelLightbox && (
         <ImageLightboxModal
-          src={composer.previewPendingImage.src}
-          filename={composer.previewPendingImage.filename}
+          key={channelLightbox.galleryKey}
+          items={channelLightbox.items}
+          initialIndex={channelLightbox.initialIndex}
+          onIndexChange={() => {
+            channelLightboxUserNavigatedRef.current = true;
+          }}
+          onClose={() => {
+            channelLightboxSeqRef.current += 1;
+            setChannelLightbox(null);
+          }}
+        />
+      )}
+
+      {pendingLightboxGallery && (
+        <ImageLightboxModal
+          items={pendingLightboxGallery.items}
+          initialIndex={pendingLightboxGallery.initialIndex}
           onClose={composer.closePreviewPendingImage}
         />
       )}

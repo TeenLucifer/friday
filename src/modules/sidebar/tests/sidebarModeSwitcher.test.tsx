@@ -287,11 +287,8 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.ok(screen.getByTestId('sidebar-agents-panel'));
   assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
   assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
-  const collapseBtn = screen.getByTestId('sidebar-header-collapse-button');
-  assert.equal(collapseBtn.getAttribute('aria-label'), '收起侧边栏');
-  assert.equal(collapseBtn.getAttribute('title'), '收起列表');
-  fireEvent.click(collapseBtn);
-  assert.equal(onCollapseSidebar.mock.calls.length, 1);
+  // v3.4.2 removed duplicate `<<` collapse button in drawer header.
+  assert.equal(screen.queryByTestId('sidebar-header-collapse-button'), null);
 
   // Compact inline search toggle lives in the desktop drawer header and uses unified "搜索项目或人员…" placeholder.
   const inlineSearchToggle = screen.getByTestId('sidebar-inline-search-toggle');
@@ -338,10 +335,10 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   });
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.ok(screen.getByTestId('sidebar-search-bar'));
-  assert.equal(screen.getByTestId('sidebar-search-shortcut-hint').textContent, '/');
+  assert.equal(screen.queryByTestId('sidebar-search-shortcut-hint'), null);
   assert.equal(Boolean(screen.queryByTestId('sidebar-inline-search-toggle')), false);
   const chatCapsuleInput = within(screen.getByTestId('sidebar-search-bar')).getByRole('textbox');
-  assert.equal(chatCapsuleInput.getAttribute('placeholder'), '搜索');
+  assert.equal(chatCapsuleInput.getAttribute('placeholder'), '搜索…');
   // D-P0-1: Cmd/Ctrl+K belongs exclusively to global CommandPalette and MUST NOT hijack focus into sidebar search.
   (document.activeElement as HTMLElement | null)?.blur?.();
   act(() => {
@@ -356,8 +353,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(document.activeElement, chatCapsuleInput);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
   assert.equal(Boolean(screen.queryByTestId('sidebar-chat-footer')), false);
-  fireEvent.click(screen.getByTestId('sidebar-header-collapse-button'));
-  assert.equal(onCollapseSidebar.mock.calls.length, 2);
+  assert.equal(screen.queryByTestId('sidebar-header-collapse-button'), null);
   const newDmButtons = screen.getAllByTestId('chat-new-dm-button');
   assert.equal(newDmButtons.length, 1);
   assert.equal(newDmButtons[0]?.textContent?.trim(), '');
@@ -444,7 +440,7 @@ test('Desktop SidebarContent normalizes legacy "agents" mode onto unified "工�
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
   assert.ok(screen.getByTestId('workbench-new-project-button'));
   assert.ok(screen.getByTestId('workbench-new-agent-button'));
-  assert.ok(screen.getByTestId('sidebar-header-collapse-button'));
+  assert.equal(screen.queryByTestId('sidebar-header-collapse-button'), null);
   assert.ok(screen.getByTestId('sidebar-agents-panel'));
   assert.ok(screen.getByText('侧栏融合改造'));
 });
@@ -491,7 +487,6 @@ test('Mobile SidebarContent renders compact 2-tab [ 聊天 | 工作台 ] switche
   fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
   const chatSearchInput = within(screen.getByTestId('sidebar-search-bar')).getByRole('textbox');
   fireEvent.change(chatSearchInput, { target: { value: '前端改造' } });
-  assert.ok(screen.getByTestId('sidebar-search-active-dot'));
   assert.equal(Boolean(screen.queryByTestId('chat-channel-item-group')), false);
   assert.ok(screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday'));
 });
@@ -519,12 +514,13 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   );
 
   const rail = screen.getByTestId('sidebar-activity-rail');
-  assert.ok(screen.getByTestId('friday-online-dot'));
+  // Online node stays quiet on top-left Poké Ball (dot only renders when offline).
+  assert.equal(screen.queryByTestId('friday-online-dot'), null);
   assert.equal(screen.getByTestId('rail-chat-unread-badge').textContent, '5');
   assert.equal(screen.queryByTestId('rail-mode-agents'), null);
   assert.ok(screen.getByTestId('rail-active-bar-tasks'));
   assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('aria-label'), '工作台');
-  assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('title'), '工作台（项目与团队）');
+  assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('title'), '工作台（项目与人员）');
   assert.equal(Boolean(screen.queryByTestId('rail-active-bar-chat')), false);
   assert.equal(Boolean(screen.queryByTestId('rail-open-kanban')), false);
   assert.equal(Boolean(screen.queryByTestId('rail-toggle-search')), false);
@@ -536,7 +532,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
   assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Workbench (tasks) -> Quota -> New Terminal -> Pokédex -> Bottom Theme + Settings.
+  // Verify unified v3.4.2 5-icon order: Top Brand+NodeSwitcher -> Chat -> Workbench (Bag) -> Quota -> Pokédex -> Terminal -> Bottom Settings only.
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
@@ -545,20 +541,20 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
     'rail-mode-chat',
     'rail-mode-tasks',
     'rail-mode-quota',
-    'rail-new-terminal',
     'rail-open-pokedex',
-    'rail-toggle-theme',
+    'rail-new-terminal',
     'rail-open-settings',
   ]);
 
-  // Clicking top-left Poké Ball brand button opens the node switcher menu positioned top-right below top edge.
+  // Clicking top-left Poké Ball brand button opens the L2 node switcher menu positioned top-right below top edge.
   fireEvent.click(nodeSwitcherTrigger);
   const switcherMenu = screen.getByTestId('node-switcher-menu');
+  assert.ok(switcherMenu.className.includes('friday-gba-menu'));
   assert.ok(switcherMenu.className.includes('top-1'));
   assert.ok(switcherMenu.className.includes('left-[calc(100%+6px)]'));
   fireEvent.click(nodeSwitcherTrigger);
 
-  // Clicking Workbench switches to tasks (ProjectSidebarRegion handles opening Workbench panel).
+  // Clicking Workbench switches to tasks.
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   assert.equal(onSelectMode.mock.calls[0]?.[0], 'tasks');
 
@@ -567,10 +563,10 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
   assert.equal(onNewTerminal.mock.calls.length, 1);
 
-  // Expanded state hides the duplicate bottom-left `<<` collapse button (collapse lives in drawer header only).
+  // v3.4.2 removes both `>>` collapse/expand button and rail theme toggle.
   assert.equal(screen.queryByTestId('rail-toggle-sidebar'), null);
+  assert.equal(screen.queryByTestId('rail-toggle-theme'), null);
 
-  // Collapsed state shows the bottom-left `>>` expand button so the user can reopen the drawer in one click.
   rerender(
     <SidebarActivityRail
       activeMode="tasks"
@@ -580,10 +576,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
       onToggleSidebar={onToggleSidebar}
     />,
   );
-  const expandBtn = screen.getByTestId('rail-toggle-sidebar');
-  assert.equal(expandBtn.getAttribute('aria-label'), '展开侧边栏');
-  fireEvent.click(expandBtn);
-  assert.equal(onToggleSidebar.mock.calls.length, 1);
+  assert.equal(screen.queryByTestId('rail-toggle-sidebar'), null);
 });
 
 test('SidebarContent persists Projects and Team collapsible section states across remounts and handles corrupt storage safely', () => {

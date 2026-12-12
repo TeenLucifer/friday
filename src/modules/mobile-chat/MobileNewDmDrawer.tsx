@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Loader2, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents';
 import {
@@ -10,6 +10,7 @@ import {
   PokemonAvatar,
   useGroupChat,
   type StartDmTarget,
+  PixelBusyMatrix,
 } from '@/modules/group-chat';
 import { MobileBottomSheet } from '@/modules/mobile-chat/MobileBottomSheet';
 import { useNodes } from '@/modules/nodes';
@@ -173,14 +174,14 @@ export function MobileNewDmDrawer({
           aria-label="搜索成员"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索在线成员"
-          className="h-10 w-full rounded-xl bg-black/[0.05] pl-9 pr-3 text-base text-foreground placeholder:text-muted-foreground/70 focus:outline-none dark:bg-[#0D0F14]"
+          placeholder="搜索在线成员…"
+          className="friday-gba-input h-10 w-full bg-black/[0.05] pl-9 pr-3 text-base text-foreground placeholder:text-muted-foreground/70 focus:outline-none dark:bg-[#0D0F14]"
         />
       </div>
 
       {filteredCandidates.length === 0 ? (
         <div className="py-10 text-center text-sm text-muted-foreground">
-          {query.trim() ? '未找到匹配的在线成员' : '当前暂无在线成员'}
+          {query.trim() ? '无匹配成员' : '暂无在线成员'}
         </div>
       ) : (
         <ul className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
@@ -195,7 +196,7 @@ export function MobileNewDmDrawer({
                   onClick={() => void handleSelectCandidate(item)}
                   className="flex min-h-[56px] w-full items-center gap-3 py-2 text-left transition-colors active:bg-black/[0.04] disabled:opacity-55 dark:active:bg-white/[0.05]"
                 >
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-black/[0.04] dark:bg-[#0D0F14]">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#0D0F14]">
                     <PokemonAvatar
                       taskId={item.taskId}
                       nodeId={item.nodeId}
@@ -208,7 +209,7 @@ export function MobileNewDmDrawer({
                   <span className="min-w-0 flex-1 truncate text-[15px] font-medium text-foreground">
                     {item.name}
                   </span>
-                  {isStarting && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />}
+                  {isStarting && <PixelBusyMatrix className="h-4 w-4 shrink-0 text-muted-foreground" />}
                 </button>
               </li>
             );

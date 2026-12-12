@@ -17,10 +17,14 @@ import {
 import { buildAugmentedCliEnv } from '@/shared/cli-paths.js';
 
 export const SAFE_ADAPTER_SESSION_ID_PATTERN = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9_.\-:]{0,127}$/;
+export const SAFE_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+\-[\]]{0,159}$/;
+export const SAFE_REASONING_EFFORT_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const MANAGED_RULES_MIRROR_HEADER = '<!-- friday:managed-rules-mirror:AGENTS.md -->';
 
 const VERSION_PROBE_TIMEOUT_MS = 2_500;
+export const MODEL_PROBE_TIMEOUT_MS = 4_000;
 const VERSION_TOKEN_REGEX = /\b\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\b/;
+const ANSI_ESCAPE_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 
 let registeredHandoffExtractor: HandoffDigestExtractorFn | null = null;
 
@@ -63,6 +67,122 @@ export function sanitizeSafeCliPath(raw: string | null | undefined): string | nu
   const trimmed = raw.trim();
   if (!trimmed || /[\0\r\n]/.test(trimmed)) return null;
   return trimmed;
+}
+
+/** Validates a model identifier passed to provider CLI flags (rejects leading `-`, whitespace, and control chars). */
+export function sanitizeSafeModelId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('-') || /[\0\r\n\s]/.test(trimmed)) return null;
+  if (!SAFE_MODEL_ID_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** Validates a reasoning effort level passed to provider CLI flags (lowercased canonical slug). */
+export function sanitizeSafeReasoningEffort(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.startsWith('-')) return null;
+  if (!SAFE_REASONING_EFFORT_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Single source of truth for verified per-provider CLI model & reasoning-effort launch flags.
+ * Only emits flags verified against each CLI's real `--help` contract — never guesses unsupported flags.
+ * - `codex`: `-m <model>` & `-c model_reasoning_effort=<effort>`
+ * - `claude`: `--model <model>` & `--effort <effort>`
+ * - `agy`: `--model <model>` & `--effort <effort>`
+ * - `opencode`: `--model <model>` (interactive TUI has no verified effort flag)
+ * - `pi`: `--model <model>` & `--thinking <effort>`
+ * - `gemini`: `--model <model>` (Gemini CLI has no effort flag)
+ */
+export function buildProviderModelLaunchArgs(
+  provider: SupportedAgentProvider,
+  options: { model?: string | null; reasoningEffort?: string | null },
+): string[] {
+  const safeModel = sanitizeSafeModelId(options.model);
+  const safeEffort = sanitizeSafeReasoningEffort(options.reasoningEffort);
+  const args: string[] = [];
+
+  switch (provider) {
+    case 'codex':
+      if (safeModel) args.push('-m', safeModel);
+      if (safeEffort) args.push('-c', `model_reasoning_effort=${safeEffort}`);
+      break;
+    case 'claude':
+    case 'agy':
+      if (safeModel) args.push('--model', safeModel);
+      if (safeEffort) args.push('--effort', safeEffort);
+      break;
+    case 'pi':
+      if (safeModel) args.push('--model', safeModel);
+      if (safeEffort) args.push('--thinking', safeEffort);
+      break;
+    case 'opencode':
+    case 'gemini':
+      if (safeModel) args.push('--model', safeModel);
+      break;
+    default:
+      break;
+  }
+
+  return args;
+}
+
+/** Strips ANSI escape sequences and normalizes carriage-return spinner frames. */
+export function stripAnsiAndSpinnerFrames(raw: string): string {
+  return raw
+    .replace(ANSI_ESCAPE_REGEX, '')
+    .split('\n')
+    .map((line) => {
+      const lastCr = line.lastIndexOf('\r');
+      return lastCr >= 0 ? line.slice(lastCr + 1) : line;
+    })
+    .join('\n');
+}
+
+/** Executes a bounded, non-interactive CLI probe (e.g. `--help`, `models`, `--list-models`) and never throws. */
+export function runCliTextProbe(
+  binaryPath: string,
+  args: readonly string[],
+  options: {
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    timeoutMs?: number;
+    maxBuffer?: number;
+  } = {},
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const platform = options.platform ?? process.platform;
+  const env = buildAugmentedCliEnv({ env: options.env ?? process.env, platform });
+  const timeout = options.timeoutMs ?? MODEL_PROBE_TIMEOUT_MS;
+  const maxBuffer = options.maxBuffer ?? 512 * 1024;
+  return new Promise((resolve) => {
+    const useShell = platform === 'win32' && /\.(?:cmd|bat)$/i.test(binaryPath);
+    try {
+      const child = execFile(
+        binaryPath,
+        [...args],
+        {
+          timeout,
+          maxBuffer,
+          windowsHide: true,
+          shell: useShell,
+          env,
+        },
+        (error, stdout, stderr) => {
+          resolve({
+            ok: !error,
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : '',
+          });
+        },
+      );
+      child.stdin?.end();
+    } catch {
+      resolve({ ok: false, stdout: '', stderr: '' });
+    }
+  });
 }
 
 export function sanitizeAddDirs(addDirs: readonly string[] | undefined): string[] {

@@ -12,14 +12,21 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderMcpInjectionPlan,
+  ProviderModelOption,
+  ProviderModelProbeOptions,
 } from '@/modules/providers/adapter.types.js';
 import {
+  buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   encodeWorkspaceCwdSlug,
   probeCliProviderBinary,
   readRuntimeStatusBusySync,
   resolveTranscriptViaCollector,
+  runCliTextProbe,
   runRegisteredHandoffExtractor,
+  sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
+  stripAnsiAndSpinnerFrames,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
 import {
@@ -109,6 +116,84 @@ export class PiProviderAdapter implements AgentProviderAdapter {
     });
   }
 
+  async probeModels(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]> {
+    const binaryPath = options?.binaryPath?.trim();
+    if (!binaryPath) return [];
+
+    const [modelsProbe, helpProbe] = await Promise.all([
+      runCliTextProbe(binaryPath, ['--list-models'], {
+        env: options?.env,
+        platform: options?.platform,
+        timeoutMs: 4_000,
+      }),
+      runCliTextProbe(binaryPath, ['--help'], {
+        env: options?.env,
+        platform: options?.platform,
+        timeoutMs: 2_500,
+      }),
+    ]);
+
+    const helpText = stripAnsiAndSpinnerFrames(`${helpProbe.stdout}\n${helpProbe.stderr}`);
+    let supportedEfforts: string[] | undefined;
+    if (/--thinking\b/.test(helpText)) {
+      const match = /--thinking\b[\s\S]{0,160}?(?:\(([^)]+)\)|:\s*([a-z,|/\s]+))/i.exec(helpText);
+      const rawList = match?.[1] || match?.[2] || '';
+      const parsed: string[] = [];
+      const seenEfforts = new Set<string>();
+      for (const token of rawList.split(/[,|/\s]+/)) {
+        const clean = sanitizeSafeReasoningEffort(token);
+        if (
+          clean
+          && ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(clean)
+          && !seenEfforts.has(clean)
+        ) {
+          seenEfforts.add(clean);
+          parsed.push(clean);
+        }
+      }
+      supportedEfforts = parsed.length > 0 ? parsed : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+    }
+
+    if (!modelsProbe.ok) {
+      return [];
+    }
+
+    const cleaned = stripAnsiAndSpinnerFrames(modelsProbe.stdout);
+    const models: ProviderModelOption[] = [];
+    const seen = new Set<string>();
+
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || /^[-=─━]+/.test(line)) continue;
+      if (/^(?:provider\b|model\b|usage:|options:|flags:)/i.test(line)) continue;
+
+      const tokens = line.split(/\s+/);
+      let candidate: string | null = null;
+      if (tokens[0]?.includes('/')) {
+        candidate = sanitizeSafeModelId(tokens[0]);
+      } else if (
+        tokens.length >= 2
+        && /^[a-z0-9][a-z0-9_-]*$/i.test(tokens[0])
+        && tokens[0].toLowerCase() !== 'pi-coding-agent'
+        && !/^\d+\.\d+\.\d+(?:[-+].*)?$/.test(tokens[1])
+      ) {
+        candidate = sanitizeSafeModelId(`${tokens[0]}/${tokens[1]}`);
+      }
+
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      models.push({
+        id: candidate,
+        label: candidate,
+        ...(supportedEfforts && supportedEfforts.length > 0
+          ? { supportedReasoningEfforts: [...supportedEfforts] }
+          : {}),
+      });
+    }
+
+    return models;
+  }
+
   syncWorkspaceRulesFile(_workspaceDir: string): void {
     // Pi natively reads AGENTS.md.
   }
@@ -148,7 +233,12 @@ export class PiProviderAdapter implements AgentProviderAdapter {
 
     return {
       command: 'pi',
-      args: [...injection.extraArgs, '--session', sessionFilePath],
+      args: [
+        ...injection.extraArgs,
+        '--session',
+        sessionFilePath,
+        ...buildProviderModelLaunchArgs('pi', ctx),
+      ],
       env: {
         ...injection.env,
         [FRIDAY_PI_SESSION_ID_ENV]: effectiveSessionId,

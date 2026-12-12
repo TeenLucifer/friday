@@ -350,12 +350,10 @@ describe('v3.1.0 Track 3: oversight DM grouping, unread isolation, zero markRead
     mockMarkRead.mockClear();
     fireEvent.click(oversightRow);
 
-    // Message loads cleanly, bottom shows pixel read-only notice banner with ZERO send input box!
+    // Message loads cleanly, bottom shows compact read-only notice banner with ZERO send input box!
     await screen.findByText('契约已对齐完毕，可以联调。');
     const readonlyBanner = screen.getByTestId('group-chat-oversight-readonly-banner');
-    assert.ok(readonlyBanner.textContent?.includes('正在旁观'));
-    assert.ok(readonlyBanner.textContent?.includes('工程 1 号 ↔ 工程 2 号'));
-    assert.ok(readonlyBanner.textContent?.includes('只读模式，不影响双方未读状态'));
+    assert.ok(readonlyBanner.textContent?.includes('旁观模式 · 只读'));
     assert.equal(Boolean(screen.queryByTestId('group-chat-composer-card')), false);
     assert.equal(Boolean(screen.queryByLabelText('发送工作群消息')), false);
 

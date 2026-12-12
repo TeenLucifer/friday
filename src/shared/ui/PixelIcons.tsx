@@ -206,3 +206,171 @@ export function PixelBusyMatrix({ className = 'h-2.5 w-2.5 shrink-0' }: { classN
     </svg>
   );
 }
+
+/** Golden GBA stepped selection triangle cursor (`▶`). */
+export function PixelCursor({ className = '' }: { className?: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      data-pixel-cursor="true"
+      className={`friday-gba-cursor ${className}`.trim()}
+    />
+  );
+}
+
+export type PixelExpBarProps = {
+  /** Progress percentage from 0 to 100. */
+  progress: number;
+  /** Highlights the EXP gauge in champagne gold when at max level. */
+  isMaxLevel?: boolean;
+  className?: string;
+};
+
+/** GBA-style segmented EXP experience bar (cobalt blue while growing, champagne gold at max level). */
+export function PixelExpBar({ progress, isMaxLevel = false, className = '' }: PixelExpBarProps) {
+  const clamped = Number.isFinite(progress) ? Math.max(0, Math.min(100, Math.round(progress))) : 0;
+  return (
+    <div
+      role="progressbar"
+      aria-valuenow={clamped}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      data-pixel-exp-bar="true"
+      data-max-level={isMaxLevel ? 'true' : 'false'}
+      className={`relative h-[7px] w-full overflow-hidden bg-[var(--gba-slot)] ${className}`.trim()}
+      style={{ clipPath: 'var(--gba-cut-sm)' }}
+    >
+      <div
+        className="friday-gba-exp-fill h-full transition-[width] duration-150"
+        style={{
+          width: `${isMaxLevel ? 100 : clamped}%`,
+          backgroundColor: isMaxLevel ? 'var(--gba-gold)' : 'var(--gba-brand)',
+          backgroundImage:
+            'repeating-linear-gradient(to right, transparent 0 6px, rgba(0, 0, 0, 0.22) 6px 7px)',
+        }}
+      />
+    </div>
+  );
+}
+
+/** 24x24 full-color GBA pixel speech bubble icon for the left Activity Rail (消息). */
+export function PixelRailChatIcon({ className = 'h-6 w-6 shrink-0', ...rest }: PixelIconProps) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      data-pixel-icon="rail-chat"
+      data-rail-glyph="true"
+      className={className}
+      {...rest}
+    >
+      <path fill="#18273f" fillRule="evenodd" d="M4 3H20V4H22V6H23V16H22V18H20V19H11V20H9V21H7V22H4V19H3V18H2V16H1V6H2V4H4Z" />
+      <path fill="#5090cd" fillRule="evenodd" d="M4 5H20V6H21V16H20V17H10V18H8V19H6V16H4V15H3V6H4Z" />
+      <path fill="#bce4ff" fillRule="evenodd" d="M4 5H20V6H21V14H19V15H9V16H7V17H6V15H4V14H3V6H4Z" />
+      <path fill="#f0fbff" fillRule="evenodd" d="M5 5H19V6H20V13H5V12H4V6H5Z" />
+      <path fill="#2d537f" fillRule="evenodd" d="M6 9H8V11H6ZM11 9H13V11H11ZM16 9H18V11H16Z" />
+    </svg>
+  );
+}
+
+/** 24x24 full-color GBA pixel adventurer bag icon for the left Activity Rail (工作台). */
+export function PixelRailBagIcon({ className = 'h-6 w-6 shrink-0', ...rest }: PixelIconProps) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      data-pixel-icon="rail-bag"
+      data-rail-glyph="true"
+      className={className}
+      {...rest}
+    >
+      <path fill="#292337" fillRule="evenodd" d="M8 1H16V2H17V4H19V5H20V9H22V11H23V19H22V21H20V22H4V21H2V19H1V11H2V9H4V5H5V4H7V2H8ZM10 3V4H14V3Z" />
+      <path fill="#af552d" fillRule="evenodd" d="M5 7H19V19H18V21H6V20H5ZM2 12H4V19H2ZM20 12H22V19H20Z" />
+      <path fill="#f89c40" fillRule="evenodd" d="M6 6H18V8H19V11H17V12H7V11H5V8H6ZM6 14H18V19H6Z" />
+      <path fill="#ffcd6e" fillRule="evenodd" d="M7 5H17V6H18V9H17V10H7V9H6V6H7ZM7 14H17V15H7ZM2 11H4V15H2ZM20 11H22V15H20Z" />
+      <path fill="#fff0a0" fillRule="evenodd" d="M8 5H15V6H8ZM6 7H8V8H6ZM7 16H9V18H7Z" />
+      <path fill="#563932" fillRule="evenodd" d="M10 10H14V14H10ZM8 16H16V17H8Z" />
+      <path fill="#e7f6ff" fillRule="evenodd" d="M11 11H13V13H11ZM14 17H15V19H14Z" />
+    </svg>
+  );
+}
+
+/** 24x24 full-color GBA pixel energy gauge icon for the left Activity Rail (额度). */
+export function PixelRailGaugeIcon({ className = 'h-6 w-6 shrink-0', ...rest }: PixelIconProps) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      data-pixel-icon="rail-gauge"
+      data-rail-glyph="true"
+      className={className}
+      {...rest}
+    >
+      <path fill="#15263a" fillRule="evenodd" d="M3 5H20V6H21V9H23V16H21V18H20V19H3V18H2V17H1V7H2V6H3Z" />
+      <path fill="#6f91a4" fillRule="evenodd" d="M3 7H19V8H20V16H19V18H3V17H2V8H3ZM21 10H22V15H21Z" />
+      <path fill="#d6e8ec" fillRule="evenodd" d="M3 6H19V7H20V16H3V15H2V8H3Z" />
+      <path fill="#ffffff" fillRule="evenodd" d="M4 6H17V7H4ZM2 8H3V13H2Z" />
+      <path fill="#18364b" fillRule="evenodd" d="M4 8H18V9H19V15H18V16H4Z" />
+      <path fill="#13ac80" fillRule="evenodd" d="M5 9H8V15H5ZM9 9H12V15H9ZM13 9H16V15H13Z" />
+      <path fill="#6cf2a9" fillRule="evenodd" d="M5 9H8V12H5ZM9 9H12V12H9ZM13 9H16V12H13Z" />
+      <path fill="#547487" fillRule="evenodd" d="M17 9H18V15H17Z" />
+    </svg>
+  );
+}
+
+/** 24x24 full-color GBA red Pokédex handheld icon for the left Activity Rail (精灵图鉴). */
+export function PixelRailDexIcon({ className = 'h-6 w-6 shrink-0', ...rest }: PixelIconProps) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      data-pixel-icon="rail-dex"
+      data-rail-glyph="true"
+      className={className}
+      {...rest}
+    >
+      <path fill="#2c2136" fillRule="evenodd" d="M5 1H18V2H20V21H19V22H18V23H5V22H3V3H4V2H5Z" />
+      <path fill="#a93749" fillRule="evenodd" d="M5 2H18V3H19V21H5V20H4V3H5Z" />
+      <path fill="#fa5960" fillRule="evenodd" d="M5 2H17V3H18V19H5V18H4V3H5Z" />
+      <path fill="#ffa09a" fillRule="evenodd" d="M5 2H16V3H5ZM4 4H5V17H4Z" />
+      <path fill="#69273b" fillRule="evenodd" d="M4 9H10V8H12V7H18V8H12V9H10V10H4ZM6 11H17V17H6ZM7 18H10V20H7ZM13 18H17V19H13Z" />
+      <path fill="#ebf8f6" fillRule="evenodd" d="M6 3H9V4H10V7H9V8H6V7H5V4H6ZM7 11H16V16H7Z" />
+      <path fill="#2577b7" fillRule="evenodd" d="M6 4H9V7H6ZM8 12H15V15H8Z" />
+      <path fill="#85eeff" fillRule="evenodd" d="M6 4H8V6H6ZM9 12H15V14H9Z" />
+      <path fill="#ffe47c" fillRule="evenodd" d="M12 4H14V6H12Z" />
+      <path fill="#97f6b5" fillRule="evenodd" d="M15 4H17V6H15Z" />
+    </svg>
+  );
+}
+
+/** 24x24 full-color GBA pixel desktop terminal monitor icon for the left Activity Rail (终端). */
+export function PixelRailTerminalIcon({ className = 'h-6 w-6 shrink-0', ...rest }: PixelIconProps) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      data-pixel-icon="rail-terminal"
+      data-rail-glyph="true"
+      className={className}
+      {...rest}
+    >
+      <path fill="#192237" fillRule="evenodd" d="M3 3H20V4H21V17H20V18H15V19H20V20H22V22H1V20H3V19H8V18H3V17H2V4H3Z" />
+      <path fill="#8393b8" fillRule="evenodd" d="M3 5H20V16H19V17H4V16H3ZM10 17H14V20H10ZM3 20H20V21H3Z" />
+      <path fill="#d5e1ff" fillRule="evenodd" d="M4 4H19V5H20V15H3V5H4ZM5 19H18V20H5Z" />
+      <path fill="#233450" fillRule="evenodd" d="M5 6H18V14H5Z" />
+      <path fill="#65f6c0" fillRule="evenodd" d="M7 7H9V8H10V9H11V11H10V12H9V13H7V11H9V9H7ZM12 11H16V13H12Z" />
+      <path fill="#5a76a2" fillRule="evenodd" d="M6 15H11V16H6Z" />
+      <path fill="#baff91" fillRule="evenodd" d="M17 15H19V16H17Z" />
+    </svg>
+  );
+}

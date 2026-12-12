@@ -323,7 +323,7 @@ export function FridaySelect({
         data-testid={testId ? `${testId}-menu` : undefined}
         data-placement={menuPlacement.placement}
         style={menuPlacement.style}
-        className={`overflow-y-auto rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 text-popover-foreground shadow-xl ${menuClassName}`}
+        className={`overflow-y-auto friday-gba-menu friday-gba-step-enter p-2 text-popover-foreground ${menuClassName}`}
       >
         {options.length === 0 ? (
           <div className="px-2.5 py-1.5 text-xs text-muted-foreground">暂无可选项</div>
@@ -367,16 +367,23 @@ export function FridaySelect({
                     event.preventDefault();
                   }}
                   onClick={() => selectOptionAt(index)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg text-left transition-colors ${OPTION_TEXT_CLASSES[size]} ${
+                  className={`relative flex w-full items-center justify-between gap-2 pl-5 pr-2.5 text-left transition-colors ${OPTION_TEXT_CLASSES[size]} ${
                     option.disabled
                       ? 'cursor-not-allowed text-muted-foreground/50'
                       : isSelected
-                        ? 'bg-[var(--surface-active)] font-medium text-primary'
+                        ? 'bg-[var(--gba-cta)] font-medium text-primary'
                         : isHighlighted
-                          ? 'bg-[var(--surface-hover)] text-foreground'
-                          : 'text-popover-foreground hover:bg-[var(--surface-hover)]'
+                          ? 'bg-[var(--gba-cta)] text-foreground'
+                          : 'text-popover-foreground hover:bg-[var(--gba-cta)]'
                   }`}
+                  style={isSelected || isHighlighted ? { clipPath: 'var(--gba-cut-sm)' } : undefined}
                 >
+                  {(isHighlighted || (isSelected && highlightedIndex < 0)) && !option.disabled && (
+                    <span
+                      aria-hidden="true"
+                      className="friday-gba-cursor absolute left-1.5 top-1/2 -translate-y-1/2"
+                    />
+                  )}
                   <span className="flex min-w-0 flex-1 items-center gap-1.5">
                     {option.icon && (
                       <span
@@ -438,7 +445,7 @@ export function FridaySelect({
           }
         }}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex items-center justify-between rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:border-primary/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
+        className={`inline-flex items-center justify-between friday-gba-input font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {selectedOption?.icon && (

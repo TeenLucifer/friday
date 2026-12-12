@@ -7,9 +7,9 @@ import { useTheme } from '@/shared/context/ThemeContext';
 import { isRemoteNode } from '@/shared/nodeRouting';
 import { useCodeEditorSettings } from '@/modules/code-editor/hooks/useCodeEditorSettings';
 import { useEditorDocument } from '@/modules/code-editor/hooks/useEditorDocument';
-import ImagePreview from '@/modules/code-editor/ImagePreview';
 import SourceEditor from '@/modules/code-editor/SourceEditor';
 import VditorMarkdown from '@/modules/code-editor/VditorMarkdown';
+import { ImageLightboxModal } from '@/shared/ui';
 import type { CodeEditorFile } from '@/shared/types';
 import '@/modules/code-editor/editor.css';
 
@@ -53,6 +53,7 @@ export default function CodeEditor({
   const [mode, setMode] = useState({ key: '', source: false });
   // Shows a non-blocking inline confirmation bar instead of browser window.confirm when closing with unsaved edits.
   const [confirmingClose, setConfirmingClose] = useState(false);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
 
   const activeFile = document.file;
   const activeKey = `${activeFile.projectId}:${activeFile.path}`;
@@ -310,7 +311,29 @@ export default function CodeEditor({
             )
           ) : document.kind === 'image' ? (
             document.mediaUrl ? (
-              <ImagePreview key={document.mediaUrl} src={document.mediaUrl} name={activeFile.name} />
+              <div className="flex h-full w-full flex-col items-center justify-center bg-[var(--surface-chat)] p-6">
+                <button
+                  type="button"
+                  onClick={() => setImageLightboxOpen(true)}
+                  aria-label={`全屏预览 ${activeFile.name}`}
+                  className="group relative max-h-full max-w-full cursor-zoom-in overflow-hidden border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-2 shadow-sm transition-colors hover:border-primary/50"
+                  style={{ clipPath: 'var(--gba-cut)' }}
+                >
+                  <img
+                    key={document.mediaUrl}
+                    src={document.mediaUrl}
+                    alt={activeFile.name}
+                    className="max-h-[75vh] max-w-full object-contain"
+                  />
+                </button>
+                {imageLightboxOpen && (
+                  <ImageLightboxModal
+                    src={document.mediaUrl}
+                    filename={activeFile.name}
+                    onClose={() => setImageLightboxOpen(false)}
+                  />
+                )}
+              </div>
             ) : (
               <div className="grid h-full place-items-center text-sm text-muted-foreground">
                 {document.error || t('filePreview.error', 'Unable to display this file.')}

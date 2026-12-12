@@ -2,21 +2,14 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import {
   AlertTriangle,
-  AtSign,
   ChevronDown,
   ChevronUp,
   Copy,
   CornerUpLeft,
-  Download,
-  ExternalLink,
   FileCode2,
   Image as ImageIcon,
-  Info,
-  Link2,
-  MessageSquare,
   RefreshCw,
-  Terminal,
-  ZoomIn,
+  Trash2,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
@@ -33,12 +26,15 @@ import {
   resolveArtifactNodeId,
   type ResolvedArtifactTarget,
 } from '@/modules/group-chat/artifactRouting';
-import { formatOwnerDisplayName } from '@/modules/group-chat/channelDisplay';
+import {
+  formatOwnerDisplayName,
+  isAgentToAgentDmChannel,
+  isArchivedProjectChannel,
+} from '@/modules/group-chat/channelDisplay';
 import {
   buildQuoteExcerpt,
   copyImageAttachmentToClipboard,
   copyTextToClipboard,
-  downloadImageBlobUrl,
   readCurrentWindowSelectionText,
   type ComposerReplyQuote,
 } from '@/modules/group-chat/chatContextMenuHelpers';
@@ -69,8 +65,6 @@ import {
 import {
   formatStructuredMentionPreview,
   hasStructuredMentionPlaceholder,
-  resolveNodeMachineBadge,
-  resolvePreferredStructuredMentionId,
   resolveStructuredMentionBadges,
   type ResolvedStructuredMentionBadge,
   type ResolveStructuredMentionContext,
@@ -85,6 +79,7 @@ import {
 } from '@/shared/nodeRouting';
 import {
   AppContextMenu,
+  ConfirmDialog,
   ImageLightboxModal,
   useContextMenu,
   type ContextMenuItem,
@@ -132,8 +127,14 @@ type GroupChatMessageCardProps = {
   onOpenTerminal?: (target: OpenMessageTerminalTarget) => void;
   /** Phase 1 lightweight quote-reply callback invoked from the message context menu. */
   onQuoteMessage?: (quote: ComposerReplyQuote) => void;
+  /** Deletes a single message after confirmation (returns `{ ok, error? }`). */
+  onDeleteMessage?: (msgUid: string) => Promise<{ ok: boolean; error?: string } | void> | void;
+  /** Explicit read-only lock (archived project, oversight DM, offline owner node) disables quote & delete actions. */
+  readOnly?: boolean;
   /** Programmatically inserts a structured `@` mention pill for this sender into the composer. */
   onMentionSender?: (attrs: FridayMentionAttrs) => void;
+  /** Opens the channel-wide image gallery lightbox starting at the clicked image. */
+  onPreviewImage?: (payload: { src: string; filename: string; key: string; msgUid: string }) => void;
   /** True while temporarily flashing this bubble after jumping from message search. */
   highlighted?: boolean;
 };
@@ -312,7 +313,6 @@ type MessageContextMenuData =
   | {
       kind: 'bubble';
       selectedText: string;
-      linkHref: string | null;
     }
   | {
       kind: 'image';
@@ -398,10 +398,7 @@ function BubbleAssetImage({
           className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-muted/50 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
         >
           <RefreshCw className="h-3.5 w-3.5 shrink-0 text-primary/80" />
-          <span className="truncate">图片同步中 · 点击重试</span>
-          <span className="hidden max-w-[140px] truncate font-mono text-[10px] opacity-70 sm:inline">
-            ({item.displayName})
-          </span>
+          <span className="truncate">图片加载失败 · 重试</span>
         </button>
       );
     }
@@ -510,12 +507,37 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onStartDirectMessage,
   onOpenTerminal,
   onQuoteMessage,
-  onMentionSender,
+  onDeleteMessage,
+  readOnly = false,
+  onMentionSender: _onMentionSender,
+  onPreviewImage,
   highlighted = false,
 }: GroupChatMessageCardProps) {
   void _senderLevel;
-  const { nodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
+  void _onMentionSender;
+  const { nodes, selfPeerId } = useNodes();
   const groupChatContext = useGroupChatOptional();
+  const contextChannelForMessage =
+    groupChatContext?.channels?.find((ch) => ch.id === message.channelId)
+    ?? (groupChatContext?.activeChannel?.id === message.channelId ? groupChatContext.activeChannel : null);
+  const isContextChannelReadOnly = Boolean(
+    (contextChannelForMessage
+      && (isArchivedProjectChannel(contextChannelForMessage)
+        || isAgentToAgentDmChannel(contextChannelForMessage)
+        || Boolean(contextChannelForMessage.ownerOffline)))
+    || isAgentToAgentDmChannel({
+      id: message.channelId,
+      kind: message.channelId.startsWith('dm:') ? 'dm' : 'group',
+      participants: contextChannelForMessage?.participants ?? [],
+    }),
+  );
+  const isEffectiveReadOnly = Boolean(readOnly || isContextChannelReadOnly);
+  const effectiveDeleteMessage = isEffectiveReadOnly
+    ? undefined
+    : onDeleteMessage
+      ?? (groupChatContext?.deleteMessage
+        ? (uid: string) => groupChatContext.deleteMessage!(uid, message.channelId)
+        : undefined);
   const effectiveAgentAvatarIndex = agentAvatarIndex ?? groupChatContext?.agentAvatarIndex ?? null;
   const blobSyncVersion = groupChatContext?.blobSyncVersion ?? 0;
   const isOwner = message.senderType === 'owner';
@@ -692,6 +714,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     filename: string;
   } | null>(null);
   const contextMenu = useContextMenu<MessageContextMenuData>();
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [isDeletingMessage, setIsDeletingMessage] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const assetImages: BubbleImageItem[] = [];
   const fileArtifacts: BubbleFileItem[] = [];
@@ -778,33 +803,12 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const fullCopyMarkdown = isReport
     ? [message.background?.trim(), message.conclusion?.trim()].filter(Boolean).join('\n\n') || message.content
     : message.content;
-  const resolvedSenderAgentId = messageAgentId || authoritativeAgentMeta?.id?.trim() || null;
-  const normalizedTargetNodeId = normalizePeerId(targetNodeId, selfPeerId);
-  const senderMentionId = !isUser && !isSystem && (resolvedSenderAgentId || dmTaskId || message.sessionId)
-    ? resolvePreferredStructuredMentionId({
-        nodeId: normalizedTargetNodeId,
-        taskId: dmTaskId || resolvedSenderAgentId || '',
-        agentId: resolvedSenderAgentId,
-        sessionId: message.sessionId,
-        authMeta: authoritativeAgentMeta,
-      })
-    : null;
-  const senderNodeTag = resolveNodeMachineBadge(
-    normalizedTargetNodeId,
-    message.nodeName,
-    effectiveMentionContext.nodes,
-  );
 
   const handleBubbleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
-    const targetEl = event.target instanceof Element ? event.target : null;
-    const anchorEl = targetEl?.closest?.('a[href]') as HTMLAnchorElement | null;
-    const rawHref = anchorEl?.getAttribute('href')?.trim() || '';
-    const linkHref = rawHref && !rawHref.startsWith('#') ? (rawHref || anchorEl?.href?.trim() || null) : null;
     // Snapshot the active window selection immediately on contextmenu so menu focus/click never loses it.
     contextMenu.open(event, {
       kind: 'bubble',
       selectedText: readCurrentWindowSelectionText(),
-      linkHref,
     });
   };
 
@@ -835,242 +839,120 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     });
   };
 
+  const handleConfirmDeleteMessage = async () => {
+    if (!effectiveDeleteMessage || isDeletingMessage) return;
+    setIsDeletingMessage(true);
+    setDeleteError(null);
+    try {
+      const result = await effectiveDeleteMessage(message.msgUid);
+      if (result && result.ok === false) {
+        setDeleteError(result.error || '删除消息失败，请稍后重试');
+        return;
+      }
+      setDeleteConfirmOpen(false);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : '删除消息失败，请稍后重试');
+    } finally {
+      setIsDeletingMessage(false);
+    }
+  };
+
+  // Locked v3.4.2 message context menu: strictly 3 actions — 复制 / 引用 / 删除.
   const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
     const data = contextMenu.state?.data;
     if (!data) return [];
 
-    if (data.kind === 'image') {
-      const { image } = data;
-      const items: ContextMenuItem[] = [
-        {
-          id: 'preview-image',
-          label: '预览大图',
-          icon: <ZoomIn className="h-3.5 w-3.5" />,
-          disabled: !image.blobUrl,
-          onSelect: () => {
-            if (image.blobUrl) {
-              setLightboxImage({ src: image.blobUrl, filename: image.displayName });
-            }
-          },
-        },
-        {
-          id: 'copy-image',
-          label: '复制图片',
-          icon: <ImageIcon className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            void copyImageAttachmentToClipboard({
-              blobUrl: image.blobUrl ?? '',
-              fallbackText: image.openPath || image.displayName,
-            });
-          },
-        },
-        {
-          id: 'download-image',
-          label: '下载原图',
-          icon: <Download className="h-3.5 w-3.5" />,
-          disabled: !image.blobUrl,
-          onSelect: () => {
-            if (image.blobUrl) {
-              downloadImageBlobUrl(image.blobUrl, image.displayName);
-            }
-          },
-        },
-        { type: 'separator', id: 'sep-image-message' },
-        {
-          id: 'copy-full',
-          label: '复制全文',
-          icon: <Copy className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            void copyTextToClipboard(fullCopyMarkdown);
-          },
-        },
-      ];
-      if (onQuoteMessage && !isSystem) {
-        items.push({
-          id: 'quote-reply',
-          label: '引用回复',
-          icon: <CornerUpLeft className="h-3.5 w-3.5" />,
-          onSelect: handleTriggerQuoteReply,
-        });
-      }
-      return items;
-    }
-
-    const items: ContextMenuItem[] = [];
-    if (data.selectedText) {
-      items.push({
-        id: 'copy-selection',
-        label: '复制选中文本',
+    const items: ContextMenuItem[] = [
+      {
+        id: 'copy',
+        label: '复制',
         icon: <Copy className="h-3.5 w-3.5" />,
         onSelect: () => {
-          void copyTextToClipboard(data.selectedText);
+          if (data.selectedText) {
+            void copyTextToClipboard(data.selectedText);
+            return;
+          }
+          if (data.kind === 'image') {
+            void copyImageAttachmentToClipboard({
+              blobUrl: data.image.blobUrl ?? '',
+              fallbackText: data.image.openPath || data.image.displayName,
+            });
+            return;
+          }
+          void copyTextToClipboard(fullCopyMarkdown);
         },
-      });
-    }
-    if (data.linkHref) {
-      const targetHref = data.linkHref;
-      items.push(
-        {
-          id: 'open-link-new-tab',
-          label: '新标签页打开链接',
-          icon: <ExternalLink className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            if (typeof window !== 'undefined' && typeof window.open === 'function') {
-              window.open(targetHref, '_blank', 'noopener,noreferrer');
-            }
-          },
-        },
-        {
-          id: 'copy-link-url',
-          label: '复制链接地址',
-          icon: <Link2 className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            void copyTextToClipboard(targetHref);
-          },
-        },
-        { type: 'separator', id: 'sep-link-actions' },
-      );
-    }
-    items.push({
-      id: 'copy-full',
-      label: '复制全文',
-      icon: <Copy className="h-3.5 w-3.5" />,
-      onSelect: () => {
-        void copyTextToClipboard(fullCopyMarkdown);
       },
-    });
-    if (onQuoteMessage && !isSystem) {
+    ];
+
+    if (!isEffectiveReadOnly && onQuoteMessage && !isSystem) {
       items.push({
         id: 'quote-reply',
-        label: '引用回复',
+        label: '引用',
         icon: <CornerUpLeft className="h-3.5 w-3.5" />,
         onSelect: handleTriggerQuoteReply,
       });
     }
 
-    if (!isUser && !isSystem) {
-      const senderItems: ContextMenuItem[] = [];
-      if (onMentionSender && senderMentionId) {
-        senderItems.push({
-          id: 'mention-sender',
-          label: '@提及发送者',
-          icon: <AtSign className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            onMentionSender({
-              id: senderMentionId,
-              label: senderDisplayName || dmTaskId || senderMentionId,
-              nodeTag: senderNodeTag,
-              nodeId: normalizedTargetNodeId,
-              taskId: dmTaskId || '',
-              sessionId: message.sessionId ?? null,
-              avatarPokemonId: resolvedSenderPokemonId,
-              isOwner,
-              isAll: false,
-            });
-          },
-        });
-      }
-      if (onStartDirectMessage && (dmTaskId || resolvedSenderAgentId)) {
-        senderItems.push({
-          id: 'dm-sender',
-          label: '私聊发送者',
-          icon: <MessageSquare className="h-3.5 w-3.5" />,
-          onSelect: () => {
-            onStartDirectMessage({
-              ...(resolvedSenderAgentId
-                ? {
-                    toAgentId: resolvedSenderAgentId,
-                    toMemberId: `agent:${normalizedTargetNodeId}:${resolvedSenderAgentId}`,
-                  }
-                : {}),
-              ...(dmTaskId ? { toTaskId: dmTaskId } : {}),
-              toNodeId: normalizedTargetNodeId,
-              ...(message.sessionId ? { toSessionId: message.sessionId } : {}),
-            });
-          },
-        });
-      }
-      if (onOpenTerminal && dmTaskId) {
-        const isSenderNodeOffline =
-          isRemoteNode(normalizedTargetNodeId, selfPeerId)
-          && (
-            Boolean(contextIsNodeOffline?.(normalizedTargetNodeId))
-            || nodes.some(
-              (n) =>
-                normalizePeerId(n.id, selfPeerId) === normalizedTargetNodeId
-                && !n.isLocal
-                && n.status !== 'online',
-            )
-            || Boolean(
-              mentionContext?.nodes?.some(
-                (n) =>
-                  normalizePeerId(n.nodeId, selfPeerId) === normalizedTargetNodeId
-                  && !n.isLocal
-                  && n.reachable === false,
-              ),
-            )
-          );
-        senderItems.push({
-          id: 'open-terminal',
-          label: isSenderNodeOffline ? '打开该员工终端（节点离线）' : '打开该员工终端',
-          icon: <Terminal className="h-3.5 w-3.5" />,
-          disabled: isSenderNodeOffline,
-          onSelect: () => {
-            if (isSenderNodeOffline) return;
-            onOpenTerminal({
-              taskId: dmTaskId,
-              nodeId: targetNodeId,
-              sessionId: message.sessionId ?? null,
-              provider: message.provider ?? null,
-              label: senderDisplayName || message.taskTitle || dmTaskId,
-            });
-          },
-        });
-      }
-      if (senderItems.length > 0) {
-        items.push({ type: 'separator', id: 'sep-sender-actions' }, ...senderItems);
-      }
+    if (!isEffectiveReadOnly && effectiveDeleteMessage) {
+      items.push({
+        id: 'delete-message',
+        label: '删除',
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        onSelect: () => {
+          setDeleteError(null);
+          setDeleteConfirmOpen(true);
+        },
+      });
     }
 
     return items;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    contextIsNodeOffline,
     contextMenu.state,
-    dmTaskId,
+    effectiveDeleteMessage,
     fullCopyMarkdown,
-    isOwner,
+    isEffectiveReadOnly,
     isSystem,
-    isUser,
-    mentionContext?.nodes,
     message.msgUid,
-    message.provider,
-    message.sessionId,
-    message.taskTitle,
-    nodes,
-    normalizedTargetNodeId,
-    onMentionSender,
-    onOpenTerminal,
     onQuoteMessage,
-    onStartDirectMessage,
     quoteSenderName,
-    resolvedSenderAgentId,
-    resolvedSenderPokemonId,
-    selfPeerId,
-    senderDisplayName,
-    senderMentionId,
-    senderNodeTag,
-    targetNodeId,
   ]);
 
   const contextMenuPortal = (
-    <AppContextMenu
-      anchor={contextMenu.state?.anchor ?? null}
-      items={contextMenuItems}
-      onClose={contextMenu.close}
-      ariaLabel="消息操作菜单"
-      testId={`group-message-context-menu-${message.msgUid}`}
-    />
+    <>
+      <AppContextMenu
+        anchor={contextMenu.state?.anchor ?? null}
+        items={contextMenuItems}
+        onClose={contextMenu.close}
+        ariaLabel="消息操作菜单"
+        testId={`group-message-context-menu-${message.msgUid}`}
+      />
+      {deleteConfirmOpen ? (
+        <ConfirmDialog
+          open={deleteConfirmOpen}
+          onOpenChange={(nextOpen) => {
+            if (isDeletingMessage) return;
+            setDeleteConfirmOpen(nextOpen);
+            if (!nextOpen) setDeleteError(null);
+          }}
+          title="删除消息"
+          description="确认删除这条消息？删除后将无法恢复。"
+          confirmLabel={isDeletingMessage ? '删除中…' : '删除'}
+          cancelLabel="取消"
+          danger
+          loading={isDeletingMessage}
+          onConfirm={handleConfirmDeleteMessage}
+          testId={`group-message-delete-confirm-${message.msgUid}`}
+        >
+          {deleteError ? (
+            <p className="mt-2 rounded bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+              {deleteError}
+            </p>
+          ) : null}
+        </ConfirmDialog>
+      ) : null}
+    </>
   );
 
   const renderArtifacts = (withTopBorder: boolean) => {
@@ -1092,7 +974,18 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 item={item}
                 single={singleImage}
                 blobSyncVersion={blobSyncVersion}
-                onPreview={({ src, filename }) => setLightboxImage({ src, filename })}
+                onPreview={({ src, filename }) => {
+                  if (onPreviewImage) {
+                    onPreviewImage({
+                      src,
+                      filename,
+                      key: `${message.msgUid}::${item.key}`,
+                      msgUid: message.msgUid,
+                    });
+                  } else {
+                    setLightboxImage({ src, filename });
+                  }
+                }}
                 onFallbackOpen={(path, targetNodeId) => onOpenArtifact(path, targetNodeId)}
                 onImageContextMenu={handleImageContextMenu}
               />
@@ -1116,7 +1009,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   type="button"
                   title={`在工作区打开 ${path}`}
                   onClick={() => onOpenArtifact(path, nodeId)}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-black/[0.05] px-2.5 py-1 font-mono text-[11px] text-foreground/90 transition-colors hover:bg-black/[0.09] dark:bg-white/[0.06] dark:hover:bg-white/[0.11]"
+                  className="inline-flex max-w-full items-center gap-1.5 bg-black/[0.05] px-2.5 py-1 font-mono text-[11px] text-foreground/90 transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-black/[0.09] dark:bg-white/[0.06] dark:hover:bg-white/[0.11]"
                 >
                   {isImg ? (
                     <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary/80" />
@@ -1197,47 +1090,43 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         <div
           data-testid={`group-message-bubble-${message.msgUid}`}
           onContextMenu={handleBubbleContextMenu}
-          className={`w-fit max-w-[80%] border text-xs transition-colors ${
+          className={`w-fit max-w-[80%] border text-xs transition-colors [clip-path:var(--gba-cut-sm)] ${
             isAlert
-              ? 'rounded-lg border-destructive/40 bg-destructive/10 px-4 py-2.5 shadow-sm'
-              : 'rounded-lg border-border/60 bg-muted/45 px-3.5 py-1.5'
+              ? 'border-destructive/40 bg-destructive/10 px-4 py-2.5 shadow-sm'
+              : 'border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3.5 py-1.5'
           }`}
         >
-          <header className="mb-1 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
-            <span
-              className={`inline-flex items-center gap-1 font-medium ${
-                isAlert ? 'text-destructive' : 'text-muted-foreground'
-              }`}
-            >
-              {isAlert ? (
-                <AlertTriangle className="h-3 w-3 shrink-0" />
-              ) : (
-                <Info className="h-3 w-3 shrink-0" />
+          {(isAlert || sourceLabel || timeLabel) && (
+            <header className="mb-1 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+              {isAlert && (
+                <span className="inline-flex items-center gap-1 font-medium text-destructive">
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span>系统提示</span>
+                </span>
               )}
-              <span>系统提示</span>
-            </span>
 
-            {sourceLabel && (
-              <button
-                type="button"
-                disabled={!message.taskId || !onFocusTask}
-                onClick={() => {
-                  if (message.taskId && onFocusTask) {
-                    onFocusTask(message.taskId, message.nodeId);
-                  }
-                }}
-                className="truncate text-[11px] text-muted-foreground/85 transition-colors hover:text-primary disabled:cursor-default disabled:hover:text-muted-foreground/85"
-              >
-                · {sourceLabel}
-              </button>
-            )}
+              {sourceLabel && (
+                <button
+                  type="button"
+                  disabled={!message.taskId || !onFocusTask}
+                  onClick={() => {
+                    if (message.taskId && onFocusTask) {
+                      onFocusTask(message.taskId, message.nodeId);
+                    }
+                  }}
+                  className="truncate text-[11px] text-muted-foreground/85 transition-colors hover:text-primary disabled:cursor-default disabled:hover:text-muted-foreground/85"
+                >
+                  {isAlert ? `· ${sourceLabel}` : sourceLabel}
+                </button>
+              )}
 
-            {timeLabel && (
-              <time className="font-pixel text-[9px] text-muted-foreground/75" dateTime={message.createdAt}>
-                {timeLabel}
-              </time>
-            )}
-          </header>
+              {timeLabel && (
+                <time className="font-pixel text-[9px] text-muted-foreground/75" dateTime={message.createdAt}>
+                  {timeLabel}
+                </time>
+              )}
+            </header>
+          )}
 
           <CollapsibleContent
             key={`content:${message.msgUid}`}
@@ -1283,7 +1172,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           <div
             data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
-            className="w-fit max-w-full min-w-0 rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors"
+            className="w-fit max-w-full min-w-0 border border-primary/25 bg-primary/15 px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors [clip-path:var(--gba-cut)]"
           >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
@@ -1445,16 +1334,16 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
         <div
           data-testid={`group-message-bubble-${message.msgUid}`}
-            onContextMenu={handleBubbleContextMenu}
-            className={`w-fit max-w-full min-w-0 rounded-[16px] rounded-tl-[5px] bg-[var(--surface-bubble)] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors ${
-              isReport ? 'min-w-[min(320px,100%)]' : ''
-            }`}
-          >
+          onContextMenu={handleBubbleContextMenu}
+          className={`w-fit max-w-full min-w-0 bg-[var(--surface-bubble)] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors [clip-path:var(--gba-cut)] ${
+            isReport ? 'min-w-[min(320px,100%)]' : ''
+          }`}
+        >
             {renderStructuredMentionStrip()}
             {isReport ? (
               <div data-testid="group-report-card" className="space-y-2">
                 {message.background && (
-                  <div className="rounded-xl bg-black/[0.04] px-3 py-2 dark:bg-white/[0.04]">
+                  <div className="bg-black/[0.04] px-3 py-2 [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.04]">
                     <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                       背景
                     </div>
@@ -1473,7 +1362,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 )}
 
                 {message.conclusion && (
-                  <div className="rounded-xl bg-black/[0.04] px-3 py-2 dark:bg-white/[0.04]">
+                  <div className="bg-black/[0.04] px-3 py-2 [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.04]">
                     <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary">
                       结论
                     </div>

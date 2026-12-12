@@ -12,13 +12,20 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderMcpInjectionPlan,
+  ProviderModelOption,
+  ProviderModelProbeOptions,
 } from '@/modules/providers/adapter.types.js';
 import {
+  buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   probeCliProviderBinary,
   resolveTranscriptViaCollector,
+  runCliTextProbe,
   runRegisteredHandoffExtractor,
   sanitizeAddDirs,
+  sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
+  stripAnsiAndSpinnerFrames,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
 import { readAgyConversationSummary } from '@/modules/providers/list/agy/agy-session-synchronizer.provider.js';
@@ -44,6 +51,78 @@ export class AgyProviderAdapter implements AgentProviderAdapter {
       env,
       platform,
     });
+  }
+
+  async probeModels(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]> {
+    const binaryPath = options?.binaryPath?.trim();
+    if (!binaryPath) return [];
+
+    const [modelsProbe, helpProbe] = await Promise.all([
+      runCliTextProbe(binaryPath, ['models'], {
+        env: options?.env,
+        platform: options?.platform,
+        timeoutMs: 4_000,
+      }),
+      runCliTextProbe(binaryPath, ['--help'], {
+        env: options?.env,
+        platform: options?.platform,
+        timeoutMs: 2_500,
+      }),
+    ]);
+
+    const helpText = stripAnsiAndSpinnerFrames(`${helpProbe.stdout}\n${helpProbe.stderr}`);
+    let supportedEfforts: string[] | undefined;
+    if (/--effort\b/.test(helpText)) {
+      const match = /--effort\b[^\n]*\(([^)]+)\)/.exec(helpText);
+      const parsed: string[] = [];
+      const seenEfforts = new Set<string>();
+      if (match?.[1]) {
+        for (const raw of match[1].split(/[|,/\s]+/)) {
+          const clean = sanitizeSafeReasoningEffort(raw);
+          if (clean && !seenEfforts.has(clean)) {
+            seenEfforts.add(clean);
+            parsed.push(clean);
+          }
+        }
+      }
+      if (parsed.length > 0) {
+        supportedEfforts = parsed;
+      }
+    }
+
+    if (!modelsProbe.ok) {
+      return [];
+    }
+
+    const cleaned = stripAnsiAndSpinnerFrames(modelsProbe.stdout);
+    const models: ProviderModelOption[] = [];
+    const seen = new Set<string>();
+    const bakedEffortSuffixRegex = /-(?:none|minimal|low|medium|high|xhigh|max)$/i;
+
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^(?:usage|flags|available|fetching|error|model\s+name)\b/i.test(line)) continue;
+      const parts = line.includes('\t') ? line.split('\t') : line.split(/\s{2,}/);
+      const id = sanitizeSafeModelId(parts[0]);
+      if (!id || seen.has(id)) continue;
+      // Ignore plain version banners (e.g. `agy 1.2.3`) or single words with no hyphen/dot/slash.
+      if (parts.length === 1 && !/[-./:]/.test(id)) continue;
+      const label = parts.slice(1).join(' ').trim() || id;
+      if (/^\d+\.\d+\.\d+/.test(label)) continue;
+      seen.add(id);
+
+      const hasBakedEffort = bakedEffortSuffixRegex.test(id);
+      models.push({
+        id,
+        label,
+        ...(!hasBakedEffort && supportedEfforts && supportedEfforts.length > 0
+          ? { supportedReasoningEfforts: [...supportedEfforts] }
+          : {}),
+      });
+    }
+
+    return models;
   }
 
   syncWorkspaceRulesFile(_workspaceDir: string): void {
@@ -87,6 +166,7 @@ export class AgyProviderAdapter implements AgentProviderAdapter {
     if (ctx.bypassPermissions) {
       args.push('--dangerously-skip-permissions');
     }
+    args.push(...buildProviderModelLaunchArgs('agy', ctx));
 
     return {
       command: 'agy',

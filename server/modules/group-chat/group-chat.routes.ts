@@ -692,6 +692,40 @@ export function createGroupChatRouter(
     response.status(result.deduplicated ? 200 : 201).json(result);
   }));
 
+  router.delete('/messages/:msgUid', asyncHandler(async (request, response) => {
+    const isLocalDispatch = (request as Request & { isLocalDispatch?: boolean }).isLocalDispatch === true;
+    let callerActorKey: string;
+    if (isLocalDispatch) {
+      const rawActorToken = extractMcpActorTokenFromHeaders(request.headers);
+      const verified = rawActorToken
+        ? verifyMcpActorToken(rawActorToken, getOrCreateLocalDispatchToken())
+        : null;
+      if (!verified) {
+        throw new AppError('Authenticated user JWT or valid X-Friday-Actor-Token is required to delete a message', {
+          code: 'DELETE_MESSAGE_ACTOR_REQUIRED',
+          statusCode: 403,
+        });
+      }
+      callerActorKey = verified.actorKey;
+    } else {
+      callerActorKey = USER_GLOBAL_ID;
+    }
+
+    const msgUid = String(request.params.msgUid ?? '').trim();
+    if (!msgUid) {
+      throw new AppError('msgUid is required', {
+        code: 'INVALID_MSG_UID',
+        statusCode: 400,
+      });
+    }
+
+    const result = service.deleteMessage({
+      msgUid,
+      callerActorKey,
+    });
+    response.status(200).json(result);
+  }));
+
   const handleChannelReadRequest = (
     channelId: string,
     readerId: string,
@@ -785,6 +819,9 @@ export function createGroupChatRouter(
     const unsubscribe = service.subscribeDesktopNotifications((notification) => {
       writeEvent('notification', notification);
     });
+    const unsubscribeDeleted = service.subscribeMessageDeleted((event) => {
+      writeEvent('message_deleted', event);
+    });
 
     const heartbeat = setInterval(() => {
       if (response.writableEnded) return;
@@ -795,6 +832,7 @@ export function createGroupChatRouter(
     const cleanup = () => {
       clearInterval(heartbeat);
       unsubscribe();
+      unsubscribeDeleted();
     };
 
     request.on('close', cleanup);

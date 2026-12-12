@@ -78,6 +78,21 @@ import { IS_PLATFORM } from '@/shared/utils';
 export const GROUP_MAIN_CHANNEL_ID = 'group' as const;
 export const GROUP_CHAT_DRAFTS_STORAGE_KEY = 'friday.v3.groupChat.drafts';
 export const GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY = 'friday.v3.groupChat.activeChannelId';
+export const FRIDAY_GROUP_MESSAGE_DELETED_EVENT = 'friday:group-chat-message-deleted' as const;
+
+export type DeleteGroupMessageEventDetail = {
+  msgUid: string;
+  channelId: string;
+  deletedAt?: string;
+};
+
+export type DeleteGroupMessageResult = {
+  ok: boolean;
+  msgUid: string;
+  channelId: string;
+  deletedAt?: string;
+  error?: string;
+};
 
 const MAX_ACTIVE_TOASTS = 2;
 const TOAST_AUTO_DISMISS_MS = 4_500;
@@ -136,6 +151,16 @@ type GroupWsIncomingFrame =
       channelId?: string;
       channel?: GroupChannelSummary;
       message?: GroupMessage;
+      unreadCount?: number;
+      channelUnreadCount?: number;
+      totalUnreadCount?: number;
+    }
+  | {
+      type: 'group_chat.message_deleted';
+      channelId?: string;
+      msgUid?: string;
+      deletedAt?: string;
+      channel?: GroupChannelSummary;
       unreadCount?: number;
       channelUnreadCount?: number;
       totalUnreadCount?: number;
@@ -330,6 +355,7 @@ export type GroupChatContextValue = {
     channelId?: string,
     artifacts?: string[],
   ) => Promise<GroupMessage | null>;
+  deleteMessage?: (msgUid: string, channelId?: string) => Promise<DeleteGroupMessageResult>;
   markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
   resumeAutoWakeup: (channelId: string) => Promise<GroupChannelSummary | null>;
   dismissNotification: (id: string) => void;
@@ -1841,6 +1867,190 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const applyDeletedMessageLocally = useCallback(
+    (payload: {
+      msgUid: string;
+      channelId?: string;
+      deletedAt?: string;
+      channel?: GroupChannelSummary;
+      channelUnreadCount?: number;
+      totalUnreadCount?: number;
+    }) => {
+      const cleanUid = payload.msgUid.trim();
+      if (!cleanUid) return;
+      let resolvedChannelId = payload.channelId?.trim() || '';
+      if (!resolvedChannelId) {
+        for (const [chId, list] of Object.entries(messagesByChannelRef.current)) {
+          if (list.some((msg) => msg.msgUid === cleanUid)) {
+            resolvedChannelId = chId;
+            break;
+          }
+        }
+      }
+      if (!resolvedChannelId && historyBrowseRef.current?.messages.some((msg) => msg.msgUid === cleanUid)) {
+        resolvedChannelId = historyBrowseRef.current.channelId;
+      }
+
+      let remainingInTargetChannel: GroupMessage[] | null = null;
+      setMessagesByChannel((prev) => {
+        let changed = false;
+        const next: Record<string, GroupMessage[]> = {};
+        for (const [chId, list] of Object.entries(prev)) {
+          if (resolvedChannelId && chId !== resolvedChannelId) {
+            next[chId] = list;
+            continue;
+          }
+          const filtered = list.filter((msg) => msg.msgUid !== cleanUid);
+          if (filtered.length !== list.length) {
+            changed = true;
+            if (!resolvedChannelId) {
+              resolvedChannelId = chId;
+            }
+            if (chId === resolvedChannelId) {
+              remainingInTargetChannel = filtered;
+            }
+          }
+          next[chId] = filtered;
+        }
+        if (!changed) return prev;
+        messagesByChannelRef.current = next;
+        return next;
+      });
+
+      setHistoryBrowse((prev) => {
+        if (!prev) return prev;
+        if (resolvedChannelId && prev.channelId !== resolvedChannelId) return prev;
+        const filtered = prev.messages.filter((msg) => msg.msgUid !== cleanUid);
+        if (filtered.length === prev.messages.length) return prev;
+        const nextState = filtered.length === 0 ? null : { ...prev, messages: filtered };
+        historyBrowseRef.current = nextState;
+        return nextState;
+      });
+
+      if (payload.channel) {
+        const updatedChannel: GroupChannelSummary = {
+          ...payload.channel,
+          ...(typeof payload.channelUnreadCount === 'number'
+            ? { unreadCount: payload.channelUnreadCount }
+            : {}),
+        };
+        setChannels((prev) => upsertChannel(prev, updatedChannel));
+      } else if (resolvedChannelId && remainingInTargetChannel !== null) {
+        const remainingList: GroupMessage[] = remainingInTargetChannel;
+        const latestRemaining = remainingList[remainingList.length - 1] ?? null;
+        setChannels((prev) =>
+          sortChannels(
+            prev.map((ch) =>
+              ch.id === resolvedChannelId
+                ? {
+                    ...ch,
+                    lastMessageSortKey: latestRemaining ? resolveMessageSortKey(latestRemaining) : null,
+                    lastMessageAt: latestRemaining ? latestRemaining.createdAt : null,
+                    lastSenderName: latestRemaining ? latestRemaining.senderName : null,
+                    lastMessagePreview: latestRemaining
+                      ? (latestRemaining.conclusion || latestRemaining.content).slice(0, 120)
+                      : null,
+                    ...(typeof payload.channelUnreadCount === 'number'
+                      ? { unreadCount: payload.channelUnreadCount }
+                      : {}),
+                  }
+                : ch,
+            ),
+          ),
+        );
+      }
+
+      if (typeof payload.totalUnreadCount === 'number') {
+        setServerTotalUnreadCount(payload.totalUnreadCount);
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent<DeleteGroupMessageEventDetail>(FRIDAY_GROUP_MESSAGE_DELETED_EVENT, {
+            detail: {
+              msgUid: cleanUid,
+              channelId: resolvedChannelId || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID,
+              ...(payload.deletedAt ? { deletedAt: payload.deletedAt } : {}),
+            },
+          }),
+        );
+      }
+    },
+    [],
+  );
+
+  const deleteMessage = useCallback(
+    async (msgUid: string, targetChannelId?: string): Promise<DeleteGroupMessageResult> => {
+      const cleanUid = msgUid.trim();
+      const fallbackChannelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      if (!cleanUid) {
+        return {
+          ok: false,
+          msgUid: '',
+          channelId: fallbackChannelId,
+          error: '消息 ID 无效',
+        };
+      }
+      if (typeof api.groupChat.deleteMessage !== 'function') {
+        return {
+          ok: false,
+          msgUid: cleanUid,
+          channelId: fallbackChannelId,
+          error: '当前版本不支持删除消息',
+        };
+      }
+      setError(null);
+      try {
+        const response = await api.groupChat.deleteMessage(cleanUid);
+        if (!response.ok) {
+          const payload = await response.json().catch(() => null);
+          const errorMessage = readApiErrorMessage(payload) || '删除消息失败';
+          setError(errorMessage);
+          return {
+            ok: false,
+            msgUid: cleanUid,
+            channelId: fallbackChannelId,
+            error: errorMessage,
+          };
+        }
+        const data = await readApiJson<{
+          ok?: boolean;
+          msgUid?: string;
+          channelId?: string;
+          deletedAt?: string;
+          channel?: GroupChannelSummary;
+          channelUnreadCount?: number;
+          totalUnreadCount?: number;
+        }>(response);
+        const resolvedChannelId = data?.channelId?.trim() || fallbackChannelId;
+        applyDeletedMessageLocally({
+          msgUid: data?.msgUid?.trim() || cleanUid,
+          channelId: resolvedChannelId,
+          deletedAt: data?.deletedAt,
+          channel: data?.channel,
+          channelUnreadCount: data?.channelUnreadCount,
+          totalUnreadCount: data?.totalUnreadCount,
+        });
+        return {
+          ok: true,
+          msgUid: data?.msgUid?.trim() || cleanUid,
+          channelId: resolvedChannelId,
+          ...(data?.deletedAt ? { deletedAt: data.deletedAt } : {}),
+        };
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : '删除消息失败';
+        setError(errorMessage);
+        return {
+          ok: false,
+          msgUid: cleanUid,
+          channelId: fallbackChannelId,
+          error: errorMessage,
+        };
+      }
+    },
+    [applyDeletedMessageLocally],
+  );
+
   const markRead = useCallback(async (lastReadSortKey?: string, targetChannelId?: string) => {
     const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
     const channelSummary = channelsRef.current.find((ch) => ch.id === channelId);
@@ -2598,6 +2808,21 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             return;
           }
 
+          if (frame.type === 'group_chat.message_deleted' && frame.msgUid) {
+            const nextTotal = typeof frame.totalUnreadCount === 'number'
+              ? frame.totalUnreadCount
+              : frame.unreadCount;
+            applyDeletedMessageLocally({
+              msgUid: frame.msgUid,
+              channelId: frame.channelId,
+              deletedAt: frame.deletedAt,
+              channel: frame.channel,
+              channelUnreadCount: frame.channelUnreadCount,
+              totalUnreadCount: typeof nextTotal === 'number' ? nextTotal : undefined,
+            });
+            return;
+          }
+
           if (frame.type === 'group_chat.focus' || frame.type === 'focus_channel') {
             const targetChannelId =
               typeof frame.channelId === 'string' && frame.channelId.trim()
@@ -3026,6 +3251,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       refreshMessages,
       loadOlderMessages,
       sendMessage,
+      deleteMessage,
       markRead,
       resumeAutoWakeup,
       dismissNotification,
@@ -3052,6 +3278,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       clearChatMessageSearchRequest,
       clearSendNotice,
       connectionStatus,
+      deleteMessage,
       dismissNotification,
       pauseNotificationTimer,
       resumeNotificationTimer,

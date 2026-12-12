@@ -187,8 +187,7 @@ export function ActionMenu({
       data-escape-layer
       className={cn(
         portal ? 'fixed z-[70]' : 'absolute top-full z-50 mt-2',
-        'min-w-[220px] rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 text-popover-foreground shadow-xl',
-        'animate-in fade-in-0 zoom-in-95',
+        'min-w-[220px] friday-gba-menu friday-gba-step-enter p-2 text-popover-foreground',
         !portal && (align === 'right' ? 'right-0' : 'left-0'),
         menuClassName,
       )}
@@ -206,15 +205,22 @@ export function ActionMenu({
               disabled={item.disabled || item.loading}
               onClick={() => runItem(item)}
               className={cn(
-                'flex w-full items-start gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors',
-                'focus:outline-none focus-visible:bg-[var(--surface-hover)]',
+                'group relative flex w-full items-start gap-2.5 py-2 pl-5 pr-3 text-left text-sm transition-colors',
+                'focus:outline-none focus-visible:bg-[var(--gba-cta)]',
                 item.disabled || item.loading
                   ? 'cursor-not-allowed opacity-50'
                   : item.isDanger
                     ? 'text-red-600 hover:bg-red-500/10 dark:text-red-400 dark:hover:bg-red-500/15'
-                    : 'hover:bg-[var(--surface-hover)]',
+                    : 'hover:bg-[var(--gba-cta)]',
               )}
+              style={{ clipPath: 'var(--gba-cut-sm)' }}
             >
+              {!item.disabled && !item.loading && (
+                <span
+                  aria-hidden="true"
+                  className="friday-gba-cursor pointer-events-none absolute left-1.5 top-3 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100"
+                />
+              )}
               {item.loading ? (
                 <Loader2 className="mt-0.5 h-4 w-4 flex-shrink-0 animate-spin" />
               ) : (

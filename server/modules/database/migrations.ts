@@ -2,6 +2,7 @@ import fs from 'node:fs';
 
 import type { Database } from 'better-sqlite3';
 
+import { calcAgentProgression } from '@shared/pokemonEvolution.js';
 import {
   DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT,
   DEFAULT_ROLE_AGENT_TEMPLATES,
@@ -1615,6 +1616,50 @@ export const migrateSessionDmsToAgentDms = (
   return { migratedCount: plans.length };
 };
 
+/**
+ * Idempotently recalculates `replicated_agents.level` and `replicated_agents.exp` from
+ * `total_tokens` using the active `calcAgentProgression` formula so online and offline cached
+ * peers immediately reflect progression rate updates (e.g. v3.4.2 2,000 tokens = 1 EXP)
+ * without bumping CRDT `rev` / `updated_hlc`.
+ */
+const recalculateReplicatedAgentsProgression = (db: Database): void => {
+  if (!tableExists(db, 'replicated_agents')) return;
+  const rows = db
+    .prepare(
+      `SELECT owner_peer_id, agent_id, avatar_pokemon_id, level, exp, total_tokens, everstone
+         FROM replicated_agents
+        WHERE total_tokens > 0 OR level <> 1 OR exp <> 0`,
+    )
+    .all() as Array<{
+    owner_peer_id: string;
+    agent_id: string;
+    avatar_pokemon_id: number | null;
+    level: number;
+    exp: number;
+    total_tokens: number;
+    everstone: number;
+  }>;
+
+  if (rows.length === 0) return;
+
+  const updateStmt = db.prepare(
+    `UPDATE replicated_agents
+        SET level = ?, exp = ?
+      WHERE owner_peer_id = ? AND agent_id = ?`,
+  );
+
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      const totalTokens = Number.isFinite(row.total_tokens) && row.total_tokens > 0 ? Math.floor(row.total_tokens) : 0;
+      const prog = calcAgentProgression(totalTokens, row.avatar_pokemon_id, row.everstone === 1);
+      if (row.level !== prog.level || row.exp !== prog.exp) {
+        updateStmt.run(prog.level, prog.exp, row.owner_peer_id, row.agent_id);
+      }
+    }
+  });
+  tx();
+};
+
 export const runMigrations = (db: Database) => {
   try {
     const backupGuard = createMigrationBackupGuard(db);
@@ -1664,6 +1709,8 @@ export const runMigrations = (db: Database) => {
     addWorkbenchAgentsEvolutionColumns(db);
     {
       const agentCols = getTableInfo(db, 'workbench_agents').map((col) => col.name);
+      addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'model', 'TEXT');
+      addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'reasoning_effort', 'TEXT');
       addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'pending_handoff_path', 'TEXT');
       addColumnToTableIfNotExists(
         db,
@@ -1689,8 +1736,10 @@ export const runMigrations = (db: Database) => {
 
     const groupMsgCols = (db.prepare('PRAGMA table_info(group_messages)').all() as TableInfoRow[]).map((c) => c.name);
     addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'sort_key', "TEXT NOT NULL DEFAULT ''");
+    addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'deleted_at', 'TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_channel_sort_key ON group_messages(channel_id, sort_key DESC)');
     db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
+    recalculateReplicatedAgentsProgression(db);
 
     db.exec('CREATE INDEX IF NOT EXISTS idx_session_ids_lookup ON sessions(session_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_provider_session_id ON sessions(provider_session_id)');

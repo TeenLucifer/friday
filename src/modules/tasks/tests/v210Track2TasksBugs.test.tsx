@@ -343,7 +343,8 @@ test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer
     />,
   );
 
-  // B09: Member rows distinguish duplicate 星期五 entries with node badges.
+  // B09: Member rows distinguish duplicate 星期五 entries with node badges (inside 成员 tab).
+  fireEvent.click(screen.getByTestId('task-summary-tab-members'));
   await waitFor(() => {
     assert.equal(screen.getByTestId(`drawer-member-node-badge-${PEER_ALPHA}-_friday`).textContent, 'MacBook A');
     assert.equal(screen.getByTestId('drawer-member-node-badge-node-e2e-beta-_friday').textContent, 'Win 节点 B');
@@ -356,7 +357,8 @@ test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer
   assert.ok(gammaOption.textContent?.includes('星期五 (Linux 节点 C)'));
   fireEvent.keyDown(document, { key: 'Escape' });
 
-  // B17: Subtask assignee select encodes composite nodeId:agentId and distinguishes B vs C.
+  // B17: Subtask assignee select encodes composite nodeId:agentId and distinguishes B vs C (inside 进度 tab).
+  fireEvent.click(screen.getByTestId('task-summary-tab-progress'));
   const subAssigneeTrigger = screen.getByTestId('drawer-subtask-assignee-sub-cross-1');
   assert.equal(subAssigneeTrigger.getAttribute('data-value'), 'node-e2e-beta:_friday');
   assert.ok(subAssigneeTrigger.textContent?.includes('星期五 (Win 节点 B)'));
@@ -396,6 +398,7 @@ test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer
   });
 
   // B03: Unbinding Node B's _friday sends ?agentNodeId=node-e2e-beta and keeps local _friday bound!
+  fireEvent.click(screen.getByTestId('task-summary-tab-members'));
   const betaRow = screen
     .getAllByTestId('drawer-member-row-_friday')
     .find((row) => row.getAttribute('data-member-node-id') === 'node-e2e-beta');
@@ -598,8 +601,9 @@ test('v3 offline read-only: TaskDetailDrawer displays offline banner, disables m
     />,
   );
 
-  // Offline banner visible, cached mirror members rendered, and zero remote /api/nodes/.../members fetches issued.
+  // Offline banner visible, cached mirror members rendered (in 成员 tab), and zero remote /api/nodes/.../members fetches issued.
   assert.ok(screen.getByTestId('drawer-offline-readonly-banner'));
+  fireEvent.click(screen.getByTestId('task-summary-tab-members'));
   assert.ok(screen.getByTestId('drawer-member-row-_friday'));
   assert.equal(
     mockAuthenticatedFetch.mock.calls.some(([url]) => String(url).includes('/api/nodes/node-e2e-beta/')),

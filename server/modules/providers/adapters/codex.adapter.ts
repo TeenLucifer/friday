@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { FRIDAY_ACTOR_TOKEN_ENV } from '@/modules/auth/index.js';
 import { registerWorkbenchMcpsForLocalClients } from '@/modules/group-chat/index.js';
@@ -9,13 +12,18 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderMcpInjectionPlan,
+  ProviderModelOption,
+  ProviderModelProbeOptions,
 } from '@/modules/providers/adapter.types.js';
 import {
+  buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   probeCliProviderBinary,
   resolveTranscriptViaCollector,
   runRegisteredHandoffExtractor,
   sanitizeAddDirs,
+  sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
 import { resolveCodexCommandLine } from '@/modules/providers/list/codex/codex-cli.js';
@@ -86,6 +94,82 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
     return direct;
   }
 
+  async probeModels(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]> {
+    const env = options?.env ?? process.env;
+    const homeDir = options?.homeDir ?? os.homedir();
+    const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, '.codex');
+    const cachePath = path.join(codexHome, 'models_cache.json');
+    const models: ProviderModelOption[] = [];
+    const seen = new Set<string>();
+
+    try {
+      const stat = fs.statSync(cachePath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 4 * 1024 * 1024) {
+        const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { models?: unknown };
+        const rawList = Array.isArray(parsed?.models) ? parsed.models : [];
+        for (const item of rawList) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const visibility = typeof rec.visibility === 'string' ? rec.visibility.trim().toLowerCase() : 'list';
+          if (visibility === 'hide' || visibility === 'hidden') continue;
+          const id = sanitizeSafeModelId(rec.slug ?? rec.id);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+
+          const label =
+            typeof rec.display_name === 'string' && rec.display_name.trim()
+              ? rec.display_name.trim()
+              : id;
+          const defaultReasoningEffort = sanitizeSafeReasoningEffort(rec.default_reasoning_level);
+          const efforts: string[] = [];
+          const effortSet = new Set<string>();
+          if (Array.isArray(rec.supported_reasoning_levels)) {
+            for (const lvl of rec.supported_reasoning_levels) {
+              const rawEffort =
+                typeof lvl === 'string'
+                  ? lvl
+                  : lvl && typeof lvl === 'object'
+                    ? (lvl as Record<string, unknown>).effort
+                    : null;
+              const effort = sanitizeSafeReasoningEffort(rawEffort);
+              if (effort && !effortSet.has(effort)) {
+                effortSet.add(effort);
+                efforts.push(effort);
+              }
+            }
+          }
+          models.push({
+            id,
+            label,
+            ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+            ...(efforts.length > 0 ? { supportedReasoningEfforts: efforts } : {}),
+          });
+        }
+      }
+    } catch {
+      // Missing or unreadable models_cache.json falls through to config.toml fallback.
+    }
+
+    if (models.length === 0) {
+      const configPath = path.join(codexHome, 'config.toml');
+      try {
+        const stat = fs.statSync(configPath);
+        if (stat.isFile() && stat.size > 0 && stat.size <= 256 * 1024) {
+          const content = fs.readFileSync(configPath, 'utf8');
+          const match = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(content);
+          const id = sanitizeSafeModelId(match?.[1]);
+          if (id) {
+            models.push({ id, label: id });
+          }
+        }
+      } catch {
+        // Best-effort fallback only.
+      }
+    }
+
+    return models;
+  }
+
   syncWorkspaceRulesFile(_workspaceDir: string): void {
     // Codex natively reads AGENTS.md.
   }
@@ -124,6 +208,7 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
         ? "tui.terminal_title=['session-id']"
         : 'tui.terminal_title=["session-id"]';
     args.push('-c', titleConfig);
+    args.push(...buildProviderModelLaunchArgs('codex', ctx));
 
     for (const dir of sanitizeAddDirs(ctx.addDirs)) {
       args.push('--add-dir', dir);

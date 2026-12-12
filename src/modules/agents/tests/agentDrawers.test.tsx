@@ -326,7 +326,16 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   assert.equal(onClose.mock.calls.length, 1);
   onClose.mockClear();
 
-  // Wait for fetched full profile: active projects and archived projects (assigned tasks section removed).
+  // Personal documents section renders quick-open buttons on default 档案 tab without inline textarea preview.
+  assert.equal(screen.queryByTestId('agent-drawer-doc-textarea'), null);
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-memory.md'));
+  assert.equal(onOpenFile.mock.calls.length, 2);
+  assert.equal(onOpenFile.mock.calls[0]?.[1], 'AGENTS.md');
+  assert.equal(onOpenFile.mock.calls[1]?.[1], 'memory.md');
+
+  // Switch to 项目 tab and verify active & archived projects (assigned tasks section removed).
+  fireEvent.click(screen.getByTestId('agent-summary-tab-projects'));
   await waitFor(() => {
     assert.ok(screen.getByTestId('agent-drawer-project-proj-beta'));
     assert.ok(screen.getByTestId('agent-drawer-archived-project-proj-old'));
@@ -342,14 +351,6 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   assert.ok(archivedProjectBtn.textContent?.includes('2026-11-28'));
   fireEvent.click(archivedProjectBtn);
   assert.deepEqual(onSelectProject.mock.calls[1], ['proj-old', 'local']);
-
-  // Personal documents section renders quick-open buttons without inline textarea preview.
-  assert.equal(screen.queryByTestId('agent-drawer-doc-textarea'), null);
-  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
-  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-memory.md'));
-  assert.equal(onOpenFile.mock.calls.length, 2);
-  assert.equal(onOpenFile.mock.calls[0]?.[1], 'AGENTS.md');
-  assert.equal(onOpenFile.mock.calls[1]?.[1], 'memory.md');
 
   // Escape closes drawer.
   fireEvent.keyDown(window, { key: 'Escape' });
@@ -513,8 +514,8 @@ test('AgentTemplatesModal supports global template editing, read-only role body 
     assert.equal(screen.getByTestId('agent-templates-role-count-前端').textContent, '2人');
     assert.equal(screen.getByTestId('agent-templates-role-count-后端').textContent, '1人');
 
-    // 3. Editing existing role "前端": role name is read-only (no rename input or sync checkbox), only Markdown body can be saved.
-    assert.equal(screen.getByTestId('agent-templates-role-name-readonly').textContent, '前端');
+    // 3. Editing existing role "前端": duplicate right-side role-name gray bar is removed, no rename input or sync checkbox, only Markdown body can be saved.
+    assert.equal(screen.queryByTestId('agent-templates-role-name-readonly'), null);
     assert.equal(screen.queryByTestId('agent-templates-role-name-input'), null);
     assert.equal(screen.queryByTestId('agent-templates-sync-agents-checkbox'), null);
 
@@ -628,7 +629,7 @@ test('AgentTemplatesModal with initialCreatingRole=true opens directly on roles 
     assert.equal(screen.getByTestId('agent-templates-tab-roles').getAttribute('aria-selected'), 'true');
     assert.equal(document.activeElement, roleNameInput);
     assert.equal(screen.queryByTestId('agent-templates-role-name-readonly'), null);
-    assert.equal(screen.getByTestId('agent-templates-save-role').textContent, '创建职能模板');
+    assert.equal(screen.getByTestId('agent-templates-save-role').textContent, '创建');
 
     fireEvent.change(roleNameInput, { target: { value: '数据工程' } });
     fireEvent.change(screen.getByTestId('agent-templates-role-content-textarea'), {
@@ -648,7 +649,7 @@ test('AgentTemplatesModal with initialCreatingRole=true opens directly on roles 
       });
       assert.equal(onTemplatesChanged.mock.calls.length, 1);
       assert.equal(eventListener.mock.calls.length, 1);
-      assert.equal(screen.getByTestId('agent-templates-role-name-readonly').textContent, '数据工程');
+      assert.ok(screen.getByTestId('agent-templates-role-item-数据工程'));
     });
   } finally {
     window.removeEventListener(AGENT_TEMPLATES_CHANGED_EVENT, eventListener);
@@ -945,7 +946,8 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
     />,
   );
 
-  // Wait for proxied remote profile refresh to merge into displayAgent.
+  // Switch to 项目 tab and wait for proxied remote profile refresh to merge into displayAgent.
+  fireEvent.click(screen.getByTestId('agent-summary-tab-projects'));
   await screen.findByTestId('agent-drawer-project-win-native-proj');
   assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'WIN');
 
@@ -953,6 +955,7 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
   fireEvent.click(screen.getByTestId('agent-drawer-action-dm'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-workspace'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-edit'));
+  fireEvent.click(screen.getByTestId('agent-summary-tab-profile'));
   fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
 
   for (const spy of [onOpenTerminal, onOpenDm, onOpenWorkspace, onEditAgent, onOpenFile]) {
@@ -964,6 +967,7 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
   }
 
   // Remote native active & archived projects route to 'node-win'; Hub-borrowed project remains 'local'.
+  fireEvent.click(screen.getByTestId('agent-summary-tab-projects'));
   fireEvent.click(screen.getByTestId('agent-drawer-project-win-native-proj'));
   fireEvent.click(screen.getByTestId('agent-drawer-project-hub-task-mgmt'));
   fireEvent.click(screen.getByTestId('agent-drawer-archived-project-win-old-proj'));
@@ -1050,7 +1054,8 @@ test('AgentDetailDrawer supports two-step reset session confirmation and first-t
     assert.equal(screen.queryByTestId('agent-drawer-pick-pokemon-btn'), null);
   });
 
-  // 2. Two-step reset session confirmation.
+  // 2. Two-step reset session confirmation inside 记录 tab.
+  fireEvent.click(screen.getByTestId('agent-summary-tab-history'));
   const resetBtn = screen.getByTestId('agent-drawer-action-reset-session');
   fireEvent.click(resetBtn);
   const confirmBox = await screen.findByTestId('agent-drawer-reset-confirm');
@@ -1098,13 +1103,12 @@ test('AgentDetailDrawer displays official Pokédex genus, types, abilities, and 
   );
   assert.equal(
     within(progression).getByTestId('agent-drawer-pokemon-abilities').textContent,
-    `特性：${charmanderMeta.abilities.join(' / ')}`,
+    charmanderMeta.abilities.join(' / '),
   );
-  const flavorEl = within(progression).getByTestId('agent-drawer-pokemon-flavor');
-  assert.equal(flavorEl.textContent, charmanderMeta.flavorText);
-  assert.equal(flavorEl.getAttribute('title'), charmanderMeta.flavorText);
+  // Decluttered GBA Summary removes the 2-line flavorText paragraph.
+  assert.equal(within(progression).queryByTestId('agent-drawer-pokemon-flavor'), null);
 
-  // Unbound partner (`avatarPokemonId: null`) hides dex types & flavor until chosen.
+  // Unbound partner (`avatarPokemonId: null`) shows placeholder dashes in 2x2 capability grid and hides genus/flavor.
   rerender(
     <AgentDetailDrawer
       open
@@ -1116,6 +1120,7 @@ test('AgentDetailDrawer displays official Pokédex genus, types, abilities, and 
   );
 
   const unboundProgression = screen.getByTestId('agent-drawer-progression');
-  assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-types'), null);
+  assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-genus'), null);
+  assert.equal(within(unboundProgression).getByTestId('agent-drawer-pokemon-types').textContent, '—');
   assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-flavor'), null);
 });

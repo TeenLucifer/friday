@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import type { ChangeEvent, ClipboardEvent } from 'react';
-import { ArrowUp, Image as ImageIcon, Loader2, Users, X } from 'lucide-react';
+import { Image as ImageIcon, Users, X } from 'lucide-react';
 
 import {
   buildMentionCandidates,
@@ -17,13 +17,15 @@ import {
   findActiveMentionQuery,
   formatStructuredMentionToken,
   isStructuredMentionId,
+  PixelBusyMatrix,
   PokemonAvatar,
+  lookupAuthoritativeAvatarPokemonId,
+  type ComposerBusyActor,
   type AgentAvatarIndex,
   type PendingChatImage,
   type SelectedComposerMention,
 } from '@/modules/group-chat';
 import type {
-  MobileMessageMentionTarget,
   MobileMessageQuote,
 } from '@/modules/mobile-chat/MobileMessageBubble';
 import { api, readApiErrorMessage } from '@/shared/api';
@@ -42,8 +44,6 @@ const MAX_TEXTAREA_HEIGHT_PX = 122;
 export type MobileComposerReadOnlyReason = 'oversight' | 'archived' | 'owner_offline' | null;
 
 export type MobileComposerHandle = {
-  /** Synchronously inserts a `@name ` mention from a user tap (e.g. bubble `@TA`) and keeps iOS keyboard focus. */
-  insertMentionTarget: (target: MobileMessageMentionTarget) => void;
   /** Dismisses the floating `@` mention picker if currently visible. */
   dismissMentionPicker: () => void;
   /** Synchronously focuses the composer textarea within a user gesture. */
@@ -58,10 +58,12 @@ export type MobileComposerProps = {
   memberNodes: readonly GroupMemberNodeStatus[];
   agentAvatarIndex?: AgentAvatarIndex | null;
   isSending: boolean;
+  busyActors?: readonly ComposerBusyActor[];
   readOnlyReason?: MobileComposerReadOnlyReason;
   /** Draft text synchronized per channel (e.g. from GroupChatDraftsContext). */
   draftText: string;
   draftMentions: readonly SelectedComposerMention[];
+  onPreviewImage?: (button: HTMLButtonElement) => void;
   pendingImages: readonly PendingChatImage[];
   replyQuote: MobileMessageQuote | null;
   onDraftTextChange: (nextText: string) => void;
@@ -291,9 +293,11 @@ export const MobileComposer = memo(
       memberNodes,
       agentAvatarIndex,
       isSending,
+      busyActors = [],
       readOnlyReason = null,
       draftText,
       draftMentions,
+      onPreviewImage,
       pendingImages,
       replyQuote,
       onDraftTextChange,
@@ -307,8 +311,6 @@ export const MobileComposer = memo(
   ) {
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
-    const draftTextRef = useRef(draftText);
-    const draftMentionsRef = useRef(draftMentions);
 
     // Tracks latest caret offset for active `@query` detection.
     const [caretPos, setCaretPos] = useState<number>(draftText.length);
@@ -319,10 +321,6 @@ export const MobileComposer = memo(
 
     const isReadOnly = readOnlyReason !== null;
 
-    useEffect(() => {
-      draftTextRef.current = draftText;
-      draftMentionsRef.current = draftMentions;
-    }, [draftMentions, draftText]);
 
     // Auto-grow textarea height smoothly up to 5 lines, then scroll internally.
     const syncTextareaHeight = useCallback(() => {
@@ -360,10 +358,12 @@ export const MobileComposer = memo(
       if (!isGroupChannel || isReadOnly) return null;
       const found = findActiveMentionQuery(draftText, caretPos);
       if (!found) return null;
+      // The shared matcher accepts spaces in names, including the separator inserted on pick.
+      if (draftMentions.some((mention) => found.query.startsWith(mention.displayName + ' '))) return null;
       const signature = `${found.start}:${found.query}`;
       if (mentionPickerDismissedAt === signature) return null;
       return found;
-    }, [caretPos, draftText, isGroupChannel, isReadOnly, mentionPickerDismissedAt]);
+    }, [caretPos, draftMentions, draftText, isGroupChannel, isReadOnly, mentionPickerDismissedAt]);
 
     const filteredMentionCandidates = useMemo(() => {
       if (!activeMentionQuery) return [];
@@ -378,57 +378,33 @@ export const MobileComposer = memo(
       onMentionPickerOpenChange?.(isMentionPickerVisible);
     }, [isMentionPickerVisible, onMentionPickerOpenChange]);
 
+    const pickerRef = useRef<HTMLDivElement | null>(null);
     const dismissMentionPicker = useCallback(() => {
       if (activeMentionQuery) {
         setMentionPickerDismissedAt(`${activeMentionQuery.start}:${activeMentionQuery.query}`);
       }
     }, [activeMentionQuery]);
 
-    // Imperative handle keeps `@TA` focus strictly synchronous inside the user's tap gesture (iOS Safari).
+    // Dismiss outside the picker without intercepting a candidate tap or moving the caret.
+    useEffect(() => {
+      if (!isMentionPickerVisible) return;
+      const dismissOutside = (event: PointerEvent) => {
+        if (event.target instanceof Node && !pickerRef.current?.contains(event.target)
+          && !textareaRef.current?.contains(event.target)) dismissMentionPicker();
+      };
+      document.addEventListener('pointerdown', dismissOutside);
+      return () => document.removeEventListener('pointerdown', dismissOutside);
+    }, [dismissMentionPicker, isMentionPickerVisible]);
+
     useImperativeHandle(
       ref,
       () => ({
-        insertMentionTarget(target: MobileMessageMentionTarget) {
-          if (isReadOnly || !isStructuredMentionId(target.id)) return;
-          const currentText = draftTextRef.current;
-          const currentMentions = draftMentionsRef.current;
-          const prefix =
-            currentText.length > 0 && !/\s$/.test(currentText) ? `${currentText} ` : currentText;
-          const nextText = `${prefix}@${target.displayName} `;
-          const nextMentions: SelectedComposerMention[] = [
-            ...currentMentions,
-            {
-              id: target.id,
-              displayName: target.displayName,
-              nodeTag: null,
-              avatarPokemonId: target.avatarPokemonId ?? null,
-              nodeId: target.nodeId,
-              taskId: target.taskId,
-              sessionId: target.sessionId ?? null,
-              isOwner: target.isOwner,
-            },
-          ];
-
-          draftTextRef.current = nextText;
-          draftMentionsRef.current = nextMentions;
-          onDraftTextChange(nextText);
-          onDraftMentionsChange(nextMentions);
-          setCaretPos(nextText.length);
-          setMentionPickerDismissedAt(null);
-
-          // Synchronous `.focus()` in the tap handler stack keeps iOS Safari soft keyboard open.
-          const el = textareaRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(nextText.length, nextText.length);
-          }
-        },
         dismissMentionPicker,
         focus() {
           textareaRef.current?.focus();
         },
       }),
-      [dismissMentionPicker, isReadOnly, onDraftMentionsChange, onDraftTextChange],
+      [dismissMentionPicker],
     );
 
     const handleSelectMentionCandidate = useCallback(
@@ -456,8 +432,6 @@ export const MobileComposer = memo(
           },
         ];
 
-        draftTextRef.current = nextText;
-        draftMentionsRef.current = nextMentions;
         onDraftTextChange(nextText);
         onDraftMentionsChange(nextMentions);
         setCaretPos(nextCaret);
@@ -627,17 +601,17 @@ export const MobileComposer = memo(
     if (isReadOnly) {
       const readOnlyLabel =
         readOnlyReason === 'oversight'
-          ? '员工协作旁观 · 仅支持查看'
+          ? '旁观只读'
           : readOnlyReason === 'archived'
-            ? '已归档项目群 · 仅支持查看历史消息'
-            : '所属节点当前离线 · 暂无法发送消息';
+            ? '已归档 · 只读'
+            : '节点离线 · 只读';
       return (
         <div
           data-testid="mobile-composer-readonly"
           className="shrink-0 bg-[#F4F5F7] px-4 pt-2 dark:bg-[#0D0F14]"
           style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(10px, env(safe-area-inset-bottom)))' }}
         >
-          <div className="flex min-h-[42px] items-center justify-center rounded-2xl bg-[#ECEFF4] px-4 text-[13px] text-[#7C8598] dark:bg-[#171B24]">
+          <div className="friday-gba-card flex min-h-[42px] items-center justify-center bg-[#ECEFF4] px-4 text-[13px] text-[#7C8598] dark:bg-[#171B24]">
             {readOnlyLabel}
           </div>
         </div>
@@ -647,28 +621,18 @@ export const MobileComposer = memo(
     return (
       <div
         data-testid="mobile-composer"
-        className="relative shrink-0 bg-[#F4F5F7] px-3 pt-2 dark:bg-[#0D0F14]"
+        className="relative shrink-0 bg-[#F4F5F7] px-2 pt-2 dark:bg-[#0D0F14]"
         style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(10px, env(safe-area-inset-bottom)))' }}
       >
         {/* Floating structured `@` mention picker right above the composer */}
         {isMentionPickerVisible && (
           <div
+            ref={pickerRef}
             role="listbox"
             aria-label="选择要 @ 的成员"
             data-testid="mobile-mention-picker"
-            className="absolute inset-x-2.5 bottom-full z-30 mb-1.5 max-h-[min(220px,38vh)] overflow-y-auto rounded-2xl bg-[#FFFFFF] p-1.5 shadow-xl dark:bg-[#171B24]"
+            className="friday-gba-menu friday-gba-step-enter !absolute inset-x-2.5 bottom-full z-30 mb-1.5 max-h-[min(220px,38vh)] overflow-y-auto bg-[#FFFFFF] p-2 shadow-xl dark:bg-[#171B24]"
           >
-            <div className="flex items-center justify-between px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-[#7C8598]">
-              <span>提及成员</span>
-              <button
-                type="button"
-                onClick={dismissMentionPicker}
-                aria-label="关闭提及列表"
-                className="rounded-full p-1 text-[#7C8598] active:bg-black/5 dark:active:bg-white/10"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
             {filteredMentionCandidates.map((candidate) => (
               <button
                 key={candidate.key}
@@ -678,14 +642,14 @@ export const MobileComposer = memo(
                 data-testid={`mobile-mention-option-${candidate.mentionTarget}`}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => handleSelectMentionCandidate(candidate)}
-                className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors active:bg-black/[0.05] disabled:opacity-45 dark:active:bg-white/[0.06]"
+                className="flex min-h-[44px] w-full items-center gap-2.5 px-2.5 py-1.5 text-left transition-colors [clip-path:var(--gba-cut)] active:bg-black/[0.05] disabled:opacity-45 dark:active:bg-white/[0.06]"
               >
                 {candidate.isAll ? (
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2563EB]/15 text-[#2563EB]">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center bg-[#2563EB]/15 text-[#2563EB] [clip-path:var(--gba-cut)]">
                     <Users className="h-4 w-4" />
                   </span>
                 ) : (
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[#ECEFF4] dark:bg-[#1D222E]">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden bg-[#ECEFF4] [clip-path:var(--gba-cut)] dark:bg-[#1D222E]">
                     <PokemonAvatar
                       taskId={candidate.isOwner ? COORDINATOR_TASK_ID : candidate.taskId}
                       nodeId={candidate.nodeId}
@@ -708,7 +672,7 @@ export const MobileComposer = memo(
                     )}
                   </div>
                   {candidate.isNodeOffline && (
-                    <div className="truncate text-[11px] text-[#7C8598]">离线 · 暂无法唤醒</div>
+                    <div className="truncate text-[11px] text-[#7C8598]">离线</div>
                   )}
                 </div>
               </button>
@@ -720,7 +684,7 @@ export const MobileComposer = memo(
         {replyQuote && (
           <div
             data-testid="mobile-composer-quote"
-            className="mb-1.5 flex items-center gap-2 rounded-xl bg-[#ECEFF4] px-3 py-1.5 text-[12px] text-[#4B5563] dark:bg-[#171B24] dark:text-[#9CA3AF]"
+            className="mb-1.5 flex items-center gap-2 bg-[#ECEFF4] px-3 py-1.5 text-[12px] text-[#4B5563] [clip-path:var(--gba-cut)] dark:bg-[#171B24] dark:text-[#9CA3AF]"
           >
             <span className="min-w-0 flex-1 truncate">
               回复 <span className="font-medium text-[#111827] dark:text-[#E5E7EB]">{replyQuote.senderName}</span>：{replyQuote.excerpt}
@@ -741,15 +705,24 @@ export const MobileComposer = memo(
         {pendingImages.length > 0 && (
           <div
             data-testid="mobile-composer-images"
+            data-mobile-gallery=""
+            data-media-channel={channel.id}
             className="mb-1.5 flex items-center gap-2 overflow-x-auto pb-0.5"
           >
             {pendingImages.map((img) => (
               <div
                 key={img.id}
-                className="relative h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-[#ECEFF4] dark:bg-[#171B24]"
+                className="relative h-14 w-14 shrink-0 overflow-hidden bg-[#ECEFF4] [clip-path:var(--gba-cut)] dark:bg-[#171B24]"
               >
                 {img.previewUrl ? (
-                  <img src={img.previewUrl} alt={img.name} className="h-full w-full object-cover" />
+                  <button
+                    type="button"
+                    className="h-full w-full"
+                    data-gallery-thumb=""
+                    onClick={(event) => onPreviewImage?.(event.currentTarget)}
+                  >
+                    <img src={img.previewUrl} alt={img.name} className="h-full w-full object-cover" />
+                  </button>
                 ) : (
                   <div className="flex h-full w-full items-center justify-center text-[#7C8598]">
                     <ImageIcon className="h-5 w-5" />
@@ -757,7 +730,7 @@ export const MobileComposer = memo(
                 )}
                 {img.status === 'uploading' && (
                   <div className="absolute inset-0 flex items-center justify-center bg-black/45 text-white">
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <PixelBusyMatrix className="h-4 w-4" />
                   </div>
                 )}
                 {img.status === 'error' && (
@@ -784,8 +757,31 @@ export const MobileComposer = memo(
           </div>
         )}
 
-        {/* Main input row: [Auto-grow textarea >=16px] [Image] [Dynamic ↑] */}
-        <div data-testid="mobile-composer-row" className="flex items-end gap-1.5">
+        {busyActors.length > 0 && (
+          <div
+            data-testid="mobile-composer-busy"
+            role="status"
+            aria-label={busyActors.map((actor) => actor.displayName).join('、') + ' 工作中'}
+            className="pointer-events-none relative z-10 -mb-1 ml-4 flex h-8 items-end gap-1"
+          >
+            {busyActors.slice(0, 5).map((actor) => (
+              <PokemonAvatar
+                key={actor.key}
+                taskId={actor.taskId}
+                nodeId={actor.nodeId}
+                sessionId={actor.sessionId}
+                label={actor.displayName}
+                avatarPokemonId={lookupAuthoritativeAvatarPokemonId(actor, agentAvatarIndex) ?? actor.avatarPokemonId}
+                boxClassName="h-8 w-8"
+                className="friday-pixel-perch-busy"
+              />
+            ))}
+            {busyActors.length > 5 && <span className="pb-1 text-xs">+{busyActors.length - 5}</span>}
+            <PixelBusyMatrix className="mb-1.5 h-3 w-3" />
+          </div>
+        )}
+        {/* Keep 16px text so iOS preserves viewport scale. */}
+        <div data-testid="mobile-composer-row" data-dimmed={isMentionPickerVisible} className="friday-gba-dialogue friday-gba-dialogue-mobile flex items-end gap-1 px-2 py-1">
           <input
             ref={fileInputRef}
             type="file"
@@ -796,13 +792,13 @@ export const MobileComposer = memo(
             data-testid="mobile-composer-file-input"
           />
 
-          <div className="flex min-h-[42px] min-w-0 flex-1 items-center rounded-[22px] bg-[#FFFFFF] px-3.5 py-1 dark:bg-[#1D222E]">
+          <div className="flex min-h-[42px] min-w-0 flex-1 items-center px-1.5 py-1">
             <textarea
               ref={textareaRef}
               data-testid="mobile-composer-input"
               rows={1}
               value={draftText}
-              placeholder="发消息"
+              placeholder="发消息…"
               onChange={(event) => {
                 const nextVal = event.target.value;
                 onDraftTextChange(nextVal);
@@ -832,7 +828,7 @@ export const MobileComposer = memo(
               data-testid="mobile-composer-image-btn"
               aria-label="选择图片"
               onClick={() => fileInputRef.current?.click()}
-              className="flex h-11 w-10 shrink-0 items-center justify-center rounded-full text-[#6B7280] transition-colors active:bg-black/[0.06] dark:text-[#9CA3AF] dark:active:bg-white/[0.08]"
+              className="flex h-11 w-11 shrink-0 items-center justify-center text-[#6B7280] transition-colors [clip-path:var(--gba-cut-sm)] active:bg-black/[0.06] dark:text-[#9CA3AF] dark:active:bg-white/[0.08]"
             >
               <ImageIcon className="h-[22px] w-[22px]" />
             </button>
@@ -844,13 +840,13 @@ export const MobileComposer = memo(
                 aria-label="发送消息"
                 disabled={!canSubmit}
                 onClick={() => void handleSubmit()}
-                className="flex h-11 w-10 shrink-0 items-center justify-center focus:outline-none disabled:opacity-50"
+                className="flex h-11 w-12 shrink-0 items-center justify-center focus:outline-none disabled:opacity-50"
               >
-                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#2563EB] text-white shadow-sm transition-transform active:scale-95">
+                <span className="friday-gba-btn-primary flex h-9 w-12 items-center justify-center bg-primary text-sm text-white">
                   {isSending || hasUploadingImages ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <PixelBusyMatrix className="h-4 w-4" />
                   ) : (
-                    <ArrowUp className="h-5 w-5 stroke-[2.5]" />
+                    '发送'
                   )}
                 </span>
               </button>

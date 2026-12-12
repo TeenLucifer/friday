@@ -228,9 +228,11 @@ describe('v3.4.1 GroupChatToastContainer dynamic capsule & suppression', () => {
     assert.ok(container.className.includes('-translate-x-1/2'));
 
     const capsule = screen.getByTestId('group-chat-toast-notif-1');
-    assert.ok(capsule.className.includes('rounded-full'));
+    assert.ok(capsule.className.includes('friday-gba-card'));
     assert.ok(capsule.className.includes('bg-[var(--surface-sidebar)]'));
-    assert.ok(capsule.className.includes('border-[var(--surface-hairline)]'));
+    assert.ok(capsule.className.includes('border-t-[var(--gba-brand)]'));
+    assert.equal(capsule.textContent?.includes('单聊'), false);
+    assert.equal(capsule.textContent?.includes('群聊'), false);
     assert.ok(screen.getByTestId('group-chat-toast-avatar-notif-1'));
 
     const bodyText = screen.getByTestId('group-chat-toast-body-notif-1').textContent ?? '';

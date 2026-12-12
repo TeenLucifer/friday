@@ -202,7 +202,8 @@ test('NodePillSwitcher shows all paired nodes (including offline with badge) by 
   assert.ok(screen.getByTestId(`node-pill-${SELF_PEER_ID}`));
   const offlinePill = screen.getByTestId(`node-pill-${LINUX_PEER_ID}`);
   assert.equal(offlinePill.getAttribute('data-node-offline'), 'true');
-  assert.ok(offlinePill.textContent?.includes('离线'));
+  assert.equal(offlinePill.textContent?.includes('离线'), false);
+  assert.ok(offlinePill.getAttribute('title')?.includes('离线'));
 
   rerender(
     React.createElement(
@@ -216,6 +217,33 @@ test('NodePillSwitcher shows all paired nodes (including offline with badge) by 
     ),
   );
   assert.equal(screen.queryByTestId(`node-pill-${LINUX_PEER_ID}`), null);
+});
+
+test('NodePillSwitcher returns null when only a single local node exists (v3.4.2)', async () => {
+  nodesListMock.mockResolvedValueOnce(
+    jsonResponse({
+      success: true,
+      selfPeerId: SELF_PEER_ID,
+      nodes: [
+        { id: SELF_PEER_ID, peerId: SELF_PEER_ID, displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
+      ] satisfies WorkbenchNodeInfo[],
+    }),
+  );
+
+  render(
+    React.createElement(
+      NodesProvider,
+      null,
+      React.createElement(NodePillSwitcher, {
+        selectedNodeId: SELF_PEER_ID,
+        onSelectNode: vi.fn(),
+      }),
+    ),
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('node-pill-switcher'), null);
+  });
 });
 
 test('NodeManagerModal displays paired online/offline nodes, renders LAN discovered unpaired peers with one-click prefill, and handles 404 gracefully', async () => {
@@ -250,7 +278,7 @@ test('NodeManagerModal displays paired online/offline nodes, renders LAN discove
   );
 
   await screen.findByText('Win工作机');
-  assert.ok(screen.getByText('离线'));
+  assert.ok(screen.getByTitle('离线'));
 
   const peerCard = await screen.findByTestId('discovered-peer-node-lan-linux');
   assert.ok(within(peerCard).getByText('LINUX'));
@@ -270,7 +298,7 @@ test('NodeManagerModal displays paired online/offline nodes, renders LAN discove
       React.createElement(NodeManagerModal, { isOpen: true, onClose: vi.fn() }),
     ),
   );
-  await screen.findByText('暂未发现同局域网内未配对的 FRIDAY 节点');
+  await screen.findByText('未发现局域网节点');
 });
 
 test('NodesContext.isNodeOffline treats unknown third-party relayed peerIds as offline read-only once nodes finish loading', async () => {
@@ -364,7 +392,8 @@ test('NodesContext.registerMirroredNodes surfaces 2-hop synced nodes in NodePill
   const gammaBtn = await within(allContainer).findByTestId('node-pill-node-e2e-gamma');
   assert.equal(gammaBtn.getAttribute('data-node-offline'), 'true');
   assert.ok(gammaBtn.textContent?.includes('Gamma 二跳机'));
-  assert.ok(gammaBtn.textContent?.includes('离线'));
+  assert.equal(gammaBtn.textContent?.includes('离线'), false);
+  assert.ok(gammaBtn.getAttribute('title')?.includes('离线'));
 
   // onlineOnly mode still excludes offline 2-hop mirrored nodes.
   const onlineContainer = screen.getByTestId('switcher-online');

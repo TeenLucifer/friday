@@ -140,7 +140,7 @@ test('PokedexPanel renders full-height workspace panel without modal backdrop, l
   assert.ok(within(panel).getByTestId('pokedex-entry-172'));
   assert.ok(within(panel).getByTestId('pokedex-entry-493'));
 
-  // Clicking #8 卡咪龟 opens the lightweight detail panel with full evolution chain and preview button (no agent owner binding).
+  // Clicking #8 卡咪龟 opens the detail bar with「查看员工」dispatching friday:open-workbench-detail and omits「未收录」on uncollected entries.
   fireEvent.click(within(panel).getByTestId('pokedex-entry-8'));
   const detail = within(panel).getByTestId('pokedex-detail-panel');
   assert.equal(Boolean(within(detail).queryByTestId('pokedex-detail-owners')), false);
@@ -149,6 +149,31 @@ test('PokedexPanel renders full-height workspace panel without modal backdrop, l
     '杰尼龟 → Lv.16 卡咪龟 → Lv.36 水箭龟',
   );
   assert.ok(within(detail).getByTestId('pokedex-preview-evolve-btn'));
+  const dispatchedDetails: unknown[] = [];
+  const onOpenDetail = (event: Event) => {
+    dispatchedDetails.push((event as CustomEvent).detail);
+  };
+  window.addEventListener('friday:open-workbench-detail', onOpenDetail);
+  try {
+    fireEvent.click(within(detail).getByTestId('pokedex-open-agent-detail-btn'));
+    assert.deepEqual(dispatchedDetails, [
+      {
+        kind: 'agent',
+        id: 'task-management-ae6060',
+        nodeId: 'local',
+        returnTo: { panel: 'pokedex-board' },
+      },
+    ]);
+  } finally {
+    window.removeEventListener('friday:open-workbench-detail', onOpenDetail);
+  }
+
+  // Uncollected Pokémon (#4 小火龙) must NOT show redundant「未收录」text badge.
+  fireEvent.click(within(panel).getByTestId('pokedex-filter-all'));
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-4'));
+  assert.equal(within(detail).queryByText('未收录'), null);
+  assert.equal(within(detail).queryByTestId('pokedex-open-agent-detail-btn'), null);
+  fireEvent.click(within(panel).getByTestId('pokedex-filter-collected'));
 
   // Clicking #7 杰尼龟 and hitting 「预览进化动画」 launches preview-only PokemonEvolutionModal cleanly.
   fireEvent.click(within(panel).getByTestId('pokedex-entry-7'));
@@ -199,11 +224,11 @@ test('SidebarActivityRail opens standalone pokedex-board tab via onOpenPokedexBo
     />,
   );
 
-  // Pokédex icon sits directly in Activity Rail with crisp 16x16 pixel icon.
+  // Pokédex icon sits directly in Activity Rail with crisp 24x24 pixel rail glyph (v3.4.2).
   const pokedexBtn = screen.getByTestId('rail-open-pokedex');
   assert.equal(pokedexBtn.getAttribute('title'), '精灵图鉴');
-  const iconSvg = pokedexBtn.querySelector('svg[data-pixel-icon="pokedex"]');
-  assert.equal(iconSvg?.getAttribute('viewBox'), '0 0 16 16');
+  const iconSvg = pokedexBtn.querySelector('svg[data-rail-glyph="true"]');
+  assert.equal(iconSvg?.getAttribute('viewBox'), '0 0 24 24');
   assert.equal(iconSvg?.getAttribute('shape-rendering'), 'crispEdges');
   assert.equal(pokedexBtn.getAttribute('aria-pressed'), 'false');
   assert.equal(screen.queryByTestId('rail-active-bar-pokedex'), null);

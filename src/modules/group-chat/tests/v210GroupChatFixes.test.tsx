@@ -397,20 +397,14 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     );
 
     const banner = await screen.findByTestId('group-chat-archived-readonly-banner');
-    assert.ok(banner.textContent?.includes('已结项归档'));
+    assert.ok(banner.textContent?.includes('已归档'));
     assert.equal(screen.getByTestId('group-chat-composer-card').getAttribute('data-readonly'), 'true');
 
-    const editor = screen.getByTestId('group-chat-tiptap-editor');
-    assert.equal(editor.getAttribute('contenteditable'), 'false');
-    assert.equal(editor.getAttribute('aria-disabled'), 'true');
-
-    const sendBtn = screen.getByRole('button', { name: '发送消息' }) as HTMLButtonElement;
-    const uploadBtn = screen.getByRole('button', { name: '上传图片' }) as HTMLButtonElement;
-    assert.equal(sendBtn.disabled, true);
-    assert.equal(uploadBtn.disabled, true);
+    // v3.4.2 collapses archived read-only state into a single compact bar without a blank 100px disabled editor or send/upload buttons.
+    assert.equal(screen.queryByTestId('group-chat-tiptap-editor'), null);
+    assert.equal(screen.queryByRole('button', { name: '发送消息' }), null);
+    assert.equal(screen.queryByRole('button', { name: '上传图片' }), null);
     assert.equal(screen.queryByRole('button', { name: '插入 @' }), null);
-
-    fireEvent.click(sendBtn);
     assert.equal(mocks.sendMessage.mock.calls.length, 0);
   });
 
@@ -753,11 +747,13 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
     assert.equal(Boolean(screen.queryByTestId('group-chat-typing-indicator')), false);
 
-    // 2. Switching to E2E Project A shows the real worker name in the header typing subtitle (never bare project ID `e2e-project-a`).
+    // 2. Switching to E2E Project A surfaces perched bouncing sprite + aria-label with real worker name (never visible typing text or bare project ID `e2e-project-a`).
     fireEvent.click(screen.getByTestId('goto-project-a'));
     const indicator = await screen.findByTestId('group-chat-typing-indicator');
-    assert.ok(indicator.textContent?.includes('E2E Worker c 正在输入…'));
-    assert.equal(indicator.textContent?.includes('e2e-project-a'), false);
+    assert.ok(indicator.getAttribute('aria-label')?.includes('E2E Worker c 正在输入…'));
+    assert.equal(indicator.getAttribute('aria-label')?.includes('e2e-project-a'), false);
+    assert.equal(indicator.textContent?.includes('正在输入'), false);
+    assert.equal(within(indicator).getByTestId('chat-composer-nameplate-sprite').getAttribute('title'), 'E2E Worker c');
   });
 
   test('B26: chat channel sidebar locks stable scrollbar-gutter to prevent horizontal shift when expanding/collapsing node groups', () => {

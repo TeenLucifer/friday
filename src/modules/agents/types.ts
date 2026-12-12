@@ -30,6 +30,37 @@ export type {
   SupportedAgentProvider,
 };
 
+/** Single selectable model advertised by `GET /api/providers/available` for a CLI engine. */
+export type ProviderModelOption = {
+  id: string;
+  label?: string;
+  defaultReasoningEffort?: string | null;
+  supportedReasoningEfforts?: string[];
+};
+
+/** Provider probe entry enriched with optional dynamically discovered models & reasoning efforts. */
+export type AgentProviderProbeWithModels = ProviderInstallProbe & {
+  models?: ProviderModelOption[];
+};
+
+const REASONING_EFFORT_LABELS: Record<string, string> = {
+  off: '关闭 (off)',
+  none: '无 (none)',
+  minimal: '极简 (minimal)',
+  low: '低 (low)',
+  medium: '中 (medium)',
+  high: '高 (high)',
+  xhigh: '极高 (xhigh)',
+  max: '最高 (max)',
+};
+
+/** Formats a provider reasoning-effort code into a concise bilingual label. */
+export function formatReasoningEffortLabel(effort: string): string {
+  const trimmed = effort.trim();
+  if (!trimmed) return '';
+  return REASONING_EFFORT_LABELS[trimmed.toLowerCase()] ?? trimmed;
+}
+
 /** Lifecycle status of a persistent workbench Agent (1 person = 1 CLI session = 1 Pokémon = 1 workspace). */
 export type AgentStatus = 'active' | 'archived';
 
@@ -98,6 +129,8 @@ export type AgentRecord = AgentProgressionFields & {
   name: string;
   role: string;
   provider: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId: string | null;
   avatarPokemonId: number | null;
   workspaceDir: string;
@@ -175,6 +208,8 @@ export type CreateAgentInput = {
   name: string;
   role: string;
   provider: LLMProvider;
+  model?: string | null;
+  reasoningEffort?: string | null;
   avatarPokemonId?: number | null;
   launchCwd?: string;
   initialProjects?: Array<{
@@ -190,6 +225,8 @@ export type UpdateAgentInput = {
   name?: string;
   role?: string;
   provider?: LLMProvider;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   everstone?: boolean;
@@ -364,6 +401,8 @@ export function joinAgentPath(baseDir: string, filename: string): string {
 /** Request body for `POST /api/agents/:id/switch-provider`. */
 export type SwitchAgentProviderInput = {
   targetProvider: SupportedAgentProvider;
+  model?: string | null;
+  reasoningEffort?: string | null;
   generateHandoff?: boolean;
   wakeForHandoff?: boolean;
   forceInterrupt?: boolean;
@@ -438,9 +477,62 @@ export function isSupportedAgentProvider(value: unknown): value is SupportedAgen
   return typeof value === 'string' && SUPPORTED_AGENT_PROVIDER_SET.has(value.trim().toLowerCase());
 }
 
-/** Normalizes a `GET /api/providers/available` response payload (unwrapping `{ success, data }`) into typed `ProviderInstallProbe` entries. */
+function normalizeProviderModels(rawModels: unknown): ProviderModelOption[] | undefined {
+  if (!Array.isArray(rawModels)) return undefined;
+  const models: ProviderModelOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawModels) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === 'string'
+      ? rec.id.trim()
+      : typeof rec.slug === 'string'
+        ? rec.slug.trim()
+        : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const label = typeof rec.label === 'string' && rec.label.trim()
+      ? rec.label.trim()
+      : typeof rec.displayName === 'string' && rec.displayName.trim()
+        ? rec.displayName.trim()
+        : undefined;
+
+    const rawDefaultEffort = rec.defaultReasoningEffort ?? rec.default_reasoning_effort;
+    const defaultReasoningEffort = typeof rawDefaultEffort === 'string' && rawDefaultEffort.trim()
+      ? rawDefaultEffort.trim()
+      : null;
+
+    const rawEfforts = rec.supportedReasoningEfforts ?? rec.supported_reasoning_levels;
+    let supportedReasoningEfforts: string[] | undefined;
+    if (Array.isArray(rawEfforts)) {
+      const effortSet = new Set<string>();
+      for (const eff of rawEfforts) {
+        const value = typeof eff === 'string'
+          ? eff.trim()
+          : eff && typeof eff === 'object' && typeof (eff as { effort?: unknown }).effort === 'string'
+            ? (eff as { effort: string }).effort.trim()
+            : '';
+        if (value) effortSet.add(value);
+      }
+      if (effortSet.size > 0) {
+        supportedReasoningEfforts = Array.from(effortSet);
+      }
+    }
+
+    models.push({
+      id,
+      ...(label ? { label } : {}),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+      ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
+    });
+  }
+  return models;
+}
+
+/** Normalizes a `GET /api/providers/available` response payload (unwrapping `{ success, data }`) into typed `AgentProviderProbeWithModels` entries. */
 export function normalizeProviderProbeList(payload: unknown): {
-  probes: ProviderInstallProbe[];
+  probes: AgentProviderProbeWithModels[];
   defaultProvider: SupportedAgentProvider | null;
 } {
   const body =
@@ -454,7 +546,7 @@ export function normalizeProviderProbeList(payload: unknown): {
       ? ((body as { providers: unknown[] }).providers)
       : [];
 
-  const probes: ProviderInstallProbe[] = [];
+  const probes: AgentProviderProbeWithModels[] = [];
   const seen = new Set<SupportedAgentProvider>();
 
   for (const item of rawList) {
@@ -463,6 +555,7 @@ export function normalizeProviderProbeList(payload: unknown): {
     const rawProvider = typeof rec.provider === 'string' ? rec.provider.trim().toLowerCase() : '';
     if (!isSupportedAgentProvider(rawProvider) || seen.has(rawProvider)) continue;
     seen.add(rawProvider);
+    const models = normalizeProviderModels(rec.models);
     probes.push({
       provider: rawProvider,
       installed: Boolean(rec.installed),
@@ -470,6 +563,7 @@ export function normalizeProviderProbeList(payload: unknown): {
       version: typeof rec.version === 'string' && rec.version.trim() ? rec.version.trim() : null,
       supportsManagedAgent: rec.supportsManagedAgent === undefined ? true : Boolean(rec.supportsManagedAgent),
       diagnostics: typeof rec.diagnostics === 'string' && rec.diagnostics.trim() ? rec.diagnostics.trim() : undefined,
+      ...(models !== undefined ? { models } : {}),
     });
   }
 

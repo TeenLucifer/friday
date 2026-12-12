@@ -13,7 +13,7 @@ export default function SettingsCard({ children, className, divided }: SettingsC
   return (
     <div
       className={cn(
-        'rounded-xl bg-[var(--surface-bubble)]',
+        'friday-gba-card bg-[var(--surface-bubble)]',
         divided && 'divide-y divide-[var(--surface-hairline)]',
         className,
       )}

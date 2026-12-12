@@ -11,7 +11,8 @@ type PillBarProps = ComponentPropsWithoutRef<'div'> & {
 export function PillBar({ children, className, ...props }: PillBarProps) {
   return (
     <div
-      className={cn('inline-flex items-center gap-[2px] rounded-xl bg-[var(--surface-bubble)] p-[3px]', className)}
+      className={cn('inline-flex items-center gap-0.5 bg-[var(--surface-bubble)] p-[3px]', className)}
+      style={{ clipPath: 'var(--gba-cut-sm)' }}
       {...props}
     >
       {children}
@@ -33,12 +34,13 @@ export function Pill({ isActive, onClick, children, className, ...props }: PillP
       type="button"
       onClick={onClick}
       className={cn(
-        'flex shrink-0 touch-manipulation items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium outline-none transition-all duration-150 focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:ring-offset-1 focus-visible:ring-offset-muted',
+        'relative flex shrink-0 touch-manipulation items-center gap-1.5 px-3 py-1.5 text-sm font-medium outline-none transition-colors active:translate-y-px focus-visible:ring-2 focus-visible:ring-primary/60',
         isActive
-          ? 'bg-[var(--surface-active)] text-foreground shadow-sm'
+          ? 'bg-[var(--gba-cta)] text-foreground shadow-[inset_0_-2px_0_var(--gba-brand)]'
           : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground active:bg-[var(--surface-active)]',
         className,
       )}
+      style={{ clipPath: 'var(--gba-cut-sm)' }}
       {...props}
     >
       {children}

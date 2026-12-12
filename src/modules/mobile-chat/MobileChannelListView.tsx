@@ -232,7 +232,7 @@ export const MobileChannelListView = memo(function MobileChannelListView({
             type="button"
             data-testid="mobile-list-search-trigger"
             onClick={onOpenSearch}
-            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-black/[0.05] px-3 text-[14px] text-muted-foreground transition-colors active:bg-black/[0.08] dark:bg-[#171B24] dark:active:bg-[#1D222E]"
+            className="flex h-9 w-full items-center justify-center gap-1.5 bg-black/[0.05] px-3 text-[14px] text-muted-foreground transition-colors [clip-path:var(--gba-cut)] active:bg-black/[0.08] dark:bg-[#171B24] dark:active:bg-[#1D222E]"
           >
             <Search className="h-4 w-4 shrink-0 opacity-75" />
             <span>搜索</span>
@@ -252,12 +252,11 @@ export const MobileChannelListView = memo(function MobileChannelListView({
       >
         {isLoadingChannels && flatChannels.length === 0 ? (
           <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">
-            正在加载会话…
+            加载中…
           </div>
         ) : flatChannels.length === 0 ? (
           <div className="flex h-44 flex-col items-center justify-center gap-2 px-6 text-center text-sm text-muted-foreground">
-            <PixelPokeBallBrandMark className="h-8 w-8 opacity-40" />
-            <span>暂无会话，点右上角 + 开始私聊</span>
+            <span>暂无会话</span>
           </div>
         ) : (
           <ul data-testid="mobile-channel-list-items" className="w-full">
@@ -302,11 +301,11 @@ export const MobileChannelListView = memo(function MobileChannelListView({
                     {/* Left 46px avatar + subtle breathing green dot when channel is busy */}
                     <div className="relative my-auto flex h-[46px] w-[46px] shrink-0 items-center justify-center">
                       {channel.id === GROUP_MAIN_CHANNEL_ID ? (
-                        <div className="flex h-[46px] w-[46px] items-center justify-center rounded-xl bg-black/[0.04] dark:bg-[#171B24]">
+                        <div className="flex h-[46px] w-[46px] items-center justify-center bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#171B24]">
                           <PixelPokeBallBrandMark variant="color" className="h-8 w-8" />
                         </div>
                       ) : (
-                        <div className="flex h-[46px] w-[46px] items-center justify-center overflow-hidden rounded-xl bg-black/[0.04] dark:bg-[#171B24]">
+                        <div className="flex h-[46px] w-[46px] items-center justify-center overflow-hidden bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#171B24]">
                           <div className="scale-[1.22]">
                             <GroupChannelAvatar
                               channel={channel}
@@ -382,7 +381,7 @@ export const MobileChannelListView = memo(function MobileChannelListView({
               onClick={onOpenObserverList}
               className="flex w-full items-center justify-center gap-1 py-2 text-[13px] text-muted-foreground/75 transition-colors active:text-foreground"
             >
-              <span>员工协作（旁观 · {observerChannels.length}）</span>
+              <span>员工协作 · {observerChannels.length}</span>
               <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" />
             </button>
           </div>

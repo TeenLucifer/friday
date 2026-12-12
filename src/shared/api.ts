@@ -602,6 +602,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       needsUserAttention?: boolean;
       msgUid?: string;
     }) => post('/api/group/messages', body),
+    deleteMessage: (msgUid: string) =>
+      del(`/api/group/messages/${encodeURIComponent(msgUid)}`),
     markRead: (body?: { channelId?: string; lastReadSortKey?: string; readerId?: string }) =>
       post('/api/group/read', body ?? {}),
     resumeAutoWakeup: (channelId: string) =>

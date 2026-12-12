@@ -6,7 +6,7 @@ import type {
   RefObject,
 } from 'react';
 import type { JSONContent } from '@tiptap/core';
-import { AlertCircle, ArrowUp, CornerUpLeft, Eye, Image as ImageIcon, Lock } from 'lucide-react';
+import { AlertCircle, CornerUpLeft, Image as ImageIcon, Lock } from 'lucide-react';
 
 import {
   lookupAuthoritativeAvatarPokemonId,
@@ -15,7 +15,6 @@ import {
 import {
   resolveChannelDisplay,
   resolveParticipantStatus,
-  resolveProjectChannelBadgeSeed,
   type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
 import type { ComposerReplyQuote } from '@/modules/group-chat/chatContextMenuHelpers';
@@ -24,11 +23,7 @@ import type {
   PendingChatImage,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
-  parseProjectAvatar,
   PixelBusyMatrix,
-  PokemonAvatar,
-  ProjectAvatar,
-  readChannelAvatar,
   resolveParticipantAvatarPokemonId,
 } from '@/modules/group-chat/GroupChatAvatar';
 import {
@@ -49,7 +44,10 @@ export type ComposerBusyActor = {
   key: string;
   taskId: string;
   nodeId: string;
+  agentId?: string | null;
   sessionId: string | null;
+  provider?: string | null;
+  cwd?: string | null;
   avatarPokemonId?: number | null;
   isOwner: boolean;
   displayName: string;
@@ -66,19 +64,39 @@ export type GroupChatComposerNameplateProps = {
   agentAvatarIndex?: AgentAvatarIndex | null;
   busyChannelByMember?: ReadonlyMap<string, string>;
   busyStatus?: ComposerBusyStatus | null;
+  /** Key (`actor.key` / `agentId` / `sessionId`) of the employee currently being peeked in the companion terminal drawer. */
+  activePeekingActorKey?: string | null;
+  /** Invoked when clicking a perched sprite to open/focus the companion terminal without stealing composer focus. */
+  onPeekActor?: (actor: ComposerBusyActor) => void;
 };
 
-const NAMEPLATE_BORDER_CUTOUT_STYLE = {
-  background:
-    'linear-gradient(to bottom, var(--surface-chat) 0%, var(--surface-chat) 71%, var(--surface-bubble) 71%, var(--surface-bubble) 100%)',
-};
+const MAX_VISIBLE_GROUP_BUSY_SPRITES = 5;
+
+function dispatchCompanionTerminalPeek(actor: ComposerBusyActor, resolvedPokemonId?: number | null) {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent('friday:open-companion-terminal', {
+      detail: {
+        nodeId: actor.nodeId,
+        taskId: actor.taskId,
+        agentId: actor.agentId ?? undefined,
+        sessionId: actor.sessionId ?? undefined,
+        provider: actor.provider ?? undefined,
+        cwd: actor.cwd ?? undefined,
+        label: actor.displayName,
+        avatarPokemonId: resolvedPokemonId ?? actor.avatarPokemonId ?? undefined,
+        focus: false,
+      },
+    }),
+  );
+}
 
 /**
- * Pixel Pokémon dialogue-frame nameplate perched on the top-left border of the chat composer,
- * unifying target identity and live busy/processing status into a single crisp row:
- * - Single DM (User ↔ Agent): perched 28px pixel sprite + pixel zh-Hans name + Pokédex #ID (+ inline busy status & PixelBusyMatrix when active).
- * - Dual DM (Agent ↔ Agent / Oversight DM): twin perched 28px pixel sprites + `A ↔ B` (+ inline busy status & PixelBusyMatrix when active).
- * - Main / Project Group: pops out when members are actively processing with group avatar + busy actor sprites + PixelBusyMatrix + status label.
+ * Pixel Pokémon dialogue-frame nameplate perched on the top-left border of the L1 GBA chat composer:
+ * - Idle channels (both group and 1v1 DM): collapsed (returns null) to keep the dialogue frame spotless.
+ * - Busy members (group / single DM / dual DM): up to 5 non-overlapping bouncing 32px clickable sprites + PixelBusyMatrix.
+ * - Clicking any perched sprite uses `onMouseDown={(e) => e.preventDefault()}` and dispatches
+ *   `friday:open-companion-terminal` (`focus: false`) so Tiptap draft & cursor never lose focus.
  */
 export function GroupChatComposerNameplate({
   channel,
@@ -86,71 +104,113 @@ export function GroupChatComposerNameplate({
   agentAvatarIndex,
   busyChannelByMember,
   busyStatus = null,
+  activePeekingActorKey = null,
+  onPeekActor,
 }: GroupChatComposerNameplateProps) {
   const display = resolveChannelDisplay(channel, agentAvatarIndex);
   const statusOptions = busyChannelByMember
     ? { channelId: channel.id, busyChannelByMember }
     : undefined;
 
+  const isActorPeeking = (actor: ComposerBusyActor): boolean => {
+    if (!activePeekingActorKey) return false;
+    return (
+      activePeekingActorKey === actor.key
+      || (Boolean(actor.sessionId) && activePeekingActorKey === actor.sessionId)
+      || (Boolean(actor.agentId)
+        && (activePeekingActorKey === actor.agentId || activePeekingActorKey === `${actor.nodeId}:${actor.agentId}`))
+    );
+  };
+
+  const triggerPeek = (actor: ComposerBusyActor, resolvedPokemonId: number) => {
+    if (onPeekActor) {
+      onPeekActor({ ...actor, avatarPokemonId: resolvedPokemonId });
+    } else {
+      dispatchCompanionTerminalPeek(actor, resolvedPokemonId);
+    }
+  };
+
   if (display.avatarMode === 'group') {
-    // Keep idle group composers decluttered (channel title is already shown in the top header);
-    // surface the perched nameplate only when members are actively processing.
-    if (!busyStatus) {
+    if (!busyStatus || busyStatus.items.length === 0) {
       return null;
     }
-    const isMainGroup = channel.id === 'group';
-    const channelAvatar = isMainGroup
-      ? (readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null }) || 'ball:master')
-      : readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null });
-    const badgeSeed = resolveProjectChannelBadgeSeed(channel);
-    const parsedAvatar = parseProjectAvatar(channelAvatar, badgeSeed);
-    const isPokemonAvatar = parsedAvatar.kind === 'pokemon';
-    const nameplateTitle = display.title.trim() || channel.title || '工作群';
+    const visibleItems = busyStatus.items.slice(0, MAX_VISIBLE_GROUP_BUSY_SPRITES);
+    const overflowItems = busyStatus.items.slice(MAX_VISIBLE_GROUP_BUSY_SPRITES);
 
     return (
       <div
         data-testid="chat-composer-nameplate"
         data-nameplate-mode="group"
-        style={NAMEPLATE_BORDER_CUTOUT_STYLE}
-        className={`pointer-events-none absolute ${isPokemonAvatar ? '-top-[20px]' : '-top-[18px]'} left-3 z-10 inline-flex max-w-[calc(100%-24px)] select-none items-end gap-2 px-2 leading-none`}
+        className="pointer-events-none absolute -top-[30px] left-3 z-10 inline-flex max-w-[calc(100%-24px)] select-none items-end gap-1.5 leading-none"
       >
-        <ProjectAvatar
-          avatar={channelAvatar}
-          seed={badgeSeed}
-          label={nameplateTitle}
-          size={isPokemonAvatar ? 'md' : 'sm'}
-          boxClassName={isPokemonAvatar ? 'h-7 w-7' : 'h-6 w-6'}
-        />
-        <div className="flex min-w-0 items-center gap-1.5 pb-[4px]">
-          <span
-            data-testid="group-chat-typing-indicator"
-            role="status"
-            aria-live="polite"
-            className="inline-flex min-w-0 items-center gap-1.5 text-[11px] leading-none text-emerald-600 dark:text-emerald-400"
-          >
-            <span aria-hidden="true" className="inline-flex shrink-0 -space-x-1">
-              {busyStatus.items.slice(0, 3).map((item) => (
-                <PokemonAvatar
+        <span
+          data-testid="group-chat-typing-indicator"
+          role="status"
+          aria-live="polite"
+          aria-label={busyStatus.label}
+          className="inline-flex min-w-0 items-end gap-1.5 text-emerald-600 dark:text-emerald-400"
+        >
+          <span className="pointer-events-auto inline-flex shrink-0 items-end gap-1">
+            {visibleItems.map((item) => {
+              const resolvedPokemonId =
+                lookupAuthoritativeAvatarPokemonId(
+                  { nodeId: item.nodeId, agentId: item.agentId, taskId: item.taskId, sessionId: item.sessionId },
+                  agentAvatarIndex,
+                ) ?? item.avatarPokemonId;
+              const spec = getPokemonAvatarForTask(
+                item.taskId,
+                item.nodeId,
+                item.displayName,
+                item.sessionId,
+                resolvedPokemonId,
+              );
+              const peeking = isActorPeeking(item);
+              return (
+                <button
                   key={item.key}
-                  taskId={item.taskId}
-                  nodeId={item.nodeId}
-                  sessionId={item.sessionId}
-                  avatarPokemonId={
-                    lookupAuthoritativeAvatarPokemonId(
-                      { nodeId: item.nodeId, taskId: item.taskId, sessionId: item.sessionId },
-                      agentAvatarIndex,
-                    ) ?? item.avatarPokemonId
-                  }
-                  label={item.displayName}
-                  size="xs"
-                  boxClassName="h-4 w-4"
-                />
-              ))}
-            </span>
-            <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-            <span className="truncate">{busyStatus.label}</span>
+                  type="button"
+                  data-testid="chat-composer-nameplate-sprite-btn"
+                  data-peeking={peeking ? 'true' : 'false'}
+                  aria-label={`查看 ${item.displayName} 终端`}
+                  title={`${item.displayName} · 点击查看终端`}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => triggerPeek(item, spec.id)}
+                  className="relative inline-flex shrink-0 cursor-pointer items-end border-0 bg-transparent p-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                >
+                  <img
+                    src={spec.src}
+                    alt={item.displayName}
+                    title={item.displayName}
+                    data-testid="chat-composer-nameplate-sprite"
+                    data-pokemon-id={spec.id}
+                    data-perch-busy="true"
+                    style={{ imageRendering: 'pixelated' }}
+                    className="friday-pixel-perch-busy h-8 w-8 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.32)] [image-rendering:pixelated]"
+                  />
+                  {peeking && (
+                    <span
+                      aria-hidden="true"
+                      data-testid="chat-composer-nameplate-peek-bar"
+                      className="pointer-events-none absolute bottom-0 left-1/2 h-[3px] w-[27px] -translate-x-1/2 bg-[var(--gba-gold)]"
+                    />
+                  )}
+                </button>
+              );
+            })}
           </span>
-        </div>
+          {overflowItems.length > 0 && (
+            <span
+              data-testid="chat-composer-busy-overflow"
+              title={overflowItems.map((item) => item.displayName).join('、')}
+              className="pointer-events-auto mb-[5px] shrink-0 bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+            >
+              +{overflowItems.length}
+            </span>
+          )}
+          <span className="mb-[7px] inline-flex shrink-0 items-center">
+            <PixelBusyMatrix className="h-3 w-3 shrink-0" />
+          </span>
+        </span>
       </div>
     );
   }
@@ -158,144 +218,174 @@ export function GroupChatComposerNameplate({
   if (display.avatarMode === 'dual' && display.primaryAgent && display.secondaryAgent) {
     const first = display.primaryAgent;
     const second = display.secondaryAgent;
-    const firstSpec = getPokemonAvatarForTask(
-      first.taskId,
-      first.nodeId,
-      first.label,
-      first.sessionId,
-      resolveParticipantAvatarPokemonId(first, members, agentAvatarIndex),
-    );
-    const secondSpec = getPokemonAvatarForTask(
-      second.taskId,
-      second.nodeId,
-      second.label,
-      second.sessionId,
-      resolveParticipantAvatarPokemonId(second, members, agentAvatarIndex),
-    );
     const firstStatus = resolveParticipantStatus(first, members, statusOptions);
     const secondStatus = resolveParticipantStatus(second, members, statusOptions);
-    const isAnyBusy = firstStatus === 'busy' || secondStatus === 'busy' || Boolean(busyStatus);
+    const isAnyBusy = firstStatus === 'busy' || secondStatus === 'busy' || Boolean(busyStatus && busyStatus.items.length > 0);
+    if (!isAnyBusy) {
+      return null;
+    }
+    const dualEntries = [
+      { participant: first, status: firstStatus },
+      { participant: second, status: secondStatus },
+    ].filter((entry) => entry.status === 'busy' || (busyStatus?.items.length ?? 0) > 0);
 
     return (
       <div
         data-testid="chat-composer-nameplate"
         data-nameplate-mode="dual"
-        style={NAMEPLATE_BORDER_CUTOUT_STYLE}
-        className="pointer-events-none absolute -top-[20px] left-3 z-10 inline-flex max-w-[calc(100%-24px)] select-none items-end gap-2 px-2 leading-none"
+        className="pointer-events-none absolute -top-[30px] left-3 z-10 inline-flex max-w-[calc(100%-24px)] select-none items-end gap-1.5 leading-none"
       >
-        <span aria-hidden="true" className="inline-flex shrink-0 items-end -space-x-1">
-          <img
-            src={firstSpec.src}
-            alt={firstSpec.name}
-            data-testid="chat-composer-nameplate-sprite"
-            data-pokemon-id={firstSpec.id}
-            data-perch-busy={firstStatus === 'busy' ? 'true' : 'false'}
-            style={{ imageRendering: 'pixelated' }}
-            className={`h-7 w-7 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.32)] [image-rendering:pixelated] ${
-              firstStatus === 'busy'
-                ? 'friday-pixel-perch-busy'
-                : firstStatus === 'offline'
-                  ? 'opacity-60 grayscale'
-                  : ''
-            }`}
-          />
-          <img
-            src={secondSpec.src}
-            alt={secondSpec.name}
-            data-testid="chat-composer-nameplate-sprite"
-            data-pokemon-id={secondSpec.id}
-            data-perch-busy={secondStatus === 'busy' ? 'true' : 'false'}
-            style={{ imageRendering: 'pixelated' }}
-            className={`h-7 w-7 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.32)] [image-rendering:pixelated] ${
-              secondStatus === 'busy'
-                ? 'friday-pixel-perch-busy'
-                : secondStatus === 'offline'
-                  ? 'opacity-60 grayscale'
-                  : ''
-            }`}
-          />
+        <span
+          data-testid="group-chat-typing-indicator"
+          role="status"
+          aria-live="polite"
+          aria-label={busyStatus?.label || '对方正在处理中…'}
+          className="inline-flex min-w-0 items-end gap-1.5 text-emerald-600 dark:text-emerald-400"
+        >
+          <span className="pointer-events-auto inline-flex shrink-0 items-end gap-1">
+            {dualEntries.map(({ participant, status }) => {
+              const pMeta = participant as typeof participant & { agentId?: string | null };
+              const resolvedPokemonId = resolveParticipantAvatarPokemonId(participant, members, agentAvatarIndex);
+              const spec = getPokemonAvatarForTask(
+                participant.taskId,
+                participant.nodeId,
+                participant.label,
+                participant.sessionId,
+                resolvedPokemonId,
+              );
+              const actor: ComposerBusyActor = {
+                key: participant.key,
+                taskId: participant.taskId || pMeta.agentId || '',
+                nodeId: participant.nodeId,
+                agentId: pMeta.agentId ?? null,
+                sessionId: participant.sessionId ?? null,
+                avatarPokemonId: spec.id,
+                isOwner: participant.kind === 'owner',
+                displayName: participant.label || spec.name,
+              };
+              const peeking = isActorPeeking(actor);
+              return (
+                <button
+                  key={participant.key}
+                  type="button"
+                  data-testid="chat-composer-nameplate-sprite-btn"
+                  data-peeking={peeking ? 'true' : 'false'}
+                  aria-label={`查看 ${actor.displayName} 终端`}
+                  title={`${actor.displayName} · 点击查看终端`}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => triggerPeek(actor, spec.id)}
+                  className="relative inline-flex shrink-0 cursor-pointer items-end border-0 bg-transparent p-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                >
+                  <img
+                    src={spec.src}
+                    alt={actor.displayName}
+                    title={actor.displayName}
+                    data-testid="chat-composer-nameplate-sprite"
+                    data-pokemon-id={spec.id}
+                    data-perch-busy={status === 'busy' ? 'true' : 'false'}
+                    style={{ imageRendering: 'pixelated' }}
+                    className={`h-8 w-8 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.32)] [image-rendering:pixelated] ${
+                      status === 'busy'
+                        ? 'friday-pixel-perch-busy'
+                        : status === 'offline'
+                          ? 'opacity-60 grayscale'
+                          : ''
+                    }`}
+                  />
+                  {peeking && (
+                    <span
+                      aria-hidden="true"
+                      data-testid="chat-composer-nameplate-peek-bar"
+                      className="pointer-events-none absolute bottom-0 left-1/2 h-[3px] w-[27px] -translate-x-1/2 bg-[var(--gba-gold)]"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </span>
+          <span className="mb-[7px] inline-flex shrink-0 items-center">
+            <PixelBusyMatrix className="h-3 w-3 shrink-0" />
+          </span>
         </span>
-        <div className="flex min-w-0 items-center gap-1.5 pb-[4px]">
-          <span className="font-pixel-zh shrink-0 text-[14px] leading-none text-foreground/90">
-            {firstSpec.name}
-          </span>
-          <span className="font-pixel shrink-0 text-[11px] leading-none text-muted-foreground/55">
-            ↔
-          </span>
-          <span className="font-pixel-zh shrink-0 text-[14px] leading-none text-foreground/90">
-            {secondSpec.name}
-          </span>
-          {isAnyBusy && (
-            <span
-              data-testid="group-chat-typing-indicator"
-              role="status"
-              aria-live="polite"
-              className="inline-flex min-w-0 items-center gap-1.5 pl-1 text-[11px] leading-none text-emerald-600 dark:text-emerald-400"
-            >
-              <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-              <span className="truncate">{busyStatus?.label || '正在处理中…'}</span>
-            </span>
-          )}
-        </div>
       </div>
     );
   }
 
   if (display.primaryAgent) {
     const target = display.primaryAgent;
+    const status = resolveParticipantStatus(target, members, statusOptions);
+    const isBusy = status === 'busy' || Boolean(busyStatus && busyStatus.items.length > 0);
+    // Single DM collapses the nameplate completely when idle (per v3.4.2 spec).
+    if (!isBusy) {
+      return null;
+    }
+    const targetMeta = target as typeof target & { agentId?: string | null };
+    const busyActor = busyStatus?.items[0];
+    const resolvedPokemonId = resolveParticipantAvatarPokemonId(target, members, agentAvatarIndex);
     const spec = getPokemonAvatarForTask(
       target.taskId,
       target.nodeId,
       target.label,
       target.sessionId,
-      resolveParticipantAvatarPokemonId(target, members, agentAvatarIndex),
+      resolvedPokemonId,
     );
-    const status = resolveParticipantStatus(target, members, statusOptions);
-    const isBusy = status === 'busy' || Boolean(busyStatus);
-    const dexLabel = `#${String(spec.id).padStart(4, '0')}`;
+    const actor: ComposerBusyActor = busyActor ?? {
+      key: target.key,
+      taskId: target.taskId || targetMeta.agentId || '',
+      nodeId: target.nodeId,
+      agentId: targetMeta.agentId ?? null,
+      sessionId: target.sessionId ?? null,
+      avatarPokemonId: spec.id,
+      isOwner: target.kind === 'owner',
+      displayName: target.label || spec.name,
+    };
+    const peeking = isActorPeeking(actor);
 
     return (
       <div
         data-testid="chat-composer-nameplate"
         data-nameplate-mode="single"
-        style={NAMEPLATE_BORDER_CUTOUT_STYLE}
-        className="pointer-events-none absolute -top-[20px] left-3 z-10 inline-flex max-w-[calc(100%-24px)] select-none items-end gap-2 px-2 leading-none"
+        className="pointer-events-none absolute -top-[30px] left-3 z-10 inline-flex max-w-[calc(100%-24px)] select-none items-end gap-1.5 leading-none"
       >
-        <img
-          src={spec.src}
-          alt={spec.name}
-          aria-hidden="true"
-          data-testid="chat-composer-nameplate-sprite"
-          data-pokemon-id={spec.id}
-          data-perch-busy={isBusy ? 'true' : 'false'}
-          style={{ imageRendering: 'pixelated' }}
-          className={`h-7 w-7 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.32)] [image-rendering:pixelated] ${
-            isBusy
-              ? 'friday-pixel-perch-busy'
-              : status === 'offline'
-                ? 'opacity-60 grayscale'
-                : ''
-          }`}
-        />
-        <div className="flex min-w-0 items-center gap-1.5 pb-[4px]">
-          <span className="font-pixel-zh shrink-0 text-[14px] leading-none text-foreground/90">
-            {spec.name}
+        <span
+          data-testid="group-chat-typing-indicator"
+          role="status"
+          aria-live="polite"
+          aria-label={busyStatus?.label || '对方正在处理中…'}
+          className="inline-flex min-w-0 items-end gap-1.5 text-emerald-600 dark:text-emerald-400"
+        >
+          <button
+            type="button"
+            data-testid="chat-composer-nameplate-sprite-btn"
+            data-peeking={peeking ? 'true' : 'false'}
+            aria-label={`查看 ${actor.displayName} 终端`}
+            title={`${actor.displayName} · 点击查看终端`}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => triggerPeek(actor, spec.id)}
+            className="pointer-events-auto relative inline-flex shrink-0 cursor-pointer items-end border-0 bg-transparent p-0 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          >
+            <img
+              src={spec.src}
+              alt={actor.displayName}
+              title={actor.displayName}
+              data-testid="chat-composer-nameplate-sprite"
+              data-pokemon-id={spec.id}
+              data-perch-busy="true"
+              style={{ imageRendering: 'pixelated' }}
+              className="friday-pixel-perch-busy h-8 w-8 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.32)] [image-rendering:pixelated]"
+            />
+            {peeking && (
+              <span
+                aria-hidden="true"
+                data-testid="chat-composer-nameplate-peek-bar"
+                className="pointer-events-none absolute bottom-0 left-1/2 h-[3px] w-[27px] -translate-x-1/2 bg-[var(--gba-gold)]"
+              />
+            )}
+          </button>
+          <span className="mb-[7px] inline-flex shrink-0 items-center">
+            <PixelBusyMatrix className="h-3 w-3 shrink-0" />
           </span>
-          <span className="font-pixel shrink-0 text-[11px] leading-none text-muted-foreground/55">
-            {dexLabel}
-          </span>
-          {isBusy && (
-            <span
-              data-testid="group-chat-typing-indicator"
-              role="status"
-              aria-live="polite"
-              className="inline-flex min-w-0 items-center gap-1.5 pl-1 text-[11px] leading-none text-emerald-600 dark:text-emerald-400"
-            >
-              <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-              <span className="truncate">{busyStatus?.label || '对方正在处理中…'}</span>
-            </span>
-          )}
-        </div>
+        </span>
       </div>
     );
   }
@@ -310,6 +400,8 @@ export type GroupChatComposerProps = {
   agentAvatarIndex?: AgentAvatarIndex | null;
   busyChannelByMember?: ReadonlyMap<string, string>;
   busyStatus?: ComposerBusyStatus | null;
+  activePeekingActorKey?: string | null;
+  onPeekActor?: (actor: ComposerBusyActor) => void;
   isTransparentAgentDm: boolean;
   /** When true (archived project group, offline owner node, or agent-to-agent oversight), locks the composer in read-only mode. */
   isReadOnly?: boolean;
@@ -356,6 +448,8 @@ export function GroupChatComposer({
   agentAvatarIndex = null,
   busyChannelByMember,
   busyStatus = null,
+  activePeekingActorKey = null,
+  onPeekActor,
   isTransparentAgentDm,
   isReadOnly = false,
   readOnlyReason = null,
@@ -396,16 +490,34 @@ export function GroupChatComposer({
     : (isTransparentAgentDm ? 'oversight' : null);
   const isOversightReadOnly = effectiveReadOnlyReason === 'oversight' || isTransparentAgentDm;
   const isOwnerOfflineReadOnly = effectiveReadOnlyReason === 'owner_offline';
-  const editorPlaceholder = isOwnerOfflineReadOnly
-    ? '所属节点当前离线，仅支持只读查看'
-    : isReadOnly
-      ? '该项目已结项归档，仅支持只读查看'
-      : isDraggingImages
-        ? '松开即可上传图片…'
-        : '发消息…';
+  const editorPlaceholder = isDraggingImages ? '松开上传图片…' : '发消息…';
 
-  const hasPerchedNameplate =
-    channelDisplay.avatarMode !== 'group' || Boolean(!isReadOnly && busyStatus);
+  const statusOptions = busyChannelByMember
+    ? { channelId: activeChannel.id, busyChannelByMember }
+    : undefined;
+  const isSingleDmBusy =
+    channelDisplay.avatarMode === 'single'
+    && Boolean(
+      (busyStatus && busyStatus.items.length > 0)
+      || (channelDisplay.primaryAgent
+        && resolveParticipantStatus(channelDisplay.primaryAgent, members, statusOptions) === 'busy'),
+    );
+  const isDualDmBusy =
+    channelDisplay.avatarMode === 'dual'
+    && Boolean(
+      (busyStatus && busyStatus.items.length > 0)
+      || (channelDisplay.primaryAgent
+        && resolveParticipantStatus(channelDisplay.primaryAgent, members, statusOptions) === 'busy')
+      || (channelDisplay.secondaryAgent
+        && resolveParticipantStatus(channelDisplay.secondaryAgent, members, statusOptions) === 'busy'),
+    );
+  const hasPerchedNameplate = isOversightReadOnly
+    ? isDualDmBusy
+    : !isReadOnly && (
+        channelDisplay.avatarMode === 'group'
+          ? Boolean(busyStatus && busyStatus.items.length > 0)
+          : isSingleDmBusy || isDualDmBusy
+      );
 
   const composerCardRef = useRef<HTMLDivElement | null>(null);
   const extractImageFilesRef = useRef(extractImageFiles);
@@ -460,13 +572,15 @@ export function GroupChatComposer({
     return (
       <footer
         data-testid="group-chat-oversight-readonly-footer"
-        className="shrink-0 overflow-visible bg-[var(--surface-chat)] px-5 pb-4 pt-6"
+        className={`shrink-0 overflow-visible bg-[var(--surface-chat)] px-5 pb-4 ${
+          hasPerchedNameplate ? 'pt-8' : 'pt-2.5'
+        }`}
       >
         <div className="relative min-w-0">
           <div
             data-testid="group-chat-oversight-readonly-banner"
             role="status"
-            className="relative flex items-center justify-center gap-2 rounded-xl border border-black/[0.08] bg-[var(--surface-bubble)] px-4 py-3 text-xs text-muted-foreground dark:border-white/[0.09]"
+            className="friday-gba-card relative flex items-center justify-center gap-2 px-4 py-2.5 text-xs text-muted-foreground"
           >
             <GroupChatComposerNameplate
               channel={activeChannel}
@@ -474,14 +588,68 @@ export function GroupChatComposer({
               agentAvatarIndex={agentAvatarIndex}
               busyChannelByMember={busyChannelByMember}
               busyStatus={busyStatus}
+              activePeekingActorKey={activePeekingActorKey}
+              onPeekActor={onPeekActor}
             />
-            <Eye className="h-3.5 w-3.5 shrink-0 text-primary/80" />
-            <span className="truncate">
-              正在旁观 <strong className="font-medium text-foreground">{channelDisplay.title}</strong> 的协作单聊 · 只读模式，不影响双方未读状态
-            </span>
+            <span className="truncate">旁观模式 · 只读</span>
           </div>
         </div>
       </footer>
+    );
+  }
+
+  if (isReadOnly) {
+    return (
+      <>
+        {errorBannerMessage && (
+          <div className="bg-destructive/10 px-5 py-1.5 text-xs text-destructive">
+            {errorBannerMessage}
+          </div>
+        )}
+        {noticeBanner && !errorBannerMessage && (
+          <div
+            data-testid="group-chat-send-notice-banner"
+            role="status"
+            className={`flex items-center justify-between gap-2 px-5 py-1.5 text-xs ${
+              noticeBanner.kind === 'warning'
+                ? 'bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                : 'bg-sky-500/10 text-sky-800 dark:text-sky-200'
+            }`}
+          >
+            <span className="min-w-0 truncate">{noticeBanner.message}</span>
+            {onDismissNotice && (
+              <button
+                type="button"
+                aria-label="关闭提示"
+                onClick={onDismissNotice}
+                className="shrink-0 rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
+              >
+                <PixelCloseIcon className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+        <footer className="shrink-0 overflow-visible bg-[var(--surface-chat)] px-5 pb-4 pt-2.5">
+          <div
+            data-testid="group-chat-composer-card"
+            data-readonly="true"
+            className="friday-gba-card flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs text-muted-foreground"
+          >
+            <div
+              data-testid={
+                isOwnerOfflineReadOnly
+                  ? 'group-chat-offline-readonly-banner'
+                  : 'group-chat-archived-readonly-banner'
+              }
+              role="status"
+              className="flex items-center gap-1.5"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground/85" />
+              <span>{isOwnerOfflineReadOnly ? '节点离线 · 只读' : '项目已归档 · 只读'}</span>
+            </div>
+          </div>
+        </footer>
+      </>
     );
   }
 
@@ -519,11 +687,11 @@ export function GroupChatComposer({
 
       <footer
         className={`shrink-0 overflow-visible bg-[var(--surface-chat)] px-5 pb-4 ${
-          hasPerchedNameplate ? 'pt-6' : 'pt-2.5'
+          hasPerchedNameplate ? 'pt-8' : 'pt-2.5'
         }`}
       >
         <div className="relative min-w-0">
-          {!isReadOnly && mentionMenuOpen && (
+          {mentionMenuOpen && (
             <GroupChatMentionMenu
               candidates={visibleMentionCandidates}
               highlightedIndex={safeMentionIndex}
@@ -536,17 +704,14 @@ export function GroupChatComposer({
           <div
             ref={composerCardRef}
             data-testid="group-chat-composer-card"
-            data-readonly={isReadOnly ? 'true' : 'false'}
+            data-readonly="false"
+            data-dimmed={mentionMenuOpen ? 'true' : 'false'}
             onPaste={handleComposerPaste}
             onDragOver={onComposerDragOver}
             onDragLeave={onComposerDragLeave}
             onDrop={onComposerDrop}
-            className={`relative rounded-xl border transition-all ${
-              isReadOnly
-                ? 'border-black/[0.06] bg-[var(--surface-bubble)] dark:border-white/[0.07]'
-                : isDraggingImages
-                  ? 'border-primary/70 bg-[var(--surface-bubble)] ring-2 ring-primary/25'
-                  : 'border-black/[0.08] bg-[var(--surface-bubble)] focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/15 dark:border-white/[0.09] dark:focus-within:border-primary/55'
+            className={`friday-gba-dialogue relative ${
+              isDraggingImages ? 'ring-2 ring-primary/35' : ''
             }`}
           >
             <GroupChatComposerNameplate
@@ -554,7 +719,9 @@ export function GroupChatComposer({
               members={members}
               agentAvatarIndex={agentAvatarIndex}
               busyChannelByMember={busyChannelByMember}
-              busyStatus={isReadOnly ? null : busyStatus}
+              busyStatus={busyStatus}
+              activePeekingActorKey={activePeekingActorKey}
+              onPeekActor={onPeekActor}
             />
 
             <input
@@ -562,36 +729,16 @@ export function GroupChatComposer({
               type="file"
               accept="image/png,image/jpeg,image/gif,image/webp"
               multiple
-              disabled={isReadOnly}
               aria-label="选择聊天图片"
               data-testid="group-chat-image-input"
               onChange={onFileInputChange}
               className="hidden"
             />
 
-            {isReadOnly && (
-              <div
-                data-testid={
-                  isOwnerOfflineReadOnly
-                    ? 'group-chat-offline-readonly-banner'
-                    : 'group-chat-archived-readonly-banner'
-                }
-                role="status"
-                className="mx-3 mt-3.5 flex items-center gap-1.5 rounded-lg bg-black/[0.04] px-3 py-1.5 text-xs text-muted-foreground dark:bg-white/[0.05]"
-              >
-                <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground/85" />
-                <span>
-                  {isOwnerOfflineReadOnly
-                    ? '所属节点当前离线（离线只读），仅支持查看历史记录，无法发送新消息。'
-                    : '该项目已结项归档，仅支持查看历史记录，无法发送新消息。'}
-                </span>
-              </div>
-            )}
-
             {replyQuote && (
               <div
                 data-testid="composer-reply-quote-bar"
-                className="mx-3 mt-3.5 flex items-center justify-between gap-2 rounded-lg border-l-2 border-l-primary bg-black/[0.04] px-3 py-1.5 text-xs dark:bg-white/[0.05]"
+                className="mx-3 mt-3 flex items-center justify-between gap-2 border-l-2 border-l-primary bg-black/[0.04] px-3 py-1.5 text-xs [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.05]"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
                   <CornerUpLeft className="h-3.5 w-3.5 shrink-0 text-primary" />
@@ -617,7 +764,7 @@ export function GroupChatComposer({
                     aria-label="取消引用回复"
                     title="取消引用"
                     onClick={onClearReplyQuote}
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/[0.07] hover:text-foreground dark:hover:bg-white/[0.10]"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-black/[0.07] hover:text-foreground dark:hover:bg-white/[0.10]"
                   >
                     <PixelCloseIcon className="h-3 w-3" />
                   </button>
@@ -628,20 +775,20 @@ export function GroupChatComposer({
             {pendingImages.length > 0 && (
               <div
                 data-testid="group-chat-pending-images"
-                className="flex flex-wrap gap-2 px-3.5 pt-3.5"
+                className="flex flex-wrap gap-2 px-3.5 pt-3"
               >
                 {pendingImages.map((image) => (
                   <div
                     key={image.id}
                     data-testid="group-chat-pending-image-item"
                     data-upload-status={image.status}
-                    className="group relative h-14 w-14 overflow-hidden rounded-xl bg-black/[0.06] dark:bg-white/[0.06]"
+                    className="group relative h-14 w-14 overflow-hidden bg-black/[0.06] [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.06]"
                   >
                     {image.previewUrl ? (
                       <button
                         type="button"
                         aria-label={`预览待发送图片 ${image.name}`}
-                        title="点击查看大图"
+                        title="查看大图"
                         onClick={() => onPreviewPendingImage(image.previewUrl, image.name)}
                         className="block h-full w-full cursor-zoom-in"
                       >
@@ -698,7 +845,7 @@ export function GroupChatComposer({
                 draft={activeDraft}
                 syncVersion={editorSyncVersion}
                 placeholder={editorPlaceholder}
-                disabled={isReadOnly}
+                disabled={false}
                 mentionCandidates={allMentionCandidates}
                 extractImageFiles={extractImageFiles}
                 onDocChange={onDocChange}
@@ -709,42 +856,35 @@ export function GroupChatComposer({
               />
             </div>
 
-            <div className="flex items-center justify-end gap-1.5 px-2.5 pb-2 pt-0.5">
+            <div className="flex items-center justify-end gap-2 px-3 pb-2.5 pt-0.5">
               <button
                 type="button"
-                disabled={isReadOnly}
                 aria-label="上传图片"
-                title={
-                  isOwnerOfflineReadOnly
-                    ? '所属节点当前离线，暂不支持发送图片'
-                    : isReadOnly
-                      ? '已归档项目群为只读'
-                      : '上传图片（也支持 Cmd+V 粘贴截图或拖放）'
-                }
+                title="上传图片"
                 onClick={() => {
-                  if (!isReadOnly) fileInputRef.current?.click();
+                  fileInputRef.current?.click();
                 }}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.06] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent dark:hover:bg-white/[0.08]"
+                className="flex h-8 w-8 shrink-0 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <ImageIcon className="h-[18px] w-[18px]" strokeWidth={1.75} />
               </button>
 
               <button
                 type="button"
-                disabled={isReadOnly || !canSendMessage}
+                disabled={!canSendMessage}
                 onClick={onSend}
                 aria-label="发送消息"
                 title="发送消息 (Enter)"
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all disabled:cursor-not-allowed ${
-                  !isReadOnly && canSendMessage
-                    ? 'bg-primary text-primary-foreground shadow-sm hover:opacity-90'
-                    : 'bg-black/[0.07] text-muted-foreground/45 dark:bg-white/[0.07]'
+                className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 px-4 text-xs transition-all disabled:cursor-not-allowed ${
+                  canSendMessage
+                    ? 'friday-gba-btn-primary'
+                    : 'bg-[var(--surface-active)] font-medium text-muted-foreground/50 [clip-path:var(--gba-cut-sm)]'
                 }`}
               >
                 {isSending ? (
                   <PixelBusyMatrix className="h-3.5 w-3.5 shrink-0" />
                 ) : (
-                  <ArrowUp className="h-[17px] w-[17px]" strokeWidth={2.25} />
+                  <span>发送</span>
                 )}
               </button>
             </div>

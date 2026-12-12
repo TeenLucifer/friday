@@ -3,13 +3,9 @@ import { createPortal } from 'react-dom';
 import {
   Check,
   Copy,
-  KeyRound,
   Pencil,
-  PlugZap,
   Plus,
-  Radio,
   RefreshCw,
-  Server,
   Trash2,
 } from 'lucide-react';
 
@@ -289,14 +285,13 @@ export function NodeManagerContent({
   return (
     <div data-testid="node-manager-content" className="space-y-4 text-xs">
           {/* Local node identity & pairing key */}
-          <div className="rounded-xl bg-[var(--surface-bubble)] p-3.5">
+          <div className="friday-gba-card bg-[var(--surface-bubble)] p-3.5">
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
-                <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                 <span className="truncate font-medium text-foreground">
                   {localNode?.displayName || selfInfo?.machineName || '本机'}
                 </span>
-                <span className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                <span className="friday-gba-card shrink-0 bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                   本机
                 </span>
               </div>
@@ -315,7 +310,7 @@ export function NodeManagerContent({
                       setLocalNameDraft(localNode?.name ?? '');
                       setEditingLocalName(true);
                     }}
-                    className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                    className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                   >
                     <Pencil className="h-3 w-3" />
                   </button>
@@ -328,35 +323,35 @@ export function NodeManagerContent({
                   type="text"
                   value={localNameDraft}
                   onChange={(event) => setLocalNameDraft(event.target.value)}
-                  placeholder={`留空恢复默认：${localNode?.machineName || selfInfo?.machineName || selfInfo?.hostname || '本机'}`}
+                  placeholder="本机别名"
                   aria-label="本机别名"
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] text-foreground focus:border-primary focus:outline-none"
+                  className="friday-gba-input min-w-0 flex-1 border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] text-foreground focus:border-primary focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={savingLocalName}
-                  className="shrink-0 rounded-lg bg-primary px-2.5 py-1.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                  className="friday-gba-btn-primary shrink-0 bg-primary px-2.5 py-1.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
                 >
                   保存
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditingLocalName(false)}
-                  className="shrink-0 rounded-lg bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  className="friday-gba-btn-secondary shrink-0 bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
                   取消
                 </button>
               </form>
             )}
             <div className="flex items-center gap-2">
-              <code className="min-w-0 flex-1 truncate rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-[11px] text-foreground">
+              <code className="friday-gba-input min-w-0 flex-1 truncate border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-[11px] text-foreground">
                 {selfInfo?.nodeToken || '加载中…'}
               </code>
               <button
                 type="button"
                 disabled={!selfInfo?.nodeToken}
                 onClick={() => void handleCopyToken()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                className="friday-gba-btn-secondary inline-flex shrink-0 items-center gap-1 bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
               >
                 {copiedToken ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
                 {copiedToken ? '已复制' : '复制密钥'}
@@ -372,7 +367,7 @@ export function NodeManagerContent({
                 <button
                   type="button"
                   onClick={() => openCreateForm()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+                  className="friday-gba-btn-primary inline-flex items-center gap-1 bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
                 >
                   <Plus className="h-3 w-3" />
                   添加远程机器
@@ -381,7 +376,7 @@ export function NodeManagerContent({
             </div>
 
             {remoteNodes.length === 0 ? (
-              <div className="rounded-xl bg-[var(--surface-bubble)] px-3 py-4 text-center text-[11px] text-muted-foreground">
+              <div className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-4 text-center text-[11px] text-muted-foreground">
                 尚未添加远程机器
               </div>
             ) : (
@@ -389,7 +384,7 @@ export function NodeManagerContent({
                 {remoteNodes.map((node) => (
                   <div
                     key={node.id}
-                    className="flex items-center gap-2.5 rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5"
+                    className="friday-gba-card flex items-center gap-2.5 bg-[var(--surface-bubble)] px-3 py-2.5"
                   >
                     <span
                       title={node.status === 'online' ? '在线' : '离线'}
@@ -403,9 +398,6 @@ export function NodeManagerContent({
                         {node.name && node.remoteHostname && node.remoteHostname !== node.name && (
                           <span className="truncate text-[10px] text-muted-foreground">({node.remoteHostname})</span>
                         )}
-                        <span className="shrink-0 text-[10px] text-muted-foreground">
-                          {node.status === 'online' ? '在线' : '离线'}
-                        </span>
                       </div>
                       <div className="truncate font-mono text-[10px] text-muted-foreground">{node.url}</div>
                     </div>
@@ -414,7 +406,7 @@ export function NodeManagerContent({
                       title="编辑"
                       aria-label={`编辑 ${node.displayName}`}
                       onClick={() => openEditForm(node)}
-                      className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                      className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
@@ -423,7 +415,7 @@ export function NodeManagerContent({
                       title="删除"
                       aria-label={`删除 ${node.displayName}`}
                       onClick={() => void handleDelete(node)}
-                      className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                      className="p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -436,9 +428,8 @@ export function NodeManagerContent({
           {/* LAN auto-discovered unpaired peers */}
           <div data-testid="lan-discovered-nodes-section">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                <Radio className="h-3.5 w-3.5 text-emerald-500" />
-                <span>局域网发现的节点 ({unpairedDiscoveredPeers.length})</span>
+              <span className="font-medium text-foreground">
+                局域网发现的节点 ({unpairedDiscoveredPeers.length})
               </span>
               {isLoadingDiscovered && (
                 <span className="text-[10px] text-muted-foreground">扫描中…</span>
@@ -446,8 +437,8 @@ export function NodeManagerContent({
             </div>
 
             {unpairedDiscoveredPeers.length === 0 ? (
-              <div className="rounded-xl bg-[var(--surface-bubble)] px-3 py-3 text-center text-[11px] text-muted-foreground">
-                暂未发现同局域网内未配对的 FRIDAY 节点
+              <div className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-3 text-center text-[11px] text-muted-foreground">
+                未发现局域网节点
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -458,9 +449,9 @@ export function NodeManagerContent({
                     <div
                       key={peer.peerId}
                       data-testid={`discovered-peer-${peer.peerId}`}
-                      className="flex items-center gap-2.5 rounded-xl bg-emerald-500/10 px-3 py-2.5"
+                      className="friday-gba-card flex items-center gap-2.5 bg-emerald-500/10 px-3 py-2.5"
                     >
-                      <span className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium uppercase leading-none text-amber-600 dark:text-amber-300">
+                      <span className="font-pixel shrink-0 bg-amber-500/15 px-1.5 py-0.5 text-[10px] uppercase leading-none text-amber-600 dark:text-amber-300">
                         {platformBadge}
                       </span>
                       <div className="min-w-0 flex-1">
@@ -471,7 +462,7 @@ export function NodeManagerContent({
                         type="button"
                         data-testid={`discovered-peer-pair-${peer.peerId}`}
                         onClick={() => openCreateForm({ name: displayLabel, url: peer.url })}
-                        className="shrink-0 rounded-lg bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+                        className="friday-gba-btn-primary shrink-0 bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
                       >
                         一键配对
                       </button>
@@ -484,7 +475,7 @@ export function NodeManagerContent({
 
           {/* Add / Edit form */}
           {formMode.kind !== 'idle' && (
-            <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3 rounded-xl border border-primary/35 bg-[var(--surface-bubble)] p-3.5">
+            <form onSubmit={(event) => void handleSubmit(event)} className="friday-gba-card space-y-3 border border-primary/40 bg-[var(--surface-bubble)] p-3.5">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-foreground">
                   {formMode.kind === 'create' ? '添加远程机器' : `编辑「${formMode.node.displayName}」`}
@@ -509,12 +500,8 @@ export function NodeManagerContent({
                     type="text"
                     value={name}
                     onChange={(event) => setName(event.target.value)}
-                    placeholder={
-                      formMode.kind === 'edit' && formMode.node.remoteHostname
-                        ? `留空恢复：${formMode.node.remoteHostname}`
-                        : '留空默认显示真实机器名'
-                    }
-                    className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 text-xs text-foreground focus:border-primary focus:outline-none"
+                    placeholder="可选别名"
+                    className="friday-gba-input w-full border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 text-xs text-foreground focus:border-primary focus:outline-none"
                   />
                 </label>
 
@@ -525,7 +512,7 @@ export function NodeManagerContent({
                     value={url}
                     onChange={(event) => setUrl(event.target.value)}
                     placeholder="https://192.0.2.10:3443"
-                    className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                    className="friday-gba-input w-full border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                   />
                 </label>
 
@@ -537,8 +524,8 @@ export function NodeManagerContent({
                     type="password"
                     value={token}
                     onChange={(event) => setToken(event.target.value)}
-                    placeholder={formMode.kind === 'edit' ? '留空保持原密钥不变' : '粘贴目标机器配对密钥'}
-                    className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                    placeholder={formMode.kind === 'edit' ? '留空保持不变' : '配对密钥'}
+                    className="friday-gba-input w-full border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                   />
                 </label>
 
@@ -547,7 +534,7 @@ export function NodeManagerContent({
                     type="checkbox"
                     checked={insecureTls}
                     onChange={(event) => setInsecureTls(event.target.checked)}
-                    className="rounded border-[var(--surface-hairline)]"
+                    className="border-[var(--surface-hairline)]"
                   />
                   <span>信任自签 HTTPS 证书</span>
                 </label>
@@ -555,7 +542,7 @@ export function NodeManagerContent({
 
               {testResult && (
                 <div
-                  className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                  className={`friday-gba-card px-2.5 py-1.5 text-[11px] ${
                     testResult.ok
                       ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                       : 'bg-destructive/10 text-destructive'
@@ -568,7 +555,7 @@ export function NodeManagerContent({
               )}
 
               {formError && (
-                <div className="rounded-lg bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+                <div className="friday-gba-card bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
                   {formError}
                 </div>
               )}
@@ -578,15 +565,15 @@ export function NodeManagerContent({
                   type="button"
                   disabled={isTesting}
                   onClick={() => void handleTest()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                  className="friday-gba-btn-secondary inline-flex items-center gap-1 bg-[var(--surface-chat)] px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
                 >
-                  {isTesting ? <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" /> : <PlugZap className="h-3 w-3" />}
+                  {isTesting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                   {isTesting ? '测试中…' : '测试连接'}
                 </button>
                 <button
                   type="submit"
                   disabled={isSaving}
-                  className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                  className="friday-gba-btn-primary inline-flex items-center gap-1 bg-primary px-3 py-1.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
                 >
                   {isSaving && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                   {isSaving ? '保存中…' : '保存'}
@@ -629,19 +616,17 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
         role="dialog"
         aria-modal="true"
         aria-label="管理远程机器"
-        className="flex h-[min(560px,85vh)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex h-[min(560px,85vh)] w-full max-w-lg flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-primary" />
-            <h2 className="text-sm font-semibold text-foreground">管理远程机器</h2>
-          </div>
+          <h2 className="text-sm font-semibold text-foreground">管理远程机器</h2>
           <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => setRefreshTrigger((prev) => prev + 1)}
               title="刷新在线状态"
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              aria-label="刷新在线状态"
+              className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             </button>
@@ -649,7 +634,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
               type="button"
               onClick={onClose}
               aria-label="关闭"
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <PixelCloseIcon className="h-3.5 w-3.5" />
             </button>

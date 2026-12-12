@@ -17,8 +17,9 @@ export default function SettingsToggle({ checked, onChange, ariaLabel, disabled 
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
+      style={{ clipPath: 'var(--gba-cut-sm)' }}
       className={cn(
-        'relative inline-flex h-7 w-12 flex-shrink-0 touch-manipulation cursor-pointer items-center rounded-full border-2 transition-colors duration-200',
+        'relative inline-flex h-6 w-11 flex-shrink-0 touch-manipulation cursor-pointer items-center border transition-colors duration-150',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
         checked ? 'border-primary bg-primary' : 'border-[var(--surface-hairline)] bg-[var(--surface-active)]',
         disabled && 'cursor-not-allowed opacity-50',
@@ -26,8 +27,8 @@ export default function SettingsToggle({ checked, onChange, ariaLabel, disabled 
     >
       <span
         className={cn(
-          'pointer-events-none inline-block h-5 w-5 rounded-full shadow-sm transition-transform duration-200',
-          checked ? 'translate-x-[22px] bg-white' : 'translate-x-[2px] bg-foreground/60 dark:bg-foreground/80',
+          'pointer-events-none inline-block h-4 w-4 transition-transform duration-150',
+          checked ? 'translate-x-[22px] bg-white' : 'translate-x-[3px] bg-foreground/65 dark:bg-foreground/80',
         )}
       />
     </button>

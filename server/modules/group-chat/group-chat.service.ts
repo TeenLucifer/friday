@@ -941,6 +941,16 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
 
   const wsClients = new Map<GroupWebSocketLike, { visibility: ClientVisibilityState }>();
   const desktopNotificationListeners = new Set<(event: GroupNotificationEvent) => void>();
+  const messageDeletedListeners = new Set<
+    (event: {
+      channelId: string;
+      msgUid: string;
+      deletedAt: string;
+      channel?: GroupChannelSummary;
+      channelUnreadCount?: number;
+      totalUnreadCount: number;
+    }) => void
+  >();
   const messageCreatedListeners = new Set<(message: GroupMessageRecord, meta: GroupMessageOriginMeta) => void>();
 
   const broadcastWsFrame = (payload: Record<string, unknown>): void => {
@@ -1048,11 +1058,60 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     syncService.onSyncDelta((delta: SyncDeltaEvent) => {
       broadcastWsFrame(delta);
     });
+    syncService.onOpsApplied((appliedOps: SyncOpRecord[]) => {
+      const selfPeerId = getNodeId();
+      const deleteOps = appliedOps.filter(
+        (op) => op.domain === 'message' && op.opType === 'delete' && op.originPeerId !== selfPeerId,
+      );
+      if (deleteOps.length === 0) return;
+      const lookup = buildAgentMetaIndex();
+      for (const op of deleteOps) {
+        const msgUid = typeof op.payload.msgUid === 'string' && op.payload.msgUid.trim()
+          ? op.payload.msgUid.trim()
+          : op.entityKey;
+        const payloadChannelId = typeof op.payload.channelId === 'string' && op.payload.channelId.trim()
+          ? op.payload.channelId.trim()
+          : '';
+        const storedRow = !payloadChannelId
+          ? repository.getMessageByUid(msgUid, { includeDeleted: true })
+          : null;
+        const channelId = payloadChannelId || storedRow?.channelId || MAIN_GROUP_CHANNEL_ID;
+        const deletedAt = typeof op.payload.deletedAt === 'string' && op.payload.deletedAt.trim()
+          ? op.payload.deletedAt.trim()
+          : new Date().toISOString();
+        const rawSummary = repository.getChannelSummary(channelId, USER_GLOBAL_ID);
+        const summary = rawSummary ? hydrateChannelSummary(rawSummary, lookup, USER_GLOBAL_ID) : undefined;
+        const totalUnreadCount = getUserUnreadCount();
+        broadcastWsFrame({
+          type: 'group_chat.message_deleted',
+          channelId,
+          msgUid,
+          deletedAt,
+          ...(summary ? { channel: summary, channelUnreadCount: summary.unreadCount } : {}),
+          unreadCount: totalUnreadCount,
+          totalUnreadCount,
+        });
+        for (const listener of [...messageDeletedListeners]) {
+          try {
+            listener({
+              channelId,
+              msgUid,
+              deletedAt,
+              ...(summary ? { channel: summary, channelUnreadCount: summary.unreadCount } : {}),
+              totalUnreadCount,
+            });
+          } catch {
+            // Non-fatal SSE listener error.
+          }
+        }
+      }
+    });
     syncService.onLiveOpsApplied((liveOps: SyncOpRecord[]) => {
       const selfPeerId = getNodeId();
       const lookup = buildAgentMetaIndex();
       for (const op of liveOps) {
         if (op.domain !== 'message') continue;
+        if (op.opType === 'delete') continue; // Soft-deletes broadcast via onOpsApplied and NEVER trigger wakeups/notifications.
         if (op.originPeerId === selfPeerId) continue; // Local sends already emit in sendMessage.
         const msgUid = typeof op.payload.msgUid === 'string' ? op.payload.msgUid : op.entityKey;
         const stored = repository.getMessageByUid(msgUid);
@@ -2519,6 +2578,159 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return hydratedMessage;
   };
 
+  const deleteMessage = (input: {
+    msgUid: string;
+    callerActorKey?: string;
+  }): {
+    ok: true;
+    msgUid: string;
+    channelId: string;
+    deletedAt: string;
+    channel?: GroupChannelSummary;
+    channelUnreadCount?: number;
+    totalUnreadCount: number;
+    syncOp?: SyncOpRecord;
+  } => {
+    const cleanMsgUid = input.msgUid?.trim() || '';
+    if (!cleanMsgUid) {
+      throw new AppError('msgUid is required', {
+        code: 'INVALID_MSG_UID',
+        statusCode: 400,
+      });
+    }
+
+    const existing = repository.getMessageByUid(cleanMsgUid);
+    if (!existing) {
+      throw new AppError(`Message "${cleanMsgUid}" not found`, {
+        code: 'MESSAGE_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+
+    const channelId = existing.channelId;
+    const channelRecord = repository.getChannelById(channelId);
+    if (channelRecord && !isChannelAllowedForPeerSet(channelRecord, getAllowedPeerIds())) {
+      throw new AppError(`Access denied to channel "${channelId}"`, {
+        code: 'CHANNEL_ACCESS_DENIED',
+        statusCode: 403,
+      });
+    }
+
+    const callerActorKey = input.callerActorKey?.trim() || USER_GLOBAL_ID;
+    const aclTarget = channelRecord ?? {
+      id: channelId,
+      kind: (channelId.startsWith('dm:') ? 'dm' : 'group') as 'dm' | 'group',
+      participants: [],
+    };
+    // Enforce unified v3.1.0 write ACL for ALL callers (including boss oversight read-only on agent-to-agent DMs).
+    assertChannelAccess({
+      actorKey: callerActorKey,
+      channel: aclTarget,
+      action: 'write',
+    });
+
+    // Reject deletes in archived project channels (mirrors sendMessage read-only guard).
+    if (channelRecord && isProjectGroupChannelId(channelRecord.id) && channelRecord.projectStatus === 'archived') {
+      throw new AppError('Project channel is archived (read-only)', {
+        code: 'CHANNEL_ARCHIVED_READONLY',
+        statusCode: 403,
+      });
+    }
+
+    // Reject deletes in DMs with archived/retired counterpart agents.
+    if (channelRecord && channelRecord.kind === 'dm') {
+      const dmLookup = buildAgentMetaIndex();
+      for (const participant of channelRecord.participants) {
+        if (participant.kind === 'user' || participant.key === USER_GLOBAL_ID) continue;
+        if (participant.key === callerActorKey) continue;
+        const pAgentId =
+          participant.agentId?.trim() || parseCanonicalAgentKey(participant.key)?.agentId || participant.taskId;
+        const pMeta = resolveAgentMeta(dmLookup, participant.nodeId, pAgentId, participant.sessionId);
+        assertTargetAgentNotArchived(pMeta?.status, pMeta?.name || participant.label || pAgentId);
+      }
+    }
+
+    // Reject deletes when the channel's owner node is offline (mirrors sendMessage Red Line #7/#10).
+    if (channelRecord && isChannelOwnerOffline(channelRecord, callerActorKey)) {
+      const counterpartPeerId = channelRecord.kind === 'dm'
+        ? resolveDmCounterpartPeerId(channelRecord.participants, callerActorKey)
+        : resolveChannelOwnerPeerId(channelRecord);
+      throw new AppError(
+        counterpartPeerId
+          ? `Owner node "${counterpartPeerId}" is offline (read-only)`
+          : 'Owner node is offline (read-only)',
+        {
+          code: OWNER_NODE_OFFLINE_CODE,
+          statusCode: 403,
+        },
+      );
+    }
+
+    const deletedAt = new Date().toISOString();
+    let syncOp: SyncOpRecord | undefined;
+    if (syncService) {
+      const emitted = syncService.emitLocalOp({
+        domain: 'message',
+        entityKey: cleanMsgUid,
+        opType: 'delete',
+        payload: {
+          msgUid: cleanMsgUid,
+          channelId,
+          deletedAt,
+        },
+        suppressLiveWakeup: true,
+      });
+      syncOp = emitted.op;
+    } else {
+      const softDeleted = repository.softDeleteMessage(cleanMsgUid, deletedAt);
+      if (!softDeleted) {
+        throw new AppError(`Message "${cleanMsgUid}" not found`, {
+          code: 'MESSAGE_NOT_FOUND',
+          statusCode: 404,
+        });
+      }
+    }
+
+    const lookup = buildAgentMetaIndex();
+    const rawSummary = repository.getChannelSummary(channelId, USER_GLOBAL_ID);
+    const channelSummary = rawSummary ? hydrateChannelSummary(rawSummary, lookup, USER_GLOBAL_ID) : undefined;
+    const totalUnreadCount = getUserUnreadCount();
+
+    broadcastWsFrame({
+      type: 'group_chat.message_deleted',
+      channelId,
+      msgUid: cleanMsgUid,
+      deletedAt,
+      ...(channelSummary ? { channel: channelSummary, channelUnreadCount: channelSummary.unreadCount } : {}),
+      unreadCount: totalUnreadCount,
+      totalUnreadCount,
+    });
+
+    for (const listener of [...messageDeletedListeners]) {
+      try {
+        listener({
+          channelId,
+          msgUid: cleanMsgUid,
+          deletedAt,
+          ...(channelSummary ? { channel: channelSummary, channelUnreadCount: channelSummary.unreadCount } : {}),
+          totalUnreadCount,
+        });
+      } catch {
+        // Non-fatal SSE listener error.
+      }
+    }
+
+    return {
+      ok: true,
+      msgUid: cleanMsgUid,
+      channelId,
+      deletedAt,
+      ...(channelSummary ? { channel: channelSummary, channelUnreadCount: channelSummary.unreadCount } : {}),
+      totalUnreadCount,
+      ...(syncOp ? { syncOp } : {}),
+    };
+  };
+
   // ---- WebSocket `/ws/group` Connection Handler ----
 
   const handleWebSocketConnection = (ws: GroupWebSocketLike | WebSocket): void => {
@@ -2589,6 +2801,22 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
+  const subscribeMessageDeleted = (
+    listener: (event: {
+      channelId: string;
+      msgUid: string;
+      deletedAt: string;
+      channel?: GroupChannelSummary;
+      channelUnreadCount?: number;
+      totalUnreadCount: number;
+    }) => void,
+  ): (() => void) => {
+    messageDeletedListeners.add(listener);
+    return () => {
+      messageDeletedListeners.delete(listener);
+    };
+  };
+
   const onMessageCreated = (
     listener: (message: GroupMessageRecord, meta: GroupMessageOriginMeta) => void,
   ): (() => void) => {
@@ -2620,6 +2848,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     hydrateMessages,
     waitForMessageBlobsReady,
     sendMessage,
+    deleteMessage,
     markRead,
     postSystemFallback,
     getUserUnreadCount,
@@ -2630,6 +2859,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     focusConnectedClients,
     broadcastNodesUpdated,
     subscribeDesktopNotifications,
+    subscribeMessageDeleted,
     onMessageCreated,
   };
 }

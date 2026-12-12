@@ -34,7 +34,6 @@ import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
 const WORKBENCH_SECTIONS_STORAGE_KEY = 'friday.v3.sidebar-workbench-sections';
-const CHAT_SEARCH_SHORTCUT_HINT = '/';
 
 type WorkbenchSectionsState = {
   projects: boolean;
@@ -411,11 +410,12 @@ export default function SidebarContent({
       aria-expanded={isDmPickerOpen}
       title="发起单聊"
       onClick={() => setDmPickerOpen((prev) => !prev)}
-      className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+      className={`flex h-7 w-7 items-center justify-center transition-colors ${
         isDmPickerOpen
-          ? 'bg-primary/15 text-primary'
+          ? 'bg-[var(--gba-cta)] text-primary'
           : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
       }`}
+      style={{ clipPath: 'var(--gba-cut-sm)' }}
     >
       <PixelPlusIcon className="h-3.5 w-3.5" />
     </button>
@@ -424,7 +424,7 @@ export default function SidebarContent({
   const drawerTitle = effectiveMode === 'chat' ? '消息' : '工作台';
 
   const searchPlaceholder = effectiveMode === 'chat'
-    ? '搜索'
+    ? '搜索…'
     : '搜索项目或人员…';
 
   return (
@@ -443,7 +443,6 @@ export default function SidebarContent({
         drawerTitle={!isMobile ? drawerTitle : undefined}
         showSearchToggleButton={!isDesktopChat}
         alwaysShowSearchCapsule={isDesktopChat}
-        searchShortcutHint={isDesktopChat ? CHAT_SEARCH_SHORTCUT_HINT : undefined}
         hideTopBarBorder={!isMobile}
         disableGlobalSearchShortcut={Boolean(onSearchExpandedChange)}
         searchPlaceholder={searchPlaceholder}

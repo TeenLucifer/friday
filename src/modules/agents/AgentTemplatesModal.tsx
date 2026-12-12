@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
-  FileCode2,
-  Globe,
-  Layers,
   Plus,
   RefreshCw,
-  Save,
   Trash2,
 } from 'lucide-react';
 
@@ -473,30 +469,26 @@ function AgentTemplatesModalContent({
         aria-modal="true"
         aria-label="人员模板管理"
         data-testid="agent-templates-modal"
-        className="flex h-[min(640px,86vh)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex h-[min(640px,86vh)] w-full max-w-3xl flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
         {/* Modal Header */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <FileCode2 className="h-4 w-4 text-primary" />
-            <h2 className="text-sm font-semibold text-foreground">人员模板管理</h2>
-          </div>
+          <h2 className="text-sm font-semibold text-foreground">提示词模板</h2>
 
-          <div role="tablist" aria-label="模板类型切换" className="inline-flex rounded-lg bg-[var(--surface-bubble)] p-0.5">
+          <div role="tablist" aria-label="模板类型切换" className="friday-gba-card inline-flex bg-[var(--surface-bubble)] p-0.5">
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'global'}
               data-testid="agent-templates-tab-global"
               onClick={() => setActiveTab('global')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`px-2.5 py-1 text-xs font-medium transition-colors ${
                 activeTab === 'global'
                   ? 'bg-[var(--surface-active)] text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
-              <Globe className="h-3.5 w-3.5" />
-              <span>通用人员模板</span>
+              通用模板
             </button>
             <button
               type="button"
@@ -504,14 +496,13 @@ function AgentTemplatesModalContent({
               aria-selected={activeTab === 'roles'}
               data-testid="agent-templates-tab-roles"
               onClick={() => setActiveTab('roles')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`px-2.5 py-1 text-xs font-medium transition-colors ${
                 activeTab === 'roles'
                   ? 'bg-[var(--surface-active)] text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
-              <Layers className="h-3.5 w-3.5" />
-              <span>职能模板</span>
+              职能模板
             </button>
           </div>
 
@@ -519,7 +510,7 @@ function AgentTemplatesModalContent({
             type="button"
             aria-label="关闭人员模板管理弹窗"
             onClick={onClose}
-            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+            className="p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
@@ -618,8 +609,8 @@ function AgentTemplatesModalContent({
                 setGlobalDraft(event.target.value);
                 if (globalFeedback?.kind === 'success') setGlobalFeedback(null);
               }}
-              placeholder="输入通用人员规范（Markdown）…"
-              className="min-h-0 flex-1 resize-none rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-3.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
+              placeholder="Markdown 内容…"
+              className="friday-gba-input min-h-0 flex-1 resize-none border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-3.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
             />
 
             <div className="flex shrink-0 items-center justify-between gap-2">
@@ -645,10 +636,10 @@ function AgentTemplatesModalContent({
                 data-testid="agent-templates-save-global"
                 disabled={savingGlobal}
                 onClick={() => void handleSaveGlobal()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+                className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
               >
-                {savingGlobal ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
-                <span>{savingGlobal ? '保存中…' : '保存通用模板'}</span>
+                {savingGlobal && <PixelBusyMatrix className="h-3 w-3 shrink-0" />}
+                <span>{savingGlobal ? '保存中…' : '保存'}</span>
               </button>
             </div>
           </div>
@@ -699,9 +690,9 @@ function AgentTemplatesModalContent({
               </div>
             </div>
 
-            {/* Right Editor: New Role Name Input (create mode) or Read-Only Role Title (edit mode) + Role Markdown */}
+            {/* Right Editor: New Role Name Input (create mode) + Role Markdown */}
             <div className="flex min-w-0 flex-1 flex-col gap-3 bg-[var(--surface-chat)] p-5">
-              {isCreatingRole ? (
+              {isCreatingRole && (
                 <label className="block space-y-1.5">
                   <span className="text-[11px] font-medium text-muted-foreground">新职能名称</span>
                   <input
@@ -714,32 +705,15 @@ function AgentTemplatesModalContent({
                       setNewRoleNameDraft(event.target.value);
                       if (roleFeedback?.kind === 'success') setRoleFeedback(null);
                     }}
-                    placeholder="如：工程全栈、算法全栈"
-                    className="h-8 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
+                    placeholder="输入职能名"
+                    className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                   />
                 </label>
-              ) : (
-                <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3.5 py-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="text-[11px] text-muted-foreground">当前职能</span>
-                    <span
-                      data-testid="agent-templates-role-name-readonly"
-                      className="truncate text-xs font-semibold text-foreground"
-                    >
-                      {selectedRoleName ?? '未选择'}
-                    </span>
-                  </div>
-                  {currentRoleItem && (
-                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                      {currentRoleItem.activeCount}人
-                    </span>
-                  )}
-                </div>
               )}
 
               <label className="flex min-h-0 flex-1 flex-col space-y-1.5">
                 <span className="text-[11px] font-medium text-muted-foreground">
-                  职能通用描述 Markdown
+                  职能规范 Markdown
                 </span>
                 <textarea
                   aria-label="职能通用描述 Markdown"
@@ -749,8 +723,8 @@ function AgentTemplatesModalContent({
                     setRoleContentDraft(event.target.value);
                     if (roleFeedback?.kind === 'success') setRoleFeedback(null);
                   }}
-                  placeholder="输入职能描述（Markdown）…"
-                  className="min-h-0 flex-1 resize-none rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-3.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
+                  placeholder="Markdown 内容…"
+                  className="friday-gba-input min-h-0 flex-1 resize-none border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-3.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                 />
               </label>
 
@@ -790,10 +764,10 @@ function AgentTemplatesModalContent({
                       type="button"
                       data-testid="agent-templates-delete-role"
                       onClick={() => setConfirmDeleteRole(true)}
-                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                      className="inline-flex h-7 items-center gap-1 bg-[var(--surface-bubble)] px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
                     >
                       <Trash2 className="h-3 w-3" />
-                      <span>删除职能模板</span>
+                      <span>删除</span>
                     </button>
                   )}
 
@@ -818,10 +792,10 @@ function AgentTemplatesModalContent({
                   data-testid="agent-templates-save-role"
                   disabled={savingRole}
                   onClick={() => void handleSaveRole()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+                  className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
                 >
-                  {savingRole ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
-                  <span>{savingRole ? '保存中…' : isCreatingRole ? '创建职能模板' : '保存'}</span>
+                  {savingRole && <PixelBusyMatrix className="h-3 w-3 shrink-0" />}
+                  <span>{savingRole ? '保存中…' : isCreatingRole ? '创建' : '保存'}</span>
                 </button>
               </div>
             </div>

@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import {
@@ -14,14 +16,21 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderMcpInjectionPlan,
+  ProviderModelOption,
+  ProviderModelProbeOptions,
 } from '@/modules/providers/adapter.types.js';
 import {
+  buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   probeCliProviderBinary,
   readRuntimeStatusBusySync,
   resolveTranscriptViaCollector,
+  runCliTextProbe,
   runRegisteredHandoffExtractor,
   sanitizeAddDirs,
+  sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
+  stripAnsiAndSpinnerFrames,
   syncManagedRulesMirror,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
@@ -49,6 +58,88 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
       env,
       platform,
     });
+  }
+
+  async probeModels(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]> {
+    const env = options?.env ?? process.env;
+    const homeDir = options?.homeDir ?? os.homedir();
+    const configDir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDir, '.claude');
+
+    let supportedEfforts: string[] | undefined;
+    let helpMentionsFable = false;
+
+    if (options?.binaryPath) {
+      const help = await runCliTextProbe(options.binaryPath, ['--help'], {
+        env,
+        platform: options.platform,
+        timeoutMs: 2_500,
+      });
+      const combined = stripAnsiAndSpinnerFrames(`${help.stdout}\n${help.stderr}`);
+      if (/--effort\b/.test(combined)) {
+        const effortMatch = /--effort\b[\s\S]{0,200}?\(([^)]+)\)/.exec(combined);
+        const parsed: string[] = [];
+        const seenEfforts = new Set<string>();
+        if (effortMatch?.[1]) {
+          for (const raw of effortMatch[1].split(/[,/|]+/)) {
+            const clean = sanitizeSafeReasoningEffort(raw);
+            if (clean && !seenEfforts.has(clean)) {
+              seenEfforts.add(clean);
+              parsed.push(clean);
+            }
+          }
+        }
+        supportedEfforts = parsed.length > 0 ? parsed : ['low', 'medium', 'high'];
+      }
+      helpMentionsFable = /['"`]fable['"`]/i.test(combined);
+    }
+
+    const models: ProviderModelOption[] = [];
+    const seen = new Set<string>();
+    const addModel = (rawId: unknown, label?: string) => {
+      const id = sanitizeSafeModelId(rawId);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      models.push({
+        id,
+        label: label?.trim() || id,
+        ...(supportedEfforts && supportedEfforts.length > 0
+          ? { supportedReasoningEfforts: [...supportedEfforts] }
+          : {}),
+      });
+    };
+
+    // Read ONLY whitelisted model keys from ~/.claude/settings.json (never inspect auth tokens).
+    const settingsPath = path.join(configDir, 'settings.json');
+    let hasFableSetting = false;
+    try {
+      const stat = fs.statSync(settingsPath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 2 * 1024 * 1024) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+        addModel(parsed.model);
+        if (parsed.env && typeof parsed.env === 'object' && !Array.isArray(parsed.env)) {
+          const settingsEnv = parsed.env as Record<string, unknown>;
+          addModel(settingsEnv.ANTHROPIC_MODEL);
+          addModel(settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL);
+          addModel(settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL);
+          addModel(settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL);
+          if (typeof settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL === 'string' && settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL.trim()) {
+            hasFableSetting = true;
+            addModel(settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL);
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable settings.json is fine — fall through to official CLI aliases.
+    }
+
+    addModel('sonnet', 'Sonnet (最新)');
+    addModel('opus', 'Opus (最新)');
+    addModel('haiku', 'Haiku (最新)');
+    if (helpMentionsFable || hasFableSetting) {
+      addModel('fable', 'Fable (最新)');
+    }
+
+    return models;
   }
 
   syncWorkspaceRulesFile(workspaceDir: string): void {
@@ -91,6 +182,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     if (ctx.bypassPermissions) {
       args.push('--dangerously-skip-permissions');
     }
+    args.push(...buildProviderModelLaunchArgs('claude', ctx));
     args.push(...injection.extraArgs);
 
     return {

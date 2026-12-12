@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 
 import { PokemonAvatar } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
@@ -76,6 +76,7 @@ export default function TaskFormModal({
 
   const [title, setTitle] = useState(initialTask?.title ?? '');
   const [slug, setSlug] = useState(initialTask?.id ?? '');
+  const [slugOpen, setSlugOpen] = useState(false);
   const [parentId, setParentId] = useState<string>(initialTask?.parentId ?? defaultParentId ?? '');
   const [status, setStatus] = useState<BoardTaskStatus>(() => {
     const normalized = normalizeBoardTaskStatus(initialTask?.status ?? defaultStatus);
@@ -273,10 +274,6 @@ export default function TaskFormModal({
     ];
   }, [activeAgents, nodeNameById, platformByNodeId]);
 
-  const selectedParent = parentId
-    ? selectableParents.find((candidate) => candidate.id === parentId) ?? null
-    : null;
-
   const handleParentChange = (nextParentId: string) => {
     setParentId(nextParentId);
     if (!isEditing && !reposManuallyEdited) {
@@ -372,16 +369,26 @@ export default function TaskFormModal({
         aria-modal="true"
         aria-label={modalTitle}
         onSubmit={(event) => void handleSubmit(event)}
-        className="flex max-h-[90vh] w-full max-w-lg flex-col gap-4 rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-5 text-foreground shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex max-h-[90vh] w-full max-w-lg flex-col gap-4 p-5 text-foreground"
       >
         <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] pb-3">
-          <h3 className="text-sm font-semibold">{modalTitle}</h3>
-          <button type="button" onClick={onClose} aria-label="关闭" className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground">
+          <div className="flex min-w-0 items-center gap-2">
+            <h3 className="text-sm font-semibold">{modalTitle}</h3>
+            {nodes.length > 1 && (
+              <span
+                data-testid="task-form-host-node-badge"
+                className="truncate rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+              >
+                {nodeNameById.get(targetProjectNodeId) || (isLocalNode(targetProjectNodeId, selfPeerId) ? '本机' : targetProjectNodeId)}
+              </span>
+            )}
+          </div>
+          <button type="button" onClick={onClose} aria-label="关闭" className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground">
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-1.5 text-xs text-destructive">{error}</p>}
+        {error && <p role="alert" className="rounded-sm bg-destructive/10 px-3 py-1.5 text-xs text-destructive">{error}</p>}
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5 text-xs">
           <label className="block space-y-1">
@@ -392,22 +399,9 @@ export default function TaskFormModal({
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder={isCreatingProject ? '项目名称' : '任务名称'}
-              className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-2 text-sm text-foreground focus:border-primary/50 focus:outline-none"
+              className="friday-gba-input w-full px-3 py-2 text-sm"
             />
           </label>
-
-          {!isEditing && (
-            <label className="block space-y-1">
-              <span className="font-medium text-muted-foreground">目录名（可选）</span>
-              <input
-                type="text"
-                value={slug}
-                onChange={(event) => setSlug(event.target.value)}
-                placeholder="留空自动生成"
-                className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary/50 focus:outline-none"
-              />
-            </label>
-          )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
@@ -425,9 +419,9 @@ export default function TaskFormModal({
 
             {!isFriday && (
               <div className="space-y-1">
-                <span className="block font-medium text-muted-foreground">所属父项目（可选）</span>
+                <span className="block font-medium text-muted-foreground">所属父项目</span>
                 {hasSubtasks ? (
-                  <p className="rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                  <p className="rounded-sm bg-[var(--surface-bubble)] px-2.5 py-1.5 text-[11px] text-muted-foreground">
                     已有子任务（仅 1 层）
                   </p>
                 ) : (
@@ -445,16 +439,10 @@ export default function TaskFormModal({
             )}
           </div>
 
-          {!isEditing && selectedParent && selectedParent.repos.length > 0 && (
-            <p className="text-[11px] text-muted-foreground">
-              已默认继承父项目关联目录：{selectedParent.repos.join(', ')}
-            </p>
-          )}
-
           {isCreatingProject && activeAgents.length > 0 && (
-            <div data-testid="task-form-members-section" className="space-y-2.5 rounded-xl bg-[var(--surface-bubble)] p-3">
+            <div data-testid="task-form-members-section" className="space-y-2.5 rounded-sm bg-[var(--surface-bubble)] p-3">
               <div className="space-y-1">
-                <span className="block font-medium text-muted-foreground">项目经理（PM）</span>
+                <span className="block font-medium text-muted-foreground">项目经理</span>
                 <FridaySelect
                   ariaLabel="项目经理"
                   data-testid="task-form-pm-select"
@@ -468,17 +456,10 @@ export default function TaskFormModal({
 
               {memberCandidates.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-muted-foreground">初始项目成员（可选）</span>
-                    {memberCandidates.length > 6 && (
-                      <span className="text-[10px] text-muted-foreground/80">
-                        共 {memberCandidates.length} 人 · 可滚动选择
-                      </span>
-                    )}
-                  </div>
+                  <span className="block font-medium text-muted-foreground">初始成员</span>
                   <div
                     data-testid="task-form-members-list"
-                    className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-lg bg-[var(--surface-sidebar)] p-2"
+                    className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-sm bg-[var(--surface-sidebar)] p-2"
                   >
                     {memberCandidates.map((agent) => {
                       const memberKey = makeMemberCompositeKey(agent.nodeId, agent.id);
@@ -498,10 +479,10 @@ export default function TaskFormModal({
                           data-testid={`task-form-member-chip-${agent.id}`}
                           aria-pressed={selected}
                           onClick={() => toggleMember(memberKey)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors ${
+                          className={`inline-flex items-center gap-1.5 rounded-sm border px-2 py-1 text-xs transition-colors ${
                             selected
-                              ? 'bg-primary/15 font-medium text-primary'
-                              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                              ? 'border-primary bg-primary/15 font-medium text-primary'
+                              : 'border-transparent bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                           }`}
                         >
                           <PokemonAvatar
@@ -514,7 +495,6 @@ export default function TaskFormModal({
                             boxClassName="h-4 w-4"
                           />
                           <span>{displayName}</span>
-                          {selected && <Check className="h-3 w-3 shrink-0" />}
                         </button>
                       );
                     })}
@@ -527,7 +507,7 @@ export default function TaskFormModal({
           {(isEditing || availableRepos.length > 0) && (
             <div className="space-y-1.5">
               <span className="font-medium text-muted-foreground">关联代码目录</span>
-              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg bg-[var(--surface-bubble)] p-2">
+              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-sm bg-[var(--surface-bubble)] p-2">
                 {availableRepos.map((repo) => {
                   const selected = repos.includes(repo.name);
                   return (
@@ -535,10 +515,10 @@ export default function TaskFormModal({
                       key={repo.name}
                       type="button"
                       onClick={() => toggleRepo(repo.name)}
-                      className={`rounded-lg px-2 py-1 text-xs transition-colors ${
+                      className={`rounded-sm border px-2 py-1 text-xs transition-colors ${
                         selected
-                          ? 'bg-primary/15 font-medium text-primary'
-                          : 'bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                          ? 'border-primary bg-primary/15 font-medium text-primary'
+                          : 'border-transparent bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                       }`}
                     >
                       {repo.name}
@@ -554,15 +534,38 @@ export default function TaskFormModal({
 
           {!isEditing && (
             <label className="block space-y-1">
-              <span className="font-medium text-muted-foreground">目标（可选）</span>
+              <span className="font-medium text-muted-foreground">目标</span>
               <textarea
                 rows={3}
                 value={goal}
                 onChange={(event) => setGoal(event.target.value)}
-                placeholder="目标或验收标准…"
-                className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-2 text-xs text-foreground focus:border-primary/50 focus:outline-none"
+                placeholder="简述目标…"
+                className="friday-gba-input w-full px-3 py-2 text-xs"
               />
             </label>
+          )}
+
+          {!isEditing && (
+            <div className="pt-0.5">
+              <button
+                type="button"
+                onClick={() => setSlugOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+              >
+                {slugOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                <span>自定义目录名</span>
+              </button>
+              {slugOpen && (
+                <input
+                  type="text"
+                  aria-label="目录名"
+                  value={slug}
+                  onChange={(event) => setSlug(event.target.value)}
+                  placeholder="留空自动生成"
+                  className="friday-gba-input mt-1.5 w-full px-3 py-1.5 font-mono text-xs"
+                />
+              )}
+            </div>
           )}
         </div>
 
@@ -570,14 +573,14 @@ export default function TaskFormModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg bg-[var(--surface-bubble)] px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+            className="friday-gba-btn-secondary px-3 py-1.5 text-xs"
           >
             取消
           </button>
           <button
             type="submit"
             disabled={submitting}
-            className="rounded-lg bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="friday-gba-btn-primary px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
           >
             {submitting ? '保存中…' : isEditing ? '保存修改' : isCreatingProject ? '创建项目' : '创建任务'}
           </button>

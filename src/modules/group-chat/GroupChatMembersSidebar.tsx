@@ -1,23 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import {
-  AtSign,
   ChevronDown,
   ChevronRight,
   FileText,
   Folder,
-  FolderOpen,
   MessageSquare,
-  RefreshCw,
-  RotateCcw,
-  Sparkles,
   Terminal,
   UserMinus,
-  UserRound,
-  X,
 } from 'lucide-react';
 
-import type { AgentRecord } from '@/modules/agents';
 import {
   isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
@@ -31,9 +23,8 @@ import {
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import {
-  ChatAgentDetailDrawerHost,
-  ChatAgentEditModalHost,
   ChatConfirmActionModal,
+  dispatchOpenWorkbenchDetail,
   type ChatConfirmActionSpec,
 } from '@/modules/group-chat/ChatContextActionModals';
 import {
@@ -57,11 +48,6 @@ import {
   type SearchSenderOption,
 } from '@/modules/group-chat/GroupChatSearchPanel';
 import {
-  getPokemonAvatarById,
-  getPokemonAvatarForTask,
-  getPokemonEasterEggTitle,
-} from '@/modules/group-chat/pokemonAvatars';
-import {
   buildOfflineRemoteNodeIdSet,
   isRemoteNodeOffline,
   type ResolveStructuredMentionContext,
@@ -72,8 +58,8 @@ import {
   type SessionMemberItem,
 } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
-import { TaskContextQuickActions, type TaskContextDirectoryTarget } from '@/modules/tasks';
-import { api, readApiJson } from '@/shared/api';
+import type { TaskContextDirectoryTarget } from '@/modules/tasks';
+import { api } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
@@ -753,7 +739,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onOpenMessageTerminal,
   onToggleChannelPin,
   onToggleRepoDrawer,
-  onOpenProjectAvatarPicker,
   onMentionMember,
   onFocusTask,
   onCollapse,
@@ -763,7 +748,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onSelectedFilesRootPathChange,
   onInsertFileReference,
   onOpenTaskFile,
-  onOpenProjectFilesRoot,
   onOpenAdHocFilesRoot,
   adHocFilesRoot = null,
   searchInitialQuery = '',
@@ -777,7 +761,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
   const isArchivedProjectGroup = Boolean(activeChannel && isArchivedProjectChannel(activeChannel));
   const isDmChannel = Boolean(activeChannel && activeChannel.kind === 'dm');
-  const isGroupChannel = !isDmChannel;
   const projectTarget = useMemo(
     () => (isProjectGroup && activeChannel ? resolveProjectChannelTarget(activeChannel) : null),
     [activeChannel, isProjectGroup],
@@ -786,7 +769,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const canShowSearchTab = Boolean(activeChannel);
   const defaultPrimaryTab: GroupChatRightSidebarTab = isDmChannel ? 'info' : 'members';
   const [internalActiveTab, setInternalActiveTab] = useState<GroupChatRightSidebarTab>(defaultPrimaryTab);
-  const [filesRefreshVersion, setFilesRefreshVersion] = useState(0);
   const requestedTab = activeTab ?? internalActiveTab;
   const effectiveTab: GroupChatRightSidebarTab =
     requestedTab === 'files'
@@ -825,8 +807,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const tasksCtx = useTasksSafe();
   const publishedAgents = usePublishedAgentsSnapshot();
   const memberContextMenu = useContextMenu<SessionMemberItem>();
-  const [detailAgent, setDetailAgent] = useState<{ agent: AgentRecord; readOnly: boolean } | null>(null);
-  const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<ChatConfirmActionSpec | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readPersistedSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
@@ -1079,60 +1059,33 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   );
 
   const handleViewMemberAgentDetail = useCallback(
-    async (session: SessionMemberItem, readOnly = false) => {
-      const resolved = resolveMemberAgentContext(session);
-      if (resolved.matchedAgent) {
-        setDetailAgent({ agent: resolved.matchedAgent, readOnly });
-        return;
-      }
-      if (resolved.resolvedAgentId && api.agents?.get) {
-        try {
-          const response = await api.agents.get(resolved.resolvedAgentId, resolved.nodeId);
-          if (response.ok) {
-            const payload = await readApiJson<{ agent?: AgentRecord }>(response);
-            if (payload.agent) {
-              setDetailAgent({ agent: payload.agent, readOnly });
-            }
-          }
-        } catch {
-          // Ignore non-fatal fetch failures for deleted/unreachable agents.
-        }
-      }
-    },
-    [resolveMemberAgentContext],
-  );
-
-  const handleOpenMemberWorkspaceDir = useCallback(
     (session: SessionMemberItem) => {
       const resolved = resolveMemberAgentContext(session);
-      if (!resolved.workspaceDir) return;
-      if (onOpenAdHocFilesRoot) {
-        onOpenAdHocFilesRoot({
-          id: `agent-dir:${resolved.nodeId}:${resolved.resolvedAgentId ?? session.taskId}`,
-          kind: 'project-dir',
-          label: `${session.displayName} · 工作目录`,
-          path: resolved.workspaceDir,
-          nodeId: resolved.nodeId,
-        });
-        return;
-      }
-      if (groupChatContext?.requestChatFilesDrawer) {
-        groupChatContext.requestChatFilesDrawer({
-          path: resolved.workspaceDir,
-          label: `${session.displayName} · 工作目录`,
-          nodeId: resolved.nodeId,
-          mode: 'ad-hoc',
-        });
-        return;
-      }
-      if (!tasksCtx?.openRepoDrawer) return;
-      tasksCtx.openRepoDrawer({
-        name: session.displayName,
-        path: resolved.workspaceDir,
-        ...(isRemoteNode(resolved.nodeId) ? { nodeId: resolved.nodeId } : {}),
+      const targetAgentId = resolved.matchedAgent?.id || resolved.resolvedAgentId;
+      if (!targetAgentId) return;
+      dispatchOpenWorkbenchDetail({
+        kind: 'agent',
+        id: targetAgentId,
+        nodeId: resolved.nodeId,
+        returnTo: { panel: 'chat', channelId: activeChannel?.id ?? null },
       });
     },
-    [groupChatContext, onOpenAdHocFilesRoot, resolveMemberAgentContext, tasksCtx],
+    [activeChannel?.id, resolveMemberAgentContext],
+  );
+
+  const handleOpenMemberPrimaryAction = useCallback(
+    (session: SessionMemberItem, nodeOffline: boolean) => {
+      const resolved = resolveMemberAgentContext(session);
+      const targetAgentId = resolved.matchedAgent?.id || resolved.resolvedAgentId;
+      if (targetAgentId) {
+        handleViewMemberAgentDetail(session);
+        return;
+      }
+      if (!nodeOffline && !isArchivedProjectGroup) {
+        handleOpenSessionTerminal(session);
+      }
+    },
+    [handleOpenSessionTerminal, handleViewMemberAgentDetail, isArchivedProjectGroup, resolveMemberAgentContext],
   );
 
   const handleRemoveMemberFromProject = useCallback(
@@ -1146,11 +1099,11 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       const agentNodeId = resolved.nodeId;
       setPendingConfirmAction({
         kind: 'remove-member',
-        title: '移出当前项目',
+        title: '移出项目',
         headline: `确认将「${session.displayName}」移出当前项目？`,
         description: '仅解除该员工与当前项目的成员绑定，不会归档或删除员工本身。',
         confirmLabel: '确认移出',
-        danger: false,
+        danger: true,
         onConfirm: async () => {
           if (api.tasks?.removeMember) {
             await api.tasks.removeMember(projectTarget.taskId, agentId, projectNodeId, agentNodeId);
@@ -1166,34 +1119,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     [activeChannel, groupChatContext, isArchivedProjectGroup, isProjectGroup, resolveMemberAgentContext],
   );
 
-  const handleResetMemberSession = useCallback(
-    (session: SessionMemberItem) => {
-      const resolved = resolveMemberAgentContext(session);
-      if (!resolved.resolvedAgentId) return;
-      const agentId = resolved.resolvedAgentId;
-      const agentNodeId = resolved.nodeId;
-      setPendingConfirmAction({
-        kind: 'reset-session',
-        title: '重置会话（新开对话）',
-        headline: `确认重置「${session.displayName}」的当前会话？`,
-        description: '将停止当前托管终端并解除旧会话绑定，下次启动或唤醒时开启全新对话；经验等级、伙伴宝可梦与文档目录均完整保留。',
-        confirmLabel: '确认重置',
-        danger: false,
-        onConfirm: async () => {
-          if (api.agents?.resetSession) {
-            await api.agents.resetSession(agentId, agentNodeId);
-          }
-          await Promise.allSettled([
-            groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
-            groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
-            groupChatContext?.refreshAgentAvatars?.() ?? Promise.resolve(),
-          ]);
-        },
-      });
-    },
-    [groupChatContext, resolveMemberAgentContext],
-  );
-
+  // Locked v3.4.2 member context menu: strictly 3 actions — 打开终端 / 发起单聊 / 移出项目 (project groups only).
   const memberContextMenuItems = useMemo<ContextMenuItem[]>(() => {
     const session = memberContextMenu.state?.data;
     if (!session) return [];
@@ -1203,105 +1129,43 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       isRemoteNodeOffline(resolved.nodeId, offlineRemoteNodeIds)
       || Boolean(tasksCtx?.snapshotsByNode?.[resolved.nodeId]?.isOffline)
       || Boolean(tasksCtx?.getNodeSnapshot?.(resolved.nodeId)?.isOffline);
-    const canInspectAgent = Boolean(resolved.matchedAgent || (!isNodeOffline && resolved.resolvedAgentId));
-
-    // Strictly read-only context menu for historical members inside archived project groups.
-    if (isArchivedProjectGroup) {
-      return [
-        {
-          id: 'view-agent-detail',
-          label: isNodeOffline ? '查看员工详情（离线只读）' : '查看员工详情',
-          icon: <UserRound className="h-3.5 w-3.5" />,
-          disabled: !canInspectAgent,
-          onSelect: () => handleViewMemberAgentDetail(session, true),
-        },
-        {
-          id: 'start-dm',
-          label: isNodeOffline ? '查看私聊历史（离线只读）' : '发起私聊',
-          icon: <MessageSquare className="h-3.5 w-3.5" />,
-          onSelect: () => handleStartSessionDm(session),
-        },
-      ];
-    }
 
     const items: ContextMenuItem[] = [
       {
         id: 'open-terminal',
-        label: isNodeOffline ? '打开终端（节点离线）' : '打开终端',
+        label: '打开终端',
         icon: <Terminal className="h-3.5 w-3.5" />,
-        disabled: isNodeOffline,
+        disabled: isNodeOffline || isArchivedProjectGroup,
         onSelect: () => handleOpenSessionTerminal(session),
       },
       {
         id: 'start-dm',
-        label: isNodeOffline ? '查看私聊历史（离线只读）' : '发起私聊',
+        label: '发起单聊',
         icon: <MessageSquare className="h-3.5 w-3.5" />,
         onSelect: () => handleStartSessionDm(session),
       },
     ];
 
-    if (onMentionMember) {
-      items.push({
-        id: 'mention-member',
-        label: isNodeOffline ? '在群里 @Ta（节点离线）' : '在群里 @Ta',
-        icon: <AtSign className="h-3.5 w-3.5" />,
-        disabled: isNodeOffline,
-        onSelect: () => onMentionMember(session),
-      });
-    }
-
-    items.push(
-      { type: 'separator', id: 'sep-member-info' },
-      {
-        id: 'view-agent-detail',
-        label: isNodeOffline ? '查看员工详情（离线只读）' : '查看员工详情',
-        icon: <UserRound className="h-3.5 w-3.5" />,
-        disabled: !canInspectAgent,
-        onSelect: () => handleViewMemberAgentDetail(session, false),
-      },
-      {
-        id: 'open-agent-workspace',
-        label: isNodeOffline ? '查看员工工作目录（节点离线）' : '查看员工工作目录',
-        icon: <FolderOpen className="h-3.5 w-3.5" />,
-        disabled: isNodeOffline || !resolved.workspaceDir,
-        onSelect: () => handleOpenMemberWorkspaceDir(session),
-      },
-    );
-
     if (isProjectGroup && !isArchivedProjectGroup && resolved.resolvedAgentId) {
       items.push({
         id: 'remove-from-project',
-        label: isNodeOffline ? '移出当前项目（节点离线）' : '移出当前项目',
+        label: '移出项目',
         icon: <UserMinus className="h-3.5 w-3.5" />,
+        danger: true,
         disabled: isNodeOffline,
         onSelect: () => handleRemoveMemberFromProject(session),
       });
     }
 
-    items.push(
-      { type: 'separator', id: 'sep-member-reset' },
-      {
-        id: 'reset-session',
-        label: isNodeOffline ? '重置会话（节点离线）' : '重置会话（新开对话）',
-        icon: <RotateCcw className="h-3.5 w-3.5" />,
-        disabled: isNodeOffline || !resolved.resolvedAgentId,
-        onSelect: () => handleResetMemberSession(session),
-      },
-    );
-
     return items;
   }, [
-    handleOpenMemberWorkspaceDir,
     handleOpenSessionTerminal,
     handleRemoveMemberFromProject,
-    handleResetMemberSession,
     handleStartSessionDm,
-    handleViewMemberAgentDetail,
     isArchivedProjectGroup,
     isProjectGroup,
     memberContextMenu.state?.data,
     offlineRemoteNodeIds,
-    onMentionMember,
     resolveMemberAgentContext,
     tasksCtx,
   ]);
@@ -1330,30 +1194,29 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const isOffline = nodeOffline || session.status === 'offline';
     const effectiveStatus = nodeOffline ? 'offline' : session.status;
     const statusLabel = nodeOffline
-      ? '节点离线'
+      ? '离线'
       : effectiveStatus === 'busy'
-        ? '正在输入…'
+        ? '输入中…'
         : effectiveStatus === 'idle'
-          ? '空闲'
+          ? null
           : getTaskStatusLabel(session.status);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
-    const resolvedPokemon =
-      getPokemonAvatarById(sessionAvatarId)
-      ?? getPokemonAvatarForTask(session.taskId, session.nodeId, session.displayName, session.sessionId);
-    const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const { level, isMaxLevel, roleLabel } = resolveMemberDisplayMeta(session);
     const subtitleParts = [roleLabel, statusLabel].filter(Boolean);
     const rowTitle = [
       session.displayName,
       level !== null ? `Lv.${level}` : null,
-      easterEggTitle,
       statusLabel,
       providerTag,
       session.nodeName,
     ]
       .filter(Boolean)
       .join(' · ');
+
+    const resolvedForClick = resolveMemberAgentContext(session);
+    const hasAgentProfile = Boolean(resolvedForClick.matchedAgent?.id || resolvedForClick.resolvedAgentId);
+    const isRowButtonDisabled = !hasAgentProfile && nodeOffline;
 
     return (
       <div
@@ -1364,24 +1227,30 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-node-offline={nodeOffline ? 'true' : 'false'}
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
-        className={`group relative flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors ${
-          nodeOffline ? 'opacity-65' : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
-        }`}
+        className={`group relative flex items-center gap-1 px-2 py-1.5 transition-colors [clip-path:var(--gba-cut-sm)] ${
+          nodeOffline ? 'opacity-65' : ''
+        } hover:bg-[var(--surface-hover)]`}
       >
         <button
           type="button"
-          disabled={nodeOffline}
+          disabled={isRowButtonDisabled}
           aria-label={
-            nodeOffline
-              ? `${session.displayName}（节点离线，暂不可打开终端）`
-              : `打开 ${session.displayName} 终端`
+            hasAgentProfile
+              ? `查看 ${session.displayName} 员工档案`
+              : nodeOffline
+                ? `${session.displayName}（节点离线，暂不可打开终端）`
+                : `打开 ${session.displayName} 终端`
           }
-          title={nodeOffline ? `${rowTitle} · 所属节点已离线` : `${rowTitle} · 点击打开终端`}
-          onClick={() => {
-            if (!nodeOffline) handleOpenSessionTerminal(session);
-          }}
+          title={
+            hasAgentProfile
+              ? `${rowTitle} · 查看员工档案`
+              : nodeOffline
+                ? `${rowTitle} · 节点离线`
+                : `${rowTitle} · 打开终端`
+          }
+          onClick={() => handleOpenMemberPrimaryAction(session, nodeOffline)}
           className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
-            nodeOffline ? 'cursor-not-allowed' : 'cursor-pointer'
+            isRowButtonDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
           }`}
         >
           <span aria-hidden="true" className={nodeOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
@@ -1422,21 +1291,17 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 </span>
               )}
             </div>
-            {(easterEggTitle || subtitleParts.length > 0) && (
+            {subtitleParts.length > 0 && (
               <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
-                {easterEggTitle && (
-                  <span
-                    data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                    className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
-                  >
-                    {easterEggTitle}
-                  </span>
-                )}
-                {subtitleParts.length > 0 && (
-                  <span className="min-w-0 truncate text-[11px] leading-tight text-muted-foreground/70">
-                    {subtitleParts.join(' · ')}
-                  </span>
-                )}
+                <span
+                  className={`min-w-0 truncate text-[11px] leading-tight ${
+                    effectiveStatus === 'busy'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-muted-foreground/70'
+                  }`}
+                >
+                  {subtitleParts.join(' · ')}
+                </span>
               </div>
             )}
           </div>
@@ -1446,12 +1311,12 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           <button
             type="button"
             aria-label={`与 ${session.displayName} 单聊`}
-            title={nodeOffline ? '查看单聊历史（离线只读）' : '发起单聊'}
+            title="发起单聊"
             onClick={(event) => {
               event.stopPropagation();
               handleStartSessionDm(session);
             }}
-            className="flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
+            className="flex h-6 w-6 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-active)] hover:text-foreground"
           >
             <PixelChatIcon className="h-3.5 w-3.5" />
           </button>
@@ -1531,19 +1396,15 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const isPm = session.memberRole?.toLowerCase() === 'pm';
     const effectiveStatus = isNodeOffline ? 'offline' : session.status;
     const statusLabel = isNodeOffline
-      ? '节点离线'
+      ? '离线'
       : effectiveStatus === 'busy'
-        ? '正在输入…'
+        ? '输入中…'
         : effectiveStatus === 'idle'
-          ? '空闲'
+          ? null
           : getTaskStatusLabel(session.status);
     const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
-    const resolvedPokemon =
-      getPokemonAvatarById(sessionAvatarId)
-      ?? getPokemonAvatarForTask(session.taskId, session.nodeId, session.displayName, session.sessionId);
-    const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const { level, isMaxLevel, roleLabel } = resolveMemberDisplayMeta(session);
     const subtitleParts = [
       nodeTag && roleLabel ? `${nodeTag} ${roleLabel}` : (roleLabel || nodeTag),
@@ -1553,7 +1414,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       session.displayName,
       level !== null ? `Lv.${level}` : null,
       isPm ? 'PM' : null,
-      easterEggTitle,
       statusLabel,
       providerTag,
       session.nodeName,
@@ -1563,7 +1423,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
 
     const rowBody = (
       <>
-        <span aria-hidden="true" className="shrink-0">
+        <span aria-hidden="true" className={isNodeOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
           <PokemonAvatar
             taskId={session.taskId}
             nodeId={session.nodeId}
@@ -1587,50 +1447,38 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             >
               {session.displayName}
             </span>
-            <div className="flex shrink-0 items-center gap-1">
-              {level !== null && (
-                <span
-                  data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                  data-max-level={isMaxLevel ? 'true' : 'false'}
-                  className={`shrink-0 text-[11px] font-normal tabular-nums leading-none ${
-                    isMaxLevel
-                      ? 'text-amber-500 dark:text-amber-400'
-                      : 'text-muted-foreground/65'
-                  }`}
-                >
-                  Lv.{level}
-                </span>
-              )}
-              {!isArchivedProjectGroup && isNodeOffline && (
-                <span
-                  data-testid={`project-member-offline-badge-${session.nodeId}-${session.agentId || session.taskId}`}
-                  className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground dark:bg-white/[0.07]"
-                >
-                  离线
-                </span>
-              )}
-            </div>
+            {level !== null && (
+              <span
+                data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                data-max-level={isMaxLevel ? 'true' : 'false'}
+                className={`shrink-0 text-[11px] font-normal tabular-nums leading-none ${
+                  isMaxLevel
+                    ? 'text-amber-500 dark:text-amber-400'
+                    : 'text-muted-foreground/65'
+                }`}
+              >
+                Lv.{level}
+              </span>
+            )}
           </div>
-          {(isPm || easterEggTitle || subtitleParts.length > 0) && (
+          {(isPm || subtitleParts.length > 0) && (
             <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
               {isPm && (
                 <span
                   data-testid={`project-member-pm-badge-${session.agentId || session.taskId}`}
-                  className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                  className="shrink-0 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-amber-700 [clip-path:var(--gba-cut-sm)] dark:bg-amber-400/15 dark:text-amber-300"
                 >
                   PM
                 </span>
               )}
-              {easterEggTitle && (
-                <span
-                  data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                  className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
-                >
-                  {easterEggTitle}
-                </span>
-              )}
               {subtitleParts.length > 0 && (
-                <span className="min-w-0 truncate text-[11px] leading-tight text-muted-foreground/70">
+                <span
+                  className={`min-w-0 truncate text-[11px] leading-tight ${
+                    effectiveStatus === 'busy' && !isArchivedProjectGroup
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-muted-foreground/70'
+                  }`}
+                >
                   {subtitleParts.join(' · ')}
                 </span>
               )}
@@ -1639,6 +1487,12 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         </div>
       </>
     );
+
+    const resolvedForProjectClick = resolveMemberAgentContext(session);
+    const hasProjectMemberProfile = Boolean(
+      resolvedForProjectClick.matchedAgent?.id || resolvedForProjectClick.resolvedAgentId,
+    );
+    const isProjectRowDisabled = !hasProjectMemberProfile && (isArchivedProjectGroup || isNodeOffline);
 
     return (
       <div
@@ -1649,35 +1503,28 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-node-offline={isNodeOffline ? 'true' : 'false'}
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
-        className={`group relative flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors ${
-          isArchivedProjectGroup || isNodeOffline
-            ? ''
-            : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
-        }`}
+        className="group relative flex items-center gap-1 px-2 py-1.5 transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)]"
       >
-        {isArchivedProjectGroup ? (
+        {isProjectRowDisabled ? (
           <div className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
             {rowBody}
           </div>
         ) : (
           <button
             type="button"
-            disabled={isNodeOffline}
             aria-label={
-              isNodeOffline
-                ? `${session.displayName}（节点离线，暂不可打开终端）`
+              hasProjectMemberProfile
+                ? `查看 ${session.displayName} 员工档案`
                 : `打开 ${session.displayName} 终端`
             }
             title={
-              isNodeOffline
-                ? `${rowTitle} · 所属节点已离线，暂不可打开终端`
-                : `${rowTitle} · 点击打开终端`
+              hasProjectMemberProfile
+                ? `${rowTitle} · 查看员工档案`
+                : `${rowTitle} · 打开终端`
             }
-            onClick={() => {
-              if (!isNodeOffline) handleOpenSessionTerminal(session);
-            }}
-            className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
-              isNodeOffline ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+            onClick={() => handleOpenMemberPrimaryAction(session, isNodeOffline)}
+            className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 cursor-pointer ${
+              isNodeOffline && !hasProjectMemberProfile ? 'opacity-60' : ''
             }`}
           >
             {rowBody}
@@ -1694,7 +1541,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 event.stopPropagation();
                 handleStartSessionDm(session);
               }}
-              className="flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
+              className="flex h-6 w-6 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-active)] hover:text-foreground"
             >
               <PixelChatIcon className="h-3.5 w-3.5" />
             </button>
@@ -1802,14 +1649,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                   ? (isArchivedProjectGroup ? `历史成员 ${projectMembers.length}` : `成员 ${projectMembers.length}`)
                   : (totalGlobalMembersCount > 0 ? `成员 ${totalGlobalMembersCount}` : '成员')}
               </span>
-              {isProjectGroup && isArchivedProjectGroup && (
-                <span
-                  data-testid="project-group-members-readonly-badge"
-                  className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
-                >
-                  只读
-                </span>
-              )}
             </button>
           )}
 
@@ -1847,32 +1686,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             </button>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          {canShowFilesTab && effectiveTab === 'files' && (
-            <button
-              type="button"
-              data-testid="group-chat-files-refresh"
-              aria-label="刷新文件列表"
-              title="刷新文件列表"
-              onClick={() => setFilesRefreshVersion((prev) => prev + 1)}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {onCollapse && (
-            <button
-              type="button"
-              data-testid="group-chat-members-sidebar-collapse"
-              aria-label="收起侧栏"
-              title="收起侧栏 (Esc)"
-              onClick={onCollapse}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-            >
-              <X className="h-4 w-4" strokeWidth={1.75} />
-            </button>
-          )}
-        </div>
       </header>
 
       {effectiveTab === 'search' && activeChannel ? (
@@ -1890,28 +1703,11 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         />
       ) : canShowFilesTab && effectiveTab === 'files' && (projectTarget || adHocFilesRoot) ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          {isProjectGroup && projectTarget && !adHocFilesRoot && !isArchivedProjectGroup && (
-            <div
-              data-testid="group-chat-files-bind-bar"
-              className="shrink-0 border-b border-[var(--surface-hairline)] px-2.5 py-2"
-            >
-              <TaskContextQuickActions
-                taskId={projectTarget.taskId}
-                nodeId={projectTarget.nodeId}
-                popoverAlign="right"
-                mode="project"
-                onOpenDirectoryTarget={onOpenProjectFilesRoot}
-                activeDirectoryPath={selectedFilesRootPath}
-                className="flex-wrap"
-              />
-            </div>
-          )}
           <GroupChatProjectFilesPanel
             projectTaskId={projectTarget?.taskId ?? ''}
             projectNodeId={adHocFilesRoot?.nodeId ?? projectTarget?.nodeId ?? selfPeerId}
             selectedRootPath={adHocFilesRoot ? adHocFilesRoot.path : selectedFilesRootPath}
             onSelectedRootPathChange={onSelectedFilesRootPathChange}
-            refreshVersion={filesRefreshVersion}
             isReadOnly={isComposerReadOnly || isArchivedProjectGroup}
             isNodeOffline={
               adHocFilesRoot
@@ -2117,7 +1913,13 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                   {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
                 </div>
               )
-            ) : globalNodeGroups.length > 0 ? (
+            ) : globalNodeGroups.length === 1 ? (
+              <div data-testid="members-flat-list" className="space-y-0.5">
+                {globalNodeGroups[0].members.map((member) =>
+                  renderSessionRow(member, globalNodeGroups[0].isOffline),
+                )}
+              </div>
+            ) : globalNodeGroups.length > 1 ? (
               <div data-testid="members-flat-list" className="space-y-2.5">
                 {globalNodeGroups.map(renderNodeGroup)}
               </div>
@@ -2127,23 +1929,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               </div>
             )}
           </div>
-
-          {isGroupChannel
-            && onOpenProjectAvatarPicker
-            && (isProjectGroup || activeChannel?.id === 'group')
-            && !(isProjectGroup && (isOwnerOffline || isArchivedProjectGroup)) && (
-            <div className="shrink-0 border-t border-[var(--surface-hairline)] p-2">
-              <button
-                type="button"
-                data-testid="chat-header-more-change-avatar"
-                onClick={onOpenProjectAvatarPicker}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-              >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{isProjectGroup ? '更换项目群头像' : '更换群头像'}</span>
-              </button>
-            </div>
-          )}
         </div>
       )}
 
@@ -2153,25 +1938,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         onClose={memberContextMenu.close}
         ariaLabel="成员操作菜单"
         testId="chat-member-context-menu"
-      />
-
-      <ChatAgentDetailDrawerHost
-        agent={detailAgent?.agent ?? null}
-        readOnly={Boolean(detailAgent?.readOnly)}
-        onClose={() => setDetailAgent(null)}
-        onEditAgent={(agent) => {
-          setDetailAgent(null);
-          setEditingAgent(agent);
-        }}
-      />
-
-      <ChatAgentEditModalHost
-        agent={editingAgent}
-        onClose={() => setEditingAgent(null)}
-        onMutated={() => {
-          void groupChatContext?.refreshMembers?.();
-          void groupChatContext?.refreshChannels?.();
-        }}
       />
 
       <ChatConfirmActionModal

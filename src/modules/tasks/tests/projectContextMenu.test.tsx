@@ -418,7 +418,7 @@ test('KanbanBoard right-click menu works on active & archived cards across nodes
   const archivedCard = screen.getByTestId('kanban-archived-card-win-archived');
   fireEvent.contextMenu(archivedCard, { clientX: 240, clientY: 280 });
   fireEvent.click(within(screen.getByTestId('kanban-project-context-menu')).getByText('删除项目'));
-  fireEvent.click(screen.getByTestId('project-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('project-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockDeleteTask.mock.calls.length, 1);
   });

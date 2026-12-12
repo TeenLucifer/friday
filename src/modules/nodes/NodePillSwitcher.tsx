@@ -47,7 +47,7 @@ export function NodePillSwitcher({
     });
   }, [mirroredNodes, nodes, onlineNodes, onlineOnly]);
 
-  if (orderedNodes.length === 0) return null;
+  if (orderedNodes.length <= 1) return null;
 
   const normalizedSelected = normalizePeerId(selectedNodeId, selfPeerId);
 
@@ -74,14 +74,16 @@ export function NodePillSwitcher({
             role="tab"
             aria-selected={isSelected}
             data-testid={testId}
+            data-selected={isSelected ? 'true' : undefined}
             data-node-offline={online ? 'false' : 'true'}
             title={online ? label : `${label}（离线只读）`}
             onClick={() => onSelectNode(nid)}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors ${
+            className={`inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium transition-colors ${
               isSelected
-                ? 'bg-[var(--surface-active)] text-foreground'
-                : 'bg-transparent text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                ? 'friday-gba-card text-foreground'
+                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
             } ${online ? '' : 'opacity-65'}`}
+            style={isSelected ? undefined : { clipPath: 'var(--gba-cut-sm)' }}
           >
             <span
               aria-hidden="true"
@@ -90,14 +92,9 @@ export function NodePillSwitcher({
               }`}
             />
             <span className="whitespace-nowrap">{label}</span>
-            <span className="text-[10px] font-medium uppercase leading-none opacity-65">
+            <span className="font-pixel text-[10px] uppercase leading-none opacity-70">
               {platformBadge}
             </span>
-            {!online && (
-              <span className="rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
-                离线
-              </span>
-            )}
           </button>
         );
       })}

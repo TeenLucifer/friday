@@ -25,8 +25,8 @@ export type AgentProgression = {
   availableEvolutions: PokemonEvolutionEdge[];
 };
 
-/** 1 EXP = 10,000 non-cached tokens across all coding agent CLIs. */
-export const TOKENS_PER_EXP = 10_000;
+/** 1 EXP = 2,000 non-cached tokens across all coding agent CLIs. */
+export const TOKENS_PER_EXP = 2_000;
 export const MIN_POKEMON_LEVEL = 1;
 export const MAX_POKEMON_LEVEL = 100;
 export const MAX_POKEMON_EXP = MAX_POKEMON_LEVEL ** 3; // 1,000,000 EXP
@@ -552,7 +552,7 @@ export const BASE_FORM_POKEMON_IDS: ReadonlySet<number> = new Set<number>([
   1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1012, 1014, 1015, 1016, 1017, 1020, 1021, 1022, 1023, 1024, 1025,
 ]);
 
-/** Converts non-cached token count into integer EXP (`Math.max(0, Math.floor(tokens / 10_000))`). */
+/** Converts non-cached token count into integer EXP (`Math.max(0, Math.floor(tokens / 2_000))`). */
 export function calcExpFromTokens(tokens: number): number {
   if (!Number.isFinite(tokens) || tokens <= 0) return 0;
   return Math.max(0, Math.floor(tokens / TOKENS_PER_EXP));

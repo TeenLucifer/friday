@@ -18,6 +18,7 @@ type StandaloneShellProps = {
   isPlainShell?: boolean | null;
   isActive?: boolean;
   autoConnect?: boolean;
+  autoFocusOnActivate?: boolean;
   onComplete?: ((exitCode: number) => void) | null;
   onClose?: (() => void) | null;
   title?: string | null;
@@ -41,6 +42,7 @@ export default function StandaloneShell({
   isPlainShell = null,
   isActive = true,
   autoConnect = true,
+  autoFocusOnActivate = false,
   onComplete = null,
   onClose = null,
   title = null,
@@ -87,6 +89,7 @@ export default function StandaloneShell({
           initialCommand={command}
           isPlainShell={shouldUsePlainShell}
           isActive={isActive}
+          autoFocusOnActivate={autoFocusOnActivate}
           onProcessComplete={handleProcessComplete}
           minimal={minimal}
           autoConnect={minimal ? true : autoConnect}

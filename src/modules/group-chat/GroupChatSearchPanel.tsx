@@ -1,12 +1,18 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FileText, Image as ImageIcon, Loader2, LocateFixed, Search, X } from 'lucide-react';
+import { FileText, Image as ImageIcon, Loader2, Search, X } from 'lucide-react';
 
 import {
+  FRIDAY_GROUP_MESSAGE_DELETED_EVENT,
+  type DeleteGroupMessageEventDetail,
+} from '@/modules/group-chat/context/GroupChatContext';
+import {
+  extractChannelImageDescriptors,
   extractCloudCliAssetImageFilename,
   isImageArtifactPath,
   loadAuthenticatedAssetImageUrl,
   loadAuthenticatedChatImageUrl,
   loadAuthenticatedSyncBlobUrl,
+  resolveLightboxGalleryFromDescriptors,
 } from '@/modules/group-chat/chatImageAssets';
 import {
   formatStructuredMentionPreview,
@@ -20,7 +26,13 @@ import type {
   GroupMessageSearchKind,
   GroupMessageSearchPayload,
 } from '@/shared/types';
-import { FridaySelect, ImageLightboxModal, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
+import {
+  FridaySelect,
+  ImageLightboxModal,
+  PixelCloseIcon,
+  type FridaySelectOption,
+  type LightboxImageItem,
+} from '@/shared/ui';
 
 const SEARCH_DEBOUNCE_MS = 250;
 const SEARCH_PAGE_LIMIT = 50;
@@ -280,11 +292,18 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [lightboxImage, setLightboxImage] = useState<{ src: string; filename: string } | null>(null);
+  const [lightboxGallery, setLightboxGallery] = useState<{
+    items: LightboxImageItem[];
+    initialIndex: number;
+    galleryKey: number;
+  } | null>(null);
+  const lightboxSeqRef = useRef(0);
+  const lightboxUserNavigatedRef = useRef(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const searchSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const deletedMsgUidsRef = useRef<Set<string>>(new Set());
 
   // Sync externally supplied initialQuery (e.g. from left sidebar global search) and focus input.
   useEffect(() => {
@@ -310,6 +329,29 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
     setHasMore(false);
     setError(null);
   }, [channelId, initialQuery]);
+
+  // Immediately prune deleted messages from open search results and remember deleted UIDs
+  // so late-arriving pagination or in-flight search responses can never re-insert them.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleDeleted = (event: Event) => {
+      const detail = (event as CustomEvent<DeleteGroupMessageEventDetail>).detail;
+      const deletedUid = detail?.msgUid?.trim();
+      if (!deletedUid) return;
+      deletedMsgUidsRef.current.add(deletedUid);
+      setItems((prev) => {
+        const next = prev.filter((item) => item.msgUid !== deletedUid);
+        if (next.length !== prev.length) {
+          setTotal((prevTotal) => Math.max(0, prevTotal - (prev.length - next.length)));
+        }
+        return next;
+      });
+    };
+    window.addEventListener(FRIDAY_GROUP_MESSAGE_DELETED_EVENT, handleDeleted);
+    return () => {
+      window.removeEventListener(FRIDAY_GROUP_MESSAGE_DELETED_EVENT, handleDeleted);
+    };
+  }, []);
 
   const executeSearch = useCallback(
     async (offset: number, append: boolean) => {
@@ -359,8 +401,21 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
         const raw = await response.json().catch(() => null);
         if (searchSeqRef.current !== seq) return;
         const parsed = normalizeSearchResponse(raw);
-        setItems((prev) => (append ? [...prev, ...parsed.items] : parsed.items));
-        setTotal(parsed.total);
+        const deletedUids = deletedMsgUidsRef.current;
+        const filteredIncoming = deletedUids.size > 0
+          ? parsed.items.filter((item) => !deletedUids.has(item.msgUid))
+          : parsed.items;
+        const droppedDeletedCount = parsed.items.length - filteredIncoming.length;
+        setItems((prev) => {
+          if (!append) return filteredIncoming;
+          const keptPrev = deletedUids.size > 0
+            ? prev.filter((item) => !deletedUids.has(item.msgUid))
+            : prev;
+          const seen = new Set(keptPrev.map((item) => item.msgUid));
+          const uniqueIncoming = filteredIncoming.filter((item) => !seen.has(item.msgUid));
+          return [...keptPrev, ...uniqueIncoming];
+        });
+        setTotal(Math.max(0, parsed.total - droppedDeletedCount));
         setHasMore(parsed.hasMore);
       } catch (err) {
         if (searchSeqRef.current !== seq || (err instanceof Error && err.name === 'AbortError')) {
@@ -420,17 +475,37 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
     [uniqueSenders],
   );
 
+  const handlePreviewSearchImage = useCallback(
+    (clicked: { src: string; filename: string }) => {
+      const seq = ++lightboxSeqRef.current;
+      lightboxUserNavigatedRef.current = false;
+      setLightboxGallery({
+        items: [{ src: clicked.src, filename: clicked.filename }],
+        initialIndex: 0,
+        galleryKey: seq * 2,
+      });
+      const descriptors = extractChannelImageDescriptors(items);
+      if (descriptors.length <= 1) return;
+      void resolveLightboxGalleryFromDescriptors(descriptors, clicked).then((gallery) => {
+        if (lightboxSeqRef.current !== seq || lightboxUserNavigatedRef.current) return;
+        setLightboxGallery((prev) => (prev ? { ...gallery, galleryKey: seq * 2 + 1 } : null));
+      });
+    },
+    [items],
+  );
+
   if (!open) return null;
 
+  const isDmChannel = channelId.startsWith('dm:');
   const trimmedQuery = queryText.trim();
   const hasActiveFilter = Boolean(trimmedQuery) || kind !== 'all' || Boolean(sender);
 
   const bodyContent = (
     <>
-      {/* Search input & compact borderless capsule filters */}
+      {/* Search input & compact GBA toggle filters */}
       <div className="shrink-0 space-y-2 border-b border-[var(--surface-hairline)] px-3.5 py-2.5">
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
+        <div className="friday-gba-input relative flex h-8 items-center">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
           <input
             ref={inputRef}
             type="text"
@@ -445,8 +520,8 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                 onClose();
               }
             }}
-            placeholder="搜索关键词…"
-            className="h-8 w-full rounded-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60 transition-colors focus:border-primary/45 focus:outline-none"
+            placeholder="搜索记录…"
+            className="h-full w-full bg-transparent pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60 focus:outline-none"
           />
           {queryText && (
             <button
@@ -464,11 +539,10 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
           )}
         </div>
 
-        {/* Kind pills: 全部 / 图片 / 文件 */}
-        <div className="flex items-center gap-1">
+        {/* Toggle filter pills (click active pill again to clear back to 'all') */}
+        <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
-              { id: 'all', label: '全部' },
               { id: 'image', label: '图片' },
               { id: 'file', label: '文件' },
             ] as const
@@ -480,10 +554,10 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                 type="button"
                 data-testid={`chat-search-kind-${tab.id}`}
                 aria-pressed={active}
-                onClick={() => setKind(tab.id)}
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                onClick={() => setKind((prev) => (prev === tab.id ? 'all' : tab.id))}
+                className={`px-2 py-0.5 text-[11px] font-medium transition-colors [clip-path:var(--gba-cut-sm)] ${
                   active
-                    ? 'bg-primary/15 text-primary'
+                    ? 'bg-[var(--gba-cta)] text-primary'
                     : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                 }`}
               >
@@ -491,47 +565,43 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
               </button>
             );
           })}
-        </div>
 
-        {/* Sender & Time range compact borderless capsules */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <FridaySelect
-            data-testid="chat-search-sender-select"
-            ariaLabel="按发送人筛选"
-            size="xs"
-            value={sender}
-            options={senderSelectOptions}
-            onChange={setSender}
-            className="max-w-[140px] rounded-full border-0 bg-[var(--surface-bubble)] hover:bg-[var(--surface-hover)]"
-          />
+          {(
+            [
+              { id: '7d', label: '近 7 天' },
+              { id: '30d', label: '近 30 天' },
+            ] as const
+          ).map((opt) => {
+            const active = timeRange === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`chat-search-range-${opt.id}`}
+                aria-pressed={active}
+                onClick={() => setTimeRange((prev) => (prev === opt.id ? 'all' : opt.id))}
+                className={`px-2 py-0.5 text-[10px] transition-colors [clip-path:var(--gba-cut-sm)] ${
+                  active
+                    ? 'bg-[var(--gba-cta)] font-medium text-primary'
+                    : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
 
-          <div className="flex items-center gap-1">
-            {(
-              [
-                { id: 'all', label: '全部时间' },
-                { id: '7d', label: '近 7 天' },
-                { id: '30d', label: '近 30 天' },
-              ] as const
-            ).map((opt) => {
-              const active = timeRange === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  data-testid={`chat-search-range-${opt.id}`}
-                  aria-pressed={active}
-                  onClick={() => setTimeRange(opt.id)}
-                  className={`rounded-full px-2 py-0.5 text-[10px] transition-colors ${
-                    active
-                      ? 'bg-primary/15 font-medium text-primary'
-                      : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+          {!isDmChannel && (
+            <FridaySelect
+              data-testid="chat-search-sender-select"
+              ariaLabel="按发送人筛选"
+              size="xs"
+              value={sender}
+              options={senderSelectOptions}
+              onChange={setSender}
+              className="max-w-[140px] border-0 bg-[var(--surface-bubble)] hover:bg-[var(--surface-hover)]"
+            />
+          )}
         </div>
       </div>
 
@@ -540,10 +610,9 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
         {!hasActiveFilter ? (
           <div
             data-testid="chat-search-empty-prompt"
-            className="flex h-36 flex-col items-center justify-center gap-1.5 text-center text-xs text-muted-foreground"
+            className="flex h-24 items-center justify-center text-center text-xs text-muted-foreground"
           >
-            <Search className="h-5 w-5 text-muted-foreground/50" />
-            <span>输入关键词或选择筛选条件查找历史消息</span>
+            <span>输入关键词搜索历史消息</span>
           </div>
         ) : loading ? (
           <div
@@ -593,7 +662,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                       void onJumpToMessage(msg.msgUid);
                     }
                   }}
-                  className="group cursor-pointer rounded-xl bg-[var(--surface-bubble)] p-2.5 transition-colors hover:bg-[var(--surface-hover)]"
+                  className="group cursor-pointer bg-[var(--surface-bubble)] p-2.5 transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)]"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="truncate font-medium text-foreground">
@@ -615,7 +684,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                           key={img.key}
                           item={img}
                           msgUid={msg.msgUid}
-                          onPreview={setLightboxImage}
+                          onPreview={handlePreviewSearchImage}
                         />
                       ))}
                     </div>
@@ -626,7 +695,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                       {files.slice(0, 3).map((filename) => (
                         <span
                           key={filename}
-                          className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                          className="inline-flex max-w-full items-center gap-1 bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground [clip-path:var(--gba-cut-sm)]"
                         >
                           <FileText className="h-2.5 w-2.5 shrink-0" />
                           <span className="truncate">{filename}</span>
@@ -634,13 +703,6 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                       ))}
                     </div>
                   )}
-
-                  <div className="mt-1.5 flex items-center justify-end">
-                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-primary/85 opacity-80 group-hover:opacity-100">
-                      <LocateFixed className="h-3 w-3" />
-                      <span>定位到上下文</span>
-                    </span>
-                  </div>
                 </div>
               );
             })}
@@ -661,11 +723,18 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
         )}
       </div>
 
-      {lightboxImage && (
+      {lightboxGallery && (
         <ImageLightboxModal
-          src={lightboxImage.src}
-          filename={lightboxImage.filename}
-          onClose={() => setLightboxImage(null)}
+          key={lightboxGallery.galleryKey}
+          items={lightboxGallery.items}
+          initialIndex={lightboxGallery.initialIndex}
+          onIndexChange={() => {
+            lightboxUserNavigatedRef.current = true;
+          }}
+          onClose={() => {
+            lightboxSeqRef.current += 1;
+            setLightboxGallery(null);
+          }}
         />
       )}
     </>

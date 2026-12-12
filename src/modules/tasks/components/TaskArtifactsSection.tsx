@@ -98,8 +98,8 @@ export function TaskArtifactsSection({
   return (
     <section data-testid="drawer-docs-repos-section" className="space-y-2.5">
       <div className="flex items-center justify-between gap-2">
-        <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-          代码目录与项目文档
+        <h4 className="text-[11px] font-semibold text-muted-foreground">
+          仓库与文档
         </h4>
         {availableRepos.length > 0 && !readOnly && (
           <button
@@ -116,7 +116,7 @@ export function TaskArtifactsSection({
       {editingRepos && availableRepos.length > 0 && (
         <div
           data-testid="drawer-edit-repos-panel"
-          className="flex flex-wrap gap-1.5 rounded-xl bg-[var(--surface-bubble)] p-2.5"
+          className="friday-gba-card flex flex-wrap gap-1.5 p-2.5"
         >
           {availableRepos.map((repo) => {
             const selected = task.repos.includes(repo.name);
@@ -128,13 +128,12 @@ export function TaskArtifactsSection({
                 aria-pressed={selected}
                 data-testid={`drawer-repo-option-${repo.name}`}
                 onClick={() => onToggleLinkedRepo(repo.name)}
-                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] transition-colors disabled:opacity-50 ${
+                className={`inline-flex items-center rounded-sm border px-2 py-1 font-mono text-[11px] transition-colors disabled:opacity-50 ${
                   selected
-                    ? 'bg-primary/15 font-medium text-primary'
-                    : 'bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                    ? 'border-primary bg-primary/15 font-medium text-primary'
+                    : 'border-transparent bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                 }`}
               >
-                <FolderGit2 className="h-3 w-3 shrink-0" />
                 <span>{repo.name}</span>
               </button>
             );
@@ -142,7 +141,7 @@ export function TaskArtifactsSection({
         </div>
       )}
 
-      {task.repos.length > 0 && (
+      {!editingRepos && task.repos.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {task.repos.map((repo) => {
             const repoPath = resolveRepoPath(repo, availableRepos, workbenchRoot);

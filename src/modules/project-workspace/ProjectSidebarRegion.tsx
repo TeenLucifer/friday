@@ -36,9 +36,9 @@ import {
 } from '@/shared/hooks/useSidebarWidth';
 import type { ProjectWorkspaceShellProps } from '@/shared/types';
 
-const DESKTOP_DRAWER_DEFAULT_WIDTH = 236;
+const DESKTOP_DRAWER_DEFAULT_WIDTH = 248;
 const WORKSPACE_TERMINAL_COUNT_EVENT = 'workbench:terminal-count';
-const WORKSPACE_FOCUS_TERMINAL_EVENT = 'workbench:focus-existing-terminal';
+const FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT = 'friday:toggle-companion-terminal';
 
 function isHomeDockPanel(component: string | null | undefined): boolean {
   return !component || component === 'home';
@@ -113,13 +113,12 @@ function ProjectSidebarRegion({
     resetWidth: resetSidebarWidth,
   } = useSidebarWidth('sidebar-drawer-width', DESKTOP_DRAWER_DEFAULT_WIDTH);
   const { width: sessionPanelWidth, setWidth: setSessionPanelWidth } = useSidebarWidth('session-panel-width');
-  // Desktop combines a permanent 44px Activity Rail with a collapsible drawer (0px when collapsed).
+  // Desktop combines a permanent 44px Activity Rail with a chat-only collapsible drawer (0px on Workbench/Quota/Pokédex).
   const { sidebarVisible } = useUiPreferences();
   const setPreference = useSetUiPreference();
-  const isSidebarResizable = !isMobile && sidebarVisible;
 
   // Shared desktop Activity Rail + drawer state.
-  const [sidebarMode, setSidebarMode] = useState<SidebarMode>('tasks');
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>('chat');
   const [searchExpanded, setSearchExpanded] = useState(false);
   const [activeTerminalCount, setActiveTerminalCount] = useState(0);
   const [activeDockPanelState, setActiveDockPanelState] = useState<ActiveDockPanelState | null>(
@@ -136,6 +135,12 @@ function ProjectSidebarRegion({
   const pendingWidthRef = useRef<number>(sidebarWidth);
 
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;
+  const isFullWidthBoardActive =
+    activeDockPanel === 'kanban'
+    || activeDockPanel === 'quota-board'
+    || activeDockPanel === 'pokedex-board';
+  const showChatDrawer = !isMobile && sidebarVisible && effectiveMode === 'chat' && !isFullWidthBoardActive;
+  const isSidebarResizable = showChatDrawer;
 
   // On pure Home entry (no active Dockview panel or `'home'`, not a `?openGroup=1`/`?channelId=` deep link,
   // and no explicit user toggle yet), keep the desktop drawer collapsed even if historical preferences stored `true`.
@@ -177,7 +182,7 @@ function ProjectSidebarRegion({
         openRepoDrawer(null);
       }
       setSidebarMode(sync.mode);
-      if (!hasUserInteractedWithSidebarRef.current) {
+      if (sync.mode === 'chat' && !hasUserInteractedWithSidebarRef.current) {
         hasUserInteractedWithSidebarRef.current = true;
         setPreference('sidebarVisible', true);
       }
@@ -336,44 +341,41 @@ function ProjectSidebarRegion({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isMobile, setPreference, sidebarVisible]);
 
-  // VS Code Activity Rail interaction: re-clicking the active expanded mode collapses the drawer,
-  // unless the right Dockview pane is currently showing another panel — in which case re-focus it first.
+  // Activity Rail interaction:
+  // - Chat mode: re-clicking active Chat toggles the left channel list drawer; clicking from another view opens Chat + drawer.
+  // - Workbench (`tasks`): full-width board with zero left drawer squeeze.
   const handleRailSelectMode = useCallback((nextMode: SidebarMode) => {
     hasUserInteractedWithSidebarRef.current = true;
     const normalized = normalizeSidebarMode(nextMode);
-    const isWorkbenchDockActive = activeDockPanel === 'kanban';
-    if (sidebarVisible && effectiveMode === normalized) {
-      if (normalized === 'chat' && activeDockPanel !== 'groupChat' && groupChat) {
-        openRepoDrawer(null);
-        groupChat.openGroupChat();
-        return;
-      }
-      if (normalized === 'tasks' && activeDockPanel !== null && !isWorkbenchDockActive) {
-        workspaceActions?.openKanban?.();
-        return;
-      }
+    if (normalized === 'tasks') {
+      openRepoDrawer(null);
+      setSidebarMode('tasks');
+      workspaceActions?.openKanban?.();
+      return;
+    }
+    if (showChatDrawer && activeDockPanel === 'groupChat') {
       setPreference('sidebarVisible', false);
       return;
     }
+    setSidebarMode('chat');
     if (!sidebarVisible) {
       setPreference('sidebarVisible', true);
     }
-    setSidebarMode(normalized);
-    if (normalized === 'chat' && groupChat) {
+    if (groupChat) {
       openRepoDrawer(null);
       groupChat.openGroupChat();
-    } else if (normalized === 'tasks' && !isWorkbenchDockActive) {
-      workspaceActions?.openKanban?.();
     }
-  }, [activeDockPanel, effectiveMode, groupChat, openRepoDrawer, setPreference, sidebarVisible, workspaceActions]);
+  }, [activeDockPanel, groupChat, openRepoDrawer, setPreference, showChatDrawer, sidebarVisible, workspaceActions]);
 
   const handleRailOpenQuotaBoard = useCallback(() => {
+    openRepoDrawer(null);
     workspaceActions?.openQuotaBoard?.();
-  }, [workspaceActions]);
+  }, [openRepoDrawer, workspaceActions]);
 
   const handleRailOpenPokedexBoard = useCallback(() => {
+    openRepoDrawer(null);
     workspaceActions?.openPokedexBoard?.();
-  }, [workspaceActions]);
+  }, [openRepoDrawer, workspaceActions]);
 
   useEffect(() => {
     const handleTerminalCount = (event: Event) => {
@@ -388,12 +390,8 @@ function ProjectSidebarRegion({
   }, []);
 
   const handleRailNewTerminal = useCallback(() => {
-    if (activeTerminalCount > 0 && activeDockPanel !== 'terminal') {
-      window.dispatchEvent(new CustomEvent(WORKSPACE_FOCUS_TERMINAL_EVENT));
-      return;
-    }
-    workspaceActions?.openNewTerminal?.();
-  }, [activeDockPanel, activeTerminalCount, workspaceActions]);
+    window.dispatchEvent(new CustomEvent(FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT));
+  }, []);
 
   const handleRailToggleSidebar = useCallback(() => {
     hasUserInteractedWithSidebarRef.current = true;
@@ -419,13 +417,13 @@ function ProjectSidebarRegion({
   return (
     <div
       data-testid="project-sidebar-region"
-      data-collapsed={sidebarVisible ? 'false' : 'true'}
+      data-collapsed={showChatDrawer ? 'false' : 'true'}
       className="relative flex h-full flex-shrink-0"
-      style={{ marginRight: sidebarVisible && activeRepoDrawer && effectiveMode !== 'chat' ? sessionPanelWidth : 0 }}
+      style={{ marginRight: showChatDrawer && activeRepoDrawer && effectiveMode !== 'chat' ? sessionPanelWidth : 0 }}
     >
       <SidebarActivityRail
         activeMode={effectiveMode}
-        sidebarVisible={sidebarVisible}
+        sidebarVisible={showChatDrawer}
         activeDockPanel={activeDockPanel}
         activeTerminalCount={activeTerminalCount}
         isDarkMode={isDarkMode}
@@ -440,9 +438,9 @@ function ProjectSidebarRegion({
 
       <div
         data-testid="sidebar-drawer"
-        data-collapsed={sidebarVisible ? 'false' : 'true'}
-        className={`relative h-full flex-shrink-0 ${sidebarVisible ? 'border-r border-[var(--surface-hairline)]' : 'overflow-hidden'}`}
-        style={{ width: sidebarVisible ? sidebarWidth : 0 }}
+        data-collapsed={showChatDrawer ? 'false' : 'true'}
+        className={`relative h-full flex-shrink-0 ${showChatDrawer ? 'border-r border-[var(--surface-hairline)]' : 'overflow-hidden'}`}
+        style={{ width: showChatDrawer ? sidebarWidth : 0 }}
       >
         <Sidebar
           {...sidebarSharedProps}

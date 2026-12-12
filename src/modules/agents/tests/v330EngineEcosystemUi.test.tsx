@@ -413,7 +413,7 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     fireEvent.click(screen.getByTestId('switch-provider-submit'));
 
     const busyBanner = await screen.findByTestId('switch-provider-busy-confirm');
-    expect(busyBanner.textContent).toContain('成员正在执行任务，需要二次确认');
+    expect(busyBanner.textContent).toContain('Agent 当前正在执行任务，需要确认强制中断');
 
     // P1-10: background live status flip (isOnlineOrBusy/busy change) while modal stays open MUST NOT reset targetProvider or 409 confirm state.
     rerender(
@@ -514,11 +514,11 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     const switchBtn = screen.getByTestId('agent-drawer-switch-provider-btn') as HTMLButtonElement;
     expect(switchBtn.disabled).toBe(false);
 
-    // History section starts collapsed and does not call session-history yet.
+    // History tab is not active initially and does not call session-history yet.
     expect(mockAgentsSessionHistory).not.toHaveBeenCalled();
 
-    // Expand history -> loads entries and formats raw expTokens as Token (never EXP).
-    fireEvent.click(screen.getByTestId('agent-drawer-session-history-toggle'));
+    // Switch to 记录 tab -> loads entries and formats raw expTokens as Token (never EXP).
+    fireEvent.click(screen.getByTestId('agent-summary-tab-history'));
     const histItem = await screen.findByTestId('agent-drawer-history-item-hist-001');
     expect(histItem.textContent).toContain('AGY');
     expect(histItem.textContent).toContain('切换引擎');
@@ -628,5 +628,138 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
         'node-win',
       );
     });
+  });
+
+  test('AgentSwitchProviderModal dynamically lists models/reasoning efforts, clears old selections on engine switch, submits model+reasoningEffort, and AgentDetailDrawer displays them', async () => {
+    const startAgent = makeAgent({
+      id: 'agent-model-switch',
+      provider: 'agy',
+      model: null,
+      reasoningEffort: null,
+      alive: false,
+      busy: false,
+    });
+
+    mockProvidersAvailable.mockImplementation(async () =>
+      jsonResponse({
+        success: true,
+        data: {
+          probedAt: '2026-12-12T18:45:00.000Z',
+          cached: false,
+          providers: [
+            { provider: 'agy', installed: true, binaryPath: '/usr/local/bin/agy', version: '1.0.0', supportsManagedAgent: true, models: [] },
+            {
+              provider: 'codex',
+              installed: true,
+              binaryPath: '/usr/local/bin/codex',
+              version: '0.118.0',
+              supportsManagedAgent: true,
+              models: [
+                {
+                  id: 'gpt-5.4',
+                  label: 'GPT-5.4',
+                  defaultReasoningEffort: 'medium',
+                  supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+                },
+              ],
+            },
+            {
+              provider: 'claude',
+              installed: true,
+              binaryPath: '/usr/local/bin/claude',
+              version: '2.1.0',
+              supportsManagedAgent: true,
+              models: [
+                {
+                  id: 'claude-opus-4-6',
+                  label: 'Claude Opus 4.6',
+                  defaultReasoningEffort: 'high',
+                  supportedReasoningEfforts: ['medium', 'high'],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    mockAgentsSwitchProvider.mockImplementation(async () =>
+      jsonResponse({
+        ok: true,
+        agent: {
+          ...startAgent,
+          provider: 'claude',
+          model: 'claude-opus-4-6',
+          reasoningEffort: 'high',
+          sessionId: null,
+        },
+      }),
+    );
+
+    const onSwitched = vi.fn();
+    const modalRender = render(
+      <AgentSwitchProviderModal
+        open
+        agent={startAgent}
+        isOnlineOrBusy={false}
+        onSwitched={onSwitched}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // 1. Default target is codex -> pick gpt-5.4 and xhigh.
+    await screen.findByTestId('switch-provider-model-select');
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-gpt-5.4'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-xhigh'));
+    expect(screen.getByTestId('switch-provider-model-select').getAttribute('data-value')).toBe('gpt-5.4');
+    expect(screen.getByTestId('switch-provider-reasoning-select').getAttribute('data-value')).toBe('xhigh');
+
+    // 2. Switch target engine to claude -> old model & reasoningEffort MUST be cleared immediately.
+    fireEvent.click(screen.getByTestId('switch-provider-option-claude'));
+    expect(screen.getByTestId('switch-provider-model-select').getAttribute('data-value')).toBe('');
+    expect(screen.queryByTestId('switch-provider-reasoning-select')).toBeNull();
+
+    // 3. Pick claude-opus-4-6 + high and submit.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-claude-opus-4-6'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-high'));
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+
+    await waitFor(() => {
+      expect(mockAgentsSwitchProvider).toHaveBeenCalledWith(
+        'agent-model-switch',
+        {
+          targetProvider: 'claude',
+          model: 'claude-opus-4-6',
+          reasoningEffort: 'high',
+          generateHandoff: true,
+          wakeForHandoff: false,
+        },
+        undefined,
+      );
+    });
+    modalRender.unmount();
+
+    // 4. AgentDetailDrawer displays model & reasoningEffort lightly under the engine badge.
+    const updatedAgent = makeAgent({
+      id: 'agent-model-switch',
+      provider: 'claude',
+      model: 'claude-opus-4-6',
+      reasoningEffort: 'high',
+    });
+    mockAuthenticatedFetch.mockImplementation(async () => jsonResponse({ agent: updatedAgent }));
+    render(
+      <AgentDetailDrawer
+        open
+        agent={updatedAgent}
+        onClose={vi.fn()}
+        onOpenTerminal={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('agent-drawer-model-badge').textContent).toBe('claude-opus-4-6 · high');
   });
 });

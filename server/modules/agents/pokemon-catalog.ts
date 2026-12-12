@@ -159,6 +159,7 @@ export const POKEMON_EASTER_EGG_TITLES: Readonly<Record<number, string>> = {
   491: '噩梦神',
   888: '剑之王',
   385: '许愿星',
+  386: '外星人',
   // 人气 / 玩梗
   25: '皮神',
   6: '老喷',

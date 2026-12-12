@@ -22,7 +22,7 @@ export async function submitSwitchAgentProvider(
   const targetNode = normalizePeerId(nodeId, selfPeerId);
   const response = await api.agents.switchProvider(
     agentId,
-    input,
+    input as Parameters<typeof api.agents.switchProvider>[1],
     isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
   );
   const rawBody = await response.text().catch(() => '');

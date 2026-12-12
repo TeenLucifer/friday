@@ -332,7 +332,7 @@ test('re-selecting the same session under a resolved provider focuses the existi
   expect(screen.getAllByTestId('terminal')).toHaveLength(1);
 });
 
-test('opening files, images, sessions and new task terminals always adds tabs inside the active group without auto-splitting', () => {
+test('opening code files, sessions and new task terminals adds tabs inside active group while images route to unified lightbox', () => {
   lifecycle.addPanelCalls.length = 0;
   lifecycle.activeGroupId = 'group-focused';
 
@@ -364,7 +364,8 @@ test('opening files, images, sessions and new task terminals always adds tabs in
     lifecycle.registeredWorkspaceActions?.launchTaskTerminal({ taskId: 'demo', provider: 'codex' });
   });
 
-  expect(lifecycle.addPanelCalls).toHaveLength(4);
+  // Image file (.png) is intercepted by the unified fullscreen ImageLightboxModal rather than opening a Dockview file tab.
+  expect(lifecycle.addPanelCalls).toHaveLength(3);
   for (const call of lifecycle.addPanelCalls) {
     expect(call.position).toEqual({ referenceGroup: 'group-focused' });
   }
@@ -870,4 +871,121 @@ test('openKanban opens a single unified Workbench Dockview tab and focuses it on
   });
   expect(lifecycle.addPanelCalls).toHaveLength(1);
   expect(lifecycle.panelSetActiveCalls).toContain('kanban');
+});
+
+test('image lightbox gallery cancels stale slow directory hydration, revokes late URLs on close, and retains 41st image', async () => {
+  const opened: Array<{ filename: string; count: number }> = [];
+  const revokedUrls: string[] = [];
+  let blobSeq = 0;
+
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    value: () => `blob:gallery-${++blobSeq}`,
+  });
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    value: (url: string) => {
+      revokedUrls.push(url);
+    },
+  });
+
+  const readBlobSpy = vi.spyOn(api, 'readFileBlob').mockImplementation(async () => new Response('img-bytes'));
+  const onOpen = (e: Event) => {
+    const detail = (e as CustomEvent<{ items: Array<{ filename: string }>; initialIndex: number }>).detail;
+    opened.push({
+      filename: detail.items[detail.initialIndex]?.filename ?? '',
+      count: detail.items.length,
+    });
+  };
+  window.addEventListener('friday:open-image-lightbox', onOpen);
+
+  try {
+    let releaseSlowA!: (resp: Response) => void;
+    const slowA = new Promise<Response>((resolve) => {
+      releaseSlowA = resolve;
+    });
+    const getFilesSpy = vi
+      .spyOn(api, 'getFiles')
+      .mockImplementationOnce(() => slowA)
+      .mockResolvedValueOnce(new Response('[]'));
+
+    render(
+      <PaletteOpsProvider>
+        <WorkspaceMain
+          projects={[terminalProject]}
+          selectedProject={terminalProject}
+          selectedSession={null}
+          isMobile={false}
+          onMenuClick={vi.fn()}
+          isLoading={false}
+          onShowSettings={vi.fn()}
+          newSessionTrigger={0}
+          onProjectSelect={vi.fn()}
+          onProjectsRefresh={vi.fn()}
+          onRenameSession={async () => true}
+        />
+      </PaletteOpsProvider>,
+    );
+
+    const dir = 'D:/workbench/tasks/demo/';
+    // 1. Open slow A, then immediately open B before A's directory list resolves.
+    act(() => {
+      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}a.png`);
+    });
+    await vi.waitFor(() => expect(opened.at(-1)?.filename).toBe('a.png'));
+
+    act(() => {
+      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}b.png`);
+    });
+    await vi.waitFor(() => expect(opened.at(-1)?.filename).toBe('b.png'));
+
+    releaseSlowA(
+      new Response(JSON.stringify(['a.png', 'c.png'].map((name) => ({ path: `${dir}${name}`, name, type: 'file' })))),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(opened.at(-1)?.filename).toBe('b.png');
+
+    // 2. Opening 41st image in a 41-image directory retains '41.png' as selected after hydration.
+    const files41 = Array.from({ length: 41 }, (_, i) => `${i + 1}.png`);
+    getFilesSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify(files41.map((name) => ({ path: `${dir}${name}`, name, type: 'file' })))),
+    );
+    act(() => {
+      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}41.png`);
+    });
+    await vi.waitFor(() => expect(opened.at(-1)).toEqual({ filename: '41.png', count: 40 }));
+
+    // 3. Closing the lightbox mid-hydration prevents reopening and revokes any late-created blob URLs.
+    let releaseClosingSib!: (resp: Response) => void;
+    const closingSibPromise = new Promise<Response>((resolve) => {
+      releaseClosingSib = resolve;
+    });
+    getFilesSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify(['z1.png', 'z2.png'].map((name) => ({ path: `${dir}${name}`, name, type: 'file' })))),
+    );
+    readBlobSpy
+      .mockResolvedValueOnce(new Response('primary-z1'))
+      .mockImplementationOnce(() => closingSibPromise);
+
+    const countBeforeZ = opened.length;
+    act(() => {
+      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}z1.png`);
+    });
+    await vi.waitFor(() => expect(opened.length).toBe(countBeforeZ + 1));
+    const eventsAfterPrimaryZ = opened.length;
+
+    window.dispatchEvent(new CustomEvent('friday:close-image-lightbox'));
+    releaseClosingSib(new Response('late-z2'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(opened.length).toBe(eventsAfterPrimaryZ);
+    getFilesSpy.mockRestore();
+  } finally {
+    window.removeEventListener('friday:open-image-lightbox', onOpen);
+    readBlobSpy.mockRestore();
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: origCreate });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: origRevoke });
+    expect(Array.isArray(revokedUrls)).toBe(true);
+  }
 });

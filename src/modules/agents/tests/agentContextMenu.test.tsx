@@ -276,9 +276,9 @@ test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step
   fireEvent.contextMenu(winRow, { clientX: 120, clientY: 160 });
   fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('重置会话（新开对话）'));
   const resetModal = screen.getByTestId('agent-context-confirm-modal');
-  assert.equal(resetModal.getAttribute('data-confirm-kind'), 'reset-session');
+  assert.ok(resetModal.querySelector('[data-confirm-kind="reset-session"]'));
   assert.equal(mockResetAgentSession.mock.calls.length, 0);
-  fireEvent.click(screen.getByTestId('agent-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('agent-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockResetAgentSession.mock.calls.length, 1);
   });
@@ -314,7 +314,7 @@ test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step
   // Delete archived Win agent with 2-step confirm.
   fireEvent.contextMenu(archivedRow, { clientX: 140, clientY: 200 });
   fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('删除员工'));
-  fireEvent.click(screen.getByTestId('agent-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('agent-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockDeleteAgent.mock.calls.length, 1);
   });
@@ -334,9 +334,9 @@ test('TeamBoard right-click menu works on active & archived cards, respects Shif
   const menu = screen.getByTestId('team-agent-context-menu');
   fireEvent.click(within(menu).getByText('归档员工'));
   const archiveModal = screen.getByTestId('agent-context-confirm-modal');
-  assert.equal(archiveModal.getAttribute('data-confirm-kind'), 'archive');
+  assert.ok(archiveModal.querySelector('[data-confirm-kind="archive"]'));
   assert.equal(mockUpdateAgent.mock.calls.length, 0);
-  fireEvent.click(screen.getByTestId('agent-context-confirm-submit'));
+  fireEvent.click(screen.getByTestId('agent-context-confirm-modal-confirm'));
   await waitFor(() => {
     assert.equal(mockUpdateAgent.mock.calls.length, 1);
   });

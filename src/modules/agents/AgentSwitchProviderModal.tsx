@@ -5,10 +5,11 @@ import { AlertTriangle, ArrowRight, ChevronDown, ChevronRight, RefreshCw, WifiOf
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
   AgentProviderSwitchError,
+  formatReasoningEffortLabel,
   isAgentBusyConfirmError,
   normalizeProviderProbeList,
+  type AgentProviderProbeWithModels,
   type AgentRecord,
-  type ProviderInstallProbe,
   type SupportedAgentProvider,
   type SwitchAgentProviderInput,
   type SwitchAgentProviderResult,
@@ -18,11 +19,13 @@ import { useNodes } from '@/modules/nodes';
 import { api } from '@/shared/api';
 import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
+  FridaySelect,
   getProviderDisplayLabel,
   LLM_PROVIDER_DISPLAY_META,
   LLMProviderLogo,
   MANAGED_AGENT_PROVIDER_ORDER,
   PixelCloseIcon,
+  type FridaySelectOption,
 } from '@/shared/ui';
 
 export type AgentSwitchProviderModalProps = {
@@ -77,10 +80,14 @@ export default function AgentSwitchProviderModal({
   const defaultWakeCheckedRef = useRef(defaultWakeChecked);
   defaultWakeCheckedRef.current = defaultWakeChecked;
 
-  const [probes, setProbes] = useState<ProviderInstallProbe[]>([]);
+  const [probes, setProbes] = useState<AgentProviderProbeWithModels[]>([]);
   const [loadingProbes, setLoadingProbes] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [targetProvider, setTargetProvider] = useState<SupportedAgentProvider | null>(null);
+  const targetProviderRef = useRef<SupportedAgentProvider | null>(targetProvider);
+  targetProviderRef.current = targetProvider;
+  const [targetModel, setTargetModel] = useState<string>('');
+  const [targetReasoningEffort, setTargetReasoningEffort] = useState<string>('');
   const [unavailableExpanded, setUnavailableExpanded] = useState(false);
   const [generateHandoff, setGenerateHandoff] = useState(true);
   const [wakeForHandoff, setWakeForHandoff] = useState(defaultWakeChecked);
@@ -121,12 +128,12 @@ export default function AgentSwitchProviderModal({
             && entry.supportsManagedAgent
             && entry.provider !== currentProvider,
         );
-        setTargetProvider((prev) => {
-          if (prev && usableTargets.some((entry) => entry.provider === prev)) {
-            return prev;
-          }
-          return usableTargets[0]?.provider ?? null;
-        });
+        const prevTarget = targetProviderRef.current;
+        if (!prevTarget || !usableTargets.some((entry) => entry.provider === prevTarget)) {
+          setTargetProvider(usableTargets[0]?.provider ?? null);
+          setTargetModel('');
+          setTargetReasoningEffort('');
+        }
       } catch (err) {
         if (probeSeqRef.current !== seq) return;
         setProbeError(err instanceof Error ? err.message : '无法获取当前节点的引擎列表');
@@ -152,6 +159,8 @@ export default function AgentSwitchProviderModal({
     setErrorMessage(null);
     setUnavailableExpanded(false);
     setTargetProvider(null);
+    setTargetModel('');
+    setTargetReasoningEffort('');
     void loadAvailableProviders(false);
   }, [loadAvailableProviders, open]);
 
@@ -169,7 +178,7 @@ export default function AgentSwitchProviderModal({
   }, [onClose, open, submitting]);
 
   const probeById = useMemo(() => {
-    const map = new Map<SupportedAgentProvider, ProviderInstallProbe>();
+    const map = new Map<SupportedAgentProvider, AgentProviderProbeWithModels>();
     for (const entry of probes) {
       map.set(entry.provider, entry);
     }
@@ -177,8 +186,8 @@ export default function AgentSwitchProviderModal({
   }, [probes]);
 
   const { installedTargets, unavailableTargets } = useMemo(() => {
-    const installed: Array<{ provider: SupportedAgentProvider; probe: ProviderInstallProbe }> = [];
-    const unavailable: Array<{ provider: SupportedAgentProvider; probe: ProviderInstallProbe | null }> = [];
+    const installed: Array<{ provider: SupportedAgentProvider; probe: AgentProviderProbeWithModels }> = [];
+    const unavailable: Array<{ provider: SupportedAgentProvider; probe: AgentProviderProbeWithModels | null }> = [];
     for (const providerId of MANAGED_AGENT_PROVIDER_ORDER) {
       if (providerId === currentProvider) continue;
       const probe = probeById.get(providerId) ?? null;
@@ -191,6 +200,58 @@ export default function AgentSwitchProviderModal({
     return { installedTargets: installed, unavailableTargets: unavailable };
   }, [currentProvider, probeById]);
 
+  const targetModels = useMemo(
+    () => (targetProvider ? (probeById.get(targetProvider)?.models ?? []) : []),
+    [probeById, targetProvider],
+  );
+
+  const selectedTargetModel = useMemo(
+    () => (targetModel ? targetModels.find((entry) => entry.id === targetModel) ?? null : null),
+    [targetModel, targetModels],
+  );
+
+  const targetSupportedEfforts = useMemo(
+    () => selectedTargetModel?.supportedReasoningEfforts ?? [],
+    [selectedTargetModel],
+  );
+
+  const targetModelOptions = useMemo<readonly FridaySelectOption[]>(
+    () => [
+      { value: '', label: '默认（跟随引擎）' },
+      ...targetModels.map((entry) => ({
+        value: entry.id,
+        label: entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id,
+      })),
+    ],
+    [targetModels],
+  );
+
+  const targetEffortOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    const defaultLabel = selectedTargetModel?.defaultReasoningEffort
+      ? `默认（${formatReasoningEffortLabel(selectedTargetModel.defaultReasoningEffort)}）`
+      : '默认（跟随模型）';
+    return [
+      { value: '', label: defaultLabel },
+      ...targetSupportedEfforts.map((effort) => ({
+        value: effort,
+        label: formatReasoningEffortLabel(effort),
+      })),
+    ];
+  }, [selectedTargetModel, targetSupportedEfforts]);
+
+  const handleSelectTargetModel = (nextModel: string) => {
+    setTargetModel(nextModel);
+    if (!nextModel) {
+      setTargetReasoningEffort('');
+      return;
+    }
+    const nextOption = targetModels.find((entry) => entry.id === nextModel);
+    const nextEfforts = nextOption?.supportedReasoningEfforts ?? [];
+    if (!nextEfforts.includes(targetReasoningEffort)) {
+      setTargetReasoningEffort('');
+    }
+  };
+
   const executeSwitch = async (forceInterrupt: boolean) => {
     if (!targetProvider || submitting || nodeOffline) return;
     setSubmitting(true);
@@ -200,8 +261,16 @@ export default function AgentSwitchProviderModal({
     }
 
     const effectiveWake = generateHandoff ? wakeForHandoff : false;
+    const effectiveModel =
+      targetModel && targetModels.some((entry) => entry.id === targetModel) ? targetModel : '';
+    const effectiveEffort =
+      effectiveModel && targetReasoningEffort && targetSupportedEfforts.includes(targetReasoningEffort)
+        ? targetReasoningEffort
+        : '';
     const payload: SwitchAgentProviderInput = {
       targetProvider,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
       generateHandoff,
       wakeForHandoff: effectiveWake,
       ...(forceInterrupt ? { forceInterrupt: true } : {}),
@@ -248,7 +317,7 @@ export default function AgentSwitchProviderModal({
         aria-modal="true"
         aria-label={`切换底层引擎：${agent.name}`}
         data-testid="agent-switch-provider-modal"
-        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
@@ -310,37 +379,36 @@ export default function AgentSwitchProviderModal({
               <button
                 type="button"
                 data-testid="switch-provider-refresh-btn"
+                title="重新检测"
+                aria-label="重新检测"
                 disabled={loadingProbes || submitting || nodeOffline}
                 onClick={() => void loadAvailableProviders(true)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
+                className="friday-gba-btn-secondary inline-flex h-6 w-6 items-center justify-center bg-[var(--surface-bubble)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
               >
-                <RefreshCw className={`h-2.5 w-2.5 ${loadingProbes ? 'animate-spin' : ''}`} />
-                <span>重新检测</span>
+                <RefreshCw className={`h-3 w-3 ${loadingProbes ? 'animate-spin' : ''}`} />
               </button>
             </div>
 
-            {loadingProbes && probes.length === 0 ? (
+            {nodeOffline ? null : loadingProbes && probes.length === 0 ? (
               <div
                 data-testid="switch-provider-loading"
-                className="rounded-xl bg-[var(--surface-bubble)] px-3 py-4 text-center text-xs text-muted-foreground"
+                className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-4 text-center text-xs text-muted-foreground"
               >
-                正在检测节点已安装的 CLI 引擎…
+                正在检测已安装引擎…
               </div>
             ) : probeError ? (
               <div
                 data-testid="switch-provider-probe-error"
-                className="rounded-xl bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
+                className="friday-gba-card bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
               >
                 {probeError}
               </div>
             ) : installedTargets.length === 0 ? (
               <div
                 data-testid="switch-provider-empty"
-                className="rounded-xl bg-[var(--surface-bubble)] px-3 py-3 text-center text-xs text-muted-foreground"
+                className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-3 text-center text-xs text-muted-foreground"
               >
-                {nodeOffline
-                  ? '所属节点离线，无法读取可用引擎列表。'
-                  : '该节点暂未检测到其他已安装且可托管的 CLI 引擎。'}
+                暂无其他可用 CLI 引擎
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2" data-testid="switch-provider-installed-list">
@@ -355,7 +423,11 @@ export default function AgentSwitchProviderModal({
                       aria-pressed={selected}
                       disabled={submitting || nodeOffline}
                       onClick={() => {
-                        setTargetProvider(providerId);
+                        if (providerId !== targetProvider) {
+                          setTargetProvider(providerId);
+                          setTargetModel('');
+                          setTargetReasoningEffort('');
+                        }
                         setBusyConfirmMessage(null);
                         setErrorMessage(null);
                       }}
@@ -377,6 +449,42 @@ export default function AgentSwitchProviderModal({
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            {!nodeOffline && targetProvider && targetModels.length > 0 && (
+              <div
+                data-testid="switch-provider-model-section"
+                className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2"
+              >
+                <div className="space-y-1">
+                  <span className="block text-[11px] font-medium text-muted-foreground">目标模型</span>
+                  <FridaySelect
+                    ariaLabel="选择目标模型"
+                    data-testid="switch-provider-model-select"
+                    size="sm"
+                    disabled={submitting}
+                    value={selectedTargetModel ? targetModel : ''}
+                    options={targetModelOptions}
+                    onChange={handleSelectTargetModel}
+                    className="w-full"
+                  />
+                </div>
+                {selectedTargetModel && targetSupportedEfforts.length > 0 && (
+                  <div className="space-y-1">
+                    <span className="block text-[11px] font-medium text-muted-foreground">推理强度</span>
+                    <FridaySelect
+                      ariaLabel="选择目标推理强度"
+                      data-testid="switch-provider-reasoning-select"
+                      size="sm"
+                      disabled={submitting}
+                      value={targetSupportedEfforts.includes(targetReasoningEffort) ? targetReasoningEffort : ''}
+                      options={targetEffortOptions}
+                      onChange={setTargetReasoningEffort}
+                      className="w-full"
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -430,7 +538,7 @@ export default function AgentSwitchProviderModal({
           </div>
 
           {/* Handoff & Wake options */}
-          <div className="space-y-2.5 rounded-xl bg-[var(--surface-bubble)] p-3.5">
+          <div className="friday-gba-card space-y-2.5 bg-[var(--surface-bubble)] p-3.5">
             <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
@@ -444,12 +552,12 @@ export default function AgentSwitchProviderModal({
                     setWakeForHandoff(false);
                   }
                 }}
-                className="mt-0.5 h-3.5 w-3.5 rounded accent-primary"
+                className="mt-0.5 h-3.5 w-3.5 accent-primary"
               />
               <span className="min-w-0 flex-1">
-                <span className="block font-medium">自动提取上任会话交接摘录</span>
+                <span className="block font-medium">自动提取交接摘录</span>
                 <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
-                  切换前自动归档当前会话，提取近期对话摘录并写入工作区交接单，经验值与伙伴等级 100% 保留。
+                  归档旧会话并生成交接单，等级完整保留
                 </span>
               </span>
             </label>
@@ -467,14 +575,12 @@ export default function AgentSwitchProviderModal({
                 checked={generateHandoff && wakeForHandoff}
                 disabled={submitting || nodeOffline || !generateHandoff}
                 onChange={(event) => setWakeForHandoff(event.target.checked)}
-                className="mt-0.5 h-3.5 w-3.5 rounded accent-primary"
+                className="mt-0.5 h-3.5 w-3.5 accent-primary"
               />
               <span className="min-w-0 flex-1">
-                <span className="block font-medium">立即静默唤醒新引擎整理记忆</span>
+                <span className="block font-medium">静默唤醒新引擎整理记忆</span>
                 <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
-                  {generateHandoff
-                    ? '不勾则省额度，下次开工时自动读取交接单。'
-                    : '需先勾选「自动提取上任会话交接摘录」后才可静默唤醒整理记忆。'}
+                  不勾则省额度，下次开工自动读取
                 </span>
               </span>
             </label>
@@ -485,15 +591,12 @@ export default function AgentSwitchProviderModal({
             <div
               role="alert"
               data-testid="switch-provider-busy-confirm"
-              className="space-y-2.5 rounded-xl bg-destructive/10 p-3.5 text-xs text-destructive"
+              className="friday-gba-card space-y-2.5 bg-destructive/10 p-3.5 text-xs text-destructive"
             >
               <div className="flex items-start gap-2">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="font-semibold">成员正在执行任务，需要二次确认</div>
-                  <div className="text-[11px] leading-relaxed text-destructive/90">
-                    {busyConfirmMessage}
-                  </div>
+                <div className="min-w-0 flex-1 text-[11px] leading-relaxed">
+                  {busyConfirmMessage}
                 </div>
               </div>
               <div className="flex items-center justify-end gap-2">
@@ -502,7 +605,7 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-busy-cancel"
                   disabled={submitting}
                   onClick={() => setBusyConfirmMessage(null)}
-                  className="rounded-lg bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
+                  className="bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
                 >
                   取消
                 </button>
@@ -511,9 +614,9 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-force-confirm"
                   disabled={submitting || nodeOffline}
                   onClick={() => void executeSwitch(true)}
-                  className="rounded-lg bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+                  className="bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
                 >
-                  {submitting ? '正在强制切换…' : '确认强制中断并切换'}
+                  {submitting ? '强制切换中…' : '强制中断并切换'}
                 </button>
               </div>
             </div>

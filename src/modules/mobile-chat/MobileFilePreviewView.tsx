@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
-import { AlertCircle, ChevronLeft, Loader2, RefreshCw, WrapText } from 'lucide-react';
+import { AlertCircle, ChevronLeft, RefreshCw, WrapText } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
@@ -10,7 +10,9 @@ import 'katex/dist/katex.min.css';
 import {
   isImageArtifactPath,
   loadAuthenticatedChatImageUrl,
+  PixelBusyMatrix,
 } from '@/modules/group-chat';
+import { ImageLightboxModal } from '@/shared/ui';
 import { useNodes } from '@/modules/nodes';
 import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
 import { getCurrentSelfPeerId, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
@@ -146,7 +148,7 @@ const FILE_MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['components
   pre: ({ children, ...rest }) => (
     <pre
       {...rest}
-      className="my-3 max-w-full overflow-x-auto rounded-xl bg-black/[0.06] p-3 text-[13px] leading-relaxed dark:bg-black/35"
+      className="my-3 max-w-full overflow-x-auto bg-black/[0.06] p-3 text-[13px] leading-relaxed [clip-path:var(--gba-cut)] dark:bg-black/35"
     >
       {children}
     </pre>
@@ -251,6 +253,16 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
   const activeState: FileLoadState =
     loadState.key === loadKey ? loadState : { key: loadKey, status: 'loading' };
 
+  if (activeState.status === 'image') {
+    return (
+      <ImageLightboxModal
+        items={[{ src: activeState.imageUrl, filename: title }]}
+        initialIndex={0}
+        onClose={onBack}
+      />
+    );
+  }
+
   return (
     <div
       data-testid="mobile-file-preview-view"
@@ -313,8 +325,8 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
             data-testid="mobile-file-preview-loading"
             className="flex h-full flex-col items-center justify-center gap-2 text-[13px] text-[#7C8598]"
           >
-            <Loader2 className="h-5 w-5 animate-spin" />
-            <span>正在加载文件…</span>
+            <PixelBusyMatrix className="h-5 w-5" />
+            <span>加载中…</span>
           </div>
         ) : activeState.status === 'error' ? (
           <div
@@ -335,25 +347,16 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
         ) : activeState.status === 'binary' ? (
           <div
             data-testid="mobile-file-preview-binary"
-            className="rounded-2xl bg-[#FFFFFF] px-4 py-10 text-center text-[14px] text-[#7C8598] dark:bg-[#171B24]"
+            className="friday-gba-card bg-[#FFFFFF] px-4 py-10 text-center text-[14px] text-[#7C8598] dark:bg-[#171B24]"
           >
             暂不支持在手机端预览该二进制文件
-          </div>
-        ) : activeState.status === 'image' ? (
-          <div className="flex justify-center rounded-2xl bg-[#FFFFFF] p-3 dark:bg-[#171B24]">
-            <img
-              src={activeState.imageUrl}
-              alt={title}
-              data-testid="mobile-file-preview-image"
-              className="max-h-[75dvh] max-w-full rounded-xl object-contain"
-            />
           </div>
         ) : isMarkdown ? (
           <article
             data-testid="mobile-file-preview-markdown"
-            className="rounded-2xl bg-[#FFFFFF] p-4 dark:bg-[#171B24]"
+            className="friday-gba-card bg-[#FFFFFF] p-4 dark:bg-[#171B24]"
           >
-            <div className="prose prose-sm max-w-none break-words text-[15px] leading-[1.6] text-[#111827] dark:prose-invert dark:text-[#E5E7EB] prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.08] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto">
+            <div className="prose prose-sm max-w-none break-words text-[15px] leading-[1.6] text-[#111827] dark:prose-invert prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:text-[#E5E7EB] dark:prose-code:bg-white/[0.08] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto">
               <ReactMarkdown
                 remarkPlugins={REMARK_PLUGINS}
                 rehypePlugins={REHYPE_PLUGINS}
@@ -366,7 +369,7 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
         ) : (
           <div
             data-testid="mobile-file-preview-text"
-            className="rounded-2xl bg-[#FFFFFF] p-3.5 dark:bg-[#171B24]"
+            className="friday-gba-card bg-[#FFFFFF] p-3.5 dark:bg-[#171B24]"
           >
             <pre
               className={`max-w-full overflow-x-auto font-mono text-[13px] leading-relaxed text-[#111827] dark:text-[#E5E7EB] ${

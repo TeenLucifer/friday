@@ -95,6 +95,8 @@ type AgentRow = {
   name: string;
   role: string;
   provider: string;
+  model?: string | null;
+  reasoning_effort?: string | null;
   session_id: string | null;
   avatar_pokemon_id: number | null;
   exp_tokens?: number | null;
@@ -219,6 +221,8 @@ export type CreateWorkbenchAgentDbInput = {
   name: string;
   role?: string;
   provider?: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   expTokens?: number;
@@ -235,6 +239,8 @@ export type UpdateWorkbenchAgentDbPatch = {
   name?: string;
   role?: string;
   provider?: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   expTokens?: number;
@@ -317,6 +323,12 @@ function mapAgentSessionHistoryRow(row: AgentSessionHistoryRow): AgentSessionHis
   };
 }
 
+function normalizeOptionalText(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function mapAgentRow(row: AgentRow): WorkbenchAgentDbRecord {
   return {
     id: row.id,
@@ -324,6 +336,8 @@ function mapAgentRow(row: AgentRow): WorkbenchAgentDbRecord {
     name: row.name,
     role: row.role,
     provider: row.provider,
+    model: normalizeOptionalText(row.model),
+    reasoningEffort: normalizeOptionalText(row.reasoning_effort),
     sessionId: row.session_id ?? null,
     avatarPokemonId: row.avatar_pokemon_id ?? null,
     expTokens: normalizeNonNegativeInt(row.exp_tokens),
@@ -527,16 +541,18 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
 
     db.prepare(`
       INSERT INTO workbench_agents (
-        id, node_id, name, role, provider, session_id,
+        id, node_id, name, role, provider, model, reasoning_effort, session_id,
         avatar_pokemon_id, exp_tokens, session_token_snapshots_json, everstone,
         workspace_dir, launch_cwd, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
       nId,
       input.name.trim(),
       input.role?.trim() || 'general',
       input.provider?.trim() || 'agy',
+      normalizeOptionalText(input.model),
+      normalizeOptionalText(input.reasoningEffort),
       input.sessionId?.trim() || null,
       input.avatarPokemonId ?? null,
       expTokens,
@@ -585,6 +601,8 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       SET name = ?,
           role = ?,
           provider = ?,
+          model = ?,
+          reasoning_effort = ?,
           session_id = ?,
           avatar_pokemon_id = ?,
           exp_tokens = ?,
@@ -599,6 +617,10 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       patch.name !== undefined ? patch.name.trim() : existing.name,
       patch.role !== undefined ? (patch.role.trim() || 'general') : existing.role,
       patch.provider !== undefined ? (patch.provider.trim() || 'agy') : existing.provider,
+      patch.model !== undefined ? normalizeOptionalText(patch.model) : normalizeOptionalText(existing.model),
+      patch.reasoningEffort !== undefined
+        ? normalizeOptionalText(patch.reasoningEffort)
+        : normalizeOptionalText(existing.reasoning_effort),
       patch.sessionId !== undefined ? (patch.sessionId?.trim() || null) : existing.session_id,
       patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatar_pokemon_id,
       nextExpTokens,

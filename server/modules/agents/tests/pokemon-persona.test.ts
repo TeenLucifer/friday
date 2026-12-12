@@ -77,6 +77,7 @@ describe('pokemon-persona & official Pokédex SSOT', () => {
     assert.equal(getPokemonChineseName(1), '妙蛙种子');
     assert.equal(getPokemonChineseName(7), '杰尼龟');
     assert.equal(getPokemonChineseName(383), '固拉多');
+    assert.equal(getPokemonChineseName(386), '代欧奇希斯');
     assert.equal(getPokemonChineseName(440), '小福蛋');
     assert.equal(getPokemonChineseName(487), '骑拉帝纳');
     assert.equal(getPokemonChineseName(493), '阿尔宙斯');
@@ -84,6 +85,7 @@ describe('pokemon-persona & official Pokédex SSOT', () => {
 
     assert.equal(getPokemonEasterEggTitle(493), '创世神');
     assert.equal(getPokemonEasterEggTitle(383), '不会飞');
+    assert.equal(getPokemonEasterEggTitle(386), '外星人');
     assert.equal(getPokemonEasterEggTitle(487), '冥王龙');
     assert.equal(getPokemonEasterEggTitle(7), null);
 

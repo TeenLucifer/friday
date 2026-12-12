@@ -24,6 +24,39 @@ import type { TerminalFileLinkTarget } from '@/modules/shell';
 import { useTasks } from '@/modules/tasks';
 import { api as cloudcliApi } from '@/shared/api';
 import type { ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
+import type { LightboxImageItem } from '@/shared/ui';
+
+const LIGHTBOX_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
+function collectSiblingImageFiles(
+  entries: WorkspaceFileTreeEntry[],
+  targetPath: string,
+): Array<{ name: string; path: string }> {
+  const normTarget = targetPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const slash = normTarget.lastIndexOf('/');
+  const targetDir = slash >= 0 ? normTarget.slice(0, slash) : '';
+  const results: Array<{ name: string; path: string }> = [];
+
+  const walk = (list: WorkspaceFileTreeEntry[]) => {
+    for (const item of list) {
+      if (item.type === 'directory' && Array.isArray(item.children)) {
+        walk(item.children);
+        continue;
+      }
+      if (item.type !== 'file' || !item.path) continue;
+      const norm = item.path.replace(/\\/g, '/').replace(/\/+$/, '');
+      const idx = norm.lastIndexOf('/');
+      const dir = idx >= 0 ? norm.slice(0, idx) : '';
+      const name = item.name || norm.slice(idx + 1);
+      if (dir === targetDir && LIGHTBOX_IMAGE_EXT_RE.test(name)) {
+        results.push({ name, path: item.path });
+      }
+    }
+  };
+
+  walk(entries);
+  return results;
+}
 import {
   isLocalNode,
   isRemoteNode,
@@ -164,6 +197,39 @@ export function computeDisambiguatedFileTabTitles(
   return result;
 }
 
+const MAX_GALLERY_ITEMS = 40;
+
+function revokeBlobUrlSafe(url: string): void {
+  if (!url.startsWith('blob:')) return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // Ignore revoke failures in non-browser or already-revoked environments.
+  }
+}
+
+/**
+ * Selects up to `maxItems` sibling images centered around `targetKey` so opening the 41st+
+ * image in a large directory ALWAYS retains the clicked image and its immediate neighbors.
+ */
+function selectGalleryWindow<T extends { path: string }>(
+  siblings: T[],
+  targetKey: string,
+  maxItems: number = MAX_GALLERY_ITEMS,
+): T[] {
+  if (siblings.length <= maxItems) return siblings;
+  const targetIdx = siblings.findIndex((item) => normalizePathKey(item.path) === targetKey);
+  if (targetIdx < 0) return siblings.slice(0, maxItems);
+  const half = Math.floor(maxItems / 2);
+  let start = Math.max(0, targetIdx - half);
+  let end = start + maxItems;
+  if (end > siblings.length) {
+    end = siblings.length;
+    start = Math.max(0, end - maxItems);
+  }
+  return siblings.slice(start, end);
+}
+
 export function useDockviewPanelManager({
   projects,
   selectedProject,
@@ -212,6 +278,28 @@ export function useDockviewPanelManager({
   const remoteWorkbenchProjectsRef = useRef(new Map<string, Project>());
   const remoteWorkbenchFetchRef = useRef(new Map<string, Promise<Project | null>>());
   const dockDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
+  // Monotonic token guarding async image-lightbox sibling hydration against races & close.
+  const activeGalleryRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleClose = () => {
+      activeGalleryRequestIdRef.current += 1;
+    };
+    const handleExternalOpen = (event: Event) => {
+      const incomingId = (event as CustomEvent<{ requestId?: number } | undefined>).detail?.requestId;
+      if (typeof incomingId !== 'number' || incomingId !== activeGalleryRequestIdRef.current) {
+        activeGalleryRequestIdRef.current += 1;
+      }
+    };
+    window.addEventListener('friday:close-image-lightbox', handleClose);
+    window.addEventListener('friday:open-image-lightbox', handleExternalOpen);
+    return () => {
+      activeGalleryRequestIdRef.current += 1;
+      window.removeEventListener('friday:close-image-lightbox', handleClose);
+      window.removeEventListener('friday:open-image-lightbox', handleExternalOpen);
+    };
+  }, []);
 
   useEffect(() => {
     tasksRef.current = tasks;
@@ -776,6 +864,121 @@ export function useDockviewPanelManager({
       const tabTitle = formatNodeTabTitle(fileName, normalizedNode);
       const projectId = owner.projectId;
       const projectPath = owner.fullPath || owner.path;
+
+      // Unified fullscreen image lightbox for repository / file-tree images (with sibling directory gallery).
+      if (!diffInfo && LIGHTBOX_IMAGE_EXT_RE.test(fileName) && typeof window !== 'undefined') {
+        const remoteNode = isRemoteNode(normalizedNode, selfPeerIdRef.current) ? normalizedNode : undefined;
+        const requestId = activeGalleryRequestIdRef.current + 1;
+        activeGalleryRequestIdRef.current = requestId;
+        const isStale = () => activeGalleryRequestIdRef.current !== requestId;
+
+        void (async () => {
+          const lateUrlsToRevoke: string[] = [];
+          const cleanupLateUrls = () => {
+            while (lateUrlsToRevoke.length > 0) {
+              const url = lateUrlsToRevoke.pop();
+              if (url) revokeBlobUrlSafe(url);
+            }
+          };
+
+          try {
+            const primaryResp = await cloudcliApi.readFileBlob(projectId, filePath, {}, remoteNode);
+            if (!primaryResp.ok || isStale()) return;
+            const primaryBlob = await primaryResp.blob();
+            if (isStale()) return;
+
+            const primaryUrl = URL.createObjectURL(primaryBlob);
+            const revokeUrls = [primaryUrl];
+            const initialItems: LightboxImageItem[] = [{ src: primaryUrl, filename: fileName }];
+
+            window.dispatchEvent(
+              new CustomEvent('friday:open-image-lightbox', {
+                detail: { items: initialItems, initialIndex: 0, revokeUrls, requestId },
+              }),
+            );
+
+            // Hydrate sibling images in the same directory asynchronously for prev/next browsing.
+            try {
+              const treeResp = await cloudcliApi.getFiles(projectId, {}, remoteNode);
+              if (isStale()) return;
+              const treeJson = treeResp.ok ? ((await treeResp.json()) as unknown) : null;
+              if (isStale()) return;
+
+              const treeEntries = Array.isArray(treeJson)
+                ? (treeJson as WorkspaceFileTreeEntry[])
+                : [];
+              const siblings = collectSiblingImageFiles(treeEntries, filePath);
+              if (siblings.length > 1) {
+                const targetKey = normalizePathKey(filePath);
+                const windowedSiblings = selectGalleryWindow(siblings, targetKey, MAX_GALLERY_ITEMS);
+                const resolvedItems: LightboxImageItem[] = [];
+                let initialIdx = -1;
+
+                for (const sib of windowedSiblings) {
+                  if (isStale()) {
+                    cleanupLateUrls();
+                    return;
+                  }
+                  if (normalizePathKey(sib.path) === targetKey) {
+                    initialIdx = resolvedItems.length;
+                    resolvedItems.push({ src: primaryUrl, filename: sib.name });
+                    continue;
+                  }
+                  try {
+                    const sibResp = await cloudcliApi.readFileBlob(projectId, sib.path, {}, remoteNode);
+                    if (isStale()) {
+                      cleanupLateUrls();
+                      return;
+                    }
+                    if (!sibResp.ok) continue;
+                    const blob = await sibResp.blob();
+                    if (isStale()) {
+                      cleanupLateUrls();
+                      return;
+                    }
+                    const url = URL.createObjectURL(blob);
+                    lateUrlsToRevoke.push(url);
+                    revokeUrls.push(url);
+                    resolvedItems.push({ src: url, filename: sib.name });
+                  } catch {
+                    // Skip unreadable sibling image cleanly.
+                  }
+                }
+
+                if (isStale()) {
+                  cleanupLateUrls();
+                  return;
+                }
+
+                // Always guarantee the clicked primary image remains selected even if absent from tree.
+                if (initialIdx < 0) {
+                  initialIdx = 0;
+                  resolvedItems.unshift({ src: primaryUrl, filename: fileName });
+                }
+
+                if (resolvedItems.length > 1) {
+                  lateUrlsToRevoke.length = 0;
+                  window.dispatchEvent(
+                    new CustomEvent('friday:open-image-lightbox', {
+                      detail: { items: resolvedItems, initialIndex: initialIdx, revokeUrls, requestId },
+                    }),
+                  );
+                } else {
+                  cleanupLateUrls();
+                }
+              }
+            } catch {
+              cleanupLateUrls();
+              // Single-image lightbox already displayed cleanly.
+            }
+          } catch {
+            cleanupLateUrls();
+            // Ignore transient image fetch error.
+          }
+        })();
+        return true;
+      }
+
       const id = filePanelId(projectId, filePath, normalizedNode);
 
       const fileData = {

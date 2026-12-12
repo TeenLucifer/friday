@@ -196,10 +196,10 @@ function buildFallbackFridayCandidate(options: {
     status,
     ...(isNodeOffline ? { isNodeOffline: true, disabled: true } : {}),
     hint: isNodeOffline
-      ? `${nodeName} · 离线（暂无法唤醒）`
+      ? '离线'
       : isLocalNode(nodeId) && !cleanSessionId
-        ? '总管 · 可唤醒统筹'
-        : `${nodeName} · ${getTaskStatusLabel(status)}`,
+        ? '总管'
+        : undefined,
   };
 }
 
@@ -556,7 +556,6 @@ export function buildMentionCandidates(options: {
       isOwner: false,
       isAll: true,
       status: 'idle',
-      hint: '通知本项目群全部成员',
     };
 
     const projectCandidates: MentionCandidate[] = [];
@@ -960,15 +959,10 @@ export function GroupChatMentionMenu({
       data-nameplate-clearance={hasPerchedNameplate ? 'true' : 'false'}
       role="listbox"
       aria-label="提及成员列表"
-      className={`absolute left-0 z-30 w-80 max-w-full overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1.5 shadow-xl backdrop-blur-md ${
-        hasPerchedNameplate ? 'bottom-[calc(100%+1.75rem)]' : 'bottom-full mb-2'
+      className={`friday-gba-menu friday-gba-step-enter absolute left-0 z-30 w-80 max-w-full overflow-hidden p-2 ${
+        hasPerchedNameplate ? 'bottom-[calc(100%+2rem)]' : 'bottom-full mb-2'
       }`}
     >
-      <div className="mb-1 flex items-center justify-between px-2 py-0.5 text-[10px] text-muted-foreground">
-        <span>选择要 @ 的成员</span>
-        <span className="font-mono">↑↓ · Enter</span>
-      </div>
-
       <div className="max-h-60 space-y-0.5 overflow-y-auto">
         {candidates.map((candidate, index) => {
           const isDisabled = Boolean(candidate.disabled);
@@ -989,6 +983,13 @@ export function GroupChatMentionMenu({
             && candidate.nodeTag
             && (!isLocalCandidate || hasMultipleNodes),
           );
+          const compactSubtitle = candidate.isAll || candidate.isNodeOffline
+            ? null
+            : candidate.status === 'busy'
+              ? '输入中…'
+              : candidate.isOwner && !candidate.sessionId && isLocalCandidate
+                ? '总管'
+                : null;
 
           return (
             <button
@@ -1014,18 +1015,22 @@ export function GroupChatMentionMenu({
                   onSelect(candidate);
                 }
               }}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              className={`flex w-full items-center gap-2 px-2 py-1.5 text-left transition-colors [clip-path:var(--gba-cut-sm)] ${
                 isDisabled
                   ? 'cursor-not-allowed opacity-55 text-muted-foreground'
                   : isHighlighted
-                    ? 'bg-primary/20 text-foreground ring-1 ring-inset ring-primary/40'
-                    : 'text-foreground/85 hover:bg-accent/70'
+                    ? 'bg-[var(--gba-cta)] text-foreground'
+                    : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
               }`}
             >
+              <span aria-hidden="true" className="flex w-2 shrink-0 items-center justify-center">
+                {isHighlighted ? <span className="friday-gba-cursor" /> : null}
+              </span>
+
               {candidate.isAll ? (
                 <span
                   aria-hidden="true"
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center bg-amber-500/15 text-amber-600 [clip-path:var(--gba-cut-sm)] dark:text-amber-300"
                 >
                   <Users className="h-3.5 w-3.5" />
                 </span>
@@ -1052,39 +1057,34 @@ export function GroupChatMentionMenu({
                   >
                     {candidate.displayName}
                   </span>
-                  {candidate.isAll && (
-                    <span className="shrink-0 rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:text-amber-300">
-                      全员
-                    </span>
-                  )}
                   {candidate.isNodeOffline && (
                     <span
                       data-testid={`mention-option-offline-badge-${candidate.key}`}
-                      className="shrink-0 rounded-sm border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                      className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
                     >
                       离线
-                    </span>
-                  )}
-                  {!candidate.isAll && candidate.easterEggTitle && (
-                    <span
-                      data-testid={`mention-option-easter-egg-${candidate.key}`}
-                      className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
-                    >
-                      {candidate.easterEggTitle}
                     </span>
                   )}
                   {showNodeBadge && (
                     <span
                       data-testid={`mention-option-node-badge-${candidate.key}`}
-                      className="font-pixel shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
+                      className="font-pixel shrink-0 text-[9px] font-normal uppercase leading-none text-muted-foreground/70"
                     >
                       {candidate.nodeTag}
                     </span>
                   )}
                 </div>
-                <div className="truncate text-[10px] text-muted-foreground">
-                  {candidate.hint || candidate.nodeName}
-                </div>
+                {compactSubtitle && (
+                  <div
+                    className={`truncate text-[10px] ${
+                      candidate.status === 'busy'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-muted-foreground'
+                    }`}
+                  >
+                    {compactSubtitle}
+                  </div>
+                )}
               </div>
             </button>
           );

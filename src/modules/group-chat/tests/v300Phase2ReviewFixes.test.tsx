@@ -848,17 +848,18 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (group-chat)', () => {
     assert.equal(screen.getByTestId(`chat-channel-unread-${winActiveProject.id}`).textContent?.trim(), '2');
     assert.equal(screen.queryByTestId(`chat-channel-item-${winArchivedProject.id}`), null);
 
-    // Open context menu on offline active project group.
+    // Open context menu on offline active project group: locked 4 items (置顶 / 标为已读 / 项目详情 / 不显示).
     fireEvent.contextMenu(screen.getByTestId(`chat-channel-item-${winActiveProject.id}`), {
       clientX: 120,
       clientY: 160,
     });
     const menu = screen.getByTestId('chat-channel-context-menu');
-    const detailBtn = within(menu).getByText('打开项目详情（离线只读）').closest('button') as HTMLButtonElement;
-    const dirBtn = within(menu).getByText('打开项目目录（节点离线）').closest('button') as HTMLButtonElement;
+    assert.deepEqual(
+      within(menu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
+      ['置顶', '标为已读', '项目详情', '不显示'],
+    );
+    const detailBtn = within(menu).getByText('项目详情').closest('button') as HTMLButtonElement;
     assert.equal(detailBtn.disabled, false);
-    assert.equal(dirBtn.disabled, true);
-    assert.equal(within(menu).queryByText(/修改群徽章/), null);
-    assert.equal(within(menu).queryByText(/归档项目/), null);
+    assert.equal(within(menu).queryByText(/打开项目目录|修改群徽章|归档项目|删除/), null);
   });
 });

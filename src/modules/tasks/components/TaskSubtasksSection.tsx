@@ -75,27 +75,27 @@ export function TaskSubtasksSection({
   return (
     <section data-testid="drawer-subtasks-section" className="space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <div className="flex items-center gap-2">
+          <h4 className="text-[11px] font-semibold text-muted-foreground">
             子任务
           </h4>
-          <span className="text-[11px] tabular-nums text-muted-foreground/70">
+          <span className="font-pixel text-[10px] tabular-nums text-amber-600 dark:text-amber-300">
             {doneSubtasks}/{subtasks.length}
           </span>
         </div>
-        {subtasks.length > 0 && (
+        {doneSubtasks > 0 && incompleteCount > 0 && (
           <button
             type="button"
             data-testid="subtasks-filter-incomplete"
             aria-pressed={onlyIncomplete}
             onClick={() => setOnlyIncomplete((prev) => !prev)}
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-0.5 text-[10px] font-medium transition-colors ${
               onlyIncomplete
                 ? 'bg-primary/15 text-primary'
                 : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
             }`}
           >
-            <span>仅看未完成</span>
+            <span>隐藏已完成</span>
             <span className="tabular-nums opacity-80">{incompleteCount}</span>
           </button>
         )}
@@ -141,7 +141,7 @@ export function TaskSubtasksSection({
               <div
                 key={child.id}
                 data-testid={`drawer-subtask-row-${child.id}`}
-                className="flex flex-col gap-1.5 rounded-xl bg-[var(--surface-bubble)] p-2.5"
+                className="friday-gba-card flex flex-col gap-1.5 p-2.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <button
@@ -212,15 +212,15 @@ export function TaskSubtasksSection({
         <form
           data-testid="drawer-add-subtask-form"
           onSubmit={onCreateSubtask}
-          className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[var(--surface-bubble)] p-2"
+          className="friday-gba-card flex flex-wrap items-center gap-1.5 p-2"
         >
           <input
             type="text"
             aria-label="新子任务标题"
             value={newSubtaskTitle}
             onChange={(event) => onNewSubtaskTitleChange(event.target.value)}
-            placeholder="+ 添加子任务…"
-            className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
+            placeholder="新子任务…"
+            className="friday-gba-input h-7 min-w-0 flex-1 px-2.5 text-xs"
           />
           <FridaySelect
             ariaLabel="新子任务负责人"
@@ -234,7 +234,7 @@ export function TaskSubtasksSection({
           <button
             type="submit"
             disabled={addingSubtask || !newSubtaskTitle.trim()}
-            className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary/15 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/25 disabled:opacity-45"
+            className="friday-gba-btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium disabled:opacity-45"
           >
             <PixelPlusIcon className="h-3 w-3" />
             添加

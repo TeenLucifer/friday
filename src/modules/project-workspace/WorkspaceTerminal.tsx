@@ -12,6 +12,7 @@ type WorkspaceTerminalProps = {
   project: Project;
   session: ProjectSession | null;
   isActive: boolean;
+  autoFocusOnActivate?: boolean;
   newSessionTrigger: number;
   initialTerminalId?: string;
   nodeId?: string;
@@ -27,6 +28,7 @@ export default function WorkspaceTerminal({
   project,
   session,
   isActive,
+  autoFocusOnActivate = false,
   newSessionTrigger,
   initialTerminalId,
   nodeId,
@@ -94,6 +96,7 @@ export default function WorkspaceTerminal({
           onOpenFile={onOpenFile}
           showHeader={false}
           isActive={isActive}
+          autoFocusOnActivate={autoFocusOnActivate}
           autoConnect
         />
       </div>

@@ -253,7 +253,7 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
 
     const badge = screen.getByTestId('rail-terminal-count-badge');
     expect(badge.textContent).toBe('2');
-    expect(badge.className).toContain('bg-emerald-500');
+    expect(badge.className).toContain('bg-[var(--gba-green)]');
     expect(screen.getByTestId('rail-new-terminal').getAttribute('title')).toContain('2 个运行中');
 
     fireEvent.click(screen.getByTestId('rail-new-terminal'));

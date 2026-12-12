@@ -476,23 +476,18 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
 
     fireEvent.click(screen.getByTestId('group-chat-right-tab-files'));
     await screen.findByText('notes.md');
-    assert.ok(screen.getByTestId('group-chat-files-refresh'));
+    // v3.4.2 removes manual refresh icon & forced README CTA from Files tab
+    assert.equal(screen.queryByTestId('group-chat-files-refresh'), null);
+    assert.equal(screen.queryByTestId('chat-files-create-readme-btn'), null);
     assert.equal(screen.getByTestId('chat-files-root-label').textContent, '项目目录');
     assert.equal(screen.queryByTestId('chat-files-root-switcher'), null);
     // No Git strip for non-Git project dir
     assert.equal(screen.queryByTestId('chat-files-git-strip'), null);
     // No nested `tasks/solo-proj` header row
     assert.equal(screen.queryByText('tasks/solo-proj'), null);
-
-    // Clicking manual refresh re-fetches non-Git project dir
-    const callsBeforeRefresh = mockBrowseFilesystem.mock.calls.length;
-    fireEvent.click(screen.getByTestId('group-chat-files-refresh'));
-    await waitFor(() => {
-      assert.ok(mockBrowseFilesystem.mock.calls.length > callsBeforeRefresh);
-    });
   });
 
-  test('2. project group header buttons open right Files tab & switch root directly without calling left floating drawer; search, recent/name sort, Git strip, hover quote/copy, and Esc close work', async () => {
+  test('2. project group right Files tab uses single unified root switcher (L2 GBA menu), FridaySelect branch picker, search, Git strip, hover quote/copy, and Esc close', async () => {
     const writeText = vi.fn(async (_text: string) => undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -506,9 +501,10 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       </GroupChatProvider>,
     );
 
-    // Collapse right sidebar first to prove header Files icon expands it into Files tab
+    // Collapse right sidebar via header `⋯` button (duplicate sidebar × button removed in v3.4.2)
     await screen.findByTestId('group-chat-members-sidebar');
-    fireEvent.click(screen.getByTestId('group-chat-members-sidebar-collapse'));
+    assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
+    fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
     assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
 
     // v3.2.0: project group header must NOT render any Feishu group-sync trigger button
@@ -521,24 +517,19 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
     const rightSidebar = await screen.findByTestId('group-chat-members-sidebar');
     fireEvent.click(within(rightSidebar).getByTestId('group-chat-right-tab-files'));
     assert.equal(rightSidebar.getAttribute('data-active-tab'), 'files');
-    const projectActions = within(rightSidebar).getByTestId('task-context-quick-actions');
+    // Duplicate bind bar and sort toggle removed in v3.4.2
+    assert.equal(within(rightSidebar).queryByTestId('group-chat-files-bind-bar'), null);
+    assert.equal(within(rightSidebar).queryByTestId('chat-files-sort-toggle'), null);
     assert.equal(mockToggleRepoDrawer.mock.calls.length, 0);
     assert.equal(mockToggleRepoByName.mock.calls.length, 0);
 
-    // Default sort for 项目目录 is `最近`, placing 22m-ago spec BEFORE yesterday README.md
+    // Default sort for 项目目录 places 22m-ago spec BEFORE yesterday README.md
     await waitFor(() => {
       const rows = within(rightSidebar).getAllByTestId('chat-file-row');
       assert.equal(rows.length, 3);
       assert.equal(rows[0].getAttribute('data-file-path'), '/workbench/tasks/task-management/V310_CHAT_ACL_SPEC.md');
     });
-    assert.equal(within(rightSidebar).getByTestId('chat-files-sort-recent').getAttribute('aria-pressed'), 'true');
     assert.equal(within(rightSidebar).getAllByTestId('chat-file-mtime')[0].textContent, '22m');
-
-    // Switch sort to `名称` -> directory `sandbox` comes first, then alphabetical files
-    fireEvent.click(within(rightSidebar).getByTestId('chat-files-sort-name'));
-    const rowsByName = within(rightSidebar).getAllByTestId('chat-file-row');
-    assert.equal(rowsByName[0].getAttribute('data-file-path'), '/workbench/tasks/task-management/sandbox');
-    assert.equal(rowsByName[1].getAttribute('data-file-path'), '/workbench/tasks/task-management/README.md');
 
     // Live filename search filters rows in real time
     const searchInput = within(rightSidebar).getByTestId('chat-files-search-input');
@@ -567,8 +558,11 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       assert.equal(writeText.mock.calls.at(-1)?.[0], '/workbench/tasks/task-management/V310_CHAT_ACL_SPEC.md');
     });
 
-    // Click topbar repo pill `friday` -> switches root to Git repo & renders frameless Git strip
-    fireEvent.click(within(projectActions).getByRole('button', { name: /friday/ }));
+    // Switch root to Git repo `friday` via single unified L2 root switcher & verify FridaySelect branch picker (zero native <select>)
+    fireEvent.click(within(rightSidebar).getByTestId('chat-files-root-switcher'));
+    const switchMenu = within(rightSidebar).getByTestId('chat-files-root-menu');
+    assert.ok(switchMenu.className.includes('friday-gba-menu'));
+    fireEvent.click(within(switchMenu).getByTestId('chat-files-root-option-repo:friday'));
     assert.equal(mockToggleRepoByName.mock.calls.length, 0);
     await waitFor(() => {
       assert.equal(
@@ -577,6 +571,8 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       );
       assert.ok(within(rightSidebar).getByTestId('chat-files-git-strip'));
     });
+    const branchSelect = within(rightSidebar).getByTestId('chat-files-branch-select');
+    assert.notEqual(branchSelect.tagName, 'SELECT');
     assert.equal(within(rightSidebar).getByTestId('chat-files-root-switcher').textContent, 'friday');
     assert.equal(within(rightSidebar).getByTestId('chat-files-git-scope-changes').textContent, '变更(2)');
 
@@ -603,7 +599,7 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
     });
   });
 
-  test('3. Track C (P1-11, P1-12, P1-10, UX-03, UX-04): Esc respects isPanelActive, agentId matches online without sessionId, stale dir responses cannot pollute new root, missing README CTA works, and UX-03 removes navigator.platform fallback & empty projects', async () => {
+  test('3. Track C (P1-11, P1-12, P1-10, UX-03): Esc respects isPanelActive, agentId matches online without sessionId, stale dir responses cannot pollute new root, and UX-03 removes navigator.platform fallback & empty projects', async () => {
     // P1-11: Esc must NOT collapse right sidebar when Dockview chat tab is inactive (`isPanelActive={false}`)
     const onCollapse = vi.fn();
     const { rerender } = render(
@@ -621,8 +617,8 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       />,
     );
     await screen.findByText('notes.md');
-    // UX-04: Solo project has no README.md -> shows frameless one-click "新建 README.md" CTA
-    assert.ok(screen.getByTestId('chat-files-create-readme-btn'));
+    // v3.4.2 removes forced "新建 README.md" CTA from Files panel
+    assert.equal(screen.queryByTestId('chat-files-create-readme-btn'), null);
 
     fireEvent.keyDown(window, { key: 'Escape' });
     assert.equal(onCollapse.mock.calls.length, 0);
@@ -694,7 +690,7 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
     fireEvent.click(screen.getByTestId('chat-new-dm-button'));
     const dmDialog = screen.getByTestId('chat-new-dm-popover');
     assert.ok(dmDialog.className.includes('w-[400px]'));
-    assert.ok(dmDialog.className.split(/\s+/).includes('bg-popover'));
+    assert.ok(dmDialog.className.includes('friday-gba-modal'));
     assert.equal(dmDialog.className.includes('/98'), false);
     assert.equal(dmDialog.textContent?.includes('空项目不应出现'), false);
     assert.ok(dmDialog.textContent?.includes('工程 3 号'));

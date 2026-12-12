@@ -649,7 +649,7 @@ function SidebarAgentsPanel({
                                         status={liveStatus}
                                       />
                                     </span>
-                                    <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="min-w-0 flex-1">
                                       <div className="flex min-w-0 items-center gap-1.5">
                                         <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
                                           {agent.name}
@@ -657,55 +657,17 @@ function SidebarAgentsPanel({
                                         <span
                                           data-testid={`sidebar-agent-level-${agent.id}`}
                                           data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                                          className={`shrink-0 text-[10px] font-medium tabular-nums leading-none ${
+                                          className={`font-pixel shrink-0 text-[10px] tabular-nums leading-none ${
                                             progression.isMaxLevel
-                                              ? 'text-amber-600/80 dark:text-amber-300/80'
-                                              : 'text-muted-foreground/55'
+                                              ? 'text-amber-600 dark:text-amber-300'
+                                              : 'text-muted-foreground/65'
                                           }`}
                                         >
-                                          Lv.{progression.level}
+                                          LV.{progression.level}
                                         </span>
-                                      </div>
-                                      <div
-                                        role="progressbar"
-                                        aria-label={`${agent.name} 经验进度`}
-                                        aria-valuemin={0}
-                                        aria-valuemax={100}
-                                        aria-valuenow={progression.levelProgressPct}
-                                        data-testid={`sidebar-agent-exp-bar-${agent.id}`}
-                                        className="h-[2px] w-full max-w-[96px] overflow-hidden rounded-full bg-[var(--surface-hairline)]"
-                                      >
-                                        <div
-                                          className={`h-full transition-all duration-300 ${
-                                            progression.isMaxLevel
-                                              ? 'bg-amber-400/75'
-                                              : 'bg-primary/55'
-                                          }`}
-                                          style={{ width: `${progression.levelProgressPct}%` }}
-                                        />
                                       </div>
                                     </div>
                                   </button>
-
-                                  {dept.isOffline && (
-                                    <span
-                                      data-testid={`sidebar-agent-offline-badge-${agent.id}`}
-                                      title="所属节点当前离线，仅支持只读查看"
-                                      className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
-                                    >
-                                      离线只读
-                                    </span>
-                                  )}
-
-                                  {isIdleUnassigned && (
-                                    <span
-                                      data-testid={`sidebar-agent-idle-badge-${agent.id}`}
-                                      title="当前未绑定活跃项目"
-                                      className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
-                                    >
-                                      空闲
-                                    </span>
-                                  )}
 
                                   {canEvolve && (
                                     <button
@@ -719,7 +681,7 @@ function SidebarAgentsPanel({
                                           evolutions: progression.availableEvolutions,
                                         });
                                       }}
-                                      className="shrink-0 animate-pulse rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                                      className="friday-gba-card shrink-0 animate-pulse bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
                                     >
                                       进化
                                     </button>

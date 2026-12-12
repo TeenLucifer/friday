@@ -288,8 +288,9 @@ describe('FRIDAY v3.4.0 Desktop Track A — Minimal Flat Channel List, Three-Tie
     ]);
     const activeRow = screen.getByTestId(`chat-channel-item-${projectCh.id}`);
     expect(activeRow.getAttribute('data-active')).toBe('true');
-    expect(activeRow.className).toContain('bg-[var(--surface-active)]');
+    expect(activeRow.className).toContain('bg-[var(--gba-cta)]');
     expect(activeRow.className).not.toContain('border-primary');
+    expect(activeRow.querySelector('.friday-gba-cursor')).toBeTruthy();
 
     // 3. Remote nodes show borderless subtle small gray WIN / LINUX text; local channels show none
     const winTag = screen.getByTestId(`chat-channel-node-badge-${winDm.id}`);
@@ -312,7 +313,7 @@ describe('FRIDAY v3.4.0 Desktop Track A — Minimal Flat Channel List, Three-Tie
     const oversightSection = screen.getByTestId('chat-oversight-section');
     expect(scrollContainer.contains(oversightSection)).toBe(false);
     const oversightToggle = screen.getByTestId('chat-oversight-toggle');
-    expect(oversightToggle.textContent).toContain('员工协作（旁观 · 2）');
+    expect(oversightToggle.textContent).toContain('员工协作 (2)');
     expect(oversightToggle.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByTestId('chat-oversight-list')).toBeNull();
 
@@ -323,8 +324,10 @@ describe('FRIDAY v3.4.0 Desktop Track A — Minimal Flat Channel List, Three-Tie
     fireEvent.click(screen.getByTestId(`chat-channel-item-${oversightDm1.id}`));
     expect(onSelectChannel).toHaveBeenCalledWith(oversightDm1.id);
 
-    // 6. Pinning moves channel to top with subtle pinned tint
-    fireEvent.click(screen.getByTestId(`chat-channel-pin-${linuxDm.id}`));
+    // 6. Pinning via right-click context menu moves channel to top with subtle pinned tint (hover pin/close buttons removed in v3.4.2)
+    expect(screen.queryByTestId(`chat-channel-pin-${linuxDm.id}`)).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId(`chat-channel-item-${linuxDm.id}`));
+    fireEvent.click(within(screen.getByTestId('chat-channel-context-menu')).getByText('置顶'));
     const pinnedRow = screen.getByTestId(`chat-channel-item-${linuxDm.id}`);
     expect(pinnedRow.getAttribute('data-pinned')).toBe('true');
     expect(pinnedRow.className).toContain('bg-[var(--surface-pinned)]');
@@ -334,7 +337,7 @@ describe('FRIDAY v3.4.0 Desktop Track A — Minimal Flat Channel List, Three-Tie
     // 7. Context menu opens on right-click & hide removes row
     fireEvent.contextMenu(screen.getByTestId(`chat-channel-item-${winDm.id}`));
     expect(screen.getByTestId('chat-channel-context-menu')).toBeTruthy();
-    fireEvent.click(screen.getByTestId(`chat-channel-close-${winDm.id}`));
+    fireEvent.click(within(screen.getByTestId('chat-channel-context-menu')).getByText('不显示'));
     expect(screen.queryByTestId(`chat-channel-item-${winDm.id}`)).toBeNull();
 
     // 8. "+" DM launcher still works cleanly

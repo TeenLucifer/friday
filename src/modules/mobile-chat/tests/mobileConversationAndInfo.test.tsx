@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 
 import {
+  FRIDAY_GROUP_MESSAGE_DELETED_EVENT,
   EMPTY_AGENT_AVATAR_INDEX,
   GROUP_MAIN_CHANNEL_ID,
   type GroupChatContextValue,
@@ -376,12 +377,37 @@ describe('MobileMessageBubble', () => {
     assert.equal(selfFileCard.className.includes('text-white'), false);
   });
 
-  test('M-P1-4 & M-P0-1: long-press pill uses w-max whitespace-nowrap, cancels on >10px drag, suppresses trailing click, and resolves agentId on @TA', () => {
+  test('copy snapshots only a selection inside this bubble and otherwise copies full text', () => {
+    const onCopy = vi.fn();
+    const message = makeMessage({ msgUid: 'range', content: '先看代码再验收' });
+    render(<MobileMessageBubble message={message} channelId={message.channelId} isGroupChannel
+      onCopyMessage={onCopy} actionBarOpen />);
+    const selection = window.getSelection()!;
+    const bubble = screen.getByTestId('mobile-message-bubble-range');
+    const text = within(bubble).getByText(message.content).firstChild!;
+    const range = document.createRange();
+    range.setStart(text, 2);
+    range.setEnd(text, 4);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.contextMenu(bubble);
+    selection.removeAllRanges();
+    const copy = screen.getByTestId('mobile-bubble-action-copy-range');
+    fireEvent.click(copy);
+    assert.equal(onCopy.mock.calls[0][0], '代码');
+    selection.selectAllChildren(copy);
+    fireEvent.contextMenu(bubble);
+    fireEvent.click(copy);
+    assert.equal(onCopy.mock.calls[1][0], message.content);
+    selection.removeAllRanges();
+  });
+
+  test('M-P1-4 & M-P0-1: long-press pill uses w-max whitespace-nowrap, cancels on >10px drag, suppresses trailing click, and offers only copy, quote and delete', () => {
     vi.useFakeTimers();
     const onOpenActionBar = vi.fn();
     const onCopy = vi.fn();
     const onQuote = vi.fn();
-    const onMention = vi.fn();
+    const onDelete = vi.fn();
     const onOpenFile = vi.fn();
 
     // Message with missing taskId/sessionId but valid agentId must still produce canonical `agent:...` mention ID
@@ -404,7 +430,7 @@ describe('MobileMessageBubble', () => {
         onOpenActionBar={onOpenActionBar}
         onCopyMessage={onCopy}
         onQuoteMessage={onQuote}
-        onMentionSender={onMention}
+        onDeleteMessage={onDelete}
         onOpenFile={onOpenFile}
       />,
     );
@@ -440,7 +466,7 @@ describe('MobileMessageBubble', () => {
         onOpenActionBar={onOpenActionBar}
         onCopyMessage={onCopy}
         onQuoteMessage={onQuote}
-        onMentionSender={onMention}
+        onDeleteMessage={onDelete}
         onOpenFile={onOpenFile}
       />,
     );
@@ -454,10 +480,11 @@ describe('MobileMessageBubble', () => {
     fireEvent.click(screen.getByTestId('mobile-bubble-action-quote-m-lp'));
     assert.equal(onQuote.mock.calls[0][0].msgUid, 'm-lp');
 
-    fireEvent.click(screen.getByTestId('mobile-bubble-action-mention-m-lp'));
-    assert.equal(onMention.mock.calls[0][0].id, 'agent:local:eng-3');
+    assert.deepEqual(within(pill).getAllByRole('button').map((button) => button.textContent), ['复制', '引用', '删除']);
+    fireEvent.click(screen.getByTestId('mobile-bubble-action-delete-m-lp'));
+    assert.equal(onDelete.mock.calls[0][0], 'm-lp');
 
-    // Self bubble action bar omits @TA
+    // Self bubbles offer the same actions
     const selfMsg = makeMessage({ msgUid: 'm-self-lp', senderType: 'user', content: '我的消息' });
     rerender(
       <MobileMessageBubble
@@ -469,7 +496,7 @@ describe('MobileMessageBubble', () => {
     );
     assert.ok(screen.getByTestId('mobile-bubble-action-copy-m-self-lp'));
     assert.ok(screen.getByTestId('mobile-bubble-action-quote-m-self-lp'));
-    assert.equal(screen.queryByTestId('mobile-bubble-action-mention-m-self-lp'), null);
+    assert.equal(within(screen.getByTestId('mobile-bubble-actions-m-self-lp')).getAllByRole('button').length, 3);
   });
 
   test('M-R2-P1-2 & M-R2-P1-3: toolbar clicks work immediately (<600ms) after text long-press, and malformed empty mention targets hide @TA', () => {
@@ -669,8 +696,12 @@ describe('MobileComposer', () => {
     // Typing `@` opens floating mention picker
     fireEvent.change(input, { target: { value: '@', selectionStart: 1 } });
     const picker = screen.getByTestId('mobile-mention-picker');
+    const row = screen.getByTestId('mobile-composer-row');
+    assert.equal(row.dataset.dimmed, 'true');
+    assert.equal(within(picker).queryByText('提及成员'), null);
     const option = within(picker).getByText('阿尔宙斯');
     fireEvent.click(option);
+    assert.equal(screen.getByTestId('mobile-composer-row').dataset.dimmed, 'false');
 
     // Synchronous `.focus()` was invoked inside the click handler stack (no rAF delay)
     assert.ok(focusSpy.mock.calls.length >= 1);
@@ -721,7 +752,85 @@ describe('MobileComposer', () => {
 });
 
 describe('MobileConversationView', () => {
-  test('M-P1-5 & M-P1-6 & M-P1-2: topbar busy subtitle, group avatar tap pushes DM with toAgentId, overlay dismisses pill bar, and unmount exits history browse', async () => {
+  test('pending deletion blocks duplicate submit, Cancel, backdrop, Escape and repeated hardware Back', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const deleteMessage = vi.fn(async () => {
+      await pending;
+      return { ok: true, msgUid: 'msg-1', channelId: makeProjectChannel().id };
+    });
+    mockGroupChatState.value = Object.assign(makeMockGroupChatContext(), { deleteMessage });
+    let dismiss: (() => void) | null = null;
+    const back = () => {
+      // MobileChatShell consumes the current handler before invoking it.
+      const handler = dismiss;
+      dismiss = null;
+      assert.ok(handler, 'hardware Back must not pop the conversation while deleting');
+      act(() => { handler(); });
+    };
+    render(<MobileConversationView
+      channelId={makeProjectChannel().id}
+      onBack={vi.fn()} onOpenInfo={vi.fn()} onOpenFile={vi.fn()}
+      registerOverlayDismiss={(fn) => { dismiss = fn; }}
+    />);
+    fireEvent.contextMenu(screen.getByTestId('mobile-message-bubble-msg-1'));
+    fireEvent.click(screen.getByTestId('mobile-bubble-action-delete-msg-1'));
+    const dialog = screen.getByTestId('mobile-delete-message');
+    const confirm = screen.getByTestId('mobile-delete-message-confirm');
+    const cancel = screen.getByTestId('mobile-delete-message-cancel');
+    fireEvent.click(confirm);
+    assert.ok(confirm.hasAttribute('disabled') && cancel.hasAttribute('disabled'));
+    fireEvent.click(confirm);
+    fireEvent.click(cancel);
+    fireEvent.click(dialog.previousElementSibling!);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    assert.ok(dialog.isConnected);
+    back();
+    back();
+    assert.ok(dialog.isConnected);
+    assert.deepEqual(deleteMessage.mock.calls, [['msg-1', makeProjectChannel().id]]);
+    await act(async () => { finish(); await pending; });
+    assert.equal(dialog.isConnected, false);
+    assert.equal(dismiss, null);
+  });
+
+  test('deletion requires confirmation, keeps failed messages and supports Back before confirming', async () => {
+    const target = { msgUid: 'msg-1', channelId: makeProjectChannel().id };
+    const deleteMessage = vi.fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...target, ok: false, error: '频道已归档' })
+      .mockResolvedValueOnce({ ...target, ok: true });
+    mockGroupChatState.value = Object.assign(makeMockGroupChatContext(), { deleteMessage });
+    let dismiss: (() => void) | null = null;
+    render(<MobileConversationView
+      channelId={makeProjectChannel().id}
+      onBack={vi.fn()} onOpenInfo={vi.fn()} onOpenFile={vi.fn()} onStartDmChannel={vi.fn()}
+      registerOverlayDismiss={(fn) => { dismiss = fn; }}
+    />);
+    const open = () => {
+      fireEvent.contextMenu(screen.getByTestId('mobile-message-bubble-msg-1'));
+      fireEvent.click(screen.getByTestId('mobile-bubble-action-delete-msg-1'));
+      return within(screen.getByTestId('mobile-delete-message'));
+    };
+    open();
+    act(() => { dismiss?.(); });
+    assert.equal(!!screen.queryByTestId('mobile-delete-message'), false);
+    fireEvent.click(open().getByText('取消'));
+    assert.equal(deleteMessage.mock.calls.length, 0);
+    fireEvent.click(open().getByText('删除'));
+    await screen.findByText('删除失败，请重试');
+    assert.ok(screen.getByTestId('mobile-message-msg-1'));
+    fireEvent.click(open().getByText('删除'));
+    await waitFor(() => assert.equal(!!screen.queryByTestId('mobile-delete-message'), false));
+    await screen.findByText('频道已归档');
+    assert.ok(screen.getByTestId('mobile-message-msg-1'));
+    fireEvent.click(open().getByText('删除'));
+    await waitFor(() => assert.equal(!!screen.queryByTestId('mobile-delete-message'), false));
+    assert.deepEqual(deleteMessage.mock.calls, Array(3).fill(['msg-1', target.channelId]));
+  });
+
+
+  test('M-P1-5 & M-P1-6 & M-P1-2: busy sprites, group avatar tap pushes DM with toAgentId, overlay dismisses pill bar, and unmount exits history browse', async () => {
     const channel = makeProjectChannel();
     const jumpToMessageAround = vi.fn(async (_cid: string, _uid: string) => true);
     const exitHistoryBrowse = vi.fn();
@@ -766,7 +875,8 @@ describe('MobileConversationView', () => {
       />,
     );
 
-    assert.ok(screen.getByTestId('mobile-conversation-busy-subtitle').textContent?.includes('阿尔宙斯 正在输入'));
+    assert.ok(screen.getByTestId('mobile-composer-busy').getAttribute('aria-label')?.includes('阿尔宙斯'));
+    assert.equal(screen.queryByTestId('mobile-conversation-busy-subtitle'), null);
     await waitFor(() => {
       assert.equal(jumpToMessageAround.mock.calls.length, 1);
       assert.equal(jumpToMessageAround.mock.calls[0][1], 'msg-1');
@@ -792,7 +902,8 @@ describe('MobileConversationView', () => {
     assert.equal(screen.queryByTestId('mobile-bubble-actions-msg-1'), null);
 
     // History browse banner & return-to-latest
-    assert.ok(screen.getByTestId('mobile-history-browse-banner'));
+    assert.equal(screen.queryByTestId('mobile-history-browse-banner'), null);
+    assert.equal(screen.getAllByTestId('mobile-jump-to-latest').length, 1);
     fireEvent.click(screen.getByTestId('mobile-jump-to-latest'));
     assert.equal(exitHistoryBrowse.mock.calls.length, 1);
 
@@ -916,6 +1027,38 @@ describe('MobileChatInfoView', () => {
 });
 
 describe('MobileChatSearchView', () => {
+  test('duplicate deletion events remove only the target hit even when pagination returns late', async () => {
+    const channelId = makeProjectChannel().id;
+    const first = makeMessage({ channelId, msgUid: 'gone' });
+    const second = makeMessage({ channelId, msgUid: 'kept' });
+    const page = (hasMore: boolean) => ({
+      ok: true,
+      json: async () => ({ items: hasMore ? [first] : [first, second], total: 2, hasMore }),
+    });
+    let finish!: () => void;
+    const late = new Promise<void>((resolve) => { finish = resolve; });
+    mockApi.groupChat.searchMessages.mockResolvedValueOnce(page(true))
+      .mockImplementationOnce(async () => { await late; return page(false); });
+    render(<MobileChatSearchView channelId={channelId} onBack={vi.fn()} onSelectHit={vi.fn()} />);
+    fireEvent.change(screen.getByTestId('mobile-chat-search-input'), { target: { value: 'test' } });
+    fireEvent.click(await screen.findByTestId('mobile-search-load-more'));
+    const remove = (id: string) => act(() => {
+      window.dispatchEvent(new CustomEvent(FRIDAY_GROUP_MESSAGE_DELETED_EVENT, {
+        detail: { channelId: id, msgUid: 'gone' },
+      }));
+    });
+    remove('other');
+    assert.ok(screen.getByTestId('mobile-search-hit-gone'));
+    remove(channelId);
+    remove(channelId);
+    assert.equal(screen.queryByTestId('mobile-search-hit-gone'), null);
+    assert.ok(screen.getByText('共 1 条'));
+    await act(async () => { finish(); await late; });
+    assert.ok(await screen.findByTestId('mobile-search-hit-kept'));
+    assert.equal(screen.queryByTestId('mobile-search-hit-gone'), null);
+    assert.ok(screen.getByText('共 1 条'));
+  });
+
   test('M-P1-8: debounces search queries, deduplicates paginated hits with AbortSignal, highlights matches, and calls onSelectHit', async () => {
     const channel = makeProjectChannel();
     const onSelectHit = vi.fn();
@@ -966,6 +1109,15 @@ describe('MobileChatSearchView', () => {
       />,
     );
 
+    assert.equal(screen.queryByTestId('mobile-search-kind-all'), null);
+    assert.equal(screen.queryByTestId('mobile-search-time-all'), null);
+    for (const id of ['kind-image', 'time-7d']) {
+      const toggle = screen.getByTestId('mobile-search-' + id);
+      fireEvent.click(toggle);
+      assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+      fireEvent.click(toggle);
+      assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+    }
     const input = screen.getByTestId('mobile-chat-search-input');
     assert.ok(input.className.includes('text-[16px]'));
     fireEvent.change(input, { target: { value: 'v3.4.0' } });

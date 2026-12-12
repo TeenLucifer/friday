@@ -232,10 +232,10 @@ test('WorkspaceMain keeps DockviewReact mounted when selectedProject and workben
     ['pokedex-board', 'pokedex-board'],
   ]);
 
-  // Watermark entry buttons focus existing panels without error
-  fireEvent.click(screen.getByTestId('home-entry-chat'));
-  fireEvent.click(screen.getByTestId('home-entry-workbench'));
-  expect(mockState.setActiveCalls).toEqual(['group-chat', 'kanban']);
+  // Quiet GBA watermark renders cleanly without legacy duplicate entry buttons.
+  expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
+  expect(screen.queryByTestId('home-entry-chat')).toBeNull();
+  expect(screen.queryByTestId('home-entry-workbench')).toBeNull();
 
   // Transitioning isLoading true -> false must NOT remount DockviewReact
   rerender(

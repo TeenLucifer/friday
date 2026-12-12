@@ -35,6 +35,20 @@ export function normalizeSupportedAgentProvider(value: unknown): SupportedAgentP
   return null;
 }
 
+export type ProviderModelOption = {
+  id: string;
+  label?: string;
+  defaultReasoningEffort?: string | null;
+  supportedReasoningEfforts?: string[];
+};
+
+export type ProviderModelProbeOptions = {
+  binaryPath?: string | null;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+};
+
 export type ProviderInstallProbe = {
   provider: SupportedAgentProvider;
   installed: boolean;
@@ -42,6 +56,8 @@ export type ProviderInstallProbe = {
   version: string | null;
   /** Whether this provider can run as a managed FRIDAY employee (PTY + MCP actor identity + session resume). */
   supportsManagedAgent: boolean;
+  /** Optional dynamically discovered models & supported reasoning efforts for this engine on this node. */
+  models?: ProviderModelOption[];
   /** Optional UI guidance when missing or degraded (MUST NEVER contain secrets). */
   diagnostics?: string;
 };
@@ -66,6 +82,8 @@ export type ProviderLaunchContext = {
   cwd: string;
   workspaceDir: string;
   sessionId?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
   addDirs?: string[];
   bypassPermissions?: boolean;
   colorScheme?: 'light' | 'dark' | null;
@@ -124,6 +142,9 @@ export interface AgentProviderAdapter {
   readonly rulesFileKind: 'AGENTS.md' | 'CLAUDE.md' | 'GEMINI.md';
 
   probeInstalled(env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform): Promise<ProviderInstallProbe>;
+
+  /** Dynamically probes selectable models and reasoning efforts for this engine (best-effort, bounded timeout). */
+  probeModels?(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]>;
 
   /** Aligns the workspace rules file with the single source of truth `AGENTS.md` (cross-platform, zero symlinks). */
   syncWorkspaceRulesFile(workspaceDir: string): void;

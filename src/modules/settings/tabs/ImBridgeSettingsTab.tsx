@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
-  ChevronDown,
   RefreshCw,
   RotateCcw,
-  Save,
 } from 'lucide-react';
 
 import { isCoordinatorAgent, useAgentsOptional } from '@/modules/agents';
@@ -364,7 +361,7 @@ function FeishuNodeCard({
     <section
       data-testid={`im-feishu-node-card-${entry.nodeKey}`}
       data-node-reachability={entry.reachability}
-      className="rounded-xl bg-[var(--surface-bubble)] p-4 transition-colors"
+      className="friday-gba-card bg-[var(--surface-bubble)] p-4 transition-colors"
     >
       {/* 1. Header: Coordinator Pokémon Avatar + Node Identity + Status + Toggle / Read-only Badge */}
       <div className="flex items-start justify-between gap-3">
@@ -381,23 +378,18 @@ function FeishuNodeCard({
               <h4 className="truncate text-sm font-semibold text-foreground">
                 {entry.displayName}
               </h4>
-              <span className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium uppercase leading-none text-muted-foreground">
+              <span className="font-pixel shrink-0 bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] uppercase leading-none text-muted-foreground">
                 {platformBadge}
               </span>
               {entry.reachability === 'local' && (
-                <span className="shrink-0 rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                <span className="shrink-0 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
                   本机
-                </span>
-              )}
-              {entry.reachability === 'direct-online' && (
-                <span className="shrink-0 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                  直连
                 </span>
               )}
             </div>
 
-            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-              {isConfigurable ? (
+            {isConfigurable && (
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
                 <span
                   data-testid={`im-feishu-status-badge-${entry.nodeKey}`}
                   className={`inline-flex items-center gap-1.5 font-medium ${statusIndicator.textClass}`}
@@ -410,14 +402,8 @@ function FeishuNodeCard({
                     {loading && !nodeStatus ? '读取状态中…' : statusIndicator.label}
                   </span>
                 </span>
-              ) : (
-                <span className="text-muted-foreground">
-                  {entry.reachability === 'offline'
-                    ? '节点当前离线，仅支持只读查看'
-                    : '非直连 2 跳节点，需在「远程机器」直连配对后配置'}
-                </span>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -430,22 +416,23 @@ function FeishuNodeCard({
             data-testid={`im-feishu-enabled-toggle-${entry.nodeKey}`}
             disabled={isMutating || (loading && !nodeStatus)}
             onClick={() => void handleToggleEnabled()}
-            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50 ${
+            style={{ clipPath: 'var(--gba-cut-sm)' }}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50 ${
               enabled
-                ? 'border-emerald-500 bg-emerald-500'
+                ? 'border-primary bg-primary'
                 : 'border-[var(--surface-hairline)] bg-[var(--surface-active)]'
             }`}
           >
             <span
-              className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
-                enabled ? 'translate-x-5' : 'translate-x-1'
+              className={`pointer-events-none inline-block h-4 w-4 transition-transform duration-150 ${
+                enabled ? 'translate-x-[22px] bg-white' : 'translate-x-[3px] bg-foreground/65 dark:bg-foreground/80'
               }`}
             />
           </button>
         ) : (
           <span
             data-testid={`im-feishu-node-readonly-badge-${entry.nodeKey}`}
-            className="shrink-0 rounded-md bg-[var(--surface-active)] px-2 py-1 text-[11px] font-medium text-muted-foreground"
+            className="friday-gba-card shrink-0 bg-[var(--surface-active)] px-2 py-1 text-[11px] font-medium text-muted-foreground"
           >
             {entry.reachability === 'offline' ? '离线' : '需直连配对后配置'}
           </span>
@@ -454,15 +441,17 @@ function FeishuNodeCard({
 
       {/* 2. Fixed 1v1 Target + Owner Claim State (flat divider, no nested card) */}
       <div className="mt-3 space-y-1.5 border-t border-[var(--surface-hairline)] pt-3 text-xs">
-        <div
-          data-testid={`im-feishu-binding-target-${entry.nodeKey}`}
-          className="flex flex-wrap items-center gap-1.5 text-muted-foreground"
-        >
-          <span>绑定目标：</span>
-          <span className="font-medium text-foreground">
-            {bindingPeerLabel} ↔ {coordinatorName} 1v1 私聊
-          </span>
-        </div>
+        {(ownerOpenId || !isConfigurable) && (
+          <div
+            data-testid={`im-feishu-binding-target-${entry.nodeKey}`}
+            className="flex flex-wrap items-center gap-1.5 text-muted-foreground"
+          >
+            <span>绑定目标：</span>
+            <span className="font-medium text-foreground">
+              {bindingPeerLabel} ↔ {coordinatorName} 1v1 私聊
+            </span>
+          </div>
+        )}
 
         {isConfigurable && (
           <div
@@ -472,7 +461,6 @@ function FeishuNodeCard({
             {ownerOpenId ? (
               <>
                 <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                   <span>
                     已认主：
                     <strong className="font-medium text-foreground">
@@ -485,7 +473,7 @@ function FeishuNodeCard({
                   data-testid={`im-feishu-reset-owner-btn-${entry.nodeKey}`}
                   disabled={isMutating}
                   onClick={() => void handleResetOwner()}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
                 >
                   {resettingOwner ? (
                     <PixelBusyMatrix className="h-3 w-3 shrink-0" />
@@ -512,13 +500,13 @@ function FeishuNodeCard({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-muted-foreground">接入方式</span>
-            <div className="inline-flex rounded-lg bg-[var(--surface-chat)] p-0.5 text-[11px]">
+            <div className="friday-gba-card inline-flex bg-[var(--surface-chat)] p-0.5 text-[11px]">
               <button
                 type="button"
                 data-testid={`im-feishu-mode-sdk-${entry.nodeKey}`}
                 disabled={isMutating}
                 onClick={() => handleSelectMode('sdk')}
-                className={`rounded-md px-2.5 py-0.5 font-medium transition-colors disabled:opacity-50 ${
+                className={`px-2.5 py-0.5 font-medium transition-colors disabled:opacity-50 ${
                   mode === 'sdk'
                     ? 'bg-[var(--surface-active)] text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
@@ -531,7 +519,7 @@ function FeishuNodeCard({
                 data-testid={`im-feishu-mode-lark-cli-${entry.nodeKey}`}
                 disabled={isMutating}
                 onClick={() => handleSelectMode('lark-cli')}
-                className={`rounded-md px-2.5 py-0.5 font-medium transition-colors disabled:opacity-50 ${
+                className={`px-2.5 py-0.5 font-medium transition-colors disabled:opacity-50 ${
                   mode === 'lark-cli'
                     ? 'bg-[var(--surface-active)] text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
@@ -552,7 +540,7 @@ function FeishuNodeCard({
                   value={appId}
                   onChange={(event) => setAppId(event.target.value)}
                   placeholder="cli_xxxxxxxxxxxxxxxx"
-                  className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+                  className="friday-gba-input w-full border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                 />
               </label>
 
@@ -566,10 +554,10 @@ function FeishuNodeCard({
                   onChange={(event) => setAppSecretDraft(event.target.value)}
                   placeholder={
                     config?.hasAppSecret
-                      ? `已保存（${config.appSecretMasked || '******'}），留空保留`
-                      : '输入 App Secret'
+                      ? `${config.appSecretMasked || '******'} · 留空保留`
+                      : 'App Secret'
                   }
-                  className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+                  className="friday-gba-input w-full border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                 />
               </label>
             </div>
@@ -578,7 +566,7 @@ function FeishuNodeCard({
               data-testid={`im-feishu-lark-cli-hint-${entry.nodeKey}`}
               className="text-[11px] text-muted-foreground"
             >
-              自动复用该节点已登录的 lark-cli 飞书机器人，无需手动填写 App ID / App Secret。
+              自动复用本机已登录的 lark-cli 机器人
             </p>
           )}
 
@@ -599,7 +587,6 @@ function FeishuNodeCard({
               data-testid={`im-feishu-action-notice-${entry.nodeKey}`}
               className="flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400"
             >
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               <span>{actionNotice}</span>
             </div>
           )}
@@ -609,13 +596,9 @@ function FeishuNodeCard({
               type="submit"
               data-testid={`im-feishu-test-save-btn-${entry.nodeKey}`}
               disabled={isMutating || (loading && !nodeStatus)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+              className="friday-gba-btn-primary inline-flex items-center gap-1.5 bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {submitting ? (
-                <PixelBusyMatrix className="h-3 w-3 shrink-0" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
-              )}
+              {submitting && <PixelBusyMatrix className="h-3 w-3 shrink-0" />}
               <span>{submitting ? '测试并保存中…' : '测试并保存'}</span>
             </button>
           </div>
@@ -636,7 +619,6 @@ export default function ImBridgeSettingsTab() {
   const agentsCtx = useAgentsOptional();
   const agents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const [refreshTick, setRefreshTick] = useState(0);
-  const [guideOpen, setGuideOpen] = useState(false);
 
   const fetchStatus = useCallback(
     async (nodeId?: string): Promise<FeishuBridgeStatusResponse | null> => {
@@ -794,41 +776,19 @@ export default function ImBridgeSettingsTab() {
   return (
     <div className="space-y-4" data-testid="im-bridge-settings-tab">
       <div className="flex items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <h3 className="text-sm font-semibold text-foreground">飞书 IM · 总控 1v1 直连</h3>
-          <button
-            type="button"
-            data-testid="im-bridge-guide-toggle"
-            aria-expanded={guideOpen}
-            onClick={() => setGuideOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-          >
-            <span>配置说明</span>
-            <ChevronDown
-              className={`h-3 w-3 transition-transform ${guideOpen ? 'rotate-180' : ''}`}
-            />
-          </button>
-        </div>
+        <h3 className="text-sm font-semibold text-foreground">飞书 IM · 总控 1v1 直连</h3>
 
         <button
           type="button"
           data-testid="im-feishu-refresh-all-btn"
+          aria-label="刷新状态"
+          title="刷新状态"
           onClick={() => setRefreshTick((prev) => prev + 1)}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+          className="friday-gba-btn-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center bg-[var(--surface-bubble)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          <span>刷新状态</span>
         </button>
       </div>
-
-      {guideOpen && (
-        <div
-          data-testid="im-bridge-guide-panel"
-          className="rounded-xl bg-[var(--surface-bubble)] px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground"
-        >
-          每台机器独立直连本端总控 1v1 私聊，零群打扰；直连在线节点可在此一屏统一配置，启用后在飞书给机器人发一条私聊即可自动认主。
-        </div>
-      )}
 
       <div className="space-y-3">
         {managedNodes.map((entry) => (

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { Columns2, Maximize2, Minimize2, Rows2 } from 'lucide-react';
 import {
   DockviewDefaultTab,
@@ -19,14 +19,18 @@ import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
+import {
+  consumePendingWorkbenchDetail,
+  FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT,
+  parseWorkbenchDetailNavEvent,
+  registerWorkbenchHostMount,
+} from '@/modules/project-workspace/workbenchDetailNav';
 import { formatPlatformBadge, isLocalNode, isRemoteNode, KANBAN_PANEL_ID, normalizePeerId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   AppContextMenu,
   FridayPokemonLogo,
-  PixelChatIcon,
   PixelCloseIcon,
-  PixelKanbanIcon,
   PixelPokeBallBrandMark,
   PixelPokedexIcon,
   PixelQuotaIcon,
@@ -99,36 +103,138 @@ const DockActionsContext = createContext<DockActions>({
 /** Provides dock-level pane creation actions to DockHeaderActions and DockWatermark without ref-passing during render. */
 export const DockActionsProvider = DockActionsContext.Provider;
 
-/** Dockview content renderer for the single-page unified Workbench panel (Projects wall + Team wall). */
+type WorkbenchSubPage = 'projects' | 'team';
+
+/** Dockview content renderer for the GBA full-page dual-tab Workbench (`项目 | 人员`). */
 export function KanbanDockPanel({ api }: IDockviewPanelProps) {
   const { activeNodeId, selfPeerId, setActiveNodeId } = useNodes();
+  const [activePage, setActivePage] = useState<WorkbenchSubPage>('projects');
   const [searchQuery, setSearchQuery] = useState('');
+  const projectsScrollRef = useRef<HTMLDivElement | null>(null);
+  const teamScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollPositionsRef = useRef<Record<WorkbenchSubPage, number>>({
+    projects: 0,
+    team: 0,
+  });
+
   const normalizedActiveNodeId = normalizePeerId(activeNodeId, selfPeerId);
   const activeNodeFilterIds = useMemo(
     () => (normalizedActiveNodeId ? [normalizedActiveNodeId] : []),
     [normalizedActiveNodeId],
   );
 
+  const switchWorkbenchPage = useCallback((nextPage: WorkbenchSubPage) => {
+    setActivePage((prevPage) => {
+      if (prevPage === nextPage) return prevPage;
+      const prevEl = prevPage === 'projects' ? projectsScrollRef.current : teamScrollRef.current;
+      if (prevEl) {
+        scrollPositionsRef.current[prevPage] = prevEl.scrollTop;
+      }
+      return nextPage;
+    });
+  }, []);
+
+  // Restore saved scrollTop whenever returning to a tab after switching pages or closing detail.
+  useEffect(() => {
+    const targetEl = activePage === 'projects' ? projectsScrollRef.current : teamScrollRef.current;
+    if (targetEl) {
+      targetEl.scrollTop = scrollPositionsRef.current[activePage] ?? 0;
+    }
+  }, [activePage]);
+
+  // Register stable Workbench host mount, replay any buffered cold-start cross-page target
+  // exactly once (after child KanbanBoard/TeamBoard effects attach their listeners), switch
+  // to the matching tab (`projects` vs `team`), and sync the active node pill.
+  useEffect(() => {
+    const unregister = registerWorkbenchHostMount();
+    const pending = consumePendingWorkbenchDetail();
+    if (pending) {
+      switchWorkbenchPage(pending.kind === 'agent' ? 'team' : 'projects');
+      if (pending.nodeId) {
+        setActiveNodeId(normalizePeerId(pending.nodeId, selfPeerId));
+      }
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, {
+          detail: { ...pending, __replayed: true },
+        }),
+      );
+    }
+
+    const handleWarmNav = (event: Event) => {
+      const parsed = parseWorkbenchDetailNavEvent((event as CustomEvent<unknown>).detail);
+      if (!parsed || parsed.__replayed) return;
+      switchWorkbenchPage(parsed.kind === 'agent' ? 'team' : 'projects');
+      if (parsed.nodeId) {
+        setActiveNodeId(normalizePeerId(parsed.nodeId, selfPeerId));
+      }
+    };
+    window.addEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleWarmNav);
+    return () => {
+      window.removeEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleWarmNav);
+      unregister();
+    };
+  }, [selfPeerId, setActiveNodeId, switchWorkbenchPage]);
+
   return (
     <div
       data-testid="workbench-dock-panel"
+      data-active-page={activePage}
       className="flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)]"
       onMouseDownCapture={() => {
         if (!api.isGroupActive) api.setActive();
       }}
     >
-      {/* Unified top filter bar: single-select Poké Ball node pill switcher + unified search box */}
+      {/* Unified GBA top bar: `项目 | 人员` dual-page tabs + shared single-node switcher + single search box */}
       <div
         data-testid="workbench-filter-bar"
-        className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-2"
+        className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-2"
       >
-        <NodePillSwitcher
-          selectedNodeId={normalizedActiveNodeId}
-          onSelectNode={setActiveNodeId}
-          ariaLabel="节点切换"
-          containerTestId="workbench-node-tabs"
-          testIdPrefix="workbench-node-filter"
-        />
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="tablist"
+            aria-label="工作台视图"
+            data-testid="workbench-page-tabs"
+            className="flex items-center gap-1"
+          >
+            {(
+              [
+                { id: 'projects', label: '项目' },
+                { id: 'team', label: '人员' },
+              ] as const
+            ).map((tab) => {
+              const isSelected = activePage === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-testid={`workbench-tab-${tab.id}`}
+                  data-selected={isSelected ? 'true' : 'false'}
+                  onClick={() => switchWorkbenchPage(tab.id)}
+                  className={`relative inline-flex h-8 items-center gap-1.5 px-3 text-sm font-semibold transition-colors ${
+                    isSelected
+                      ? 'text-foreground shadow-[inset_0_-2px_0_var(--gba-brand)]'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {isSelected && <span aria-hidden="true" className="friday-gba-cursor" />}
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div aria-hidden="true" className="h-4 w-px bg-[var(--surface-hairline)]" />
+
+          <NodePillSwitcher
+            selectedNodeId={normalizedActiveNodeId}
+            onSelectNode={setActiveNodeId}
+            ariaLabel="节点切换"
+            containerTestId="workbench-node-tabs"
+            testIdPrefix="workbench-node-filter"
+          />
+        </div>
 
         <div className="relative w-56 max-w-full sm:w-64">
           <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
@@ -139,7 +245,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="搜索项目或人员…"
-            className="h-8 w-full rounded-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60 transition-colors focus:border-primary/45 focus:outline-none"
+            className="friday-gba-input h-8 w-full pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60"
           />
           {searchQuery && (
             <button
@@ -155,32 +261,49 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         </div>
       </div>
 
-      {/* Single unified vertical scroll container: Projects wall (top) + hairline divider + Team wall (bottom) */}
+      {/* Independent full-page scroll panes (`项目` / `人员`): keep both mounted so filters, scrollTop & cross-page jump listeners survive tab switches */}
       <div
-        data-testid="workbench-dock-scroll"
-        className="min-h-0 flex-1 overflow-y-auto px-6 py-5"
+        ref={projectsScrollRef}
+        data-testid="workbench-projects-board-section"
+        data-active={activePage === 'projects' ? 'true' : 'false'}
+        onScroll={(event) => {
+          scrollPositionsRef.current.projects = event.currentTarget.scrollTop;
+        }}
+        className={
+          activePage === 'projects'
+            ? 'friday-gba-page-enter min-h-0 flex-1 overflow-y-auto px-6 py-5'
+            : 'hidden'
+        }
       >
-        <section data-testid="workbench-projects-board-section">
-          <WorkspaceErrorBoundary showDetails>
-            <KanbanBoard
-              embedded
-              externalSearchQuery={searchQuery}
-              externalSelectedNodeIds={activeNodeFilterIds}
-            />
-          </WorkspaceErrorBoundary>
-        </section>
+        <WorkspaceErrorBoundary showDetails>
+          <KanbanBoard
+            embedded
+            externalSearchQuery={searchQuery}
+            externalSelectedNodeIds={activeNodeFilterIds}
+          />
+        </WorkspaceErrorBoundary>
+      </div>
 
-        <div aria-hidden="true" className="my-6 h-px shrink-0 bg-[var(--surface-hairline)]" />
-
-        <section data-testid="workbench-team-board-section">
-          <WorkspaceErrorBoundary showDetails>
-            <TeamBoard
-              embedded
-              externalSearchQuery={searchQuery}
-              externalSelectedNodeIds={activeNodeFilterIds}
-            />
-          </WorkspaceErrorBoundary>
-        </section>
+      <div
+        ref={teamScrollRef}
+        data-testid="workbench-team-board-section"
+        data-active={activePage === 'team' ? 'true' : 'false'}
+        onScroll={(event) => {
+          scrollPositionsRef.current.team = event.currentTarget.scrollTop;
+        }}
+        className={
+          activePage === 'team'
+            ? 'friday-gba-page-enter min-h-0 flex-1 overflow-y-auto px-6 py-5'
+            : 'hidden'
+        }
+      >
+        <WorkspaceErrorBoundary showDetails>
+          <TeamBoard
+            embedded
+            externalSearchQuery={searchQuery}
+            externalSelectedNodeIds={activeNodeFilterIds}
+          />
+        </WorkspaceErrorBoundary>
       </div>
     </div>
   );
@@ -1096,67 +1219,6 @@ function formatHomeOnlineStatus(nodes: WorkbenchNodeInfo[]): string {
   return tokens.length > 0 ? `${tokens.join(' · ')} ONLINE` : 'FRIDAY ONLINE';
 }
 
-const HOME_ENTRY_BUTTON_CLASS =
-  'inline-flex min-w-[92px] items-center justify-center gap-2 rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-4 py-2 text-xs font-medium text-foreground/95 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
-
-type HomeSpriteLane = {
-  id: string;
-  top: string;
-  direction: 'left' | 'right';
-  duration: string;
-  delay: string;
-  spriteClassName: string;
-  pokemonIds: number[];
-};
-
-const HOME_SPRITE_LANES: HomeSpriteLane[] = [
-  {
-    id: 'lane-1',
-    top: '5%',
-    direction: 'left',
-    duration: '74s',
-    delay: '-12s',
-    spriteClassName: 'h-20 w-20 sm:h-24 sm:w-24',
-    pokemonIds: [25, 133, 1, 94, 151, 39, 149, 448, 37],
-  },
-  {
-    id: 'lane-2',
-    top: '28%',
-    direction: 'right',
-    duration: '88s',
-    delay: '-28s',
-    spriteClassName: 'h-20 w-20',
-    pokemonIds: [4, 7, 143, 54, 197, 384, 493, 131, 282],
-  },
-  {
-    id: 'lane-3',
-    top: '56%',
-    direction: 'left',
-    duration: '68s',
-    delay: '-41s',
-    spriteClassName: 'h-24 w-24',
-    pokemonIds: [6, 9, 483, 484, 132, 249, 302, 258, 722],
-  },
-  {
-    id: 'lane-4',
-    top: '78%',
-    direction: 'right',
-    duration: '92s',
-    delay: '-19s',
-    spriteClassName: 'h-20 w-20 sm:h-24 sm:w-24',
-    pokemonIds: [487, 250, 359, 150, 393, 25, 133, 94, 149],
-  },
-];
-
-const HOME_SPRITE_MASK_STYLE: CSSProperties = {
-  maskImage: 'linear-gradient(90deg, transparent 0%, black 14%, black 86%, transparent 100%)',
-  WebkitMaskImage: 'linear-gradient(90deg, transparent 0%, black 14%, black 86%, transparent 100%)',
-};
-
-const PIXELATED_IMG_STYLE: CSSProperties = {
-  imageRendering: 'pixelated',
-};
-
 export function getQuickJumpShortcutLabel(platformHint?: string): string {
   const source = platformHint !== undefined
     ? platformHint
@@ -1166,9 +1228,8 @@ export function getQuickJumpShortcutLabel(platformHint?: string): string {
   return /mac|iphone|ipad|ipod/i.test(source) ? '⌘K' : 'Ctrl+K';
 }
 
-/** Default FRIDAY dark-silver pixel-art home canvas shown on fresh boot and when all dock tabs are closed. */
+/** Quiet GBA home canvas shown when all dock panels are closed (zero 72-sprite marquee bloat). */
 export function DockWatermark(_props: IWatermarkPanelProps) {
-  const { openKanban, openGroupChat } = useContext(DockActionsContext);
   const { nodes } = useNodes();
   const statusLabel = formatHomeOnlineStatus(nodes);
   const quickJumpShortcut = getQuickJumpShortcutLabel();
@@ -1179,129 +1240,40 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
       className="relative flex h-full w-full select-none flex-col items-center justify-center overflow-hidden bg-[var(--surface-chat)] px-6 py-8 text-center"
     >
       <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 text-foreground/[0.04] dark:text-foreground/[0.055]"
-        style={{
-          backgroundImage: 'radial-gradient(circle, currentColor 1px, transparent 1px)',
-          backgroundSize: '12px 12px',
-        }}
-      />
-
-      <div
-        aria-hidden="true"
-        data-testid="friday-home-sprite-backdrop"
-        className="pointer-events-none absolute inset-0 select-none overflow-hidden opacity-15 saturate-[0.75] dark:opacity-20"
-        style={HOME_SPRITE_MASK_STYLE}
-      >
-        {HOME_SPRITE_LANES.map((lane) => {
-          const trackClass =
-            lane.direction === 'left' ? 'friday-sprite-track-left' : 'friday-sprite-track-right';
-          const trackStyle = {
-            '--friday-drift-duration': lane.duration,
-            animationDelay: lane.delay,
-          } as CSSProperties;
-
-          return (
-            <div
-              key={lane.id}
-              data-testid={`friday-home-sprite-${lane.id}`}
-              className="absolute inset-x-0 flex overflow-hidden"
-              style={{ top: lane.top }}
-            >
-              <div className={`inline-flex w-max items-center ${trackClass}`} style={trackStyle}>
-                {[0, 1].map((dupIndex) => (
-                  <div
-                    key={dupIndex}
-                    className="flex shrink-0 items-center gap-20 pr-20 sm:gap-24 sm:pr-24"
-                  >
-                    {lane.pokemonIds.map((pokemonId, idx) => (
-                      <img
-                        key={`${lane.id}-${dupIndex}-${pokemonId}-${idx}`}
-                        src={`/avatars/pokemon/${pokemonId}.png`}
-                        alt=""
-                        draggable={false}
-                        loading="lazy"
-                        decoding="async"
-                        style={PIXELATED_IMG_STYLE}
-                        className={`${lane.spriteClassName} shrink-0 object-contain`}
-                      />
-                    ))}
-                  </div>
-                ))}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute left-1/2 top-1/2 h-[460px] w-[min(900px,96vw)] -translate-x-1/2 -translate-y-[52%]"
-        style={{
-          background:
-            'radial-gradient(ellipse at center, hsl(var(--background) / 0.9) 0%, hsl(var(--background) / 0.58) 48%, transparent 78%)',
-        }}
-      />
-
-      <div
         data-testid="friday-home-hero"
-        className="relative z-10 flex -translate-y-[18px] flex-col items-center"
+        className="friday-gba-modal relative z-10 flex w-full max-w-[385px] flex-col items-start px-6 py-6 text-left"
       >
         <div
           data-testid="friday-home-brand-stack"
-          className="flex flex-col items-center justify-center gap-3.5"
+          className="flex items-center gap-3"
         >
-          <PixelPokeBallBrandMark
-            variant="color"
-            className="h-12 w-12 shrink-0 drop-shadow-[0_3px_0_rgba(7,9,14,0.85)] sm:h-[52px] sm:w-[52px]"
-          />
-          <FridayPokemonLogo className="h-auto w-[min(520px,80vw)] select-none drop-shadow-[0_6px_18px_rgba(7,9,14,0.36)]" />
+          <PixelPokeBallBrandMark variant="color" className="h-9 w-9 shrink-0" />
+          <FridayPokemonLogo className="h-auto w-40 select-none" />
         </div>
 
         <div
           data-testid="friday-home-status"
-          className="mt-7 flex items-center justify-center gap-2 text-muted-foreground/80"
+          className="mt-4 flex items-center gap-2 text-muted-foreground"
         >
           <span
             aria-hidden="true"
-            className="inline-block h-1.5 w-1.5 shrink-0 bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)]"
+            className="inline-block h-1.5 w-1.5 shrink-0 bg-[var(--gba-green)]"
           />
-          <span className="font-pixel text-[10px] uppercase leading-none tracking-[0.14em]">
+          <span className="font-pixel text-[10px] uppercase leading-none tracking-[0.12em]">
             {statusLabel}
           </span>
         </div>
 
-        <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
-          <button
-            type="button"
-            data-testid="home-entry-chat"
-            className={HOME_ENTRY_BUTTON_CLASS}
-            onClick={openGroupChat}
-          >
-            <PixelChatIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-            <span>聊天</span>
-          </button>
-          <button
-            type="button"
-            data-testid="home-entry-workbench"
-            className={HOME_ENTRY_BUTTON_CLASS}
-            onClick={openKanban}
-          >
-            <PixelKanbanIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-            <span>工作台</span>
-          </button>
-        </div>
-
         <div
           data-testid="friday-home-shortcuts"
-          className="mt-6 flex items-center justify-center gap-2 text-[11px] text-muted-foreground/90"
+          className="mt-5 flex w-full items-center gap-3 border-t border-[var(--surface-hairline)] pt-3.5 text-xs text-muted-foreground"
         >
           <span>
-            <kbd className="font-mono text-[10px] font-medium text-foreground/80">Ctrl + `</kbd> 新建终端
+            <kbd className="font-mono text-[11px] font-medium text-foreground">Ctrl + `</kbd> 终端
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            <kbd className="font-mono text-[10px] font-medium text-foreground/80">{quickJumpShortcut}</kbd> 快速跳转
+            <kbd className="font-mono text-[11px] font-medium text-foreground">{quickJumpShortcut}</kbd> 命令面板
           </span>
         </div>
       </div>

@@ -189,12 +189,11 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     expect(dockCss).toContain('--dv-tabs-and-actions-container-background-color: var(--surface-chat');
   });
 
-  test('SidebarActivityRail renders permanent bottom theme toggle and settings buttons', () => {
-    const onToggleTheme = vi.fn();
+  test('SidebarActivityRail renders permanent bottom settings button (theme switch moved to Settings)', () => {
     const onOpenSettings = vi.fn();
     const noop = () => undefined;
 
-    const { rerender } = render(
+    render(
       <SidebarActivityRail
         activeMode="chat"
         sidebarVisible
@@ -203,35 +202,16 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
         onSelectMode={noop}
         onNewTerminal={noop}
         onToggleSidebar={noop}
-        onToggleTheme={onToggleTheme}
         onOpenSettings={onOpenSettings}
       />,
     );
 
-    const themeBtn = screen.getByTestId('rail-toggle-theme');
+    expect(screen.queryByTestId('rail-toggle-theme')).toBeNull();
     const settingsBtn = screen.getByTestId('rail-open-settings');
-    expect(themeBtn.getAttribute('title')).toBe('切换深色模式');
     expect(settingsBtn.getAttribute('title')).toBe('设置');
 
-    fireEvent.click(themeBtn);
     fireEvent.click(settingsBtn);
-    expect(onToggleTheme).toHaveBeenCalledTimes(1);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <SidebarActivityRail
-        activeMode="chat"
-        sidebarVisible
-        activeDockPanel="groupChat"
-        isDarkMode
-        onSelectMode={noop}
-        onNewTerminal={noop}
-        onToggleSidebar={noop}
-        onToggleTheme={onToggleTheme}
-        onOpenSettings={onOpenSettings}
-      />,
-    );
-    expect(screen.getByTestId('rail-toggle-theme').getAttribute('title')).toBe('切换浅色模式');
   });
 
   test('CommandPalette defaults to Chinese and localizes actions and settings tabs cleanly', async () => {
@@ -255,15 +235,9 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     fireEvent.keyDown(document, { key: 'k', metaKey: true });
 
     await waitFor(() => {
-      expect(screen.getByPlaceholderText('输入关键词搜索命令、文件或分支…')).toBeTruthy();
+      expect(screen.getByPlaceholderText('搜索命令、文件…')).toBeTruthy();
     });
-    expect(screen.getByText('新建对话')).toBeTruthy();
-    expect(screen.getByText('请先选择一个项目')).toBeTruthy();
     expect(screen.getByText('打开设置')).toBeTruthy();
-    expect(screen.getByText('切换深色 / 浅色主题')).toBeTruthy();
-    expect(screen.getByText('设置：外观')).toBeTruthy();
-    expect(screen.getByText('设置：飞书 IM')).toBeTruthy();
-    expect(screen.getByText('设置：关于')).toBeTruthy();
   });
 
   test('QuotaBoardPanel localizes group descriptions, keeps offline paired nodes visible, stretches cards, and omits duplicate node badges', async () => {
@@ -338,7 +312,7 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
   test('PokedexPanel uses concise non-truncated search placeholder', () => {
     render(<PokedexPanel />);
     const input = screen.getByTestId('pokedex-search') as HTMLInputElement;
-    expect(input.placeholder).toBe('搜索名称 / 属性 / 编号');
-    expect(input.placeholder.length).toBeLessThanOrEqual(14);
+    expect(input.placeholder).toBe('搜索图鉴…');
+    expect(input.placeholder.length).toBeLessThanOrEqual(8);
   });
 });

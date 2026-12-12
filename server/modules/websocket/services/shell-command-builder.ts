@@ -7,6 +7,8 @@ import type pty from 'node-pty';
 import { WebSocket, type RawData } from 'ws';
 
 import {
+  buildProviderModelLaunchArgs,
+  normalizeSupportedAgentProvider,
   resolveCodexCommandLine,
   resolvePiSessionFilePath,
   type AgyConversationStatusSummary,
@@ -47,6 +49,10 @@ export type ShellBuildInternalOptions = {
   piSessionFilePath?: string;
   /** Pre-allocated Pi session ID corresponding to `piSessionFilePath`. */
   piSessionId?: string;
+  /** Server-resolved persisted agent model override (`NULL` = follow CLI default). */
+  model?: string | null;
+  /** Server-resolved persisted agent reasoning effort override (`NULL` = follow CLI default). */
+  reasoningEffort?: string | null;
 };
 
 export type ShellColorScheme = 'light' | 'dark';
@@ -81,7 +87,14 @@ export type ShellWebSocketDependencies = {
     provider: string;
     sessionIds: string[];
     projectPath: string;
-  }) => { id: string; nodeId?: string | null; role?: string | null } | null;
+  }) => {
+    id: string;
+    nodeId?: string | null;
+    role?: string | null;
+    provider?: string | null;
+    model?: string | null;
+    reasoningEffort?: string | null;
+  } | null;
   /** Reads Claude Code's real-time session busy state from `~/.claude/sessions/` (overrideable in tests). */
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   /** Reads Pi's real-time session busy state from `~/.cloudcli/runtime-status/pi-<pid>.json` (overrideable in tests). */
@@ -485,6 +498,29 @@ function buildAddDirFlags(addDirs: unknown): string {
   return flags.join('');
 }
 
+function buildModelShellFlags(provider: string, internalOptions?: ShellBuildInternalOptions): string {
+  const normalized = normalizeSupportedAgentProvider(provider);
+  if (!normalized || (!internalOptions?.model && !internalOptions?.reasoningEffort)) {
+    return '';
+  }
+  const argTokens = buildProviderModelLaunchArgs(normalized, {
+    model: internalOptions.model,
+    reasoningEffort: internalOptions.reasoningEffort,
+  });
+  if (argTokens.length === 0) return '';
+  const parts: string[] = [];
+  for (let i = 0; i < argTokens.length; i += 2) {
+    const flag = argTokens[i];
+    const value = argTokens[i + 1];
+    if (flag && value !== undefined) {
+      parts.push(` ${flag} ${quoteShellArgument(value)}`);
+    } else if (flag) {
+      parts.push(` ${flag}`);
+    }
+  }
+  return parts.join('');
+}
+
 function readRegularConfigFile(filePath: string, maxBytes = MAX_CLAUDE_SETTINGS_FILE_BYTES): string | null {
   try {
     const stats = fs.statSync(filePath);
@@ -604,6 +640,7 @@ export function buildShellCommand(
   const provider = readString(message.provider, 'claude');
   const resumeSessionId = resolveResumeSessionId(message, dependencies);
   const addDirFlags = buildAddDirFlags(message.addDirs);
+  const modelFlags = buildModelShellFlags(provider, internalOptions);
   const isPlainShell =
     readBoolean(message.isPlainShell) ||
     (!!initialCommand && !hasSession) ||
@@ -637,16 +674,16 @@ export function buildShellCommand(
       ? ' --dangerously-bypass-approvals-and-sandbox'
       : '';
     if (resumeSessionId) {
-      return otherProgram(`${codex} resume "${resumeSessionId}"${identityFlag}${addDirFlags}${bypassFlag}`);
+      return otherProgram(`${codex} resume "${resumeSessionId}"${identityFlag}${modelFlags}${addDirFlags}${bypassFlag}`);
     }
-    return otherProgram(`${codex}${identityFlag}${addDirFlags}${bypassFlag}`);
+    return otherProgram(`${codex}${identityFlag}${modelFlags}${addDirFlags}${bypassFlag}`);
   }
 
   if (provider === 'opencode') {
     if (resumeSessionId) {
-      return otherProgram(`opencode --session ${quoteShellArgument(resumeSessionId)}`);
+      return otherProgram(`opencode --session ${quoteShellArgument(resumeSessionId)}${modelFlags}`);
     }
-    return otherProgram('opencode');
+    return otherProgram(`opencode${modelFlags}`);
   }
 
   if (provider === 'pi') {
@@ -665,7 +702,7 @@ export function buildShellCommand(
     }
     const sessionFlag = sessionFilePath ? ` --session ${quoteShellArgument(sessionFilePath)}` : '';
     return {
-      command: `pi${extFlag}${sessionFlag}`,
+      command: `pi${extFlag}${sessionFlag}${modelFlags}`,
       claudeFollowsAppTheme: false,
       ...(pendingPiSessionId ? { pendingPiSessionId } : {}),
     };
@@ -674,25 +711,25 @@ export function buildShellCommand(
   if (provider === 'gemini') {
     const yoloFlag = readBoolean(message.bypassPermissions) ? ' --yolo' : '';
     if (resumeSessionId) {
-      return otherProgram(`gemini --resume ${quoteShellArgument(resumeSessionId)}${yoloFlag}`);
+      return otherProgram(`gemini --resume ${quoteShellArgument(resumeSessionId)}${yoloFlag}${modelFlags}`);
     }
-    return otherProgram(`gemini${yoloFlag}`);
+    return otherProgram(`gemini${yoloFlag}${modelFlags}`);
   }
 
   if (provider === 'agy') {
     const bypassFlag = readBoolean(message.bypassPermissions) ? ' --dangerously-skip-permissions' : '';
     if (resumeSessionId) {
-      return otherProgram(`agy --resume "${resumeSessionId}"${addDirFlags}${bypassFlag}`);
+      return otherProgram(`agy --resume "${resumeSessionId}"${addDirFlags}${bypassFlag}${modelFlags}`);
     }
     if (readBoolean(message.trackNewSession)) {
       const agyLogFile = path.join(os.tmpdir(), `cloudcli-agy-${crypto.randomUUID()}.log`);
       return {
-        command: `agy --log-file ${quoteShellArgument(agyLogFile)}${addDirFlags}${bypassFlag}`,
+        command: `agy --log-file ${quoteShellArgument(agyLogFile)}${addDirFlags}${bypassFlag}${modelFlags}`,
         claudeFollowsAppTheme: false,
         agyLogFile,
       };
     }
-    return otherProgram(`agy${addDirFlags}${bypassFlag}`);
+    return otherProgram(`agy${addDirFlags}${bypassFlag}${modelFlags}`);
   }
 
   const bypassFlag = readBoolean(message.bypassPermissions)
@@ -701,7 +738,7 @@ export function buildShellCommand(
   const theme = buildClaudeThemeLaunch(readColorScheme(message.colorScheme), projectPath);
   const mcpConfigPath = internalOptions?.claudeMcpConfigPath?.trim() || '';
   const mcpConfigFlag = mcpConfigPath ? ` --mcp-config ${quoteShellArgument(mcpConfigPath)}` : '';
-  const launchFlags = `${addDirFlags}${bypassFlag}${theme.flag}${mcpConfigFlag}`;
+  const launchFlags = `${addDirFlags}${bypassFlag}${modelFlags}${theme.flag}${mcpConfigFlag}`;
   if (resumeSessionId) {
     const command = `claude --resume "${resumeSessionId}"${launchFlags}`;
     return { command, claudeFollowsAppTheme: theme.followsAppTheme };

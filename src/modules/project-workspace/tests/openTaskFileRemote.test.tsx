@@ -318,7 +318,7 @@ test('lazily resolves remote workbench metadata for openTaskFile instead of leak
 
   act(() => {
     state.registeredWorkspaceActions?.openTaskFile(
-      'D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.png',
+      'D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.md',
       'node-win',
     );
   });
@@ -333,8 +333,8 @@ test('lazily resolves remote workbench metadata for openTaskFile instead of leak
   const fileParam = (filePanel?.params as { file?: CodeEditorFile } | undefined)?.file;
   expect(fileParam?.projectId).toBe('win-wb-id');
   expect(fileParam?.nodeId).toBe('node-win');
-  expect(fileParam?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.png');
-  expect(filePanel?.title).toBe('[Win工作机] r3_dip_frames_diag.png');
+  expect(fileParam?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.md');
+  expect(filePanel?.title).toBe('[Win工作机] r3_dip_frames_diag.md');
 });
 
 test('still opens a remote file tab with fallback workbench root when remote metadata fetch fails, and resolves local relative repo paths', async () => {
@@ -348,7 +348,7 @@ test('still opens a remote file tab with fallback workbench root when remote met
       'claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx',
     );
     state.registeredWorkspaceActions?.openTaskFile(
-      'D:/workbench/tasks/ego-speed-train/sandbox/offline.png',
+      'D:/workbench/tasks/ego-speed-train/sandbox/offline.md',
       'node-win',
     );
   });
@@ -369,7 +369,7 @@ test('still opens a remote file tab with fallback workbench root when remote met
   expect(remoteFallbackFile?.projectId).toBe('workbench:node-win');
   expect(remoteFallbackFile?.nodeId).toBe('node-win');
   expect(remoteFallbackFile?.projectPath).toBe('D:/workbench');
-  expect(remoteFallbackFile?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/offline.png');
+  expect(remoteFallbackFile?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/offline.md');
 });
 
 test('lazily resolves remote workbench metadata for openTaskSession on cold start instead of silently dropping clicks', async () => {

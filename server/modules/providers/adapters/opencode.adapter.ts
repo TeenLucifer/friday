@@ -16,13 +16,19 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderMcpInjectionPlan,
+  ProviderModelOption,
+  ProviderModelProbeOptions,
 } from '@/modules/providers/adapter.types.js';
 import {
+  buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   probeCliProviderBinary,
   resolveTranscriptViaCollector,
+  runCliTextProbe,
   runRegisteredHandoffExtractor,
   sanitizeAgentIdForFilename,
+  sanitizeSafeModelId,
+  stripAnsiAndSpinnerFrames,
   validateSafeSessionId,
   writePrivateFileAtomically,
 } from '@/modules/providers/adapters/adapter.shared.js';
@@ -295,6 +301,47 @@ export class OpenCodeProviderAdapter implements AgentProviderAdapter {
     });
   }
 
+  async probeModels(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]> {
+    const models: ProviderModelOption[] = [];
+    const seen = new Set<string>();
+    const addModel = (rawId: unknown) => {
+      const id = sanitizeSafeModelId(rawId);
+      // OpenCode model identifiers use `<provider>/<model>` (rejects version banners like `opencode 1.2.3`).
+      if (!id || !id.includes('/') || seen.has(id)) return;
+      seen.add(id);
+      models.push({ id, label: id });
+    };
+
+    const baseConfig = readUserBaseOpenCodeConfig({
+      homeDir: options?.homeDir,
+      env: options?.env,
+      excludeConfigPath: '',
+    });
+    if (typeof baseConfig.model === 'string') {
+      addModel(baseConfig.model);
+    }
+
+    const binaryPath = options?.binaryPath?.trim();
+    if (binaryPath) {
+      const probe = await runCliTextProbe(binaryPath, ['models'], {
+        env: options?.env,
+        platform: options?.platform,
+        timeoutMs: 4_000,
+      });
+      if (probe.ok) {
+        const cleaned = stripAnsiAndSpinnerFrames(probe.stdout);
+        for (const rawLine of cleaned.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          const firstToken = line.split(/\s+/)[0];
+          addModel(firstToken);
+        }
+      }
+    }
+
+    return models;
+  }
+
   syncWorkspaceRulesFile(_workspaceDir: string): void {
     // OpenCode natively reads AGENTS.md.
   }
@@ -326,6 +373,7 @@ export class OpenCodeProviderAdapter implements AgentProviderAdapter {
     if (safeSessionId) {
       args.push('--session', safeSessionId);
     }
+    args.push(...buildProviderModelLaunchArgs('opencode', ctx));
 
     return {
       command: 'opencode',

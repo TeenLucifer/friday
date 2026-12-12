@@ -10,7 +10,7 @@ import {
   type EvolveAgentResult,
   type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
-import { getPokemonChineseName, getPokemonEnglishName } from '@/modules/group-chat';
+import { getPokemonChineseName } from '@/modules/group-chat';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import { isLocalNode, normalizePeerId, withNodeApiPrefix } from '@/shared/nodeRouting';
 import { PixelCloseIcon } from '@/shared/ui';
@@ -620,19 +620,18 @@ function PokemonEvolutionModalInner({
         data-evolution-stage={stage}
         data-preview-only={previewOnly ? 'true' : 'false'}
         data-auto-trigger={autoTrigger ? 'true' : 'false'}
-        className="w-full max-w-[460px] overflow-hidden rounded-2xl border border-slate-700/80 bg-[#141a33] text-slate-100 shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter w-full max-w-[460px] overflow-hidden border border-slate-700/80 border-t-[3px] border-t-primary bg-[#141a33] text-slate-100 shadow-2xl"
       >
         {/* GBA Top Cartridge Header */}
         <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[#0d1226] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="inline-flex h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24]" />
-            <span className="font-pixel truncate text-[10px] tracking-wider text-amber-300">
-              {stage === 'select' ? 'EVOLUTION BRANCH' : 'POKéMON EVOLUTION'}
+            <span className="truncate text-xs font-semibold text-amber-300">
+              {stage === 'select' ? '进化分支' : '伙伴进化'}
             </span>
             {previewOnly && (
               <span
                 data-testid="pokemon-evolution-preview-badge"
-                className="rounded-md bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200"
+                className="bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200"
               >
                 预览模式
               </span>
@@ -706,14 +705,13 @@ function PokemonEvolutionModalInner({
             <div className="grid max-h-[300px] grid-cols-2 gap-2.5 overflow-y-auto pr-0.5">
               {evolutions.map((edge) => {
                 const targetName = getPokemonDisplayName(edge.to);
-                const englishName = getPokemonEnglishName(edge.to);
                 return (
                   <button
                     key={`${edge.to}-${edge.trigger}`}
                     type="button"
                     data-testid={`pokemon-evolution-branch-${edge.to}`}
                     onClick={() => handleSelectBranch(edge)}
-                    className="group flex flex-col items-center gap-1.5 rounded-xl border border-slate-700/70 bg-[#101836] p-3 text-center transition-all hover:border-amber-400 hover:bg-[#1a244f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    className="friday-gba-card group flex flex-col items-center gap-1.5 border border-slate-700/70 bg-[#101836] p-3 text-center transition-all hover:border-amber-400 hover:bg-[#1a244f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
                   >
                     <img
                       src={`/avatars/pokemon/${edge.to}.png`}
@@ -725,12 +723,12 @@ function PokemonEvolutionModalInner({
                       <div className="text-xs font-semibold text-white group-hover:text-amber-200">
                         {targetName}
                       </div>
-                      <div className="font-mono text-[10px] text-slate-400">
-                        #{String(edge.to).padStart(4, '0')} · {englishName}
+                      <div className="font-pixel text-[10px] text-slate-400">
+                        NO.{String(edge.to).padStart(4, '0')}
                       </div>
                     </div>
-                    <span className="rounded-md bg-amber-400/15 px-2 py-0.5 text-[10px] text-amber-200">
-                      Lv.{edge.minLevel} · {getEvolutionTriggerLabel(edge.trigger)}
+                    <span className="bg-amber-400/15 px-2 py-0.5 text-[10px] text-amber-200">
+                      LV.{edge.minLevel} · {getEvolutionTriggerLabel(edge.trigger)}
                     </span>
                   </button>
                 );
@@ -938,21 +936,6 @@ function PokemonEvolutionModalInner({
                 />
               )}
 
-              {/* Subtle Stage Progress Indicator Pills */}
-              <div className="pointer-events-none absolute bottom-2 right-2.5 z-10 flex items-center gap-1">
-                {(['stage1', 'stage2', 'stage3', 'stage4'] as const).map((s, idx) => {
-                  const activeIdx =
-                    stage === 'stage1' ? 0 : stage === 'stage2' ? 1 : stage === 'stage3' ? 2 : 3;
-                  return (
-                    <span
-                      key={s}
-                      className={`h-1.5 w-3 border border-slate-950/60 ${
-                        idx <= activeIdx ? 'bg-amber-300' : 'bg-slate-700/70'
-                      }`}
-                    />
-                  );
-                })}
-              </div>
             </div>
 
             {/* Classic GBA RPG Dialog Box (Black Double Border, White Interior, Pixel Caret) */}
@@ -979,34 +962,27 @@ function PokemonEvolutionModalInner({
 
             {/* Authentic Handheld B-Button Cancel Footer during Stage 1 & Stage 2 in autoTrigger mode */}
             {autoTrigger && !previewOnly && (stage === 'stage1' || stage === 'stage2') && (
-              <div className="mt-3 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-slate-400">
-                  闪白前按 <kbd className="border border-slate-600 bg-slate-900 px-1 py-0.5 font-mono text-[10px] text-slate-200">B</kbd> 可中止本次进化
-                </span>
+              <div className="mt-3 flex items-center justify-end">
                 <button
                   type="button"
                   data-testid="pokemon-evolution-cancel-btn"
                   onClick={handleCancelEvolution}
-                  className="inline-flex h-7 items-center rounded-none border border-slate-600 bg-slate-900/90 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-rose-400/70 hover:text-rose-200"
+                  className="friday-gba-btn-secondary inline-flex h-7 items-center border border-slate-600 bg-slate-900/90 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-rose-400/70 hover:text-rose-200"
                 >
-                  暂不进化 (按 B 取消)
+                  暂不进化 (B)
                 </button>
               </div>
             )}
 
             {/* Stage 4 Action Footer */}
             {stage === 'stage4' && (
-              <div className="mt-3 flex items-center justify-between gap-2">
-                <span className="font-mono text-[11px] text-amber-200/90">
-                  #{String(snapshot.fromPokemonId).padStart(4, '0')} {snapshot.fromName} → #
-                  {String(targetPokemonId ?? snapshot.fromPokemonId).padStart(4, '0')} {toName}
-                </span>
+              <div className="mt-3 flex items-center justify-end">
                 <button
                   type="button"
                   data-testid="pokemon-evolution-confirm-btn"
                   disabled={apiPending}
                   onClick={onClose}
-                  className="friday-pixel-btn inline-flex h-8 items-center justify-center bg-amber-400 px-4 text-xs font-bold text-slate-950 shadow-[0_2px_0_#92400e] transition-colors hover:bg-amber-300 disabled:opacity-60"
+                  className="friday-gba-btn-primary inline-flex h-8 items-center justify-center bg-amber-400 px-4 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-300 disabled:opacity-60"
                 >
                   <span>{apiPending ? '记录中…' : '太棒了！'}</span>
                 </button>

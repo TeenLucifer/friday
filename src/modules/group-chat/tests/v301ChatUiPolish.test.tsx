@@ -456,7 +456,8 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     );
     const menuWithPlate = screen.getByTestId('group-chat-mention-menu');
     assert.equal(menuWithPlate.getAttribute('data-nameplate-clearance'), 'true');
-    assert.ok(menuWithPlate.className.includes('bottom-[calc(100%+1.75rem)]'));
+    assert.ok(menuWithPlate.className.includes('bottom-[calc(100%+2rem)]'));
+    assert.ok(menuWithPlate.className.includes('friday-gba-menu'));
   });
 
   test('5. GroupChatHeader folds DM workspace items into "…" menu and GroupChatMessageCard uses mobile full-width responsive layout', () => {

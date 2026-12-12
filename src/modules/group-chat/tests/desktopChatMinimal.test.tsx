@@ -11,6 +11,8 @@ import {
 } from '@/modules/group-chat';
 import { GroupChatComposer } from '@/modules/group-chat/GroupChatComposer';
 import { GroupChatHeader } from '@/modules/group-chat/GroupChatHeader';
+import { GroupChatMentionMenu } from '@/modules/group-chat/GroupChatMentionMenu';
+import { GroupChatSearchPanel } from '@/modules/group-chat/GroupChatSearchPanel';
 import type { GroupChannelSummary, GroupMemberRecord, GroupMessage } from '@/shared/types';
 
 vi.mock('@/modules/nodes', () => ({
@@ -367,21 +369,21 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.equal(within(ownerCard).queryByTestId('pokemon-easter-egg-badge-a-1'), null);
     assert.ok(within(ownerBubble).getByTestId('group-chat-markdown-table-wrap'));
 
-    // Right-click context menu preserves 引用回复 / 复制全文 / @提及发送者 cleanly.
+    // Right-click context menu locks to 复制 / 引用 (plus 删除 when onDeleteMessage is supplied).
     fireEvent.contextMenu(ownerBubble, { clientX: 120, clientY: 160 });
     const ctxMenu = screen.getByTestId('group-message-context-menu-a-1');
-    fireEvent.click(within(ctxMenu).getByRole('menuitem', { name: '引用回复' }));
+    assert.deepEqual(
+      within(ctxMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
+      ['复制', '引用'],
+    );
+    fireEvent.click(within(ctxMenu).getByRole('menuitem', { name: '引用' }));
     assert.equal(onQuoteMessage.mock.calls.length, 1);
     assert.equal(onQuoteMessage.mock.calls[0]?.[0]?.msgUid, 'a-1');
 
     fireEvent.contextMenu(ownerBubble, { clientX: 120, clientY: 160 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-a-1')).getByRole('menuitem', { name: '复制全文' }));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-a-1')).getByRole('menuitem', { name: '复制' }));
     assert.equal(writeText.mock.calls.length, 1);
-
-    fireEvent.contextMenu(ownerBubble, { clientX: 120, clientY: 160 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-a-1')).getByRole('menuitem', { name: '@提及发送者' }));
-    assert.equal(onMentionSender.mock.calls.length, 1);
-    assert.equal(onMentionSender.mock.calls[0]?.[0]?.id, 'agent:local:friday-high');
+    assert.equal(onMentionSender.mock.calls.length, 0);
 
     // 3. 1v1 DM message hides repeated sender name above bubble.
     const dmCard = screen.getByTestId('group-message-a-dm-1');
@@ -447,38 +449,123 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.ok(screen.getByRole('button', { name: '上传图片' }));
 
     const sendBtn = screen.getByRole('button', { name: '发送消息' });
-    assert.ok(sendBtn.className.includes('rounded-full'));
-    assert.ok(sendBtn.className.includes('bg-primary'));
+    assert.ok(sendBtn.className.includes('friday-gba-btn-primary'));
+    assert.equal(sendBtn.textContent?.trim(), '发送');
     fireEvent.click(sendBtn);
     assert.equal(onSend.mock.calls.length, 1);
 
-    // Busy group surfaces perched nameplate + PixelBusyMatrix spinner.
-    rerender(
-      <GroupChatComposer
-        {...baseProps}
-        busyStatus={{
-          items: [
-            {
-              key: 'local:task-management:sess-eng-2',
-              taskId: 'task-management',
-              nodeId: 'local',
-              sessionId: 'sess-eng-2',
-              avatarPokemonId: 4,
-              isOwner: false,
-              displayName: '工程 2 号',
-            },
-          ],
-          label: '工程 2 号 正在输入…',
-        }}
-      />,
-    );
-    const groupNameplate = screen.getByTestId('chat-composer-nameplate');
-    assert.equal(groupNameplate.getAttribute('data-nameplate-mode'), 'group');
-    const groupTyping = within(groupNameplate).getByTestId('group-chat-typing-indicator');
-    assert.ok(groupTyping.textContent?.includes('工程 2 号 正在输入…'));
-    assert.ok(groupTyping.querySelector('[data-pixel-busy-matrix="true"]'));
+    // L1 GBA dialogue frame dims when @ mention menu is open.
+    const composerCard = screen.getByTestId('group-chat-composer-card');
+    assert.ok(composerCard.className.includes('friday-gba-dialogue'));
+    assert.equal(composerCard.getAttribute('data-dimmed'), 'false');
 
-    // 1v1 DM always perches the agent's pixel sprite and hops with PixelBusyMatrix when busy.
+    // Busy group surfaces bouncing 32px perched sprites (clickable with preventDefault + friday:open-companion-terminal focus:false) + PixelBusyMatrix spinner.
+    const peekEvents: Array<Record<string, unknown>> = [];
+    const onPeekEvent = (e: Event) => {
+      peekEvents.push((e as CustomEvent<Record<string, unknown>>).detail);
+    };
+    window.addEventListener('friday:open-companion-terminal', onPeekEvent);
+    try {
+      rerender(
+        <GroupChatComposer
+          {...baseProps}
+          mentionMenuOpen
+          activePeekingActorKey="local:task-management:sess-eng-2"
+          busyStatus={{
+            items: [
+              {
+                key: 'local:task-management:sess-eng-2',
+                taskId: 'task-management',
+                nodeId: 'local',
+                agentId: 'eng-2',
+                sessionId: 'sess-eng-2',
+                avatarPokemonId: 4,
+                isOwner: false,
+                displayName: '工程 2 号',
+              },
+              {
+                key: 'local:task-management:sess-eng-1',
+                taskId: 'task-management',
+                nodeId: 'local',
+                sessionId: 'sess-eng-1',
+                avatarPokemonId: 8,
+                isOwner: false,
+                displayName: '工程 1 号',
+              },
+              {
+                key: 'local:task-management:sess-eng-3',
+                taskId: 'task-management',
+                nodeId: 'local',
+                sessionId: 'sess-eng-3',
+                avatarPokemonId: 1,
+                isOwner: false,
+                displayName: '工程 3 号',
+              },
+              {
+                key: 'local:task-management:sess-pm',
+                taskId: 'task-management',
+                nodeId: 'local',
+                sessionId: 'sess-pm',
+                avatarPokemonId: 151,
+                isOwner: false,
+                displayName: '验收1号',
+              },
+              {
+                key: 'local:task-management:sess-owner',
+                taskId: '_friday',
+                nodeId: 'local',
+                sessionId: 'sess-owner',
+                avatarPokemonId: 493,
+                isOwner: true,
+                displayName: '阿尔宙斯',
+              },
+              {
+                key: 'local:task-management:sess-extra',
+                taskId: 'task-management',
+                nodeId: 'local',
+                sessionId: 'sess-extra',
+                avatarPokemonId: 386,
+                isOwner: false,
+                displayName: '代欧奇希斯',
+              },
+            ],
+            label: '工程 2 号 等 6 位正在输入…',
+          }}
+        />,
+      );
+      assert.equal(screen.getByTestId('group-chat-composer-card').getAttribute('data-dimmed'), 'true');
+      const groupNameplate = screen.getByTestId('chat-composer-nameplate');
+      assert.equal(groupNameplate.getAttribute('data-nameplate-mode'), 'group');
+      assert.equal(groupNameplate.querySelector('[data-avatar-kind="project"]'), null);
+      const groupTyping = within(groupNameplate).getByTestId('group-chat-typing-indicator');
+      assert.equal(groupTyping.getAttribute('aria-label'), '工程 2 号 等 6 位正在输入…');
+      assert.equal(groupTyping.textContent?.includes('正在输入'), false);
+      const busySprites = within(groupNameplate).getAllByTestId('chat-composer-nameplate-sprite');
+      assert.equal(busySprites.length, 5);
+      assert.ok(busySprites[0].className.includes('h-8'));
+      assert.ok(busySprites[0].className.includes('w-8'));
+      assert.ok(busySprites[0].className.includes('friday-pixel-perch-busy'));
+      assert.equal(busySprites[0].getAttribute('title'), '工程 2 号');
+      assert.equal(within(groupNameplate).getByTestId('chat-composer-busy-overflow').textContent, '+1');
+      assert.ok(groupTyping.querySelector('[data-pixel-busy-matrix="true"]'));
+
+      // Active peeking actor renders golden bottom bar; mousedown prevents blur and click dispatches focus:false companion event.
+      const spriteBtns = within(groupNameplate).getAllByTestId('chat-composer-nameplate-sprite-btn');
+      assert.equal(spriteBtns[0].getAttribute('data-peeking'), 'true');
+      assert.ok(within(spriteBtns[0]).getByTestId('chat-composer-nameplate-peek-bar'));
+      const mouseDownEvent = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      spriteBtns[0].dispatchEvent(mouseDownEvent);
+      assert.equal(mouseDownEvent.defaultPrevented, true);
+      fireEvent.click(spriteBtns[0]);
+      assert.equal(peekEvents.length, 1);
+      assert.equal(peekEvents[0].focus, false);
+      assert.equal(peekEvents[0].agentId, 'eng-2');
+      assert.equal(peekEvents[0].sessionId, 'sess-eng-2');
+    } finally {
+      window.removeEventListener('friday:open-companion-terminal', onPeekEvent);
+    }
+
+    // 1v1 DM collapses nameplate when idle and perches hopping 32px sprite + PixelBusyMatrix when busy.
     const dmChannel: GroupChannelSummary = {
       ...SAMPLE_PROJECT_CHANNEL,
       id: 'dm:agent:local:eng-2__user:global',
@@ -494,6 +581,25 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
       <GroupChatComposer
         {...baseProps}
         activeChannel={dmChannel}
+        members={SAMPLE_MEMBERS.map((m) => ({ ...m, busy: false }))}
+        channelDisplay={{
+          title: '工程 2 号',
+          badge: null,
+          avatarMode: 'single',
+          primaryAgent: dmChannel.participants[1]!,
+          secondaryAgent: null,
+          focusAgent: dmChannel.participants[1]!,
+        }}
+        busyStatus={null}
+      />,
+    );
+    assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
+
+    rerender(
+      <GroupChatComposer
+        {...baseProps}
+        activeChannel={dmChannel}
+        members={SAMPLE_MEMBERS}
         channelDisplay={{
           title: '工程 2 号',
           badge: null,
@@ -509,11 +615,15 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.equal(dmNameplate.getAttribute('data-nameplate-mode'), 'single');
     const dmSprite = within(dmNameplate).getByTestId('chat-composer-nameplate-sprite');
     assert.equal(dmSprite.getAttribute('data-perch-busy'), 'true');
+    assert.ok(dmSprite.className.includes('h-8'));
     assert.ok(dmSprite.className.includes('friday-pixel-perch-busy'));
-    assert.ok(within(dmNameplate).getByTestId('group-chat-typing-indicator').querySelector('[data-pixel-busy-matrix="true"]'));
+    const dmTyping = within(dmNameplate).getByTestId('group-chat-typing-indicator');
+    assert.equal(dmTyping.textContent?.trim(), '');
+    assert.ok(dmTyping.getAttribute('aria-label')?.includes('正在处理'));
+    assert.ok(dmTyping.querySelector('[data-pixel-busy-matrix="true"]'));
   });
 
-  test('GroupChatMembersSidebar showcases Lv.xx & borderless easter-egg titles in member rows and hosts + 关联目录 inside Files tab', () => {
+  test('GroupChatMembersSidebar showcases Lv.xx cleanly (decluttered easter-egg & idle text) and unifies Files tab without duplicate bind bar', () => {
     render(
       <GroupChatMembersSidebar
         activeChannel={SAMPLE_PROJECT_CHANNEL}
@@ -531,26 +641,27 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     // Default right members sidebar width is 260px so 4-6 char nicknames render untruncated.
     assert.equal(screen.getByTestId('group-chat-members-sidebar').style.width, '260px');
 
-    // Borderless pill tabs show `成员 2` & `文件`.
+    // Borderless pill tabs show `成员 2` & `文件`, with duplicate × button & bottom avatar bar removed.
     assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 2');
     assert.ok(screen.getByTestId('group-chat-right-tab-files'));
+    assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
+    assert.equal(screen.queryByTestId('chat-header-more-change-avatar'), null);
 
-    // Member rows showcase Lv.xx (gold at Lv.100) and borderless easter-egg pill (`创世神`).
+    // Member rows showcase Lv.xx (gold at Lv.100) without cluttered easter-egg badges or `· 空闲` suffix.
     const arceusLv = screen.getByTestId('member-level-badge-local-_friday-sess-arceus');
     assert.equal(arceusLv.textContent, 'Lv.24');
-    const arceusBadge = screen.getByTestId('member-easter-egg-badge-local-_friday-sess-arceus');
-    assert.equal(arceusBadge.textContent, '创世神');
-    assert.equal(arceusBadge.className.includes('border '), false);
+    assert.equal(screen.queryByTestId('member-easter-egg-badge-local-_friday-sess-arceus'), null);
+    const arceusRow = screen.getByTestId('chat-member-row-local-_friday-sess-arceus');
+    assert.equal(arceusRow.textContent?.includes('空闲'), false);
 
     const eng2Lv = screen.getByTestId('member-level-badge-local-task-management-sess-eng-2');
     assert.equal(eng2Lv.textContent, 'Lv.100');
     assert.equal(eng2Lv.getAttribute('data-max-level'), 'true');
     assert.ok(eng2Lv.className.includes('text-amber-500'));
 
-    // Switching to `文件` tab exposes `+ 关联目录` (`TaskContextQuickActions`) clearly.
+    // Switching to `文件` tab renders the single unified ProjectFilesPanel without duplicate bind bar.
     fireEvent.click(screen.getByTestId('group-chat-right-tab-files'));
-    const bindBar = screen.getByTestId('group-chat-files-bind-bar');
-    assert.ok(within(bindBar).getByRole('button', { name: '关联目录' }));
+    assert.equal(screen.queryByTestId('group-chat-files-bind-bar'), null);
     assert.ok(screen.getByTestId('mock-project-files-panel'));
   });
 
@@ -695,15 +806,127 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     // Header stays clean without live typing indicator.
     assert.ok(screen.getByText('员工协作旁观 · 只读模式'));
 
-    // Oversight footer perches dual nameplate + busy hop + PixelBusyMatrix on top of the read-only banner.
+    // Oversight footer perches busy sprite + PixelBusyMatrix on top of the compact read-only banner.
     const oversightFooter = screen.getByTestId('group-chat-oversight-readonly-footer');
     const nameplate = within(oversightFooter).getByTestId('chat-composer-nameplate');
     assert.equal(nameplate.getAttribute('data-nameplate-mode'), 'dual');
     const sprites = within(nameplate).getAllByTestId('chat-composer-nameplate-sprite');
-    assert.equal(sprites.length, 2);
-    assert.equal(sprites[1]?.getAttribute('data-perch-busy'), 'true');
+    assert.equal(sprites.length, 1);
+    assert.equal(sprites[0]?.getAttribute('data-perch-busy'), 'true');
     const typing = within(nameplate).getByTestId('group-chat-typing-indicator');
-    assert.ok(typing.textContent?.includes('正在'));
+    assert.ok(typing.getAttribute('aria-label')?.includes('正在'));
+    assert.equal(typing.textContent?.trim(), '');
     assert.ok(typing.querySelector('[data-pixel-busy-matrix="true"]'));
+  });
+
+  test('v3.4.2 GroupChatMentionMenu uses L2 GBA menu with golden cursor and strips header bar, 全员 pill, and easter-egg noise', () => {
+    render(
+      <GroupChatMentionMenu
+        candidates={[
+          {
+            key: 'all',
+            mentionTarget: 'all',
+            insertToken: '所有人',
+            displayName: '所有人',
+            taskId: 'all',
+            taskTitle: '所有人',
+            sessionId: null,
+            sessionLabel: null,
+            nodeId: 'local',
+            nodeName: '项目群',
+            nodeTag: null,
+            mentionHandle: '@所有人',
+            pokemonName: '阿尔宙斯',
+            isOwner: false,
+            isAll: true,
+            status: 'idle',
+          },
+          {
+            key: 'local:_friday:sess-arceus',
+            mentionTarget: 'agent:local:friday-high',
+            insertToken: '阿尔宙斯',
+            displayName: '阿尔宙斯',
+            taskId: '_friday',
+            taskTitle: '星期五',
+            sessionId: 'sess-arceus',
+            sessionLabel: '阿尔宙斯',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            nodeTag: 'MAC',
+            mentionHandle: '@阿尔宙斯',
+            pokemonName: '阿尔宙斯',
+            pokemonId: 493,
+            avatarPokemonId: 493,
+            easterEggTitle: '创世神',
+            isOwner: true,
+            status: 'idle',
+          },
+        ]}
+        highlightedIndex={0}
+        onHighlight={vi.fn()}
+        onSelect={vi.fn()}
+      />,
+    );
+
+    const menu = screen.getByTestId('group-chat-mention-menu');
+    assert.ok(menu.className.includes('friday-gba-menu'));
+    assert.equal(within(menu).queryByText('选择要 @ 的成员'), null);
+    assert.equal(within(menu).queryByText('全员'), null);
+    assert.equal(within(menu).queryByText('创世神'), null);
+    const allOpt = within(menu).getByTestId('mention-option-all');
+    assert.equal(allOpt.getAttribute('aria-selected'), 'true');
+    assert.ok(allOpt.querySelector('.friday-gba-cursor'));
+  });
+
+  test('v3.4.2 GroupChatSearchPanel omits 全部/全部时间 pills, toggles active filter off on re-click, and hides sender select in 1v1 DM', () => {
+    const { rerender } = render(
+      <GroupChatSearchPanel
+        embedded
+        open
+        channelId="dm:agent:local:eng-2__user:global"
+        channelTitle="工程 2 号"
+        senderOptions={[
+          { value: 'agent:local:eng-2', label: '工程 2 号' },
+          { value: 'user:global', label: '黄皮耗子' },
+        ]}
+        onJumpToMessage={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    assert.equal(screen.queryByTestId('chat-search-kind-all'), null);
+    assert.equal(screen.queryByTestId('chat-search-range-all'), null);
+    assert.equal(screen.queryByTestId('chat-search-sender-select'), null);
+    assert.equal(screen.getByTestId('chat-search-input').getAttribute('placeholder'), '搜索记录…');
+
+    const imgPill = screen.getByTestId('chat-search-kind-image');
+    assert.equal(imgPill.getAttribute('aria-pressed'), 'false');
+    fireEvent.click(imgPill);
+    assert.equal(imgPill.getAttribute('aria-pressed'), 'true');
+    fireEvent.click(imgPill);
+    assert.equal(imgPill.getAttribute('aria-pressed'), 'false');
+
+    const range7d = screen.getByTestId('chat-search-range-7d');
+    fireEvent.click(range7d);
+    assert.equal(range7d.getAttribute('aria-pressed'), 'true');
+    fireEvent.click(range7d);
+    assert.equal(range7d.getAttribute('aria-pressed'), 'false');
+
+    // Group channel shows sender select.
+    rerender(
+      <GroupChatSearchPanel
+        embedded
+        open
+        channelId="project:task-management"
+        channelTitle="Agent 任务管理系统"
+        senderOptions={[
+          { value: 'agent:local:eng-2', label: '工程 2 号' },
+          { value: 'user:global', label: '黄皮耗子' },
+        ]}
+        onJumpToMessage={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    assert.ok(screen.getByTestId('chat-search-sender-select'));
   });
 });

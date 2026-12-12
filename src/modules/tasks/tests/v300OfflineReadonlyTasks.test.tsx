@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/modules/nodes', () => ({
   isNodeOnline: (node?: { isLocal?: boolean; status?: string } | null) =>
     Boolean(node && (node.isLocal || node.status === 'online')),
+  NodePillSwitcher: () => null,
   useNodes: () => ({
     selfPeerId: PEER_MAC,
     nodes: mocks.nodes,

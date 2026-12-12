@@ -406,7 +406,7 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
 
     // Observer channel is folded into the quiet bottom single-line entry.
     const observerEntry = screen.getByTestId('mobile-observer-entry');
-    expect(observerEntry.textContent).toContain('员工协作（旁观 · 1）');
+    expect(observerEntry.textContent).toContain('员工协作 · 1');
 
     // Tapping observer entry pushes observer-list; tapping back pops via popstate.
     fireEvent.click(observerEntry);

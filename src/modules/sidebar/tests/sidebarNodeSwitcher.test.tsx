@@ -223,7 +223,7 @@ test('renders machine switcher, omits legacy Friday shortcut row from project li
   fireEvent.click(trigger);
 
   const menu = screen.getByTestId('node-switcher-menu');
-  assert.equal(menu.querySelectorAll('[data-pixel-icon="pokeball"]').length, 2);
+  assert.ok(menu.className.includes('friday-gba-menu'));
   assert.ok(menu.textContent?.includes('测试用户的MacBook Air'));
   assert.ok(menu.textContent?.includes('DESKTOP-TAC2FP7'));
   const localMachineBtn = screen.getByRole('menuitemradio', { name: /测试用户的MacBook Air/ });
@@ -231,7 +231,7 @@ test('renders machine switcher, omits legacy Friday shortcut row from project li
   assert.ok(localMachineBtn.getAttribute('title')?.includes('测试用户的MacBook Air'));
   assert.ok(remoteMachineBtn.getAttribute('title')?.includes('DESKTOP-TAC2FP7'));
 
-  fireEvent.click(screen.getByRole('menuitem', { name: /管理远程机器/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: /管理机器/ }));
   assert.ok(screen.getByTestId('node-manager-modal'));
 
   // Legacy Friday pinned shortcut row is removed from the project drawer (coordinators live in Team & Chat).
@@ -298,7 +298,7 @@ test('rail variant renders only the centered pixel Poké Ball + status dot witho
 
   fireEvent.click(trigger);
   const menu = screen.getByTestId('node-switcher-menu');
-  assert.equal(menu.querySelectorAll('[data-pixel-icon="pokeball"]').length, 2);
+  assert.ok(menu.className.includes('friday-gba-menu'));
   assert.ok(menu.textContent?.includes('Win工作机'));
 });
 

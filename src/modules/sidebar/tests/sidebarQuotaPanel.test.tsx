@@ -17,7 +17,6 @@ import {
   shouldDisplayQuotaCard,
   shouldShowGroupHeader,
   sortQuotaItems,
-  SUPPORTED_QUOTA_AGENTS,
 } from '@/modules/sidebar/utils/quotaFormat';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
@@ -403,7 +402,7 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(screen.getByTestId('quota-node-filter-linux-1').textContent?.includes('LINUX'));
   assert.ok(screen.getByTestId('quota-node-filter-win-1').textContent?.includes('WIN'));
   assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
-  assert.equal(screen.getByTestId('quota-updated-at').textContent, '更新于 刚刚');
+  assert.equal(screen.getByTestId('quota-updated-at').textContent, '刚刚');
 
   // Verify canonical card order filtered to active 'local' node: AGY -> Codex -> Claude (MAC), excluding WIN card.
   const sectionIds = Array.from(panel.querySelectorAll('section[data-provider]')).map((el) =>
@@ -435,9 +434,11 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.equal(screen.getByTestId('quota-window-bar-codex-week').getAttribute('data-tone'), 'healthy');
   assert.ok(screen.getByTestId('quota-stale-badge-codex-local'));
   assert.ok(within(codexSection).getByText('37,186.56'));
-  const codex5hResetText = screen.getByTestId('quota-window-reset-codex-5h').textContent ?? '';
+  const codex5hResetEl = screen.getByTestId('quota-window-reset-codex-5h');
+  const codex5hResetText = codex5hResetEl.textContent ?? '';
   assert.ok(codex5hResetText.includes('46m 后重置'));
-  assert.ok(codex5hResetText.includes('·'));
+  assert.equal(codex5hResetText.includes('·'), false);
+  assert.ok((codex5hResetEl.getAttribute('title') ?? '').includes('·'));
   const codexWeekResetText = screen.getByTestId('quota-window-reset-codex-week').textContent ?? '';
   assert.ok(codexWeekResetText.includes('5天22h 后重置'));
 
@@ -473,10 +474,11 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.equal(endpointEl.getAttribute('title'), 'relay.example.com');
   assert.equal(claudeWin.textContent?.includes('should-hide'), false);
 
-  // Switch to Linux node with zero quota items -> displays concise node-specific empty state.
+  // Switch to Linux node with zero quota items -> displays concise empty state without redundant 6-badge list.
   fireEvent.click(screen.getByTestId('quota-node-filter-linux-1'));
   rerender(<QuotaBoardPanel />);
-  assert.ok(screen.getByTestId('quota-empty-state').textContent?.includes('Linux 小新'));
+  assert.ok(screen.getByTestId('quota-empty-state').textContent?.includes('未检测到可用 Agent'));
+  assert.equal(screen.queryByTestId('quota-supported-agents'), null);
 
   // Switch back to local node and test manual refresh.
   fireEvent.click(screen.getByTestId('quota-node-filter-local'));
@@ -1138,13 +1140,10 @@ test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/
   assert.ok(screen.getByTestId('quota-provider-section-claude-linux-1'));
   assert.equal(screen.queryByTestId('quota-provider-section-agy-linux-1'), null);
 
-  // Switch to Win 工作机 -> 0 installed -> concise empty state listing all 6 supported Coding Agents
+  // Switch to Win 工作机 -> 0 installed -> concise empty state without redundant 6-badge supported list
   fireEvent.click(screen.getByTestId('quota-node-filter-win-1'));
   rerender(<QuotaBoardPanel />);
   const emptyState = screen.getByTestId('quota-empty-state');
-  assert.ok(emptyState.textContent?.includes('Win 工作机'));
-  const supportedAgentsEl = screen.getByTestId('quota-supported-agents');
-  for (const agent of SUPPORTED_QUOTA_AGENTS) {
-    assert.ok(supportedAgentsEl.textContent?.includes(agent), `Expected supported list to include ${agent}`);
-  }
+  assert.ok(emptyState.textContent?.includes('未检测到可用 Agent'));
+  assert.equal(screen.queryByTestId('quota-supported-agents'), null);
 });

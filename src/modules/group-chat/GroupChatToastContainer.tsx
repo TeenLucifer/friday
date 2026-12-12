@@ -44,8 +44,6 @@ export function GroupChatToastContainer() {
       {notifications.map((notification) => {
         const isError = notification.reason === 'member_error';
         const isOwner = notification.senderType === 'owner';
-        const isDm = notification.channelId.startsWith('dm:');
-        const channelKindLabel = isDm ? '单聊' : '群聊';
         const resolvedTaskId = isOwner ? COORDINATOR_TASK_ID : notification.taskId;
         const avatarPokemonId = lookupAuthoritativeAvatarPokemonId(
           {
@@ -70,10 +68,10 @@ export function GroupChatToastContainer() {
             data-testid={`group-chat-toast-${notification.id}`}
             onMouseEnter={() => pauseNotificationTimer?.(notification.id)}
             onMouseLeave={() => resumeNotificationTimer?.(notification.id)}
-            className={`pointer-events-auto flex h-11 max-w-full items-center gap-2.5 rounded-full border bg-[var(--surface-sidebar)] pl-2.5 pr-2 text-xs shadow-xl ${
+            className={`friday-gba-card friday-gba-step-enter pointer-events-auto flex h-11 max-w-full items-center gap-2.5 border-t-2 bg-[var(--surface-sidebar)] pl-2.5 pr-2 text-xs shadow-xl ${
               isError
-                ? 'border-destructive/50'
-                : 'border-[var(--surface-hairline)]'
+                ? 'border-t-destructive'
+                : 'border-t-[var(--gba-brand)]'
             }`}
           >
             <button
@@ -82,7 +80,7 @@ export function GroupChatToastContainer() {
               className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none"
             >
               {isError ? (
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-destructive/15 text-destructive">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center bg-destructive/15 text-destructive [clip-path:var(--gba-cut-sm)]">
                   <AlertTriangle className="h-3.5 w-3.5" />
                 </span>
               ) : (
@@ -102,10 +100,6 @@ export function GroupChatToastContainer() {
                 {notification.title}
               </span>
 
-              <span className="shrink-0 rounded-full bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
-                {channelKindLabel}
-              </span>
-
               {cleanSummary && (
                 <span
                   data-testid={`group-chat-toast-body-${notification.id}`}
@@ -120,7 +114,7 @@ export function GroupChatToastContainer() {
               type="button"
               aria-label="关闭通知"
               onClick={() => dismissNotification(notification.id)}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              className="flex h-6 w-6 shrink-0 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
             </button>

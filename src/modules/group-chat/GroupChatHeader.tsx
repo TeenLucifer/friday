@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
-  Eye,
   MoreHorizontal,
   Play,
   WifiOff,
@@ -89,11 +88,11 @@ export type GroupChatHeaderProps = {
 };
 
 const ICON_BTN_BASE =
-  'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-45';
+  'inline-flex h-8 w-8 shrink-0 items-center justify-center transition-colors [clip-path:var(--gba-cut-sm)] focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-45';
 const ICON_BTN_IDLE =
   'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground';
 const ICON_BTN_ACTIVE =
-  'bg-[var(--surface-active)] text-foreground';
+  'bg-[var(--gba-cta)] text-primary';
 
 /** Ultra-minimal modern IM top channel bar: avatar/title + concise subtitle on the left, single `⋯` toggle for the unified right sidebar on the right. */
 export function GroupChatHeader({
@@ -110,7 +109,6 @@ export function GroupChatHeader({
   isArchivedProjectGroup,
   isOwnerOffline = false,
   isGroupChannel,
-  isTransparentAgentDm,
   membersSidebarOpen,
   connectionStatus,
   primaryDmTarget,
@@ -168,11 +166,9 @@ export function GroupChatHeader({
               title={
                 isAvatarEditLocked
                   ? isOwnerOffline
-                    ? '所属节点当前离线，仅支持只读查看'
-                    : '已结项项目群仅支持只读查看'
-                  : isProjectGroup
-                    ? '点击更换项目群头像'
-                    : '点击更换群头像'
+                    ? '节点离线'
+                    : '已归档'
+                  : '更换头像'
               }
               aria-label={isProjectGroup ? '更换项目群头像' : '更换群头像'}
               onClick={() => {
@@ -280,7 +276,7 @@ export function GroupChatHeader({
               {isOwnerOffline && (
                 <span
                   data-testid="chat-header-offline-badge"
-                  className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                  className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
                 >
                   离线只读
                 </span>
@@ -289,21 +285,20 @@ export function GroupChatHeader({
               {isArchivedProjectGroup && (
                 <span
                   data-testid="chat-header-archived-badge"
-                  className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                  className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
                 >
                   已结项
                 </span>
               )}
 
               {channelDisplay.badge && (
-                <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+                <span className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]">
                   {channelDisplay.badge}
                 </span>
               )}
             </div>
 
             <p className="mt-0.5 flex items-center gap-1 truncate text-[12px] leading-tight text-muted-foreground/75">
-              {isTransparentAgentDm && <Eye className="h-3 w-3 shrink-0 text-primary/75" />}
               <span className="truncate">{headerSubtitle}</span>
             </p>
           </div>
@@ -314,7 +309,7 @@ export function GroupChatHeader({
             <div
               data-testid="chat-connection-warning"
               role="status"
-              className={`mr-1 inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+              className={`mr-1 inline-flex shrink-0 items-center gap-1 px-2.5 py-0.5 text-[11px] font-medium [clip-path:var(--gba-cut-sm)] ${
                 connectionStatus === 'disconnected'
                   ? 'bg-destructive/15 text-destructive'
                   : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
@@ -353,7 +348,7 @@ export function GroupChatHeader({
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <span className="min-w-0">
               {activeChannel.autoWakePauseReason?.trim()
-                || '已达自动协作上限（10 分钟超过 30 轮），已暂停自动唤醒'}
+                || '自动协作达上限，已暂停自动唤醒'}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">

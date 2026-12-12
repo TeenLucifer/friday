@@ -180,7 +180,8 @@ CREATE TABLE IF NOT EXISTS group_messages (
     attachments_json TEXT NOT NULL DEFAULT '[]',
     mentions_json TEXT NOT NULL DEFAULT '[]',
     needs_user_attention INTEGER NOT NULL DEFAULT 0,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_group_messages_created ON group_messages(id DESC);
 CREATE INDEX IF NOT EXISTS idx_group_messages_task_session ON group_messages(task_id, session_id, id DESC);
@@ -274,6 +275,8 @@ CREATE TABLE IF NOT EXISTS workbench_agents (
     name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'general',
     provider TEXT NOT NULL DEFAULT 'agy',
+    model TEXT,
+    reasoning_effort TEXT,
     session_id TEXT,
     avatar_pokemon_id INTEGER,
     exp_tokens INTEGER NOT NULL DEFAULT 0,

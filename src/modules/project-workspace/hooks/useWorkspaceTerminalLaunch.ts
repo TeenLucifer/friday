@@ -581,24 +581,8 @@ export function useWorkspaceTerminalLaunch({
     syncSessionTabTitle,
   ]);
 
-  // VS Code-style Ctrl+` shortcut opens a fresh terminal tab globally.
-  useEffect(() => {
-    const handleNewTerminalShortcut = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
-      if (
-        event.ctrlKey
-        && !event.metaKey
-        && !event.altKey
-        && (event.code === 'Backquote' || event.key === '`' || event.key === '~')
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        openPlainShellTerminal();
-      }
-    };
-    window.addEventListener('keydown', handleNewTerminalShortcut, true);
-    return () => window.removeEventListener('keydown', handleNewTerminalShortcut, true);
-  }, [openPlainShellTerminal]);
+  // Ctrl+` is owned by CompanionTerminalDockHost (Scheme A toggle/keep-alive);
+  // keep this hook focused on workspaceActions & sidebar session synchronization.
 
   const resolvedFileOpen = useFileOpenResolver(selectedProject, openFilePanel);
 
