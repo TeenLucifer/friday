@@ -467,6 +467,47 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     const allMembers: GroupMemberRecord[] = [...local.members];
     const allUnassigned: GroupUnassignedTaskRecord[] = [...local.unassignedTasks];
 
+    const appendReplicatedPeerAgents = (peerId: string, peerNodeName: string) => {
+      if (!syncService) return;
+      const offlineAgents = syncService.repository.listReplicatedAgents({
+        ownerPeerIds: [peerId],
+        includeArchived: false,
+      });
+      for (const rep of offlineAgents) {
+        const role: GroupMemberRole = isCoordinatorAgentId(rep.agentId, { role: rep.role }) ? 'owner' : 'member';
+        const taskId = role === 'owner' ? OWNER_TASK_ID : rep.agentId;
+        const memberId = buildGroupMemberId({
+          nodeId: rep.ownerPeerId,
+          taskId,
+          sessionId: rep.boundSessionId,
+        });
+        allMembers.push({
+          memberId,
+          nodeId: rep.ownerPeerId,
+          nodeName: peerNodeName,
+          taskId,
+          taskTitle: rep.name,
+          taskStatus: 'in_progress',
+          repos: [],
+          sessionId: rep.boundSessionId,
+          provider: rep.provider,
+          sessionLabel: rep.name,
+          agentId: rep.agentId,
+          mentionId: buildAgentParticipantKey(rep.ownerPeerId, rep.agentId),
+          ...(rep.avatarPokemonId !== null ? { avatarPokemonId: rep.avatarPokemonId } : {}),
+          role,
+          mentionHandle: buildGroupMentionHandle(taskId),
+          alive: false,
+          busy: false,
+          state: 'unknown',
+          lastMessageAt: null,
+          messageCount: 0,
+        });
+      }
+    };
+
+    const coveredPeerIds = new Set<string>([local.nodeId]);
+
     if (scope === 'all' && remoteMembersQuerier) {
       const remoteOutcomes = await remoteMembersQuerier({
         includeDone,
@@ -481,6 +522,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       }
 
       for (const outcome of remoteOutcomes) {
+        coveredPeerIds.add(outcome.nodeId);
         nodes.push({
           nodeId: outcome.nodeId,
           nodeName: outcome.nodeName,
@@ -492,43 +534,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
 
         if (!outcome.reachable) {
           // Offline paired peer: surface its replicated agents with live runtime zeroed (`alive: false, busy: false, state: 'unknown'`).
-          if (syncService) {
-            const offlineAgents = syncService.repository.listReplicatedAgents({
-              ownerPeerIds: [outcome.nodeId],
-              includeArchived: false,
-            });
-            for (const rep of offlineAgents) {
-              const role: GroupMemberRole = isCoordinatorAgentId(rep.agentId, { role: rep.role }) ? 'owner' : 'member';
-              const taskId = role === 'owner' ? OWNER_TASK_ID : rep.agentId;
-              const memberId = buildGroupMemberId({
-                nodeId: rep.ownerPeerId,
-                taskId,
-                sessionId: rep.boundSessionId,
-              });
-              allMembers.push({
-                memberId,
-                nodeId: rep.ownerPeerId,
-                nodeName: outcome.nodeName,
-                taskId,
-                taskTitle: rep.name,
-                taskStatus: 'in_progress',
-                repos: [],
-                sessionId: rep.boundSessionId,
-                provider: rep.provider,
-                sessionLabel: rep.name,
-                agentId: rep.agentId,
-                mentionId: buildAgentParticipantKey(rep.ownerPeerId, rep.agentId),
-                ...(rep.avatarPokemonId !== null ? { avatarPokemonId: rep.avatarPokemonId } : {}),
-                role,
-                mentionHandle: buildGroupMentionHandle(taskId),
-                alive: false,
-                busy: false,
-                state: 'unknown',
-                lastMessageAt: null,
-                messageCount: 0,
-              });
-            }
-          }
+          appendReplicatedPeerAgents(outcome.nodeId, outcome.nodeName);
           continue;
         }
 
@@ -574,6 +580,23 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
             nodeName: outcome.nodeName || task.nodeName,
           });
         }
+      }
+    }
+
+    // B30: Surface active 2-hop relayed peers present in `replicated_nodes` (not directly paired).
+    if (scope === 'all' && syncService) {
+      for (const repNode of syncService.repository.listReplicatedNodes()) {
+        const peerId = repNode.peerId?.trim();
+        if (!peerId || coveredPeerIds.has(peerId)) continue;
+        coveredPeerIds.add(peerId);
+        const peerNodeName = repNode.displayName || peerId;
+        nodes.push({
+          nodeId: peerId,
+          nodeName: peerNodeName,
+          reachable: false,
+          isLocal: false,
+        });
+        appendReplicatedPeerAgents(peerId, peerNodeName);
       }
     }
 

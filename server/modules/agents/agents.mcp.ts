@@ -29,10 +29,10 @@ const AGENTS_MCP_INSTRUCTIONS = [
   '- Use `list_agents` to browse persistent Agents (`scope`: `"local"` | `"all"`, optional `role`, `status`, `query`, `includeArchived`).',
   '- Use `get_agent` to read a single Agent\'s complete profile including `projects`, `archivedProjects`, `assignedTasks`, `workspaceDir`, and live alive/busy status.',
   '- Use `list_agent_roles` (read-only) to inspect the standard role templates defined in SQLite before creating or re-assigning an Agent.',
-  '- Use `create_agent` to create a persistent Agent deterministically from the two-layer DB templates (auto-generating `workbench/agents/<id>/AGENTS.md` and `memory.md`). `role` MUST match an existing DB role name from `list_agent_roles`; inventing new roles is rejected.',
+  '- Use `create_agent` (coordinator-only) to create a persistent Agent deterministically from the two-layer DB templates (auto-generating `workbench/agents/<id>/AGENTS.md` and `memory.md`). Requires `callerSessionId` belonging to an active `总控` agent (non-coordinator calls are rejected with `FORBIDDEN_COORDINATOR_ONLY`). `role` MUST match an existing DB role name from `list_agent_roles`; inventing new roles is rejected.',
   '- Use `update_agent` to update an Agent\'s `name`, `status` (`active` | `archived`), `avatarPokemonId`, `role` (must also exist in DB role templates), `provider`, `sessionId`, or `launchCwd`.',
   '- Use `bind_project_member` / `unbind_project_member` to add or remove an Agent from a project (automatically syncing the corresponding project group chat membership).',
-  '- Coordinator-only role template tools: `create_agent_role` and `update_agent_role` are strictly restricted to the active coordinator (`总控`, i.e. 星期五) and require `callerSessionId`. Ordinary members MUST NOT call them (non-coordinator, archived, missing, or unknown session calls are rejected with `FORBIDDEN_COORDINATOR_ONLY`). Optional `syncToRemoteNodes: true` syncs the role template to online paired remote nodes.',
+  '- Coordinator-only governance tools: `create_agent`, `create_agent_role`, and `update_agent_role` are strictly restricted to the active coordinator (`总控`, i.e. 星期五) and require `callerSessionId`. Ordinary members MUST NOT call them (non-coordinator, archived, missing, or unknown session calls are rejected with `FORBIDDEN_COORDINATOR_ONLY`). Optional `syncToRemoteNodes: true` on role tools syncs the role template to online paired remote nodes.',
   '- Permission redline: role deletion and Agent deletion are intentionally NOT exposed via MCP and remain restricted to manual human operation in the web UI.',
 ].join('\n');
 
@@ -590,10 +590,13 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
   mcpServer.registerTool(
     'create_agent',
     {
-      title: 'Create Persistent Agent',
+      title: 'Create Persistent Agent (Coordinator Only)',
       description:
-        'Deterministically create a persistent Agent from the two-layer DB templates, automatically generating `workbench/agents/<id>/AGENTS.md` and `memory.md`. `role` MUST match an existing role returned by `list_agent_roles` (inventing custom roles is rejected).',
+        'Coordinator-only (`总控` / 星期五): deterministically create a persistent Agent from the two-layer DB templates, automatically generating `workbench/agents/<id>/AGENTS.md` and `memory.md`. Requires `callerSessionId` belonging to an active `总控` agent; non-coordinator calls are rejected with `FORBIDDEN_COORDINATOR_ONLY`. `role` MUST match an existing role returned by `list_agent_roles` (inventing custom roles is rejected).',
       inputSchema: {
+        callerSessionId: z
+          .string()
+          .describe('Required: caller\'s own session ID (must match an active `总控` coordinator agent in local `workbench_agents`).'),
         name: z.string().min(1).describe('Human-readable display name of the Agent (e.g. "后端小蓝").'),
         role: z
           .string()
@@ -637,6 +640,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     },
     async (args) => {
       try {
+        assertCoordinatorCaller(agentsService, args.callerSessionId);
         const validation = validateExistingRoleName(agentsService, args.role);
         if (!validation.ok) {
           return mcpError('INVALID_AGENT_ROLE', validation.error, {

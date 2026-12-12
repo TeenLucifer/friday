@@ -415,6 +415,14 @@ export function createGroupChatRouter(
 
   router.post('/channels/dm', asyncHandler(async (request, response) => {
     const body = readBody(request);
+    if ('toNodeId' in body && body.toNodeId !== undefined && body.toNodeId !== null) {
+      if (typeof body.toNodeId !== 'string' || !body.toNodeId.trim()) {
+        throw new AppError('toNodeId must be a valid permanent peerId', {
+          code: 'INVALID_DM_TARGET',
+          statusCode: 400,
+        });
+      }
+    }
     const result = await service.ensureDmChannel({
       toTaskId: readOptionalString(body.toTaskId),
       toNodeId: readOptionalString(body.toNodeId),
@@ -496,6 +504,12 @@ export function createGroupChatRouter(
 
   router.post('/read', asyncHandler(async (request, response) => {
     const body = readBody(request);
+    if ('channelId' in body && (typeof body.channelId !== 'string' || !body.channelId.trim())) {
+      throw new AppError('channelId must be a non-empty string', {
+        code: 'INVALID_CHANNEL_ID',
+        statusCode: 400,
+      });
+    }
     const channelId = readOptionalString(body.channelId) ?? MAIN_GROUP_CHANNEL_ID;
     const readerId = readOptionalString(body.readerId) ?? USER_READER_ID;
     const lastReadSortKey = readOptionalString(body.lastReadSortKey);

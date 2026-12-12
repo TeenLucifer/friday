@@ -213,3 +213,58 @@ test('createGitRouter aborts git subprocesses exceeding maxBufferBytes', async (
   assert.equal(killed, true);
   assert.match(String(body.details ?? ''), /maxBuffer/i);
 });
+
+test('B36 GET /api/git/commits honors query.path for multi-repo workspaces and rejects relative traversal', async () => {
+  const seenCwds: string[] = [];
+  const fakeSpawn = ((_cmd: string, args: string[], options?: { cwd?: string }) => {
+    const cwd = options?.cwd ?? '';
+    seenCwds.push(cwd);
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      kill: () => boolean;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => true;
+
+    queueMicrotask(() => {
+      if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') {
+        child.stdout.emit('data', Buffer.from('true\n'));
+      } else if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+        child.stdout.emit('data', Buffer.from(`${cwd}\n`));
+      } else if (args[0] === 'log') {
+        const line = ['abc123', '', 'HEAD -> main', 'Bob', 'b@x.com', '2026-12-12T00:00:00Z', 'init b'].join('\x1f');
+        child.stdout.emit('data', Buffer.from(`${line}\n 1 file changed, 1 insertion(+)\n`));
+      }
+      child.emit('close', 0);
+    });
+    return child;
+  }) as unknown as typeof import('cross-spawn');
+
+  const router = createGitRouter({
+    fileSystem: {
+      access: async () => undefined,
+      realpath: async (p: string) => p,
+    } as unknown as typeof import('node:fs/promises'),
+    spawnProcess: fakeSpawn,
+    resolveProjectPathById: () => '/workbench',
+  });
+
+  const subRepoPath = '/workbench/demo-repo-b';
+  const { status, body } = await runGitRouteRequest(
+    router,
+    `/api/git/commits?project=demo&path=${encodeURIComponent(subRepoPath)}`,
+  );
+  assert.equal(status, 200);
+  assert.ok(seenCwds.length >= 3);
+  assert.ok(seenCwds.every((cwd) => cwd === subRepoPath));
+  const commits = body.commits as Array<{ hash: string; message: string }>;
+  assert.equal(commits.length, 1);
+  assert.equal(commits[0]?.hash, 'abc123');
+  assert.equal(commits[0]?.message, 'init b');
+
+  // Relative traversal outside project root must be rejected with 403.
+  const traversal = await runGitRouteRequest(router, '/api/git/commits?project=demo&path=..%2Foutside');
+  assert.equal(traversal.status, 403);
+});

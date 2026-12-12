@@ -1190,6 +1190,7 @@ export type GroupMessageImageAttachment = {
   name: string;
   nodeId?: string;
   originalPath?: string;
+  localPath?: string;
   sha256?: string;
   mimeType?: string;
   blobUrl?: string;

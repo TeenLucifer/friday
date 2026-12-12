@@ -422,6 +422,16 @@ app.use('/api/user', authenticateToken, parseAuthenticatedBody, userRoutes);
 // Unified provider routes (protected)
 app.use('/api/providers', authenticateToken, parseAuthenticatedBody, providerRoutes);
 
+// Unknown /api/* routes must return structured 404 JSON instead of falling through to SPA index.html.
+app.use('/api', (req, res) => {
+    res.status(404).json({
+        error: 'API endpoint not found',
+        code: 'API_NOT_FOUND',
+        method: req.method,
+        path: req.originalUrl,
+    });
+});
+
 // Serve static public assets
 app.use(express.static(path.join(APP_ROOT, 'public')));
 

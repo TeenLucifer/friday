@@ -1,3 +1,5 @@
+import { promises as fsPromises } from 'node:fs';
+
 import express from 'express';
 import multer from 'multer';
 
@@ -14,7 +16,7 @@ import {
 } from '@/modules/assets/services/image-assets.service.js';
 
 const router = express.Router();
-const IMAGE_UPLOAD_LIMITS = { fileSize: 5 * 1024 * 1024, files: 5 };
+const IMAGE_UPLOAD_LIMITS = { fileSize: 15 * 1024 * 1024, files: 5 };
 const FILE_UPLOAD_LIMITS = { fileSize: 10 * 1024 * 1024, files: 10 };
 
 // Multer writes uploads straight into the global assets folder; the service
@@ -32,10 +34,29 @@ const storage = multer.diskStorage({
   },
 });
 
+function inferAllowedImageMimeFromFilename(originalname: string): string | null {
+  const lower = originalname.trim().toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return null;
+}
+
 const upload = multer({
   storage,
   fileFilter: (req, file, cb) => {
     if (isAllowedImageMimeType(file.mimetype)) {
+      cb(null, true);
+      return;
+    }
+    const normalizedMime = (file.mimetype || '').trim().toLowerCase();
+    const inferredMime =
+      !normalizedMime || normalizedMime === 'application/octet-stream'
+        ? inferAllowedImageMimeFromFilename(file.originalname || '')
+        : null;
+    if (inferredMime) {
+      file.mimetype = inferredMime;
       cb(null, true);
     } else {
       cb(createInvalidImageTypeError());
@@ -55,10 +76,27 @@ const attachmentUpload = multer({
  */
 router.post('/images', createAssetUploadMiddleware(upload.array('images', IMAGE_UPLOAD_LIMITS.files), {
   kind: 'images', maxBytes: IMAGE_UPLOAD_LIMITS.fileSize, maxFiles: IMAGE_UPLOAD_LIMITS.files,
-}), (req, res) => {
+}), async (req, res) => {
   const files = Array.isArray(req.files) ? req.files : [];
   if (files.length === 0) {
     return res.status(400).json({ error: 'No image files provided' });
+  }
+
+  const hasEmptyFile = files.some((file) => !Number.isFinite(file.size) || file.size <= 0);
+  if (hasEmptyFile) {
+    await Promise.all(files.map(async (file) => {
+      if (typeof file.path === 'string' && file.path) {
+        try {
+          await fsPromises.unlink(file.path);
+        } catch {
+          // Ignore cleanup errors if the uploaded file was already removed.
+        }
+      }
+    }));
+    return res.status(400).json({
+      code: 'UPLOAD_EMPTY_FILE',
+      error: 'Image file cannot be empty (0 bytes)',
+    });
   }
 
   res.json({ images: buildStoredImageRecords(files) });

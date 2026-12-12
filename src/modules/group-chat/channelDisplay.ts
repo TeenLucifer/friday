@@ -42,12 +42,22 @@ function doesMemberMatchParticipant(
   participant: GroupChannelParticipant,
 ): boolean {
   if (participant.kind === 'user') return false;
-  const pTaskId = participant.taskId?.trim() || '';
-  const mTaskId = member.taskId?.trim() || '';
-  if (!pTaskId || pTaskId !== mTaskId) return false;
   if (normalizeParticipantNodeId(participant.nodeId) !== normalizeParticipantNodeId(member.nodeId)) {
     return false;
   }
+  const pWithMeta = participant as ParticipantWithAgentMeta;
+  const pAgentId = pWithMeta.agentId?.trim() || extractAgentIdFromKey(participant.key) || '';
+  const mAgentId = member.agentId?.trim() || '';
+  if (pAgentId && mAgentId) {
+    return pAgentId === mAgentId;
+  }
+  const pKey = participant.key?.trim() || '';
+  if (pKey && member.mentionId?.trim() === pKey) {
+    return true;
+  }
+  const pTaskId = participant.taskId?.trim() || '';
+  const mTaskId = member.taskId?.trim() || '';
+  if (!pTaskId || pTaskId !== mTaskId) return false;
   const pSessionId = participant.sessionId?.trim() || '';
   if (pSessionId) {
     return (member.sessionId?.trim() || '') === pSessionId;
@@ -268,12 +278,44 @@ export function resolveParticipantStatus(
   _options?: ResolveParticipantStatusOptions,
 ): ParticipantLiveStatus | null {
   if (!participant || participant.kind === 'user' || !members) return null;
-  const targetTaskId = participant.taskId?.trim() || '';
-  if (!targetTaskId) return null;
 
   const targetNodeId = normalizeParticipantNodeId(participant.nodeId);
+  const pWithMeta = participant as ParticipantWithAgentMeta;
+  const targetAgentId = pWithMeta.agentId?.trim() || extractAgentIdFromKey(participant.key) || '';
+  const targetMentionKey = participant.key?.trim() || '';
+  const targetTaskId = participant.taskId?.trim() || '';
   const targetSessionId = participant.sessionId?.trim() || '';
 
+  if (!targetAgentId && !targetTaskId && !targetMentionKey) return null;
+
+  // B28: Pass 1 — Match by authoritative `(nodeId, agentId)` or `mentionId` first so a stale
+  // `participant.sessionId` left on an older DM/channel never grays out a live agent.
+  if (targetAgentId || targetMentionKey.startsWith('agent:')) {
+    let matchedAnyByAgent = false;
+    let hasAliveByAgent = false;
+    for (const member of members) {
+      if (normalizeParticipantNodeId(member.nodeId) !== targetNodeId) continue;
+      const agentMatched = Boolean(targetAgentId && member.agentId?.trim() === targetAgentId);
+      const mentionMatched = Boolean(targetMentionKey && member.mentionId?.trim() === targetMentionKey);
+      if (!agentMatched && !mentionMatched) continue;
+      matchedAnyByAgent = true;
+      const isAlive = Boolean(member.alive);
+      if (isAlive && Boolean(member.busy)) {
+        return 'busy';
+      }
+      if (isAlive) {
+        hasAliveByAgent = true;
+      }
+    }
+    if (matchedAnyByAgent) {
+      return hasAliveByAgent ? 'idle' : 'offline';
+    }
+  }
+
+  // Pass 2 — Fallback for non-agent / legacy task-or-session scoped participants.
+  if (!targetTaskId) return 'offline';
+
+  let matchedAnyByTaskSession = false;
   let hasAlive = false;
   for (const member of members) {
     if (member.taskId?.trim() !== targetTaskId) continue;
@@ -281,12 +323,28 @@ export function resolveParticipantStatus(
     if (memberNodeId !== targetNodeId) continue;
     if (targetSessionId && (member.sessionId?.trim() || '') !== targetSessionId) continue;
 
+    matchedAnyByTaskSession = true;
     const isAlive = Boolean(member.alive);
     if (isAlive && Boolean(member.busy)) {
       return 'busy';
     }
     if (isAlive) {
       hasAlive = true;
+    }
+  }
+
+  // If an owner/coordinator participant had a stale sessionId and matched nothing, check live owners on that node.
+  if (!matchedAnyByTaskSession && targetSessionId && isOwnerParticipant(participant)) {
+    for (const member of members) {
+      if (normalizeParticipantNodeId(member.nodeId) !== targetNodeId) continue;
+      if (member.role !== 'owner' && member.taskId?.trim() !== '_friday') continue;
+      const isAlive = Boolean(member.alive);
+      if (isAlive && Boolean(member.busy)) {
+        return 'busy';
+      }
+      if (isAlive) {
+        hasAlive = true;
+      }
     }
   }
 

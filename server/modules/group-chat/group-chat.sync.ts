@@ -13,7 +13,7 @@ import {
   type NodesService,
   type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
-import type { SyncService } from '@/modules/sync/index.js';
+import { isValidSha256, type SyncService } from '@/modules/sync/index.js';
 import { attachWebSocketHeartbeat, WS_OPEN_STATE } from '@/modules/websocket/index.js';
 import type {
   GroupMemberPtyState,
@@ -53,7 +53,18 @@ export type GroupChatSyncManagerDependencies = {
   groupChatService: GroupChatService;
   syncService: SyncService;
   nodesService?: Pick<NodesService, 'listStoredRemoteNodes' | 'onNodesChanged' | 'getSelfId'>
-    & Partial<Pick<NodesService, 'markNodeStatus' | 'getSelfDisplayName' | 'getLocalPlatform'>>;
+    & Partial<
+      Pick<
+        NodesService,
+        | 'markNodeStatus'
+        | 'isPeerOnline'
+        | 'getSelfDisplayName'
+        | 'getLocalPlatform'
+        | 'getLocalLanUrls'
+        | 'triggerPeerHandshake'
+        | 'reconcilePeerUrlsFromSync'
+      >
+    >;
   createWebSocket?: GroupSyncSocketFactory;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
@@ -263,8 +274,15 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   let started = false;
   let unsubscribeLocalOp: (() => void) | null = null;
   let unsubscribeNodesChanged: (() => void) | null = null;
+  let unsubscribeBlobReady: (() => void) | null = null;
+
+  function extractSocketRemoteAddress(ws: WebSocket): string | undefined {
+    const raw = (ws as unknown as { _socket?: { remoteAddress?: unknown } })._socket?.remoteAddress;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  }
 
   function buildHelloFrame(type: 'hello' | 'hello_ack'): Record<string, unknown> {
+    const urls = nodesService?.getLocalLanUrls?.() ?? [];
     return {
       type,
       version: 3,
@@ -272,9 +290,39 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       instanceEpoch: syncService.getInstanceEpoch(),
       displayName: nodesService?.getSelfDisplayName?.() ?? syncService.getSelfPeerId(),
       platform: nodesService?.getLocalPlatform?.() ?? process.platform,
+      ...(urls.length > 0 ? { urls } : {}),
       watermarks: syncService.getWatermarks(),
       capabilities: [GROUP_SYNC_CAPABILITY_SYNC_V3, GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
     };
+  }
+
+  function broadcastBlobReady(sha256: string, mimeType?: string): void {
+    const clean = sha256.trim().toLowerCase();
+    if (!isValidSha256(clean)) return;
+    const sentPeerIds = new Set<string>();
+    const frame = {
+      type: 'blob_ready',
+      sha256: clean,
+      ...(mimeType ? { mimeType } : {}),
+    };
+
+    for (const conn of outboundConnections.values()) {
+      if (!conn.handshakeComplete || !conn.ws || conn.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = conn.remotePeerId || conn.node.peerId || conn.node.id;
+      if (sentPeerIds.has(peerId)) continue;
+      if (sendJson(conn.ws, frame)) {
+        sentPeerIds.add(peerId);
+      }
+    }
+
+    for (const peer of inboundPeers) {
+      if (!peer.greeted || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = peer.peerId;
+      if (peerId && sentPeerIds.has(peerId)) continue;
+      if (sendJson(peer.ws, frame) && peerId) {
+        sentPeerIds.add(peerId);
+      }
+    }
   }
 
   /** Streams all ops missing from `peerWatermarks` across ALL known origins (including 3rd-party offline peers). */
@@ -486,6 +534,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     context: {
       onPeerIdentified: (peerId: string, capabilities: string[]) => void;
       isInbound: boolean;
+      remoteAddress?: string;
+      onOutboundHandshakeComplete?: () => void;
     },
   ): void {
     const type = typeof raw.type === 'string' ? raw.type : '';
@@ -502,13 +552,39 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       context.onPeerIdentified(remotePeerId, capabilities);
       nodesService?.markNodeStatus?.(remotePeerId, 'online');
 
+      // B32: Reconcile peer URL immediately when remote IP or advertised URLs changed.
+      const remoteUrls = Array.isArray(raw.urls)
+        ? raw.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        : [];
+      if (remoteUrls.length > 0 || context.remoteAddress) {
+        void nodesService
+          ?.reconcilePeerUrlsFromSync?.(remotePeerId, remoteUrls, {
+            ...(context.remoteAddress ? { remoteAddress: context.remoteAddress } : {}),
+          })
+          .catch(() => undefined);
+      }
+
       if (type === 'hello' && context.isInbound) {
         sendJson(ws, buildHelloFrame('hello_ack'));
+      } else if (type === 'hello_ack' && !context.isInbound) {
+        context.onOutboundHandshakeComplete?.();
       }
 
       const peerWatermarks = parseWatermarks(raw.watermarks);
       sendMissingOpsToPeer(ws, peerWatermarks, remotePeerId);
+      syncService.blobStore.resetRetryState?.();
       syncService.triggerMissingBlobPull();
+      return;
+    }
+
+    if (type === 'blob_ready') {
+      const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim().toLowerCase() : '';
+      if (!isValidSha256(sha256)) return;
+      const localBlob = syncService.repository.getBlob(sha256);
+      if (localBlob && localBlob.status === 'missing') {
+        syncService.blobStore.resetRetryState?.(sha256);
+        syncService.triggerMissingBlobPull();
+      }
       return;
     }
 
@@ -565,7 +641,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   }
 
   /** Accepts an inbound `/ws/group-sync` connection from a paired peer. */
-  function handleSyncConnection(ws: WebSocket): void {
+  function handleSyncConnection(ws: WebSocket, remoteAddressOverride?: string): void {
     const entry: PeerSocketEntry = {
       ws,
       direction: 'inbound',
@@ -574,6 +650,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       greeted: false,
       connectedAt: Date.now(),
     };
+    const remoteAddress = remoteAddressOverride?.trim() || extractSocketRemoteAddress(ws);
     inboundPeers.add(entry);
     const stopHeartbeat = typeof ws.ping === 'function' ? attachWebSocketHeartbeat(ws, 15_000) : null;
 
@@ -584,6 +661,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         if (!parsed || typeof parsed !== 'object') return;
         handleIncomingSyncFrame(ws, parsed, {
           isInbound: true,
+          ...(remoteAddress ? { remoteAddress } : {}),
           onPeerIdentified: (peerId, capabilities) => {
             entry.peerId = peerId;
             entry.greeted = true;
@@ -673,6 +751,10 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
             conn.handshakeComplete = true;
             conn.state = 'connected';
             conn.capabilities = new Set(capabilities);
+          },
+          onOutboundHandshakeComplete: () => {
+            // B32: Force reciprocal peer handshake on outbound WS (re)connect so our latest LAN URLs reach the peer immediately.
+            void nodesService?.triggerPeerHandshake?.(conn.node, { force: true }).catch(() => undefined);
           },
         });
       } catch {
@@ -929,6 +1011,24 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   function start(): void {
     if (started) return;
     started = true;
+    syncService.blobStore.configurePeerSource?.({
+      getSelfPeerId: () => syncService.getSelfPeerId(),
+      getOnlinePeers: () =>
+        (nodesService?.listStoredRemoteNodes?.() ?? [])
+          .filter((node) => {
+            const pid = node.peerId || node.id;
+            return Boolean(pid && (hasAnyLiveConnectionForPeer(pid) || nodesService?.isPeerOnline?.(pid)));
+          })
+          .map((node) => ({
+            peerId: node.peerId || node.id,
+            url: node.url,
+            token: node.token,
+            insecureTls: node.insecureTls,
+          })),
+    });
+    unsubscribeBlobReady = syncService.blobStore.onBlobReady?.((blob) => {
+      broadcastBlobReady(blob.sha256, blob.mimeType);
+    }) ?? null;
     unsubscribeLocalOp = syncService.onLocalOpEmitted((op) => {
       broadcastLiveOp(op);
     });
@@ -944,6 +1044,9 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
 
   function stop(): void {
     started = false;
+    unsubscribeBlobReady?.();
+    unsubscribeBlobReady = null;
+    syncService.blobStore.stop?.();
     unsubscribeLocalOp?.();
     unsubscribeLocalOp = null;
     unsubscribeNodesChanged?.();

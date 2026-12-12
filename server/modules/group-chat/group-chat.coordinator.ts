@@ -109,6 +109,8 @@ const MAX_DM_HOP_STATES = 500;
 const WAKEUP_FAILURE_BACKOFF_INITIAL_MS = 1_000;
 const WAKEUP_FAILURE_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS = 10_000;
+const DEFAULT_BLOB_WAIT_MAX_MS = 6_000;
+const DEFAULT_BLOB_WAIT_POLL_MS = 100;
 const INITIAL_DM_WAKEUP_WINDOW_MS = 10 * 60 * 1_000;
 const INITIAL_DM_WAKEUP_MAX_MESSAGES = 8;
 const MAX_REPLAYED_MESSAGE_IDS = 5_000;
@@ -168,6 +170,10 @@ export type GroupChatCoordinatorDependencies = {
   maxAgentDmHops?: number;
   agentDmHopWindowMs?: number;
   onboardingDedupeWindowMs?: number;
+  /** Bounded max wait before building wakeup prompt when remote image blobs are still syncing. */
+  blobWaitMaxMs?: number;
+  /** Short poll interval while waiting for pending image blobs to become ready. */
+  blobWaitPollIntervalMs?: number;
   now?: () => number;
 };
 
@@ -300,6 +306,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     maxAgentDmHops = DEFAULT_MAX_AGENT_DM_HOPS,
     agentDmHopWindowMs = DEFAULT_AGENT_DM_HOP_WINDOW_MS,
     onboardingDedupeWindowMs = DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS,
+    blobWaitMaxMs = DEFAULT_BLOB_WAIT_MAX_MS,
+    blobWaitPollIntervalMs = DEFAULT_BLOB_WAIT_POLL_MS,
     now = () => Date.now(),
   } = dependencies;
   const hasCustomSnapshotProvider = Boolean(
@@ -656,10 +664,23 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           ?? localCoords[0]
           ?? null;
       }
+      if (taskId) {
+        const byTaskAsAgentId = localAgents.find((agent) => agent.id === taskId);
+        if (byTaskAsAgentId) return byTaskAsAgentId;
+      }
       return null;
     };
     const agentRecord = resolveAgentRecordForWakeup();
-    const cleanPinnedSession = effectiveRawPinnedSession || agentRecord?.sessionId?.trim() || undefined;
+    const rawAuthoritativeSession = agentRecord?.sessionId?.trim() || undefined;
+    const authoritativeAgentSession =
+      rawAuthoritativeSession && !clearedInvalidSessionIds.has(rawAuthoritativeSession.toLowerCase())
+        ? rawAuthoritativeSession
+        : undefined;
+    // B28: For any known persistent agent in `workbench_agents`, ALWAYS prefer its current
+    // authoritative `sessionId` over any stale `pinnedSessionId` carried on channel participants.
+    const cleanPinnedSession = agentRecord
+      ? authoritativeAgentSession
+      : effectiveRawPinnedSession;
     const wakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
 
     if (flushInFlightKeys.has(wakeKey)) {
@@ -1049,9 +1070,19 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           projectContextTask = task;
         }
       }
-      const hydratedUnread = unread;
+      // B40-B2/B3: Bounded wait (up to 6s) for pending cross-node image blobs before building
+      // the wakeup prompt, then re-hydrate messages so `artifacts` carry local readable paths.
+      const blobWait = typeof groupChatService.waitForMessageBlobsReady === 'function'
+        ? await groupChatService.waitForMessageBlobsReady(unread, {
+            maxWaitMs: blobWaitMaxMs,
+            pollIntervalMs: blobWaitPollIntervalMs,
+          })
+        : { allReady: true, pendingSha256s: [] };
+      const hydratedUnread = typeof groupChatService.hydrateMessages === 'function'
+        ? groupChatService.hydrateMessages(unread)
+        : unread;
       const promptNowMs = now();
-      const prompt = !isDmChannel && !isProjectGroupChannel && taskId === OWNER_TASK_ID
+      const basePrompt = !isDmChannel && !isProjectGroupChannel && taskId === OWNER_TASK_ID
         ? buildOwnerWakeupPrompt(hydratedUnread, { targetSessionId: cleanPinnedSession, nowMs: promptNowMs })
         : isMainGroupMemberMention
           ? buildMainGroupUserMentionPrompt({
@@ -1083,6 +1114,9 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 hasEarlierHistory: selectedDmHasEarlierHistory,
                 nowMs: promptNowMs,
               });
+      const prompt = blobWait.allReady
+        ? basePrompt
+        : `${basePrompt}\n（注：图片仍在同步中，可稍后重调 read_group_messages 获取最新本地路径）`;
       const cwd = cleanAgentId || !task
         ? resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
         : resolveTaskLaunchCwd(task, workbenchRoot, { isNewSession: !targetSessionId });
@@ -1914,7 +1948,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         const channel = meta.channel ?? groupChatService.repository.getChannelById(channelId);
         if (!channel || channel.kind !== 'dm') return;
 
-        const targets = resolveDmWakeTargets(message, channel, { selfPeerId });
+        const targets = resolveDmWakeTargets(message, channel, { selfPeerId, localAgents });
         if (targets.length === 0) {
           if (message.senderType === 'user' || message.senderType === 'owner') {
             dmHopStates.delete(channel.id);

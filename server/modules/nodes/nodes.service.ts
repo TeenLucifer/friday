@@ -683,6 +683,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
   const lastKnownStatus = new Map<string, 'online' | 'offline'>();
   const handshakedPeerSignature = new Map<string, { signature: string; attemptedAt: number }>();
+  const urlReconcileInFlight = new Set<string>();
   let liveSyncConnectionChecker: ((peerId: string) => boolean) | null = options.hasLiveSyncConnection ?? null;
   let fallbackSelfId: string | null = null;
   let cachedStore: {
@@ -1523,6 +1524,159 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     return sanitizeRemoteNode(updated, 'online');
   }
 
+  function normalizeRemoteIpAddress(raw?: string): string | null {
+    if (typeof raw !== 'string') return null;
+    let clean = raw.trim();
+    if (!clean) return null;
+    if (clean.startsWith('::ffff:')) {
+      clean = clean.slice('::ffff:'.length);
+    }
+    if (clean.startsWith('[') && clean.endsWith(']')) {
+      clean = clean.slice(1, -1);
+    }
+    const zoneIdx = clean.indexOf('%');
+    if (zoneIdx > 0) {
+      clean = clean.slice(0, zoneIdx);
+    }
+    if (!clean || clean === '0.0.0.0' || clean === '::') return null;
+    return clean;
+  }
+
+  function isLoopbackHost(host: string): boolean {
+    const lower = host.toLowerCase();
+    return lower === 'localhost' || lower === '::1' || lower.startsWith('127.');
+  }
+
+  /**
+   * B32: Fast IP-change recovery on inbound/outbound `/ws/group-sync` handshakes.
+   * When a paired peer reconnects from a new IP or advertises updated URLs, probes the new
+   * candidate(s) (verifying token + peerId) and atomically updates `nodes.json` in seconds
+   * instead of waiting 25s-120s for periodic probing.
+   */
+  async function reconcilePeerUrlsFromSync(
+    peerId: string,
+    candidateUrls: readonly string[],
+    options?: { remoteAddress?: string },
+  ): Promise<boolean> {
+    const cleanPeerId = peerId.trim();
+    if (!cleanPeerId || cleanPeerId === getSelfId()) return false;
+    const existing = getStoredNodeById(cleanPeerId);
+    if (!existing) return false;
+    if (urlReconcileInFlight.has(cleanPeerId)) return false;
+
+    let existingParsed: URL;
+    try {
+      existingParsed = new URL(existing.url);
+    } catch {
+      return false;
+    }
+    const existingHost = existingParsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const remoteIp = normalizeRemoteIpAddress(options?.remoteAddress);
+    const remoteIpUsable = Boolean(
+      remoteIp && (!isLoopbackHost(remoteIp) || isLoopbackHost(existingHost)),
+    );
+    const remoteIpDiffers = Boolean(remoteIpUsable && remoteIp!.toLowerCase() !== existingHost);
+
+    const validPeerUrls: string[] = [];
+    for (const raw of candidateUrls) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      try {
+        const normalized = validateNodeUrl(raw);
+        if (!validPeerUrls.includes(normalized)) {
+          validPeerUrls.push(normalized);
+        }
+      } catch {
+        // Ignore malformed candidate URLs.
+      }
+    }
+
+    const advertisedChanged = validPeerUrls.length > 0 && !validPeerUrls.includes(existing.url);
+    if (!remoteIpDiffers && !advertisedChanged) {
+      return false;
+    }
+
+    const probeOrder: string[] = [];
+    const pushCandidate = (url: string) => {
+      if (url === existing.url || probeOrder.includes(url)) return;
+      probeOrder.push(url);
+    };
+
+    if (remoteIpDiffers && remoteIp) {
+      // 1. Prefer an advertised URL whose hostname matches the live TCP socket remoteAddress.
+      for (const candidate of validPeerUrls) {
+        try {
+          const host = new URL(candidate).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          if (host === remoteIp.toLowerCase()) {
+            pushCandidate(candidate);
+          }
+        } catch {
+          // Ignore parse errors.
+        }
+      }
+      // 2. Also synthesize a candidate from the live socket IP + stored protocol/port/pathname.
+      const hostSegment = remoteIp.includes(':') ? `[${remoteIp}]` : remoteIp;
+      const portSegment = existingParsed.port ? `:${existingParsed.port}` : '';
+      const pathSegment = existingParsed.pathname.replace(/\/+$/, '');
+      try {
+        pushCandidate(validateNodeUrl(`${existingParsed.protocol}//${hostSegment}${portSegment}${pathSegment}`));
+      } catch {
+        // Ignore invalid synthesized URL.
+      }
+    }
+
+    for (const candidate of validPeerUrls) {
+      pushCandidate(candidate);
+    }
+
+    if (probeOrder.length === 0) return false;
+
+    urlReconcileInFlight.add(cleanPeerId);
+    try {
+      for (const candidateUrl of probeOrder) {
+        const probe = await probeNode(
+          { url: candidateUrl, token: existing.token, insecureTls: existing.insecureTls },
+          probeTimeoutMs,
+        ).catch((): NodeProbeResult => ({ ok: false, latencyMs: 0 }));
+
+        if (!probe.ok) continue;
+        if (probe.peerId && isValidPeerId(probe.peerId) && probe.peerId.trim() !== cleanPeerId) {
+          continue;
+        }
+
+        const latestStore = readStore();
+        const idx = latestStore.nodes.findIndex(
+          (item) => item.id === cleanPeerId || item.peerId === cleanPeerId,
+        );
+        if (idx < 0) return false;
+        const current = latestStore.nodes[idx];
+        const nextHostname = probe.machineName?.trim() || current.remoteHostname;
+        const nextPlatform = probe.platform?.trim() || current.platform;
+        if (
+          current.url === candidateUrl
+          && current.remoteHostname === nextHostname
+          && current.platform === nextPlatform
+        ) {
+          return false;
+        }
+        const updated: StoredRemoteNode = {
+          ...current,
+          url: candidateUrl,
+          ...(nextHostname ? { remoteHostname: nextHostname } : {}),
+          ...(nextPlatform ? { platform: nextPlatform } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        const nextNodes = latestStore.nodes.map((item, i) => (i === idx ? updated : item));
+        writeStore({ ...latestStore, nodes: nextNodes });
+        markNodeStatus(cleanPeerId, 'online');
+        emitNodesChanged(nextNodes);
+        return true;
+      }
+      return false;
+    } finally {
+      urlReconcileInFlight.delete(cleanPeerId);
+    }
+  }
+
   async function syncPairedPeersOnBoot(): Promise<void> {
     const stored = listStoredRemoteNodes();
     if (stored.length === 0) return;
@@ -1759,6 +1913,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     deleteNode,
     testConnection,
     handlePeerHandshake,
+    triggerPeerHandshake,
+    reconcilePeerUrlsFromSync,
     refreshPairedNodeUrl,
     syncPairedPeersOnBoot,
     probeNode,

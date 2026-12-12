@@ -604,7 +604,11 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     }
 
     try {
-      const projectPath = await getActualProjectPath(project);
+      const projectPath = await resolveGitStatusPath(
+        await getActualProjectPath(project),
+        readQueryString(req.query.path),
+        (candidate) => fs.realpath(candidate),
+      );
       await validateGitRepository(projectPath);
       const parsedLimit = Number.parseInt(limit, 10);
       const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
@@ -630,6 +634,10 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       res.json({ commits: parseGitLogWithStats(stdout) });
     } catch (error) {
       console.error('Git commits error:', error);
+      if (error instanceof AppError && error.code === 'INVALID_GIT_STATUS_PATH') {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
       res.json({ error: getErrorMessage(error) });
     }
   });

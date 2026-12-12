@@ -1575,10 +1575,20 @@ export function createTasksService(options: TasksServiceOptions) {
       && (queryOptions.scope === 'all' || (requestedNodeId && requestedNodeId !== nodeId)),
     );
     if (shouldIncludeRemote && syncService) {
-      const pairedPeerIds = nodesService?.listStoredRemoteNodes().map((n) => n.peerId || n.id) ?? [];
+      // B30: Include direct paired peers AND active 2-hop relay peers in `replicated_nodes`.
+      const visiblePeerSet = new Set<string>();
+      for (const rn of nodesService?.listStoredRemoteNodes() ?? []) {
+        const pid = (rn.peerId || rn.id || '').trim();
+        if (pid && pid !== nodeId) visiblePeerSet.add(pid);
+      }
+      for (const repNode of syncService.repository.listReplicatedNodes()) {
+        const pid = repNode.peerId?.trim();
+        if (pid && pid !== nodeId) visiblePeerSet.add(pid);
+      }
+      const visibleRemotePeers = [...visiblePeerSet];
       const targetRemotePeers = requestedNodeId && requestedNodeId !== nodeId
-        ? pairedPeerIds.filter((pid) => pid === requestedNodeId)
-        : pairedPeerIds;
+        ? visibleRemotePeers.filter((pid) => pid === requestedNodeId)
+        : visibleRemotePeers;
       if (targetRemotePeers.length > 0) {
         const repTasks = syncService.repository.listReplicatedTasks({
           ownerPeerIds: targetRemotePeers,

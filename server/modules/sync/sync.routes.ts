@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
-import { isValidSha256 } from '@/modules/sync/sync.blobs.js';
+import {
+  isValidSha256,
+  SYNC_BLOB_HOP_HEADER,
+  SYNC_BLOB_VISITED_HEADER,
+} from '@/modules/sync/sync.blobs.js';
 import type { SyncService } from '@/modules/sync/sync.service.js';
 import { AppError, asyncHandler } from '@/shared/utils.js';
 
@@ -49,7 +53,25 @@ export function createSyncRouter(service: SyncService): express.Router {
         statusCode: 400,
       });
     }
-    const blob = service.blobStore.getReadyBlob(sha256);
+    let blob = service.blobStore.getReadyBlob(sha256);
+    if (!blob) {
+      const rawHop = request.header(SYNC_BLOB_HOP_HEADER);
+      const parsedHop = rawHop ? Number.parseInt(rawHop, 10) : 0;
+      const hop = Number.isFinite(parsedHop) && parsedHop >= 0 ? parsedHop : 0;
+      const visitedPeerIds = (request.header(SYNC_BLOB_VISITED_HEADER) ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+      blob = await service.blobStore.ensureBlobReady(sha256, {
+        hop,
+        visitedPeerIds,
+        selfPeerId: service.getSelfPeerId(),
+        timeoutMs: 8_000,
+        onBlobReady: (readyBlob) => {
+          service.repository.recordBlobReady(readyBlob.sha256);
+        },
+      });
+    }
     if (!blob) {
       throw new AppError(`Blob "${sha256}" not found`, {
         code: 'BLOB_NOT_FOUND',

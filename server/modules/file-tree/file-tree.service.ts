@@ -3,6 +3,13 @@ import path from 'node:path';
 
 import ignore from 'ignore';
 
+import {
+  FRIDAY_DATA_DIR_NAME,
+  LEGACY_CLOUDCLI_DATA_DIR_NAME,
+  listFridayAssetDirectories,
+  resolveAgyDataDir,
+  resolveFridayDataDir,
+} from '@/shared/data-dir.js';
 import type {
   FileTreeDirectoryEntry,
   FileTreeNode,
@@ -171,6 +178,135 @@ function expandHomePath(inputPath: string): string {
     return path.join(os.homedir(), trimmed.slice(2));
   }
   return trimmed;
+}
+
+const SENSITIVE_SYSTEM_READ_ROOTS = [
+  '/etc',
+  '/private/etc',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/root',
+  '/var/db',
+  '/private/var/db',
+  'C:\\Windows\\System32\\config',
+  'C:\\Windows\\repair',
+  'C:\\System Volume Information',
+];
+
+const SENSITIVE_HOME_DIRECTORIES = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.docker',
+];
+
+const SENSITIVE_HOME_FILES = [
+  '.netrc',
+  '.npmrc',
+  '.git-credentials',
+  '.pypirc',
+  '.bash_history',
+  '.zsh_history',
+];
+
+const SENSITIVE_KEY_BASENAMES = new Set([
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+]);
+
+function hasParentTraversalSegment(inputPath: string): boolean {
+  return inputPath.split(/[\\/]+/).some((segment) => segment === '..');
+}
+
+function isSensitiveDataDirFilename(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return (
+    lower === 'nodes.json'
+    || lower.includes('token')
+    || lower.endsWith('.db')
+    || lower.endsWith('.db-wal')
+    || lower.endsWith('.db-shm')
+    || lower.endsWith('.sqlite')
+    || lower.endsWith('.sqlite3')
+    || lower.endsWith('.key')
+    || lower.endsWith('.pem')
+    || lower.endsWith('.p12')
+    || lower.endsWith('.pfx')
+  );
+}
+
+function isSensitiveReadPath(candidatePath: string, safeAssetRoots: readonly string[]): boolean {
+  const normalizedCandidate = normalizeProjectPath(path.resolve(candidatePath));
+  if (!normalizedCandidate) {
+    return true;
+  }
+
+  for (const sensitiveRoot of SENSITIVE_SYSTEM_READ_ROOTS) {
+    const normalizedRoot = normalizeProjectPath(sensitiveRoot);
+    if (normalizedRoot && isPathInsideRoot(normalizedRoot, normalizedCandidate, { allowEqual: true })) {
+      return true;
+    }
+  }
+
+  const baseName = path.basename(normalizedCandidate).toLowerCase();
+  if (SENSITIVE_KEY_BASENAMES.has(baseName)) {
+    return true;
+  }
+
+  const homeDir = normalizeProjectPath(os.homedir());
+  if (homeDir) {
+    for (const dirName of SENSITIVE_HOME_DIRECTORIES) {
+      if (isPathInsideRoot(path.join(homeDir, dirName), normalizedCandidate, { allowEqual: true })) {
+        return true;
+      }
+    }
+    for (const fileName of SENSITIVE_HOME_FILES) {
+      if (isPathInsideRoot(path.join(homeDir, fileName), normalizedCandidate, { allowEqual: true })) {
+        return true;
+      }
+    }
+  }
+
+  const dataDirs = Array.from(new Set([
+    normalizeProjectPath(resolveFridayDataDir()),
+    ...(homeDir
+      ? [
+          normalizeProjectPath(path.join(homeDir, FRIDAY_DATA_DIR_NAME)),
+          normalizeProjectPath(path.join(homeDir, LEGACY_CLOUDCLI_DATA_DIR_NAME)),
+        ]
+      : []),
+  ].filter(Boolean)));
+
+  for (const dataDir of dataDirs) {
+    if (isPathInsideRoot(dataDir, normalizedCandidate, { allowEqual: true })) {
+      const inSafeAssetRoot = safeAssetRoots.some((assetRoot) =>
+        isPathInsideRoot(assetRoot, normalizedCandidate, { allowEqual: false }),
+      );
+      if (!inSafeAssetRoot || isSensitiveDataDirFilename(baseName)) {
+        return true;
+      }
+    }
+  }
+
+  // Also guard `.friday` / `.cloudcli` hidden data directories located anywhere
+  // (e.g. containerized FRIDAY_DATA_DIR mounted under a custom path or /tmp).
+  const pathSegments = normalizedCandidate.split(/[\\/]+/).map((segment) => segment.toLowerCase());
+  const dataDirIdx = pathSegments.findIndex(
+    (segment) => segment === FRIDAY_DATA_DIR_NAME || segment === LEGACY_CLOUDCLI_DATA_DIR_NAME,
+  );
+  if (dataDirIdx !== -1) {
+    const nextSegment = pathSegments[dataDirIdx + 1];
+    if (nextSegment !== 'assets' || isSensitiveDataDirFilename(baseName)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function createConcurrencyLimiter(maximumConcurrency: number) {
@@ -399,33 +535,117 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
     }
   }
 
+  async function resolveCanonicalReadPath(candidatePath: string): Promise<string> {
+    const resolved = path.resolve(candidatePath);
+    try {
+      return await fileSystem.realpath(resolved);
+    } catch (error) {
+      const errorCode = readErrorCode(error);
+      if (errorCode === 'EACCES' || errorCode === 'EPERM' || errorCode === 'ELOOP') {
+        throw createFileTreeError('Permission denied', 403, errorCode);
+      }
+      if (errorCode !== 'ENOENT' && errorCode !== 'ENOTDIR') {
+        // Fake test filesystems without POSIX errno codes fall back to the lexical
+        // path, which is still checked against allowed roots and sensitive blocks.
+        return resolved;
+      }
+
+      // Walk up to the nearest existing ancestor so symlinks in parent segments
+      // are resolved before containment checks, while legitimate missing files
+      // inside an allowed root still reach ENOENT -> 404.
+      const tailSegments: string[] = [];
+      let current = resolved;
+      while (true) {
+        const parent = path.dirname(current);
+        if (parent === current) {
+          return resolved;
+        }
+        tailSegments.unshift(path.basename(current));
+        current = parent;
+        try {
+          const canonicalParent = await fileSystem.realpath(current);
+          return path.join(canonicalParent, ...tailSegments);
+        } catch (ancestorError) {
+          const ancestorCode = readErrorCode(ancestorError);
+          if (ancestorCode === 'EACCES' || ancestorCode === 'EPERM' || ancestorCode === 'ELOOP') {
+            throw createFileTreeError('Permission denied', 403, ancestorCode);
+          }
+          if (ancestorCode !== 'ENOENT' && ancestorCode !== 'ENOTDIR') {
+            return resolved;
+          }
+        }
+      }
+    }
+  }
+
+  async function expandCanonicalRoots(rawRoots: readonly string[]): Promise<string[]> {
+    const expanded = new Set<string>();
+    for (const rawRoot of rawRoots) {
+      const trimmed = rawRoot.trim();
+      if (!trimmed) continue;
+      const resolved = path.resolve(trimmed);
+      expanded.add(resolved);
+      try {
+        expanded.add(await fileSystem.realpath(resolved));
+      } catch {
+        // Missing or unresolvable optional roots keep only their lexical root.
+      }
+    }
+    return Array.from(expanded);
+  }
+
   /**
    * Resolves a path the viewer is allowed to read.
    *
-   * Authenticated workbench users may preview any valid absolute path on the
-   * host machine (including `~/` expansion and symlinks). Relative paths stay
-   * confined to the project root, and every write/delete/rename endpoint keeps
-   * using `resolvePathInsideProject` alone so nothing outside the project can
-   * be modified.
+   * Enforces strict read-boundary hardening (B35):
+   * - Rejects null bytes (400) and `..` path traversal segments (403);
+   * - Resolves symlinks via `realpath` before checking containment;
+   * - Hard-blocks sensitive system/credential directories and FRIDAY internal
+   *   data files (`~/.ssh`, `/etc`, `~/.friday` / `~/.cloudcli` DB/token/nodes);
+   * - Allows reads only under safe allowlisted roots (`projectRoot`,
+   *   `workspace.rootPath`, asset/artifact directories, and read-only temp/transcript roots).
    */
   async function resolveReadablePath(projectRoot: string, targetPath: string): Promise<string> {
     if (targetPath.includes('\0')) {
       throw createFileTreeError('Invalid file path', 400, 'INVALID_FILE_PATH');
     }
 
-    const expandedPath = expandHomePath(targetPath);
-    if (path.isAbsolute(expandedPath)) {
-      const absolutePath = path.resolve(expandedPath);
-      try {
-        return await fileSystem.realpath(absolutePath);
-      } catch {
-        // Fall back to the normalized absolute path so readTextFile/openFile
-        // map ENOENT, ENOTDIR, EACCES, and EISDIR consistently.
-        return absolutePath;
-      }
+    if (hasParentTraversalSegment(targetPath)) {
+      throw createFileTreeError('Path traversal is not allowed', 403, 'PATH_OUTSIDE_PROJECT');
     }
 
-    return resolvePathInsideProject(projectRoot, expandedPath);
+    const expandedPath = expandHomePath(targetPath);
+    const lexicalPath = path.isAbsolute(expandedPath)
+      ? path.resolve(expandedPath)
+      : resolvePathInsideProject(projectRoot, expandedPath);
+
+    const canonicalPath = await resolveCanonicalReadPath(lexicalPath);
+    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+
+    if (
+      isSensitiveReadPath(lexicalPath, safeAssetRoots)
+      || isSensitiveReadPath(canonicalPath, safeAssetRoots)
+    ) {
+      throw createFileTreeError('Access to sensitive path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
+    }
+
+    const allowedReadRoots = await expandCanonicalRoots([
+      projectRoot,
+      dependencies.workspace.rootPath,
+      ...safeAssetRoots,
+      path.join(resolveAgyDataDir(), 'brain'),
+    ]);
+
+    if (allowedReadRoots.some((root) => isPathInsideRoot(root, canonicalPath, { allowEqual: true }))) {
+      return canonicalPath;
+    }
+
+    const readOnlyResolved = await dependencies.workspace.resolveReadOnlyRootPath(canonicalPath);
+    if (readOnlyResolved && !isSensitiveReadPath(readOnlyResolved, safeAssetRoots)) {
+      return readOnlyResolved;
+    }
+
+    throw createFileTreeError('Path is outside allowed readable directories', 403, 'PATH_OUTSIDE_PROJECT');
   }
 
   async function cleanupTemporaryFiles(files: FileTreeUploadedFile[]): Promise<void> {

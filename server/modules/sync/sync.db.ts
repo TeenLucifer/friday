@@ -766,6 +766,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     isReplay: boolean,
   ): {
     changed: boolean;
+    /** True when an existing msg_uid row was deterministically updated to a smaller sort_key (never re-wakes PTYs). */
+    isConflictUpdate?: boolean;
     channelId?: string;
     missingBlobs: Array<{ sha256: string; mimeType?: string; channelId: string }>;
   } {
@@ -774,12 +776,14 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const channelId = asNonEmptyString(p.channelId, 'group');
     if (!msgUid || !channelId) return { changed: false, missingBlobs: [] };
 
+    const sortKey = asNonEmptyString(p.sortKey, buildMessageSortKey(op.hlc, op.originEpoch, op.originSeq));
     const existing = db
-      .prepare('SELECT id FROM group_messages WHERE msg_uid = ? LIMIT 1')
-      .get(msgUid) as { id: number } | undefined;
-    if (existing) {
+      .prepare('SELECT id, sort_key FROM group_messages WHERE msg_uid = ? LIMIT 1')
+      .get(msgUid) as { id: number; sort_key: string } | undefined;
+    if (existing && existing.sort_key <= sortKey) {
       return { changed: false, missingBlobs: [] };
     }
+    const isConflictUpdate = Boolean(existing);
 
     // Ensure channel exists (unconditional persistence even if archived or unknown yet).
     const channelRow = db
@@ -813,7 +817,6 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       db.prepare('UPDATE group_channels SET hidden = 0, updated_at = ? WHERE id = ?').run(nowIso, channelId);
     }
 
-    const sortKey = asNonEmptyString(p.sortKey, buildMessageSortKey(op.hlc, op.originEpoch, op.originSeq));
     const senderType =
       p.senderType === 'owner' || p.senderType === 'member' || p.senderType === 'user' || p.senderType === 'system'
         ? p.senderType
@@ -838,14 +841,39 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const needsUserAttention = p.needsUserAttention === true || p.needsUserAttention === 1 ? 1 : 0;
     const createdAt = asNonEmptyString(p.createdAt, nowIso);
 
+    // B31: Deterministic CRDT resolution on concurrent cross-node submissions sharing the same msg_uid —
+    // lexicographically smaller sort_key wins across all peers and syncs node_id / metadata uniformly.
     const insertRes = db
       .prepare(
-        `INSERT OR IGNORE INTO group_messages (
+        `INSERT INTO group_messages (
            msg_uid, sort_key, channel_id, sender_type, sender_name, node_id, node_name,
            task_id, task_title, agent_id, session_id, provider, avatar_pokemon_id,
            kind, background, conclusion, content, artifacts_json, attachments_json,
            mentions_json, needs_user_attention, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(msg_uid) DO UPDATE SET
+           sort_key = excluded.sort_key,
+           channel_id = excluded.channel_id,
+           sender_type = excluded.sender_type,
+           sender_name = excluded.sender_name,
+           node_id = excluded.node_id,
+           node_name = excluded.node_name,
+           task_id = excluded.task_id,
+           task_title = excluded.task_title,
+           agent_id = excluded.agent_id,
+           session_id = excluded.session_id,
+           provider = excluded.provider,
+           avatar_pokemon_id = excluded.avatar_pokemon_id,
+           kind = excluded.kind,
+           background = excluded.background,
+           conclusion = excluded.conclusion,
+           content = excluded.content,
+           artifacts_json = excluded.artifacts_json,
+           attachments_json = excluded.attachments_json,
+           mentions_json = excluded.mentions_json,
+           needs_user_attention = excluded.needs_user_attention,
+           created_at = excluded.created_at
+         WHERE excluded.sort_key < group_messages.sort_key`,
       )
       .run(
         msgUid,
@@ -905,7 +933,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       }
     }
 
-    return { changed: true, channelId, missingBlobs };
+    return { changed: true, isConflictUpdate, channelId, missingBlobs };
   }
 
   function applyReadCursorOp(db: Database, op: SyncOpRecord): { changed: boolean; channelId?: string } {
@@ -997,6 +1025,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         }
 
         let entityChanged = false;
+        let suppressWakeupForConflict = false;
         let touchedChannelId: string | undefined;
 
         switch (op.domain) {
@@ -1027,6 +1056,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
           case 'message': {
             const res = applyMessageOp(db, op, options.isReplay);
             entityChanged = res.changed;
+            suppressWakeupForConflict = Boolean(res.isConflictUpdate);
             touchedChannelId = res.channelId;
             if (res.missingBlobs.length > 0) {
               missingBlobs.push(...res.missingBlobs);
@@ -1071,7 +1101,9 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         };
         appliedOps.push(storedOp);
         if (entityChanged) {
-          effectiveOps.push(storedOp);
+          if (!suppressWakeupForConflict) {
+            effectiveOps.push(storedOp);
+          }
           changedDomainSet.add(op.domain);
           if (touchedChannelId) {
             changedChannelSet.add(touchedChannelId);

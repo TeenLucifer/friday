@@ -10,6 +10,11 @@ import { resolveFridayDataDir } from '@/shared/data-dir.js';
 
 const MAX_SYNC_BLOB_BYTES = 20 * 1024 * 1024; // 20 MB cap
 const DEFAULT_BLOB_FETCH_TIMEOUT_MS = 15_000;
+const DEFAULT_MISSING_BLOB_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000, 10_000];
+const DEFAULT_MAX_ON_DEMAND_HOPS = 3;
+
+export const SYNC_BLOB_HOP_HEADER = 'x-sync-blob-hop';
+export const SYNC_BLOB_VISITED_HEADER = 'x-sync-blob-visited';
 
 const EXT_BY_MIME: Record<string, string> = {
   'image/png': '.png',
@@ -39,12 +44,32 @@ export type BlobFetchPeer = {
   insecureTls: boolean;
 };
 
+export type BlobFetchRequestOptions = {
+  hop?: number;
+  visitedPeerIds?: readonly string[];
+  timeoutMs?: number;
+};
+
+export type EnsureBlobReadyOptions = {
+  peers?: readonly BlobFetchPeer[];
+  timeoutMs?: number;
+  hop?: number;
+  visitedPeerIds?: readonly string[];
+  selfPeerId?: string;
+  onBlobReady?: (blob: SyncBlobRecord) => void;
+};
+
 export type SyncBlobStoreOptions = {
   repository: SyncRepository;
   blobsDir?: string;
+  retryDelaysMs?: readonly number[];
+  maxOnDemandHops?: number;
+  getOnlinePeers?: () => BlobFetchPeer[];
+  getSelfPeerId?: () => string;
   fetchBlobFromPeer?: (
     peer: BlobFetchPeer,
     sha256: string,
+    requestOptions?: BlobFetchRequestOptions,
   ) => Promise<{ buffer: Buffer; mimeType: string } | null>;
 };
 
@@ -60,6 +85,7 @@ export function inferMimeFromPath(filePath: string): string {
 function defaultFetchBlobFromPeer(
   peer: BlobFetchPeer,
   sha256: string,
+  requestOptions?: BlobFetchRequestOptions,
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   return new Promise((resolve) => {
     let targetUrl: URL;
@@ -81,14 +107,22 @@ function defaultFetchBlobFromPeer(
       resolve(result);
     };
 
+    const headers: Record<string, string> = {
+      'X-Node-Token': peer.token,
+    };
+    if (requestOptions?.hop && requestOptions.hop > 0) {
+      headers[SYNC_BLOB_HOP_HEADER] = String(requestOptions.hop);
+    }
+    if (requestOptions?.visitedPeerIds && requestOptions.visitedPeerIds.length > 0) {
+      headers[SYNC_BLOB_VISITED_HEADER] = requestOptions.visitedPeerIds.join(',');
+    }
+
     const req = transport.request(
       targetUrl,
       {
         method: 'GET',
-        headers: {
-          'X-Node-Token': peer.token,
-        },
-        timeout: DEFAULT_BLOB_FETCH_TIMEOUT_MS,
+        headers,
+        timeout: requestOptions?.timeoutMs ?? DEFAULT_BLOB_FETCH_TIMEOUT_MS,
         ...(isHttps ? { rejectUnauthorized: !peer.insecureTls } : {}),
       },
       (res) => {
@@ -140,10 +174,110 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
   const { repository } = options;
   const blobsDir = options.blobsDir ?? path.join(resolveFridayDataDir(), 'sync-blobs');
   const fetchBlob = options.fetchBlobFromPeer ?? defaultFetchBlobFromPeer;
-  const inFlight = new Set<string>();
+  const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_MISSING_BLOB_RETRY_DELAYS_MS;
+  const maxOnDemandHops = Math.max(1, options.maxOnDemandHops ?? DEFAULT_MAX_ON_DEMAND_HOPS);
+
+  type InFlightBlobEntry = {
+    promise: Promise<SyncBlobRecord | null>;
+    targetPeerIds: ReadonlySet<string>;
+  };
+
+  const inFlightEntries = new Map<string, InFlightBlobEntry>();
+  const retryState = new Map<string, { attempts: number; nextRetryAt: number }>();
+  const blobReadyListeners = new Set<(blob: SyncBlobRecord) => void>();
+
+  let peerProvider: (() => BlobFetchPeer[]) | null = options.getOnlinePeers ?? null;
+  let selfPeerIdProvider: (() => string) | null = options.getSelfPeerId ?? null;
+  let lastKnownPeers: BlobFetchPeer[] = [];
+  let lastOnBlobReady: ((blob: SyncBlobRecord) => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
 
   function ensureBlobsDir(): void {
     fs.mkdirSync(blobsDir, { recursive: true });
+  }
+
+  function configurePeerSource(config: {
+    getOnlinePeers?: () => BlobFetchPeer[];
+    getSelfPeerId?: () => string;
+    onBlobReady?: (blob: SyncBlobRecord) => void;
+  }): void {
+    if (config.getOnlinePeers) peerProvider = config.getOnlinePeers;
+    if (config.getSelfPeerId) selfPeerIdProvider = config.getSelfPeerId;
+    if (config.onBlobReady) lastOnBlobReady = config.onBlobReady;
+  }
+
+  function onBlobReady(listener: (blob: SyncBlobRecord) => void): () => void {
+    blobReadyListeners.add(listener);
+    return () => {
+      blobReadyListeners.delete(listener);
+    };
+  }
+
+  function notifyBlobReady(blob: SyncBlobRecord, perCallCallback?: (blob: SyncBlobRecord) => void): void {
+    retryState.delete(blob.sha256);
+    const primary = lastOnBlobReady ?? perCallCallback;
+    if (primary) {
+      try {
+        primary(blob);
+      } catch {
+        // Non-fatal callback error.
+      }
+    }
+    for (const listener of [...blobReadyListeners]) {
+      if (listener === primary) continue;
+      try {
+        listener(blob);
+      } catch {
+        // Non-fatal listener error.
+      }
+    }
+  }
+
+  function scheduleNextRetry(): void {
+    if (stopped) return;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    let earliestAt = Number.POSITIVE_INFINITY;
+    for (const entry of retryState.values()) {
+      if (Number.isFinite(entry.nextRetryAt) && entry.nextRetryAt < earliestAt) {
+        earliestAt = entry.nextRetryAt;
+      }
+    }
+    if (!Number.isFinite(earliestAt)) return;
+    // Add a small +2ms cushion so libuv timer jitter never wakes pullMissingBlobs 1ms before nextRetryAt.
+    const delay = Math.max(20, earliestAt - Date.now() + 2);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (stopped) return;
+      const peers = peerProvider?.() ?? lastKnownPeers;
+      if (peers.length === 0) return;
+      void pullMissingBlobs(peers, lastOnBlobReady ?? undefined).catch(() => undefined);
+    }, delay);
+    retryTimer.unref?.();
+  }
+
+  function resetRetryState(sha256?: string): void {
+    if (sha256) {
+      retryState.delete(sha256.trim().toLowerCase());
+      return;
+    }
+    retryState.clear();
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function stop(): void {
+    stopped = true;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryState.clear();
   }
 
   function registerLocalFile(filePath: string, mimeType?: string): SyncBlobRecord | null {
@@ -206,59 +340,301 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     return record;
   }
 
+  function racePeersForBlob(
+    candidatePeers: readonly BlobFetchPeer[],
+    cleanHash: string,
+    fallbackMime: string,
+    fetchOpts: BlobFetchRequestOptions,
+  ): Promise<SyncBlobRecord | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let remaining = candidatePeers.length;
+      if (remaining === 0) {
+        resolve(null);
+        return;
+      }
+      const finishOne = () => {
+        remaining -= 1;
+        if (!settled && remaining <= 0) {
+          settled = true;
+          resolve(null);
+        }
+      };
+      for (const peer of candidatePeers) {
+        void fetchBlob(peer, cleanHash, fetchOpts)
+          .then((fetched) => {
+            if (settled || !fetched) {
+              finishOne();
+              return;
+            }
+            try {
+              const saved = saveBlobBuffer(
+                fetched.buffer,
+                fetched.mimeType || fallbackMime,
+                cleanHash,
+              );
+              if (!settled) {
+                settled = true;
+                resolve(saved);
+                return;
+              }
+            } catch {
+              // Hash mismatch or write failure — let remaining concurrent peers continue.
+            }
+            finishOne();
+          })
+          .catch(() => {
+            finishOne();
+          });
+      }
+    });
+  }
+
+  function fetchSingleBlob(
+    sha256: string,
+    mimeHint: string | undefined,
+    peers: readonly BlobFetchPeer[],
+    requestOptions?: {
+      hop?: number;
+      visitedPeerIds?: readonly string[];
+      selfPeerId?: string;
+      timeoutMs?: number;
+      onBlobReady?: (blob: SyncBlobRecord) => void;
+      bypassInFlightJoin?: boolean;
+    },
+  ): Promise<SyncBlobRecord | null> {
+    const cleanHash = sha256.trim().toLowerCase();
+    const ready = getReadyBlob(cleanHash);
+    if (ready) return Promise.resolve(ready);
+
+    const selfPeerId = (requestOptions?.selfPeerId ?? selfPeerIdProvider?.() ?? '').trim();
+    const visitedSet = new Set<string>(
+      (requestOptions?.visitedPeerIds ?? []).map((id) => id.trim()).filter(Boolean),
+    );
+    if (selfPeerId) visitedSet.add(selfPeerId);
+
+    const candidatePeers = peers.filter((peer) => {
+      const pid = peer.peerId.trim();
+      return Boolean(pid && !visitedSet.has(pid));
+    });
+    if (candidatePeers.length === 0) {
+      return Promise.resolve(null);
+    }
+
+    if (!requestOptions?.bypassInFlightJoin) {
+      const existing = inFlightEntries.get(cleanHash);
+      if (existing) {
+        const hasUnvisitedTarget = Array.from(existing.targetPeerIds).some((pid) => !visitedSet.has(pid));
+        if (hasUnvisitedTarget) {
+          return existing.promise;
+        }
+      }
+    }
+
+    const outgoingVisited = Array.from(visitedSet);
+    const outgoingHop = Math.max(1, Math.floor(requestOptions?.hop ?? 1));
+    const targetPeerIds = new Set(candidatePeers.map((peer) => peer.peerId.trim()));
+
+    const promise = (async (): Promise<SyncBlobRecord | null> => {
+      const existingRow = repository.getBlob(cleanHash);
+      const fallbackMime = existingRow?.mimeType || mimeHint || 'application/octet-stream';
+      if (existingRow && existingRow.status !== 'ready') {
+        repository.upsertBlob({
+          sha256: cleanHash,
+          localPath: '',
+          mimeType: fallbackMime,
+          sizeBytes: 0,
+          status: 'fetching',
+        });
+      }
+
+      // Race all unvisited candidate peers concurrently so the fastest valid SHA-256 peer wins immediately.
+      const downloaded = await racePeersForBlob(candidatePeers, cleanHash, fallbackMime, {
+        hop: outgoingHop,
+        visitedPeerIds: outgoingVisited,
+        ...(requestOptions?.timeoutMs !== undefined ? { timeoutMs: requestOptions.timeoutMs } : {}),
+      });
+
+      if (downloaded) {
+        notifyBlobReady(downloaded, requestOptions?.onBlobReady);
+        return downloaded;
+      }
+
+      const currentRow = repository.getBlob(cleanHash);
+      if (currentRow && currentRow.status === 'fetching') {
+        repository.upsertBlob({
+          sha256: cleanHash,
+          localPath: '',
+          mimeType: currentRow.mimeType || mimeHint || 'application/octet-stream',
+          sizeBytes: 0,
+          status: 'missing',
+        });
+      }
+      return null;
+    })();
+
+    if (!requestOptions?.bypassInFlightJoin || !inFlightEntries.has(cleanHash)) {
+      const entry: InFlightBlobEntry = { promise, targetPeerIds };
+      inFlightEntries.set(cleanHash, entry);
+      void promise.finally(() => {
+        if (inFlightEntries.get(cleanHash) === entry) {
+          inFlightEntries.delete(cleanHash);
+        }
+      });
+    }
+    return promise;
+  }
+
   /**
-   * Pulls all `status='missing'` blobs asynchronously from any connected online peer.
-   * Calls `onBlobReady` for each downloaded & verified blob so the sync service can bump
-   * `local_change_seq` and emit a `sync_delta` frame to refresh the browser UI.
+   * Ensures a SHA-256 blob is ready on disk, reusing any non-cyclic in-flight download (single-flight)
+   * or triggering a concurrent on-demand fetch from unvisited online direct peers when not yet ready locally.
+   * Breaks AB-BA distributed cycles in 0ms using `visitedPeerIds ∪ {selfPeerId}` and hop-depth guards.
+   */
+  async function ensureBlobReady(
+    sha256: string,
+    ensureOptions?: EnsureBlobReadyOptions,
+  ): Promise<SyncBlobRecord | null> {
+    if (!isValidSha256(sha256)) return null;
+    const cleanHash = sha256.trim().toLowerCase();
+    const ready = getReadyBlob(cleanHash);
+    if (ready) return ready;
+
+    const timeoutMs = ensureOptions?.timeoutMs;
+    const awaitWithOptionalTimeout = async (target: Promise<SyncBlobRecord | null>): Promise<SyncBlobRecord | null> => {
+      if (!timeoutMs || timeoutMs <= 0) return target;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          target,
+          new Promise<SyncBlobRecord | null>((resolve) => {
+            timer = setTimeout(() => resolve(getReadyBlob(cleanHash)), timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const incomingHop = Math.max(0, Math.floor(ensureOptions?.hop ?? 0));
+    const rawVisited = (ensureOptions?.visitedPeerIds ?? []).map((id) => id.trim()).filter(Boolean);
+    const isRemoteHop = incomingHop > 0 || rawVisited.length > 0;
+    const selfPeerId = (ensureOptions?.selfPeerId ?? selfPeerIdProvider?.() ?? '').trim();
+    const visitedSet = new Set<string>(rawVisited);
+    if (selfPeerId) visitedSet.add(selfPeerId);
+
+    const peers = ensureOptions?.peers ?? peerProvider?.() ?? lastKnownPeers;
+    const candidatePeers = peers.filter((peer) => {
+      const pid = peer.peerId.trim();
+      return Boolean(pid && !visitedSet.has(pid));
+    });
+
+    const existingInFlight = inFlightEntries.get(cleanHash);
+    if (isRemoteHop) {
+      // 0ms AB-BA cycle break: no unvisited upstream peers remain -> never join local in-flight!
+      if (candidatePeers.length === 0) {
+        return getReadyBlob(cleanHash);
+      }
+      if (existingInFlight) {
+        const hasUnvisitedTarget = Array.from(existingInFlight.targetPeerIds).some((pid) => !visitedSet.has(pid));
+        if (hasUnvisitedTarget) {
+          return awaitWithOptionalTimeout(existingInFlight.promise);
+        }
+        if (incomingHop >= maxOnDemandHops) {
+          return getReadyBlob(cleanHash);
+        }
+        const existingRow = repository.getBlob(cleanHash);
+        return awaitWithOptionalTimeout(
+          fetchSingleBlob(cleanHash, existingRow?.mimeType, candidatePeers, {
+            hop: incomingHop + 1,
+            visitedPeerIds: rawVisited,
+            selfPeerId,
+            timeoutMs,
+            onBlobReady: ensureOptions?.onBlobReady,
+            bypassInFlightJoin: true,
+          }),
+        );
+      }
+    } else if (existingInFlight) {
+      return awaitWithOptionalTimeout(existingInFlight.promise);
+    }
+
+    if (incomingHop >= maxOnDemandHops) {
+      return getReadyBlob(cleanHash);
+    }
+    if (candidatePeers.length === 0) return null;
+
+    const existingRow = repository.getBlob(cleanHash);
+    const fetchPromise = fetchSingleBlob(cleanHash, existingRow?.mimeType, candidatePeers, {
+      hop: incomingHop + 1,
+      visitedPeerIds: rawVisited,
+      selfPeerId,
+      timeoutMs,
+      onBlobReady: ensureOptions?.onBlobReady,
+    });
+    return awaitWithOptionalTimeout(fetchPromise);
+  }
+
+  /**
+   * Pulls all due `status='missing'` blobs asynchronously from any connected online peer.
+   * Applies bounded exponential backoff (`1s / 3s / 10s`) on temporary misses (e.g. 2-hop race)
+   * and notifies `onBlobReady` listeners once downloaded & verified.
    */
   async function pullMissingBlobs(
     peers: readonly BlobFetchPeer[],
-    onBlobReady?: (blob: SyncBlobRecord) => void,
+    onBlobReadyCallback?: (blob: SyncBlobRecord) => void,
   ): Promise<number> {
     if (peers.length === 0) return 0;
+    lastKnownPeers = [...peers];
+    if (onBlobReadyCallback) {
+      lastOnBlobReady = onBlobReadyCallback;
+    }
+
     const missing = repository.listMissingBlobs(32);
     if (missing.length === 0) return 0;
 
     let fetchedCount = 0;
+    let scheduledAnyRetry = false;
+    let hasPendingDeferredRetry = false;
+    const now = Date.now();
+
     for (const item of missing) {
-      if (inFlight.has(item.sha256)) continue;
-      inFlight.add(item.sha256);
-      try {
-        repository.upsertBlob({
-          sha256: item.sha256,
-          localPath: '',
-          mimeType: item.mimeType,
-          sizeBytes: 0,
-          status: 'fetching',
-        });
-
-        let downloaded: SyncBlobRecord | null = null;
-        for (const peer of peers) {
-          const fetched = await fetchBlob(peer, item.sha256);
-          if (!fetched) continue;
-          try {
-            downloaded = saveBlobBuffer(fetched.buffer, fetched.mimeType || item.mimeType, item.sha256);
-            break;
-          } catch {
-            // Hash mismatch or write failure — try next peer.
-          }
+      const state = retryState.get(item.sha256);
+      if (state && state.nextRetryAt > now) {
+        if (Number.isFinite(state.nextRetryAt)) {
+          hasPendingDeferredRetry = true;
         }
+        continue;
+      }
 
-        if (downloaded) {
-          fetchedCount += 1;
-          onBlobReady?.(downloaded);
+      const downloaded = await fetchSingleBlob(item.sha256, item.mimeType, peers, {
+        hop: 1,
+        onBlobReady: onBlobReadyCallback,
+      });
+
+      if (downloaded) {
+        fetchedCount += 1;
+        retryState.delete(item.sha256);
+      } else {
+        const nextAttempt = (state?.attempts ?? 0) + 1;
+        if (nextAttempt <= retryDelaysMs.length) {
+          const delayMs = retryDelaysMs[nextAttempt - 1] ?? 10_000;
+          retryState.set(item.sha256, {
+            attempts: nextAttempt,
+            nextRetryAt: Date.now() + delayMs,
+          });
+          scheduledAnyRetry = true;
         } else {
-          repository.upsertBlob({
-            sha256: item.sha256,
-            localPath: '',
-            mimeType: item.mimeType,
-            sizeBytes: 0,
-            status: 'missing',
+          retryState.set(item.sha256, {
+            attempts: nextAttempt,
+            nextRetryAt: Number.POSITIVE_INFINITY,
           });
         }
-      } finally {
-        inFlight.delete(item.sha256);
       }
+    }
+
+    if (scheduledAnyRetry || hasPendingDeferredRetry) {
+      scheduleNextRetry();
     }
     return fetchedCount;
   }
@@ -268,7 +644,12 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     registerLocalFile,
     saveBlobBuffer,
     getReadyBlob,
+    ensureBlobReady,
     pullMissingBlobs,
+    configurePeerSource,
+    onBlobReady,
+    resetRetryState,
+    stop,
   };
 }
 

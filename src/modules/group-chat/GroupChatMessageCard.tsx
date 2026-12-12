@@ -14,6 +14,7 @@ import {
   Info,
   Link2,
   MessageSquare,
+  RefreshCw,
   Terminal,
   ZoomIn,
 } from 'lucide-react';
@@ -278,6 +279,8 @@ type BubbleImageItem = {
   blobUrl?: string;
   /** Legacy Hub media store filename fallback (`api.assets.image`). */
   assetFilename?: string;
+  /** True when the image originated from a remote peer node (source `openPath` is not locally openable cross-OS). */
+  isRemoteOrigin?: boolean;
   /** Target path used when clicking "在标签页打开" or fallback pill (originalPath for structured images, or legacy path). */
   openPath: string;
   openNodeId?: string;
@@ -331,15 +334,20 @@ function BubbleAssetImage({
 }: BubbleAssetImageProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const isSyncBlobImage = Boolean(item.blobUrl);
 
   useEffect(() => {
     let cancelled = false;
+    setFailed(false);
     const loadImage = async (): Promise<string | null> => {
       if (item.blobUrl) {
         const fromSyncBlob = await loadAuthenticatedSyncBlobUrl(item.blobUrl);
         if (fromSyncBlob) return fromSyncBlob;
       }
-      if (item.assetFilename) {
+      // For remote v3 sync-blob images, the sender's local ~/.friday/assets/<filename>
+      // does not exist on this peer; skip the guaranteed 404 fallback and surface retry UI.
+      if (item.assetFilename && !(item.blobUrl && item.isRemoteOrigin)) {
         const fromAsset = await loadAuthenticatedAssetImageUrl(item.assetFilename);
         if (fromAsset) return fromAsset;
       }
@@ -360,9 +368,38 @@ function BubbleAssetImage({
     return () => {
       cancelled = true;
     };
-  }, [blobSyncVersion, item.assetFilename, item.blobUrl, item.openNodeId, item.openPath]);
+  }, [
+    blobSyncVersion,
+    item.assetFilename,
+    item.blobUrl,
+    item.isRemoteOrigin,
+    item.openNodeId,
+    item.openPath,
+    retryCount,
+  ]);
 
   if (failed) {
+    if (isSyncBlobImage) {
+      return (
+        <button
+          type="button"
+          data-testid="group-chat-image-retry"
+          title="图片同步中或暂未就绪，点击重新加载"
+          onClick={() => {
+            setFailed(false);
+            setRetryCount((prev) => prev + 1);
+          }}
+          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-muted/50 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
+        >
+          <RefreshCw className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+          <span className="truncate">图片同步中 · 点击重试</span>
+          <span className="hidden max-w-[140px] truncate font-mono text-[10px] opacity-70 sm:inline">
+            ({item.displayName})
+          </span>
+        </button>
+      );
+    }
+
     return (
       <button
         type="button"
@@ -388,8 +425,21 @@ function BubbleAssetImage({
     return (
       <div
         data-testid="group-chat-image-loading"
-        className={single ? 'h-36 w-48 animate-pulse rounded-lg bg-muted/60' : 'h-28 w-28 animate-pulse rounded-lg bg-muted/60'}
-      />
+        className={
+          isSyncBlobImage
+            ? 'inline-flex items-center gap-2 rounded-lg border border-border/50 bg-muted/50 px-3 py-2 text-xs text-muted-foreground'
+            : single
+              ? 'h-36 w-48 animate-pulse rounded-lg bg-muted/60'
+              : 'h-28 w-28 animate-pulse rounded-lg bg-muted/60'
+        }
+      >
+        {isSyncBlobImage && (
+          <>
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-primary/70" />
+            <span>图片同步中…</span>
+          </>
+        )}
+      </div>
     );
   }
 
@@ -663,10 +713,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         const openNodeId = attachment.originalPath?.trim()
           ? normalizePeerId(attachment.nodeId, selfPeerId)
           : getCurrentSelfPeerId();
+        const isRemoteOrigin = isRemoteNode(
+          normalizePeerId(attachment.nodeId ?? message.nodeId, selfPeerId),
+          selfPeerId,
+        );
         assetImages.push({
           key: `att-img:${index}:${attachment.sha256 || attachment.filename}`,
           blobUrl: resolvedBlobUrl,
           assetFilename: attachment.filename,
+          isRemoteOrigin,
           openPath,
           openNodeId,
           displayName,
@@ -691,6 +746,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         const displayName = extractCloudCliAssetImageFilename(resolved.path) ?? getArtifactBasename(resolved.path);
         assetImages.push({
           key: `legacy-img:${resolved.nodeId}::${artifact}`,
+          isRemoteOrigin: isRemoteNode(normalizePeerId(resolved.nodeId, selfPeerId), selfPeerId),
           openPath: resolved.path,
           openNodeId: resolved.nodeId,
           displayName,

@@ -1,5 +1,7 @@
+import { useEffect, useRef } from 'react';
 import type {
   ChangeEvent as ReactChangeEvent,
+  ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
   RefObject,
 } from 'react';
@@ -448,6 +450,54 @@ export function GroupChatComposer({
   const hasPerchedNameplate =
     channelDisplay.avatarMode !== 'group' || Boolean(!isReadOnly && busyStatus);
 
+  const composerCardRef = useRef<HTMLDivElement | null>(null);
+  const extractImageFilesRef = useRef(extractImageFiles);
+  const onPasteImagesRef = useRef(onPasteImages);
+  extractImageFilesRef.current = extractImageFiles;
+  onPasteImagesRef.current = onPasteImages;
+
+  const handleComposerPaste = (event: ReactClipboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent?.defaultPrevented || isReadOnly) {
+      return;
+    }
+    const files = extractImageFiles(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    onPasteImages(files);
+  };
+
+  // Fallback for Cmd+V image screenshots right after switching channels (when focus sits on
+  // the sidebar button or document body rather than inside the Tiptap editor).
+  useEffect(() => {
+    if (isReadOnly || typeof window === 'undefined') return;
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented) return;
+      const cardEl = composerCardRef.current;
+      if (!cardEl) return;
+      if (typeof cardEl.checkVisibility === 'function' && !cardEl.checkVisibility()) {
+        return;
+      }
+      const targetEl = event.target instanceof Element ? event.target : null;
+      if (
+        targetEl
+        && (
+          cardEl.contains(targetEl)
+          || targetEl.closest('input, textarea, [contenteditable="true"], .xterm')
+        )
+      ) {
+        return;
+      }
+      const files = extractImageFilesRef.current(event.clipboardData);
+      if (files.length === 0) return;
+      event.preventDefault();
+      onPasteImagesRef.current(files);
+    };
+    window.addEventListener('paste', handleWindowPaste);
+    return () => {
+      window.removeEventListener('paste', handleWindowPaste);
+    };
+  }, [isReadOnly]);
+
   return (
     <>
       {errorBannerMessage && (
@@ -493,8 +543,10 @@ export function GroupChatComposer({
           )}
 
           <div
+            ref={composerCardRef}
             data-testid="group-chat-composer-card"
             data-readonly={isReadOnly ? 'true' : 'false'}
+            onPaste={handleComposerPaste}
             onDragOver={onComposerDragOver}
             onDragLeave={onComposerDragLeave}
             onDrop={onComposerDrop}

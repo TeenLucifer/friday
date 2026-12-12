@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -72,6 +73,7 @@ import {
 import {
   deriveNodeDisplayName,
   getLocalMachineName,
+  isValidPeerId,
   type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
 import type { SyncService } from '@/modules/sync/index.js';
@@ -346,6 +348,14 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       const pid = (node.peerId || node.id || '').trim();
       if (pid) allowed.add(pid);
     }
+    // B30: Allow active non-purged 2-hop relay peers present in `replicated_nodes`
+    // while still filtering dead orphan legacy peerIds (unpaired peers are purged from `replicated_nodes`).
+    if (syncService) {
+      for (const repNode of syncService.repository.listReplicatedNodes()) {
+        const pid = repNode.peerId?.trim();
+        if (pid) allowed.add(pid);
+      }
+    }
     return allowed;
   };
 
@@ -548,18 +558,216 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         }
       }
     }
+    if (cleanPeer && cleanAgent === OWNER_TASK_ID) {
+      let fallbackCoord: AgentDisplayMeta | null = null;
+      for (const meta of lookup.values()) {
+        if (meta.nodeId !== cleanPeer || meta.status === 'archived') continue;
+        if (isCoordinatorAgentId(meta.id, { role: meta.role })) {
+          if (meta.id === OWNER_TASK_ID || meta.id.endsWith('-high')) {
+            return meta;
+          }
+          if (!fallbackCoord) fallbackCoord = meta;
+        }
+      }
+      if (fallbackCoord) return fallbackCoord;
+    }
     return null;
   }
 
+  function localizeMessageAttachmentsAndArtifacts(msg: GroupMessageRecord): {
+    attachments: GroupMessageAttachment[];
+    artifacts: string[];
+  } {
+    const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+    const rawArtifacts = Array.isArray(msg.artifacts) ? msg.artifacts : [];
+    if (!syncService || rawAttachments.length === 0) {
+      return { attachments: rawAttachments, artifacts: rawArtifacts };
+    }
+
+    const selfPeerId = getNodeId();
+    const isRemoteMessage = Boolean(msg.nodeId && msg.nodeId !== selfPeerId);
+    let attachmentsChanged = false;
+
+    const localizedImageInfo: Array<{
+      localPath: string;
+      originalPath?: string;
+      filename?: string;
+    }> = [];
+
+    const nextAttachments: GroupMessageAttachment[] = rawAttachments.map((att) => {
+      if (att.kind !== 'image' || !att.sha256) {
+        return att;
+      }
+      const readyBlob = syncService.blobStore.getReadyBlob(att.sha256);
+      if (!readyBlob?.localPath) {
+        return att;
+      }
+      localizedImageInfo.push({
+        localPath: readyBlob.localPath,
+        ...(att.originalPath ? { originalPath: att.originalPath } : {}),
+        ...(att.filename ? { filename: att.filename } : {}),
+      });
+      if (att.localPath === readyBlob.localPath) {
+        return att;
+      }
+      attachmentsChanged = true;
+      return {
+        ...att,
+        localPath: readyBlob.localPath,
+      };
+    });
+
+    if (localizedImageInfo.length === 0) {
+      return {
+        attachments: attachmentsChanged ? nextAttachments : rawAttachments,
+        artifacts: rawArtifacts,
+      };
+    }
+
+    const usedLocalPaths = new Set<string>();
+    const matchLocalizedPathForArtifact = (artifactPath: string, index: number): string | null => {
+      const trimmed = artifactPath.trim();
+      for (const info of localizedImageInfo) {
+        if (info.originalPath && info.originalPath.trim() === trimmed) {
+          return info.localPath;
+        }
+      }
+      const artifactBase = path.basename(trimmed.replace(/\\/g, '/'));
+      if (artifactBase) {
+        for (const info of localizedImageInfo) {
+          if (info.filename && info.filename === artifactBase) {
+            return info.localPath;
+          }
+        }
+      }
+      if (rawArtifacts.length === localizedImageInfo.length && localizedImageInfo[index]) {
+        return localizedImageInfo[index].localPath;
+      }
+      return null;
+    };
+
+    let artifactsChanged = false;
+    const nextArtifacts: string[] = rawArtifacts.map((artifactPath, idx) => {
+      const matchedLocal = matchLocalizedPathForArtifact(artifactPath, idx);
+      if (!matchedLocal) {
+        return artifactPath;
+      }
+      const existsLocally = !isRemoteMessage && fs.existsSync(artifactPath);
+      if (isRemoteMessage || !existsLocally) {
+        usedLocalPaths.add(matchedLocal);
+        if (artifactPath !== matchedLocal) {
+          artifactsChanged = true;
+        }
+        return matchedLocal;
+      }
+      usedLocalPaths.add(matchedLocal);
+      return artifactPath;
+    });
+
+    for (const info of localizedImageInfo) {
+      if (!usedLocalPaths.has(info.localPath) && !nextArtifacts.includes(info.localPath)) {
+        nextArtifacts.push(info.localPath);
+        artifactsChanged = true;
+      }
+    }
+
+    return {
+      attachments: attachmentsChanged ? nextAttachments : rawAttachments,
+      artifacts: artifactsChanged ? nextArtifacts : rawArtifacts,
+    };
+  }
+
   function hydrateMessage(msg: GroupMessageRecord, lookup: ReadonlyMap<string, AgentDisplayMeta>): GroupMessageRecord {
-    const meta = resolveAgentMeta(lookup, msg.nodeId, msg.agentId, msg.sessionId);
-    const avatarPokemonId = msg.avatarPokemonId ?? meta?.avatarPokemonId ?? null;
+    const meta = resolveAgentMeta(lookup, msg.nodeId, msg.agentId ?? msg.taskId, msg.sessionId);
+    const isAgentSender = msg.senderType !== 'user' && msg.senderType !== 'system';
+    // B34: Always prefer latest authoritative `avatarPokemonId` from local/replicated agent registry
+    // so evolved agents immediately refresh historical message avatars.
+    const avatarPokemonId = (isAgentSender ? meta?.avatarPokemonId : null) ?? msg.avatarPokemonId ?? meta?.avatarPokemonId ?? null;
     const nodeName = msg.nodeName || resolveNodeDisplayName(msg.nodeId);
+    // B40-B1: Localize synced image attachment paths for remote agents & MCP `read_group_messages`.
+    const { attachments, artifacts } = localizeMessageAttachmentsAndArtifacts(msg);
     return {
       ...msg,
       nodeName,
+      attachments,
+      artifacts,
       ...(avatarPokemonId !== null ? { avatarPokemonId } : {}),
-      ...(meta?.name && msg.senderType !== 'user' && msg.senderType !== 'system' ? { senderName: meta.name } : {}),
+      ...(isAgentSender && meta?.name ? { senderName: meta.name } : {}),
+    };
+  }
+
+  function hydrateMessages(messages: GroupMessageRecord[]): GroupMessageRecord[] {
+    if (messages.length === 0) return [];
+    const lookup = buildAgentMetaIndex();
+    return messages.map((msg) => hydrateMessage(msg, lookup));
+  }
+
+  async function waitForMessageBlobsReady(
+    messages: readonly GroupMessageRecord[],
+    options?: { maxWaitMs?: number; pollIntervalMs?: number },
+  ): Promise<{ allReady: boolean; pendingSha256s: string[] }> {
+    if (!syncService || messages.length === 0) {
+      return { allReady: true, pendingSha256s: [] };
+    }
+    const shaSet = new Set<string>();
+    for (const msg of messages) {
+      for (const att of msg.attachments ?? []) {
+        if (att.kind === 'image' && att.sha256?.trim()) {
+          shaSet.add(att.sha256.trim());
+        }
+      }
+    }
+    if (shaSet.size === 0) {
+      return { allReady: true, pendingSha256s: [] };
+    }
+
+    const collectPending = (): string[] =>
+      [...shaSet].filter((sha) => !syncService.blobStore.getReadyBlob(sha)?.localPath);
+
+    let pending = collectPending();
+    if (pending.length === 0) {
+      return { allReady: true, pendingSha256s: [] };
+    }
+
+    const maxWaitMs = Math.max(0, options?.maxWaitMs ?? 6_000);
+    const pollIntervalMs = Math.max(10, Math.min(options?.pollIntervalMs ?? 100, Math.max(10, maxWaitMs || 100)));
+    const deadline = Date.now() + maxWaitMs;
+
+    const blobStoreWithEnsure = syncService.blobStore as typeof syncService.blobStore & {
+      ensureBlobReady?: (sha256: string) => Promise<unknown>;
+    };
+
+    if (typeof blobStoreWithEnsure.ensureBlobReady === 'function') {
+      const ensurePromise = Promise.allSettled(
+        pending.map((sha) => blobStoreWithEnsure.ensureBlobReady!(sha)),
+      );
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      const timeoutPromise = new Promise<void>((resolve) => {
+        timeoutHandle = setTimeout(resolve, maxWaitMs);
+        timeoutHandle.unref?.();
+      });
+      await Promise.race([ensurePromise, timeoutPromise]);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      pending = collectPending();
+      if (pending.length === 0 || Date.now() >= deadline) {
+        return { allReady: pending.length === 0, pendingSha256s: pending };
+      }
+    } else {
+      syncService.triggerMissingBlobPull();
+    }
+
+    while (pending.length > 0 && Date.now() < deadline) {
+      const remaining = Math.max(1, deadline - Date.now());
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(pollIntervalMs, remaining));
+        timer.unref?.();
+      });
+      pending = collectPending();
+    }
+
+    return {
+      allReady: pending.length === 0,
+      pendingSha256s: pending,
     };
   }
 
@@ -602,14 +810,20 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         participants.push({ ...p, key: USER_GLOBAL_ID, label: getUserDisplayName() });
         continue;
       }
-      const meta = resolveAgentMeta(lookup, p.nodeId, p.agentId ?? p.taskId, p.sessionId);
+      const keyAgentId = parseCanonicalAgentKey(p.key)?.agentId ?? null;
+      const meta = resolveAgentMeta(lookup, p.nodeId, p.agentId ?? keyAgentId ?? p.taskId, p.sessionId);
       if (scrubArchivedMembers && meta?.status === 'archived') {
         continue;
       }
       const avatarPokemonId = meta?.avatarPokemonId ?? p.avatarPokemonId ?? null;
+      // B28: Refresh stale historical `participant.sessionId` with authoritative `meta.sessionId`
+      // from local/replicated agents so both ends reflect the agent's current live session.
+      const authoritativeSessionId = meta?.sessionId?.trim() || null;
       participants.push({
         ...p,
         nodeName: p.nodeName || resolveNodeDisplayName(p.nodeId),
+        ...(meta?.id && !p.agentId ? { agentId: meta.id } : {}),
+        ...(authoritativeSessionId ? { sessionId: authoritativeSessionId } : {}),
         ...(meta?.name ? { label: meta.name } : {}),
         ...(avatarPokemonId !== null ? { avatarPokemonId } : {}),
       });
@@ -840,11 +1054,70 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return { channel: upserted.channel, created: upserted.created };
   };
 
+  const assertValidDmPeerId = (rawNodeId: string): string => {
+    const trimmed = rawNodeId.trim();
+    const lower = trimmed.toLowerCase();
+    if (
+      !trimmed
+      || lower === 'local'
+      || lower === 'hub'
+      || lower === 'user:local'
+      || lower.startsWith('hub:')
+      || lower.startsWith('user:')
+      || trimmed.includes(':')
+      || !isValidPeerId(trimmed)
+    ) {
+      throw new AppError(
+        `Invalid or deprecated DM target nodeId "${rawNodeId}". Use a permanent peerId instead of legacy "local", "user:local", or "hub:*" aliases.`,
+        {
+          code: 'INVALID_DM_TARGET',
+          statusCode: 400,
+        },
+      );
+    }
+    return trimmed;
+  };
+
+  const isDeprecatedLegacyDmIdentifier = (raw?: string | null): boolean => {
+    const trimmed = raw?.trim() || '';
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    return (
+      lower === 'local'
+      || lower === 'user:local'
+      || lower === 'hub'
+      || lower.startsWith('hub:')
+      || lower.startsWith('agent:local:')
+      || lower.startsWith('session:local:')
+      || lower.startsWith('task:local:')
+      || lower.startsWith('agent:hub:')
+      || lower.startsWith('session:hub:')
+      || lower.startsWith('task:hub:')
+    );
+  };
+
   const ensureDmChannel = async (
     input: EnsureDmChannelInput,
   ): Promise<{ channel: GroupChannelSummary; created: boolean; syncOp?: SyncOpRecord }> => {
     const selfId = getNodeId();
     const lookup = buildAgentMetaIndex();
+
+    if (input.toNodeId !== undefined && input.toNodeId !== null) {
+      assertValidDmPeerId(input.toNodeId);
+    }
+    if (
+      isDeprecatedLegacyDmIdentifier(input.toMemberId)
+      || isDeprecatedLegacyDmIdentifier(input.toAgentId)
+      || isDeprecatedLegacyDmIdentifier(input.toTaskId)
+    ) {
+      throw new AppError(
+        'Deprecated legacy DM target ("local", "user:local", or "hub:*") is not allowed in v3.0+.',
+        {
+          code: 'INVALID_DM_TARGET',
+          statusCode: 400,
+        },
+      );
+    }
 
     let targetPeerId = input.toNodeId?.trim() || selfId;
     let targetAgentId = input.toAgentId?.trim() || '';
@@ -865,6 +1138,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         }
       }
     }
+
+    targetPeerId = assertValidDmPeerId(targetPeerId);
 
     if (!targetAgentId && targetTaskId) {
       // Resolve local/replicated agent matching taskId or sessionId.
@@ -917,7 +1192,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         nodeName: resolveNodeDisplayName(targetPeerId),
         taskId: targetKind === 'owner' ? OWNER_TASK_ID : (targetTaskId || targetAgentId || null),
         agentId: targetAgentId || meta?.id || null,
-        sessionId: targetSessionId || meta?.sessionId || null,
+        sessionId: meta?.sessionId || targetSessionId || null,
         avatarPokemonId: meta?.avatarPokemonId ?? null,
         label: targetLabel,
       },
@@ -1722,6 +1997,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     updateProjectChannelAvatar,
     setChannelHidden,
     readMessages,
+    hydrateMessages,
+    waitForMessageBlobsReady,
     sendMessage,
     markRead,
     postSystemFallback,

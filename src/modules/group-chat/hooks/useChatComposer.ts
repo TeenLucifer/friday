@@ -232,7 +232,8 @@ export function useChatComposer({
 
       const oversized = accepted.find((file) => file.size > CHAT_IMAGE_MAX_BYTES);
       if (oversized) {
-        setUploadError(`图片 ${oversized.name || '文件'} 超过 5MB 限制`, targetChannelId);
+        const maxSizeMb = Math.round(CHAT_IMAGE_MAX_BYTES / (1024 * 1024));
+        setUploadError(`图片 ${oversized.name || '文件'} 超过 ${maxSizeMb}MB 限制`, targetChannelId);
         return;
       }
 

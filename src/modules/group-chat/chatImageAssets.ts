@@ -8,11 +8,33 @@ export const CHAT_IMAGE_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
-export const CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+export const CHAT_IMAGE_MAX_BYTES = 15 * 1024 * 1024;
 export const CHAT_IMAGE_MAX_COUNT = 5;
 
 const IMAGE_EXT_REGEX = /\.(?:png|jpe?g|webp|gif)$/i;
 const CLOUDCLI_ASSET_IMAGE_REGEX = /(?:^|\/)\.(?:friday|cloudcli)\/assets\/([^/]+)$/i;
+
+function inferImageMimeFromFilename(filename: string): string | null {
+  const lower = filename.trim().toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return null;
+}
+
+function normalizeImageFileMime(file: File): File {
+  const normalizedType = (file.type || '').trim().toLowerCase();
+  if (normalizedType && normalizedType !== 'application/octet-stream') {
+    return file;
+  }
+  const inferred = inferImageMimeFromFilename(file.name);
+  if (!inferred) return file;
+  return new File([file], file.name, {
+    type: inferred,
+    lastModified: file.lastModified,
+  });
+}
 
 const assetBlobUrlCache = new Map<string, Promise<string | null>>();
 const artifactBlobUrlCache = new Map<string, Promise<string | null>>();
@@ -39,16 +61,28 @@ export function extractCloudCliAssetImageFilename(filePath: string): string | nu
 /** Extracts supported image File objects from a ClipboardEvent or DragEvent DataTransfer. */
 export function extractImageFilesFromTransfer(transfer: DataTransfer | null | undefined): File[] {
   if (!transfer) return [];
-  const fromFiles = Array.from(transfer.files || []).filter(
-    (file) => CHAT_IMAGE_MIME_TYPES.has(file.type) || IMAGE_EXT_REGEX.test(file.name),
-  );
+  const fromFiles = Array.from(transfer.files || [])
+    .filter((file) => CHAT_IMAGE_MIME_TYPES.has(file.type) || IMAGE_EXT_REGEX.test(file.name))
+    .map(normalizeImageFileMime);
   if (fromFiles.length > 0) return fromFiles;
 
   const fromItems: File[] = [];
   for (const item of Array.from(transfer.items || [])) {
-    if (item.kind !== 'file' || !CHAT_IMAGE_MIME_TYPES.has(item.type)) continue;
+    if (item.kind !== 'file') continue;
+    const itemType = (item.type || '').trim().toLowerCase();
+    const hasKnownImageMime = CHAT_IMAGE_MIME_TYPES.has(itemType);
+    const isUnknownMime = !itemType || itemType === 'application/octet-stream';
+    if (!hasKnownImageMime && !isUnknownMime) continue;
     const file = item.getAsFile();
-    if (file) fromItems.push(file);
+    if (!file) continue;
+    const fileType = (file.type || '').trim().toLowerCase();
+    if (
+      hasKnownImageMime
+      || CHAT_IMAGE_MIME_TYPES.has(fileType)
+      || IMAGE_EXT_REGEX.test(file.name)
+    ) {
+      fromItems.push(normalizeImageFileMime(file));
+    }
   }
   return fromItems;
 }

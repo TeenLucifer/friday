@@ -1,3 +1,4 @@
+import { parseCanonicalAgentKey } from '@shared/sync-contract.js';
 import type { WorkbenchAgentsRepository } from '@/modules/database/index.js';
 import {
   buildAgentParticipantKey,
@@ -161,15 +162,54 @@ function isMessageFromParticipant(
   return false;
 }
 
-function participantToWakeTarget(participant: GroupChannelParticipant): DmWakeTarget | null {
-  const taskId = participant.kind === 'owner'
+function findAuthoritativeLocalAgent(
+  participant: GroupChannelParticipant,
+  localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>,
+): WakeupRoutingAgentRecord | null {
+  if (!localAgents || localAgents.length === 0) return null;
+  const candidateAgentId =
+    participant.agentId?.trim()
+    || parseCanonicalAgentKey(participant.key)?.agentId
+    || '';
+  if (candidateAgentId) {
+    const direct = localAgents.find((ag) => ag.id === candidateAgentId);
+    if (direct) return direct;
+  }
+  const taskId = participant.taskId?.trim() || '';
+  if (taskId && taskId !== OWNER_TASK_ID) {
+    const byTaskId = localAgents.find((ag) => ag.id === taskId);
+    if (byTaskId) return byTaskId;
+  }
+  if (isOwnerParticipant(participant)) {
+    const coords = localAgents.filter((ag) => isCoordinatorAgentId(ag.id, { role: ag.role }));
+    return coords.find((ag) => ag.id === OWNER_TASK_ID || ag.id.endsWith('-high'))
+      ?? coords[0]
+      ?? null;
+  }
+  return null;
+}
+
+function participantToWakeTarget(
+  participant: GroupChannelParticipant,
+  localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>,
+): DmWakeTarget | null {
+  const authoritativeAgent = findAuthoritativeLocalAgent(participant, localAgents);
+  const resolvedAgentId = authoritativeAgent?.id || participant.agentId?.trim() || undefined;
+  const isOwner = participant.kind === 'owner'
+    || (authoritativeAgent ? isCoordinatorAgentId(authoritativeAgent.id, { role: authoritativeAgent.role }) : false);
+  const taskId = isOwner
     ? OWNER_TASK_ID
-    : (participant.taskId?.trim() || participant.agentId?.trim() || '');
+    : (participant.taskId?.trim() || resolvedAgentId || '');
   if (!taskId) return null;
+  // B28: When a local persistent agent exists in `workbench_agents`, ALWAYS use its current
+  // authoritative `sessionId` (never revive a stale `participant.sessionId` from an old channel).
+  const resolvedSessionId = authoritativeAgent
+    ? (authoritativeAgent.sessionId?.trim() || undefined)
+    : (participant.sessionId?.trim() || undefined);
   return {
     taskId,
-    ...(participant.sessionId?.trim() ? { sessionId: participant.sessionId.trim() } : {}),
-    ...(participant.agentId?.trim() ? { agentId: participant.agentId.trim() } : {}),
+    ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+    ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
   };
 }
 
@@ -177,7 +217,10 @@ function participantToWakeTarget(participant: GroupChannelParticipant): DmWakeTa
 export function resolveDmWakeTargets(
   message: GroupMessageRecord,
   channel: GroupChannelRecord,
-  options: { selfPeerId: string },
+  options: {
+    selfPeerId: string;
+    localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>;
+  },
 ): DmWakeTarget[] {
   if (channel.kind !== 'dm') return [];
   const targets: DmWakeTarget[] = [];
@@ -186,7 +229,7 @@ export function resolveDmWakeTargets(
     if (participant.kind === 'user') continue;
     if (participant.nodeId !== options.selfPeerId) continue;
     if (isMessageFromParticipant(message, participant)) continue;
-    const target = participantToWakeTarget(participant);
+    const target = participantToWakeTarget(participant, options.localAgents);
     if (!target) continue;
     const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
     if (!seen.has(key)) {
@@ -240,7 +283,7 @@ export function resolveProjectGroupWakeTargets(
       if (parsed.kind === 'agent') {
         const matched = localParticipants.find((p) => p.agentId === parsed.agentId);
         if (matched) {
-          pushTarget(participantToWakeTarget(matched));
+          pushTarget(participantToWakeTarget(matched, options.localAgents));
         } else {
           const ag = options.localAgents?.find((a) => a.id === parsed.agentId);
           if (ag) {
@@ -255,12 +298,12 @@ export function resolveProjectGroupWakeTargets(
         pushTarget({ taskId: parsed.taskId, sessionId: parsed.sessionId });
       } else if (parsed.kind === 'task') {
         const matched = localParticipants.find((p) => p.taskId === parsed.taskId);
-        pushTarget(matched ? participantToWakeTarget(matched) : { taskId: parsed.taskId });
+        pushTarget(matched ? participantToWakeTarget(matched, options.localAgents) : { taskId: parsed.taskId });
       }
     }
     if (hasAll) {
       for (const p of localParticipants) {
-        pushTarget(participantToWakeTarget(p));
+        pushTarget(participantToWakeTarget(p, options.localAgents));
       }
     }
     return results;
@@ -270,7 +313,7 @@ export function resolveProjectGroupWakeTargets(
   const pmParticipants = localParticipants.filter((p) => p.memberRole?.trim().toLowerCase() === 'pm');
   if (pmParticipants.length > 0) {
     for (const pm of pmParticipants) {
-      pushTarget(participantToWakeTarget(pm));
+      pushTarget(participantToWakeTarget(pm, options.localAgents));
     }
     return results;
   }
@@ -279,7 +322,7 @@ export function resolveProjectGroupWakeTargets(
   if (ref && ref.projectNodeId === selfPeerId) {
     const ownerPart = localParticipants.find((p) => isOwnerParticipant(p));
     if (ownerPart) {
-      pushTarget(participantToWakeTarget(ownerPart));
+      pushTarget(participantToWakeTarget(ownerPart, options.localAgents));
     } else if (message.senderType !== 'owner' || message.nodeId !== selfPeerId) {
       pushTarget({ taskId: OWNER_TASK_ID });
     }

@@ -542,7 +542,7 @@ test('the temp directory can be browsed and read, but never written to', async (
   }
 });
 
-test('reading through a symlink out of the temp directory succeeds while writing stays refused', async () => {
+test('reading through a symlink escaping out of allowed roots (including temp and sensitive targets) is refused with 403', async () => {
   const temporaryDirectory = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'file-tree-tmp-'));
   const projectRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'file-tree-project-'));
   const outsideDirectory = await fsPromises.mkdtemp(path.join(testDirectory, 'file-tree-outside-'));
@@ -550,17 +550,33 @@ test('reading through a symlink out of the temp directory succeeds while writing
   try {
     assert.equal(await resolveReadOnlyRootPath(outsideDirectory), null);
     const outsideFile = path.join(outsideDirectory, 'notes.txt');
-    await fsPromises.writeFile(outsideFile, 'outside readable content', 'utf8');
+    await fsPromises.writeFile(outsideFile, 'outside secret content', 'utf8');
     await fsPromises.symlink(outsideDirectory, path.join(temporaryDirectory, 'link'));
+    await fsPromises.symlink(outsideFile, path.join(projectRoot, 'evil-link.txt'));
+    if (process.platform !== 'win32') {
+      await fsPromises.symlink('/etc/passwd', path.join(projectRoot, 'passwd-link'));
+    }
 
     const service = createRealFileSystemService(projectRoot);
-    const linkedPath = path.join(temporaryDirectory, 'link', 'notes.txt');
-    const opened = await service.readTextFile('project-1', linkedPath);
-    assert.equal(opened.content, 'outside readable content');
-    assert.equal(opened.path, await fsPromises.realpath(outsideFile));
+    const linkedFromTmp = path.join(temporaryDirectory, 'link', 'notes.txt');
+
+    for (const candidate of [
+      linkedFromTmp,
+      path.join(projectRoot, 'evil-link.txt'),
+      ...(process.platform !== 'win32' ? [path.join(projectRoot, 'passwd-link')] : []),
+    ]) {
+      await assert.rejects(
+        service.readTextFile('project-1', candidate),
+        (error: unknown) => error instanceof AppError && error.code === 'PATH_OUTSIDE_PROJECT' && error.statusCode === 403,
+      );
+      await assert.rejects(
+        service.openFile('project-1', candidate),
+        (error: unknown) => error instanceof AppError && error.code === 'PATH_OUTSIDE_PROJECT' && error.statusCode === 403,
+      );
+    }
 
     await assert.rejects(
-      service.saveTextFile('project-1', linkedPath, 'mutated'),
+      service.saveTextFile('project-1', linkedFromTmp, 'mutated'),
       (error: unknown) => (error as AppError).code === 'PATH_OUTSIDE_PROJECT' && (error as AppError).statusCode === 403,
     );
   } finally {
@@ -570,21 +586,39 @@ test('reading through a symlink out of the temp directory succeeds while writing
   }
 });
 
-test('arbitrary absolute paths outside workspace and ~/ paths can be read as text or binary, while writes remain forbidden', async () => {
+test('B35 read policy allows workspace/project/asset reads while blocking arbitrary outside paths, traversal, and sensitive files with 403', async () => {
   const workspaceRoot = await fsPromises.mkdtemp(path.join(testDirectory, 'file-tree-workspace-'));
   const projectRoot = path.join(workspaceRoot, 'project');
+  const artifactDir = path.join(workspaceRoot, 'tasks', 'demo-task');
   const outsideDirectory = await fsPromises.mkdtemp(path.join(testDirectory, 'file-tree-outside-'));
+  const fakeDataDir = path.join(workspaceRoot, '.friday');
+  const fakeAssetDir = path.join(fakeDataDir, 'assets');
+  const prevFridayDataDir = process.env.FRIDAY_DATA_DIR;
+  process.env.FRIDAY_DATA_DIR = fakeDataDir;
 
   try {
-    await fsPromises.mkdir(projectRoot);
-    const textPath = path.join(outsideDirectory, 'artifact.md');
-    const pngPath = path.join(outsideDirectory, 'preview.png');
+    await fsPromises.mkdir(projectRoot, { recursive: true });
+    await fsPromises.mkdir(artifactDir, { recursive: true });
+    await fsPromises.mkdir(fakeAssetDir, { recursive: true });
+
+    const textPath = path.join(artifactDir, 'artifact.md');
+    const pngPath = path.join(fakeAssetDir, 'preview.png');
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const dbPath = path.join(fakeDataDir, 'auth.db');
+    const nodesPath = path.join(fakeDataDir, 'nodes.json');
+    const tokenPath = path.join(fakeDataDir, 'dispatch-token');
+    const outsideFile = path.join(outsideDirectory, 'secret.txt');
+
     await fsPromises.writeFile(textPath, '# Artifact Preview\n', 'utf8');
     await fsPromises.writeFile(pngPath, pngBytes);
+    await fsPromises.writeFile(dbPath, 'sqlite-bytes', 'utf8');
+    await fsPromises.writeFile(nodesPath, '{"nodes":[]}', 'utf8');
+    await fsPromises.writeFile(tokenPath, 'super-secret-token', 'utf8');
+    await fsPromises.writeFile(outsideFile, 'outside-secret', 'utf8');
 
     const service = createRealFileSystemService(projectRoot, workspaceRoot);
 
+    // Allowed workspace artifact and FRIDAY assets directory remain readable.
     const textResult = await service.readTextFile('project-1', textPath);
     assert.equal(textResult.content, '# Artifact Preview\n');
     assert.equal(textResult.path, await fsPromises.realpath(textPath));
@@ -596,30 +630,54 @@ test('arbitrary absolute paths outside workspace and ~/ paths can be read as tex
     }
     assert.deepEqual(Buffer.concat(chunks), pngBytes);
 
-    // Home-relative (~/) expansion works when the file sits under os.homedir().
+    // Home-relative (~/) expansion works when target resolves inside an allowed root.
     const relativeToHome = path.relative(os.homedir(), textPath);
     if (!relativeToHome.startsWith('..') && !path.isAbsolute(relativeToHome)) {
       const tildeResult = await service.readTextFile('project-1', `~/${relativeToHome.split(path.sep).join('/')}`);
       assert.equal(tildeResult.content, '# Artifact Preview\n');
     }
 
-    // Missing file returns 404 and directory returns 400 for both readTextFile and openFile.
+    // Missing file inside allowed root returns 404; directory inside allowed root returns 400.
     await assert.rejects(
-      service.readTextFile('project-1', path.join(outsideDirectory, 'does-not-exist.txt')),
+      service.readTextFile('project-1', path.join(artifactDir, 'does-not-exist.txt')),
       (error: unknown) => error instanceof AppError && error.statusCode === 404,
     );
     await assert.rejects(
-      service.openFile('project-1', path.join(outsideDirectory, 'does-not-exist.png')),
+      service.openFile('project-1', path.join(artifactDir, 'does-not-exist.png')),
       (error: unknown) => error instanceof AppError && error.statusCode === 404,
     );
     await assert.rejects(
-      service.readTextFile('project-1', outsideDirectory),
+      service.readTextFile('project-1', artifactDir),
       (error: unknown) => error instanceof AppError && error.statusCode === 400,
     );
     await assert.rejects(
-      service.openFile('project-1', outsideDirectory),
+      service.openFile('project-1', artifactDir),
       (error: unknown) => error instanceof AppError && error.statusCode === 400,
     );
+
+    // Arbitrary outside paths, dotdot traversal, system files, ~/.ssh, and ~/.friday secrets all return 403.
+    const forbiddenTargets = [
+      outsideFile,
+      `${projectRoot}/../../../etc/passwd`,
+      '/etc/hosts',
+      '/etc/passwd',
+      '~/.ssh/id_rsa',
+      dbPath,
+      nodesPath,
+      tokenPath,
+    ];
+    for (const forbidden of forbiddenTargets) {
+      await assert.rejects(
+        service.readTextFile('project-1', forbidden),
+        (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'PATH_OUTSIDE_PROJECT',
+        `Expected readTextFile 403 for ${forbidden}`,
+      );
+      await assert.rejects(
+        service.openFile('project-1', forbidden),
+        (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'PATH_OUTSIDE_PROJECT',
+        `Expected openFile 403 for ${forbidden}`,
+      );
+    }
 
     // Mutations remain strictly restricted to the project root.
     await assert.rejects(
@@ -635,14 +693,17 @@ test('arbitrary absolute paths outside workspace and ~/ paths can be read as tex
       (error: unknown) => (error as AppError).code === 'PATH_OUTSIDE_PROJECT' && (error as AppError).statusCode === 403,
     );
   } finally {
+    if (prevFridayDataDir === undefined) {
+      delete process.env.FRIDAY_DATA_DIR;
+    } else {
+      process.env.FRIDAY_DATA_DIR = prevFridayDataDir;
+    }
     await fsPromises.rm(workspaceRoot, { recursive: true, force: true });
     await fsPromises.rm(outsideDirectory, { recursive: true, force: true });
   }
 });
 
-test('a file in another folder of the workspace can be read, but never written to', async () => {
-  // Both sit beside this file, outside every read-only root, for the reason
-  // given in the symlink test above.
+test('a file in another folder of the workspace can be read, but never written to, and symlinks escaping workspace are blocked', async () => {
   const workspaceRoot = await fsPromises.mkdtemp(path.join(testDirectory, 'file-tree-workspace-'));
   const projectRoot = path.join(workspaceRoot, 'project');
   const siblingDirectory = path.join(workspaceRoot, '.runs', 'run-1');
@@ -673,9 +734,11 @@ test('a file in another folder of the workspace can be read, but never written t
     );
     assert.equal(await fsPromises.readFile(reportPath, 'utf8'), 'what the run found');
 
-    // A symlink to an outside file is readable for preview, but still not writable.
-    const linked = await service.readTextFile('project-1', path.join(workspaceRoot, 'escape', 'secret.txt'));
-    assert.equal(linked.content, 'secret');
+    // A symlink escaping to an outside directory is rejected with 403 for both reads and writes.
+    await assert.rejects(
+      service.readTextFile('project-1', path.join(workspaceRoot, 'escape', 'secret.txt')),
+      (error: unknown) => (error as AppError).code === 'PATH_OUTSIDE_PROJECT' && (error as AppError).statusCode === 403,
+    );
     await assert.rejects(
       service.saveTextFile('project-1', path.join(workspaceRoot, 'escape', 'secret.txt'), 'overwritten'),
       (error: unknown) => (error as AppError).code === 'PATH_OUTSIDE_PROJECT',

@@ -2014,9 +2014,27 @@ export function createAgentsService(options: AgentsServiceOptions) {
     ];
     const allAgents: AgentRecord[] = [...localAgents];
 
-    if (scope === 'all' && nodesService) {
-      const remoteNodes = nodesService.listStoredRemoteNodes();
-      const pairedPeerIds = remoteNodes.map((n) => n.peerId || n.id);
+    if (scope === 'all' && (nodesService || syncService)) {
+      const remoteNodes = nodesService?.listStoredRemoteNodes() ?? [];
+      const remoteNodeByPeerId = new Map<string, (typeof remoteNodes)[number]>();
+      const visiblePeerIdSet = new Set<string>();
+      for (const rn of remoteNodes) {
+        const pid = (rn.peerId || rn.id || '').trim();
+        if (!pid || pid === nodeId) continue;
+        remoteNodeByPeerId.set(pid, rn);
+        visiblePeerIdSet.add(pid);
+      }
+      // B30: Include active 2-hop relay peers present in `replicated_nodes` (unpaired peers are purged).
+      const replicatedNodesByPeerId = new Map<string, ReturnType<SyncService['repository']['listReplicatedNodes']>[number]>();
+      if (syncService) {
+        for (const repNode of syncService.repository.listReplicatedNodes()) {
+          const pid = repNode.peerId?.trim();
+          if (!pid || pid === nodeId) continue;
+          replicatedNodesByPeerId.set(pid, repNode);
+          visiblePeerIdSet.add(pid);
+        }
+      }
+      const visibleRemotePeerIds = [...visiblePeerIdSet];
       const replicatedTasksByKey = new Map<string, { title: string; status: WorkbenchTaskStatus }>();
       const allRepMembers = syncService
         ? syncService.repository.listReplicatedTaskMembers({ includeUnbound: true })
@@ -2036,10 +2054,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
       const roleFilter = queryOptions.role?.trim().toLowerCase() || '';
       const textQuery = queryOptions.query?.trim().toLowerCase() || '';
 
-      // Read ALL paired nodes (both online and offline) 100% locally from `replicated_agents` (zero HTTP fan-out).
-      const remoteAgentsAll = syncService && pairedPeerIds.length > 0
+      // Read ALL paired + active 2-hop relayed nodes 100% locally from `replicated_agents` (zero HTTP fan-out).
+      const remoteAgentsAll = syncService && visibleRemotePeerIds.length > 0
         ? syncService.repository.listReplicatedAgents({
-            ownerPeerIds: pairedPeerIds,
+            ownerPeerIds: visibleRemotePeerIds,
             includeArchived: queryOptions.includeArchived,
           })
         : [];
@@ -2060,14 +2078,17 @@ export function createAgentsService(options: AgentsServiceOptions) {
         byPeer.set(rep.ownerPeerId, list);
       }
 
-      for (const remoteNode of remoteNodes) {
-        const peerId = remoteNode.peerId || remoteNode.id;
-        const repNode = syncService?.repository.getReplicatedNode(peerId);
-        const displayName =
-          remoteNode.name?.trim()
-          || repNode?.displayName
-          || deriveNodeDisplayName(remoteNode.name, remoteNode.url, remoteNode.remoteHostname);
-        const reachable = nodesService.isPeerOnline?.(peerId) ?? false;
+      for (const peerId of visibleRemotePeerIds) {
+        const remoteNode = remoteNodeByPeerId.get(peerId) ?? null;
+        const repNode = replicatedNodesByPeerId.get(peerId) ?? syncService?.repository.getReplicatedNode(peerId) ?? null;
+        const displayName = remoteNode
+          ? (
+              remoteNode.name?.trim()
+              || repNode?.displayName
+              || deriveNodeDisplayName(remoteNode.name, remoteNode.url, remoteNode.remoteHostname)
+            )
+          : (repNode?.displayName || peerId);
+        const reachable = remoteNode ? (nodesService?.isPeerOnline?.(peerId) ?? false) : false;
         nodes.push({
           nodeId: peerId,
           nodeName: displayName,

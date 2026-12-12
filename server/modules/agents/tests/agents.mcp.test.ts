@@ -85,6 +85,18 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       listAllPtySnapshots: () => [],
     });
 
+    // Seed an active local coordinator (`总控`) so coordinator-only MCP tools (`create_agent`) can authenticate.
+    const coordinatorSessionId = 'sess-friday-coordinator-1';
+    agentsRepo.createAgent({
+      id: 'friday-high',
+      nodeId: agentsService.nodeId,
+      name: '星期五 · high',
+      role: '总控',
+      provider: 'agy',
+      sessionId: coordinatorSessionId,
+      status: 'active',
+    });
+
     // Create a top-level project so bind_project_member / unbind_project_member can sync its group chat.
     await tasksService.createTask({
       id: 'proj-alpha',
@@ -166,7 +178,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.ok(typeof validRoleName === 'string' && validRoleName.length > 0);
       assert.ok(typeof rolesData.roles[0].description === 'string');
 
-      // 3. create_agent REJECTS invented/non-existent custom roles.
+      // 3. create_agent REJECTS invented/non-existent custom roles (even when invoked by coordinator).
       const rejectedCreateResp = await mcpCall({
         jsonrpc: '2.0',
         id: 4,
@@ -174,6 +186,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
         params: {
           name: 'create_agent',
           arguments: {
+            callerSessionId: coordinatorSessionId,
             id: 'agent-rogue',
             name: '自造职能人员',
             role: '宇宙架构师-不存在',
@@ -197,7 +210,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
         content: `## ${validRoleName}专属职责\n按标准流程交付代码与单测。\n`,
       });
 
-      // 4. create_agent SUCCEEDS with an existing DB role and writes two-layer AGENTS.md + memory.md.
+      // 4. create_agent SUCCEEDS for active coordinator with an existing DB role and writes two-layer AGENTS.md + memory.md.
       const createdResp = await mcpCall({
         jsonrpc: '2.0',
         id: 5,
@@ -205,6 +218,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
         params: {
           name: 'create_agent',
           arguments: {
+            callerSessionId: coordinatorSessionId,
             id: 'agent-alice',
             name: '爱丽丝',
             role: pickedRole.roleName,
@@ -558,7 +572,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     };
 
     try {
-      // 1. Ordinary member is rejected with FORBIDDEN_COORDINATOR_ONLY (no DB mutation).
+      // 1. Ordinary member is rejected with FORBIDDEN_COORDINATOR_ONLY on both role templates and create_agent (B39).
       const memberCreateResp = await mcpCall({
         jsonrpc: '2.0',
         id: 1,
@@ -575,6 +589,45 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(memberCreateResp.result.isError, true);
       assert.equal(JSON.parse(memberCreateResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
       assert.equal(localAgentsRepo.getRoleTemplateByName('安全专家'), null);
+
+      const memberCreateAgentResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent',
+          arguments: {
+            callerSessionId: 'sess-eng-1',
+            id: 'agent-unauthorized',
+            name: '越权新员工',
+            role: '工程全栈',
+          },
+        },
+      });
+      assert.equal(memberCreateAgentResp.result.isError, true);
+      assert.equal(JSON.parse(memberCreateAgentResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
+      assert.equal(localAgentsService.readAgent('agent-unauthorized'), null);
+      assert.equal(fs.existsSync(path.join(localRoot, 'agents', 'agent-unauthorized')), false);
+
+      // Missing callerSessionId on create_agent is also rejected before any mutation.
+      const missingCallerCreateAgentResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent',
+          arguments: {
+            id: 'agent-no-caller',
+            name: '无身份新员工',
+            role: '工程全栈',
+          },
+        },
+      });
+      assert.equal(
+        Boolean(missingCallerCreateAgentResp.error || missingCallerCreateAgentResp.result?.isError),
+        true,
+      );
+      assert.equal(localAgentsService.readAgent('agent-no-caller'), null);
 
       // 2. Empty / invalid / archived coordinator sessionIds are all rejected with FORBIDDEN_COORDINATOR_ONLY.
       for (const badSessionId of ['', 'non-existent-session', 'sess-friday-archived']) {
@@ -593,6 +646,23 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
         });
         assert.equal(resp.result.isError, true);
         assert.equal(JSON.parse(resp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
+
+        const agentResp = await mcpCall({
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: {
+            name: 'create_agent',
+            arguments: {
+              callerSessionId: badSessionId,
+              id: 'agent-bad-caller',
+              name: '非法新员工',
+              role: '工程全栈',
+            },
+          },
+        });
+        assert.equal(agentResp.result.isError, true);
+        assert.equal(JSON.parse(agentResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
       }
 
       // 3. Active coordinator (case-insensitive sessionId) creates new role and syncs to remote nodes.
@@ -752,6 +822,25 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       });
       assert.notEqual(restoredCoordinatorCallResp.result.isError, true);
       assert.equal(JSON.parse(restoredCoordinatorCallResp.result.content[0].text).ok, true);
+
+      // Restored coordinator can also invoke `create_agent` (B39 positive control).
+      const coordCreateAgentResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent',
+          arguments: {
+            callerSessionId: 'SESS-FRIDAY-HIGH-ABC',
+            id: 'agent-coord-created',
+            name: '总控招募新人',
+            role: '工程全栈',
+          },
+        },
+      });
+      assert.notEqual(coordCreateAgentResp.result.isError, true);
+      assert.equal(JSON.parse(coordCreateAgentResp.result.content[0].text).ok, true);
+      assert.equal(localAgentsService.readAgent('agent-coord-created')?.name, '总控招募新人');
     } finally {
       await localServer.close();
       await remoteServer.close();

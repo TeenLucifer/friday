@@ -176,18 +176,26 @@ test('create route rejects invalid entry types without calling the service', asy
   assert.equal(createCalled, false);
 });
 
-test('read routes serve arbitrary absolute text and binary image files outside workspace with 200 while blocking writes with 403', async () => {
+test('read routes serve workspace text/binary files with 200 and block outside paths, traversal, and symlinks with 403', async () => {
   const workspaceRoot = await fsPromises.mkdtemp(path.join(testDirectory, 'file-tree-route-ws-'));
   const projectRoot = path.join(workspaceRoot, 'project');
+  const siblingArtifacts = path.join(workspaceRoot, 'artifacts');
   const outsideDirectory = await fsPromises.mkdtemp(path.join(testDirectory, 'file-tree-route-outside-'));
 
   try {
-    await fsPromises.mkdir(projectRoot);
+    await fsPromises.mkdir(projectRoot, { recursive: true });
+    await fsPromises.mkdir(siblingArtifacts, { recursive: true });
+    const allowedTextPath = path.join(siblingArtifacts, 'plan.md');
+    const allowedImagePath = path.join(siblingArtifacts, 'screenshot.png');
     const outsideTextPath = path.join(outsideDirectory, 'plan.md');
     const outsideImagePath = path.join(outsideDirectory, 'screenshot.png');
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
-    await fsPromises.writeFile(outsideTextPath, 'hello outside world', 'utf8');
+    await fsPromises.writeFile(allowedTextPath, 'hello workspace artifact', 'utf8');
+    await fsPromises.writeFile(allowedImagePath, pngBytes);
+    await fsPromises.writeFile(outsideTextPath, 'hello outside secret', 'utf8');
     await fsPromises.writeFile(outsideImagePath, pngBytes);
+    const evilLink = path.join(projectRoot, 'evil-link.md');
+    await fsPromises.symlink(outsideTextPath, evilLink);
 
     const services = createFileTreeService({
       fileSystem: {
@@ -223,34 +231,47 @@ test('read routes serve arbitrary absolute text and binary image files outside w
     });
 
     await withFileTreeServer(services, async (baseUrl) => {
+      // Allowed workspace artifacts return 200 for both text and binary preview.
       const textResponse = await fetch(
-        `${baseUrl}/api/file-tree/projects/project-1/file?filePath=${encodeURIComponent(outsideTextPath)}`,
+        `${baseUrl}/api/file-tree/projects/project-1/file?filePath=${encodeURIComponent(allowedTextPath)}`,
       );
       assert.equal(textResponse.status, 200);
       const textPayload = await textResponse.json() as { content: string; path: string };
-      assert.equal(textPayload.content, 'hello outside world');
+      assert.equal(textPayload.content, 'hello workspace artifact');
 
       const imageResponse = await fetch(
-        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(outsideImagePath)}`,
+        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(allowedImagePath)}`,
       );
       assert.equal(imageResponse.status, 200);
       assert.match(imageResponse.headers.get('content-type') ?? '', /^image\/png\b/);
       assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), pngBytes);
 
       const missingResponse = await fetch(
-        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(path.join(outsideDirectory, 'missing.png'))}`,
+        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(path.join(siblingArtifacts, 'missing.png'))}`,
       );
       assert.equal(missingResponse.status, 404);
 
       const dirResponse = await fetch(
-        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(outsideDirectory)}`,
+        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(siblingArtifacts)}`,
       );
       assert.equal(dirResponse.status, 400);
+
+      // B35: outside absolute paths, /etc/hosts, traversal, and escaping symlinks all return 403.
+      for (const blockedUrl of [
+        `${baseUrl}/api/file-tree/projects/project-1/file?filePath=${encodeURIComponent(outsideTextPath)}`,
+        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(outsideImagePath)}`,
+        `${baseUrl}/api/file-tree/projects/project-1/file?filePath=${encodeURIComponent('/etc/hosts')}`,
+        `${baseUrl}/api/file-tree/projects/project-1/file?filePath=${encodeURIComponent(`${projectRoot}/../../../etc/passwd`)}`,
+        `${baseUrl}/api/file-tree/projects/project-1/files/content?path=${encodeURIComponent(evilLink)}`,
+      ]) {
+        const blockedRes = await fetch(blockedUrl);
+        assert.equal(blockedRes.status, 403, `Expected 403 for ${blockedUrl}`);
+      }
 
       const writeResponse = await fetch(`${baseUrl}/api/file-tree/projects/project-1/file`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ filePath: outsideTextPath, content: 'overwrite' }),
+        body: JSON.stringify({ filePath: allowedTextPath, content: 'overwrite' }),
       });
       assert.equal(writeResponse.status, 403);
 
