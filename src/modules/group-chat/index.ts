@@ -38,6 +38,9 @@ export {
 } from '@/modules/group-chat/context/GroupChatContext';
 export type {
   ChannelComposerDraft,
+  ChatFilesDrawerRequest,
+  ChatHistoryBrowseState,
+  ChatMessageSearchRequest,
   GroupChatContextValue,
   GroupChatDraftsContextValue,
   PendingChatImage,
@@ -140,6 +143,13 @@ export {
   findActiveMentionQuery,
   GroupChatMentionMenu,
 } from '@/modules/group-chat/GroupChatMentionMenu';
+export {
+  GroupChatSearchPanel,
+  renderHighlightedSnippet,
+  type GroupChatSearchPanelProps,
+  type SearchSenderOption,
+  type SearchTimeRange,
+} from '@/modules/group-chat/GroupChatSearchPanel';
 export { GroupChatMessageCard } from '@/modules/group-chat/GroupChatMessageCard';
 export { GroupChatPanel, GroupChatSidebar } from '@/modules/group-chat/GroupChatSidebar';
 export type { GroupChatPanelProps } from '@/modules/group-chat/GroupChatSidebar';

@@ -264,6 +264,7 @@ export type ReadGroupMessagesInput = {
   channelId?: string;
   afterCursor?: string;
   beforeCursor?: string;
+  aroundMsgUid?: string;
   limit?: number;
   readerId?: string;
   /** Authoritative caller actor key (`user:global` or `agent:<peerId>:<agentId>`) enforcing v3.1.0 read ACL. */
@@ -275,11 +276,51 @@ export type ReadGroupMessagesResult = {
   messages: GroupMessageRecord[];
   hasMore: boolean;
   hasMoreBefore: boolean;
+  hasMoreAfter?: boolean;
+  anchorMsgUid?: string | null;
   latestSortKey: string;
   oldestSortKey: string;
   cursor: GroupCursorRecord;
   unreadCount: number;
   totalUnreadCount: number;
+};
+
+export type SearchGroupMessagesInput = {
+  q?: string;
+  channelId?: string;
+  sender?: string;
+  kind?: 'all' | 'image' | 'file';
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+  callerActorKey?: string;
+};
+
+export type GroupMessageSearchItem = GroupMessageRecord & {
+  channelTitle: string;
+  channelKind: 'group' | 'dm';
+  projectStatus: WorkbenchTaskStatus | null;
+};
+
+export type GroupMessageSearchChannelSummary = {
+  channelId: string;
+  channelTitle: string;
+  channelKind: 'group' | 'dm';
+  projectStatus: WorkbenchTaskStatus | null;
+  matchCount: number;
+  latestPreview: string;
+  latestCreatedAt: string;
+  latestSortKey: string;
+};
+
+export type SearchGroupMessagesResult = {
+  ok: true;
+  query: string;
+  items: GroupMessageSearchItem[];
+  total: number;
+  hasMore: boolean;
+  channelSummary: GroupMessageSearchChannelSummary[];
 };
 
 export type GroupChatServiceDependencies = {
@@ -1710,6 +1751,59 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       });
     }
 
+    const aroundMsgUid = input.aroundMsgUid?.trim() || '';
+    if (aroundMsgUid) {
+      const channelRecord = repository.getChannelById(channelId);
+      if (!channelRecord || channelRecord.deletedAt) {
+        throw new AppError(`Channel "${channelId}" not found`, {
+          code: 'CHANNEL_NOT_FOUND',
+          statusCode: 404,
+        });
+      }
+      if (!isChannelAllowedForPeerSet(channelRecord, getAllowedPeerIds())) {
+        throw new AppError(`Access denied to channel "${channelId}"`, {
+          code: 'CHANNEL_ACCESS_DENIED',
+          statusCode: 403,
+        });
+      }
+      const around = repository.listMessagesAroundUid({
+        channelId,
+        aroundMsgUid,
+        limit: input.limit ?? 40,
+      });
+      if (!around) {
+        throw new AppError(`Message "${aroundMsgUid}" not found in channel "${channelId}"`, {
+          code: 'MESSAGE_NOT_FOUND',
+          statusCode: 404,
+        });
+      }
+      const messages = around.messages.map((m) => hydrateMessage(m, lookup));
+      const oldestSortKey = messages.length > 0 ? messages[0].sortKey : '';
+      const latestSortKey = repository.getLatestSortKey(channelId);
+      const cursor = repository.getCursor(readerId, channelId);
+      const unreadCount = repository.countUnread(readerId, {
+        channelId,
+        excludeSenderTypes: readerId === USER_GLOBAL_ID ? ['user', 'system'] : [],
+      });
+      const totalUnreadCount = callerActorKey && callerActorKey !== USER_GLOBAL_ID
+        ? listChannelsForActor(callerActorKey).totalUnreadCount
+        : getUserUnreadCount();
+
+      return {
+        channelId,
+        messages,
+        hasMore: around.hasMoreBefore,
+        hasMoreBefore: around.hasMoreBefore,
+        hasMoreAfter: around.hasMoreAfter,
+        anchorMsgUid: around.anchor.msgUid,
+        latestSortKey,
+        oldestSortKey,
+        cursor,
+        unreadCount,
+        totalUnreadCount,
+      };
+    }
+
     const listed = repository.listMessages({
       channelId,
       afterCursor: input.afterCursor,
@@ -1718,12 +1812,20 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
     const messages = listed.messages.map((m) => hydrateMessage(m, lookup));
     const oldestSortKey = messages.length > 0 ? messages[0].sortKey : '';
+    const newestInPageSortKey = messages.length > 0 ? messages[messages.length - 1].sortKey : '';
     const latestSortKey = repository.getLatestSortKey(channelId);
     const hasMoreBefore = input.afterCursor
       ? (oldestSortKey
           ? repository.countChannelMessages({ channelId, beforeCursor: oldestSortKey }) > 0
           : false)
       : listed.hasMore;
+    const hasMoreAfter = input.afterCursor
+      ? listed.hasMore
+      : input.beforeCursor
+        ? (newestInPageSortKey
+            ? repository.countChannelMessages({ channelId, afterCursor: newestInPageSortKey }) > 0
+            : false)
+        : false;
     const cursor = repository.getCursor(readerId, channelId);
     const unreadCount = repository.countUnread(readerId, {
       channelId,
@@ -1738,11 +1840,134 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       messages,
       hasMore: listed.hasMore,
       hasMoreBefore,
+      hasMoreAfter,
       latestSortKey,
       oldestSortKey,
       cursor,
       unreadCount,
       totalUnreadCount,
+    };
+  };
+
+  /**
+   * Searches historical group/DM messages across all ACL-authorized non-deleted channels (including
+   * offline and archived channels read-only) or within a single specified channel.
+   */
+  const searchMessages = (input: SearchGroupMessagesInput): SearchGroupMessagesResult => {
+    const query = input.q?.trim() || '';
+    const kind: 'all' | 'image' | 'file' =
+      input.kind === 'image' || input.kind === 'file' ? input.kind : 'all';
+    const sender = input.sender?.trim() || undefined;
+    const from = input.from?.trim() || undefined;
+    const to = input.to?.trim() || undefined;
+
+    if (!query && kind === 'all' && !sender) {
+      throw new AppError('Search query "q" (or a media/sender filter) is required', {
+        code: 'INVALID_SEARCH_QUERY',
+        statusCode: 400,
+      });
+    }
+
+    const callerActorKey = input.callerActorKey?.trim() || USER_GLOBAL_ID;
+    const allowedPeerIds = getAllowedPeerIds();
+    const lookup = buildAgentMetaIndex();
+    const requestedChannelId = input.channelId?.trim() || '';
+
+    // Gather all non-deleted channels visible to this caller under v3.1.0 ACL (including offline & archived).
+    const allNonDeletedChannels = repository.listChannels();
+    const visibleChannelMap = new Map<string, GroupChannelRecord>();
+    for (const ch of allNonDeletedChannels) {
+      if (ch.deletedAt) continue;
+      if (!isChannelAllowedForPeerSet(ch, allowedPeerIds)) continue;
+      if (!canReadChannel(callerActorKey, ch)) continue;
+      visibleChannelMap.set(ch.id, ch);
+    }
+
+    let targetChannelIds: string[];
+    if (requestedChannelId) {
+      if (callerActorKey !== USER_GLOBAL_ID && requestedChannelId !== MAIN_GROUP_CHANNEL_ID) {
+        const channelRecord = repository.getChannelById(requestedChannelId);
+        const aclTarget = channelRecord ?? {
+          id: requestedChannelId,
+          kind: (requestedChannelId.startsWith('dm:') ? 'dm' : 'group') as 'dm' | 'group',
+          participants: [],
+        };
+        assertChannelAccess({
+          actorKey: callerActorKey,
+          channel: aclTarget,
+          action: 'read',
+        });
+      }
+      if (!visibleChannelMap.has(requestedChannelId)) {
+        return {
+          ok: true,
+          query,
+          items: [],
+          total: 0,
+          hasMore: false,
+          channelSummary: [],
+        };
+      }
+      targetChannelIds = [requestedChannelId];
+    } else {
+      targetChannelIds = Array.from(visibleChannelMap.keys());
+    }
+
+    const rawResult = repository.searchMessages({
+      query,
+      channelIds: targetChannelIds,
+      sender,
+      kind,
+      from,
+      to,
+      limit: input.limit,
+      offset: input.offset,
+    });
+
+    const resolveChannelDisplayTitle = (ch: GroupChannelRecord): string => {
+      if (ch.kind === 'dm') {
+        const hydratedParticipants = ch.participants.map((p) => {
+          const parsed = parseParticipantKey(p.key);
+          const meta = parsed ? resolveAgentMeta(lookup, parsed.nodeId, parsed.agentId ?? p.agentId ?? parsed.taskId, parsed.sessionId) : null;
+          return meta ? { ...p, label: meta.name } : p;
+        });
+        return formatDmChannelTitle(hydratedParticipants) || ch.title;
+      }
+      return ch.title;
+    };
+
+    const items: GroupMessageSearchItem[] = rawResult.items.map((msg) => {
+      const hydrated = hydrateMessage(msg, lookup);
+      const ch = visibleChannelMap.get(msg.channelId);
+      return {
+        ...hydrated,
+        channelTitle: ch ? resolveChannelDisplayTitle(ch) : msg.channelId,
+        channelKind: ch?.kind ?? (msg.channelId.startsWith('dm:') ? 'dm' : 'group'),
+        projectStatus: ch?.projectStatus ?? null,
+      };
+    });
+
+    const channelSummary: GroupMessageSearchChannelSummary[] = rawResult.channelCounts.map((cc) => {
+      const ch = visibleChannelMap.get(cc.channelId);
+      return {
+        channelId: cc.channelId,
+        channelTitle: ch ? resolveChannelDisplayTitle(ch) : cc.channelId,
+        channelKind: ch?.kind ?? (cc.channelId.startsWith('dm:') ? 'dm' : 'group'),
+        projectStatus: ch?.projectStatus ?? null,
+        matchCount: cc.matchCount,
+        latestPreview: cc.latestPreview,
+        latestCreatedAt: cc.latestCreatedAt,
+        latestSortKey: cc.latestSortKey,
+      };
+    });
+
+    return {
+      ok: true,
+      query,
+      items,
+      total: rawResult.total,
+      hasMore: rawResult.hasMore,
+      channelSummary,
     };
   };
 
@@ -2391,6 +2616,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     setChannelHidden,
     setChannelAutoWakePause,
     readMessages,
+    searchMessages,
     hydrateMessages,
     waitForMessageBlobsReady,
     sendMessage,

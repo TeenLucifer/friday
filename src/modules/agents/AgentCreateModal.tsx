@@ -4,7 +4,13 @@ import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
-import type { AgentRecord, ProjectMemberRole } from '@/modules/agents/types';
+import {
+  normalizeProviderProbeList,
+  type AgentRecord,
+  type ProjectMemberRole,
+  type ProviderInstallProbe,
+  type SupportedAgentProvider,
+} from '@/modules/agents/types';
 import {
   fetchAgentTemplates,
   type AgentTemplateRecord,
@@ -23,10 +29,11 @@ import {
   isRemoteNode,
   normalizePeerId,
 } from '@/shared/nodeRouting';
-import type { LLMProvider } from '@/shared/types';
 import {
   FridaySelect,
+  LLM_PROVIDER_DISPLAY_META,
   LLMProviderLogo,
+  MANAGED_AGENT_PROVIDER_ORDER,
   PixelBusyMatrix,
   PixelCloseIcon,
   PixelDinoMark,
@@ -49,26 +56,11 @@ export type AgentCreateModalProps = {
 
 const FALLBACK_DB_ROLES = ['工程全栈', '算法全栈', '项目验收', '总控'] as const;
 
-const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string }> = [
-  { id: 'agy', label: 'AGY' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'claude', label: 'Claude Code' },
-];
-
-type NodeCliProviderId = 'agy' | 'claude' | 'codex';
-
-type AvailableProviderEntry = {
-  id: NodeCliProviderId;
-  label: string;
-  installed: boolean;
-  supported: boolean;
-};
-
-type AvailableProvidersPayload = {
-  nodeId?: string;
-  defaultProvider?: NodeCliProviderId;
-  providers?: AvailableProviderEntry[];
-};
+const PROVIDER_OPTIONS = MANAGED_AGENT_PROVIDER_ORDER.map((id) => ({
+  id,
+  label: LLM_PROVIDER_DISPLAY_META[id].label,
+  compactLabel: LLM_PROVIDER_DISPLAY_META[id].compactLabel,
+}));
 
 type SelectedProjectEntry = {
   projectId: string;
@@ -144,11 +136,11 @@ export default function AgentCreateModal({
     if (explicit) return explicit;
     return '工程全栈';
   });
-  const [provider, setProvider] = useState<LLMProvider>('agy');
+  const [provider, setProvider] = useState<SupportedAgentProvider>('agy');
   const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
-  const [providerInstalledMap, setProviderInstalledMap] = useState<Partial<Record<LLMProvider, boolean>> | null>(
-    null,
-  );
+  const [providerProbeMap, setProviderProbeMap] = useState<
+    Partial<Record<SupportedAgentProvider, ProviderInstallProbe>> | null
+  >(null);
   const [remoteTemplatesState, setRemoteTemplatesState] = useState<{
     nodeId: string;
     globalTemplate: AgentTemplateRecord | null;
@@ -282,37 +274,46 @@ export default function AgentCreateModal({
     if (!open) return;
     const seq = ++providerProbeSeqRef.current;
     let cancelled = false;
-    setProviderInstalledMap(null);
+    setProviderProbeMap(null);
 
     const targetNode = normalizePeerId(effectiveHostNodeId, selfPeerId);
     void (async () => {
       try {
-        const response = await api.agents.availableProviders?.(targetNode);
+        const response = await api.providers.available?.(
+          isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
+        );
         if (cancelled || providerProbeSeqRef.current !== seq || !response?.ok) {
           return;
         }
-        const payload = (await response.json().catch(() => null)) as AvailableProvidersPayload | null;
-        if (cancelled || providerProbeSeqRef.current !== seq || !payload || !Array.isArray(payload.providers)) {
+        const payload = await response.json().catch(() => null);
+        if (cancelled || providerProbeSeqRef.current !== seq || !payload) {
           return;
         }
-        const nextMap: Partial<Record<LLMProvider, boolean>> = {};
-        for (const entry of payload.providers) {
-          if (entry && typeof entry.id === 'string') {
-            nextMap[entry.id] = Boolean(entry.installed);
-          }
+        const { probes, defaultProvider } = normalizeProviderProbeList(payload);
+        if (probes.length === 0) {
+          return;
         }
-        setProviderInstalledMap(nextMap);
+        const nextMap: Partial<Record<SupportedAgentProvider, ProviderInstallProbe>> = {};
+        for (const entry of probes) {
+          nextMap[entry.provider] = entry;
+        }
+        setProviderProbeMap(nextMap);
+
+        const isSelectable = (id: SupportedAgentProvider): boolean => {
+          const probe = nextMap[id];
+          return Boolean(probe && probe.installed && probe.supportsManagedAgent);
+        };
 
         const preferredFallback =
-          payload.defaultProvider && nextMap[payload.defaultProvider] !== false
-            ? payload.defaultProvider
-            : payload.providers.find((entry) => entry.installed)?.id ?? payload.defaultProvider;
+          (defaultProvider && isSelectable(defaultProvider) ? defaultProvider : null)
+          ?? probes.find((entry) => entry.installed && entry.supportsManagedAgent)?.provider
+          ?? defaultProvider;
 
         if (preferredFallback) {
-          setProvider((current) => (nextMap[current] === false ? preferredFallback : current));
+          setProvider((current) => (!isSelectable(current) ? preferredFallback : current));
         }
       } catch {
-        // Older or offline nodes may not support /api/agents/available-providers: degrade gracefully.
+        // Offline or unreachable nodes may fail /api/providers/available: degrade gracefully.
       }
     })();
 
@@ -410,6 +411,14 @@ export default function AgentCreateModal({
 
     return items;
   }, [activeNodeId, getNodeSnapshot, onlineNodes, selfPeerId, snapshotsByNode, tasks]);
+
+  const hasNoAvailableProviders = useMemo(() => {
+    if (!providerProbeMap) return false;
+    return !PROVIDER_OPTIONS.some((opt) => {
+      const probe = providerProbeMap[opt.id];
+      return Boolean(probe && probe.installed && probe.supportsManagedAgent);
+    });
+  }, [providerProbeMap]);
 
   if (!open) return null;
 
@@ -623,51 +632,8 @@ export default function AgentCreateModal({
               />
             </div>
 
-            {/* CLI Provider & Host Node */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <span className="block text-xs font-medium text-foreground">工具</span>
-                <div className="grid grid-cols-3 gap-1">
-                  {PROVIDER_OPTIONS.map((opt) => {
-                    const selected = provider === opt.id;
-                    const uninstalled = providerInstalledMap?.[opt.id] === false;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        data-testid={`agent-create-provider-${opt.id}`}
-                        aria-pressed={selected}
-                        disabled={uninstalled}
-                        title={uninstalled ? `${opt.label} 在当前节点未安装` : opt.label}
-                        onClick={() => {
-                          if (!uninstalled) setProvider(opt.id);
-                        }}
-                        className={`flex min-h-8 flex-col items-center justify-center gap-0.5 rounded-md border px-1 py-1 text-[11px] font-medium transition-colors ${
-                          uninstalled
-                            ? 'cursor-not-allowed border-border/50 bg-muted/40 text-muted-foreground/55 opacity-60'
-                            : selected
-                              ? 'border-primary/70 bg-primary/15 text-foreground'
-                              : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
-                        }`}
-                      >
-                        <span className="flex max-w-full items-center justify-center gap-1">
-                          <LLMProviderLogo provider={opt.id} className="h-3 w-3 shrink-0" />
-                          <span className="truncate">{opt.id === 'claude' ? 'Claude' : opt.label}</span>
-                        </span>
-                        {uninstalled && (
-                          <span
-                            data-testid={`agent-create-provider-uninstalled-${opt.id}`}
-                            className="text-[9px] leading-none text-muted-foreground/80"
-                          >
-                            未安装
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
+            {/* Host Node & 6-Engine CLI Provider Selector */}
+            <div className="space-y-3">
               <div className="space-y-1">
                 <label htmlFor="agent-create-node" className="block text-xs font-medium text-foreground">
                   节点
@@ -682,6 +648,67 @@ export default function AgentCreateModal({
                   onChange={setHostNodeId}
                   className="w-full"
                 />
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-xs font-medium text-foreground">底层引擎</span>
+                <div className="grid grid-cols-3 gap-1.5" data-testid="agent-create-provider-grid">
+                  {PROVIDER_OPTIONS.map((opt) => {
+                    const selected = provider === opt.id;
+                    const probe = providerProbeMap?.[opt.id];
+                    const uninstalled = probe !== undefined && !probe.installed;
+                    const unsupported = probe !== undefined && probe.installed && !probe.supportsManagedAgent;
+                    const unavailable = uninstalled || unsupported;
+                    const statusLabel = unsupported ? '暂不支持' : '未安装';
+                    const tooltip = unavailable
+                      ? (probe?.diagnostics || `${opt.label} 在当前节点${statusLabel}`)
+                      : probe?.version
+                        ? `${opt.label} (${probe.version})`
+                        : opt.label;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`agent-create-provider-${opt.id}`}
+                        aria-pressed={selected}
+                        disabled={unavailable}
+                        title={tooltip}
+                        onClick={() => {
+                          if (!unavailable) setProvider(opt.id);
+                        }}
+                        className={`flex min-h-9 flex-col items-center justify-center gap-0.5 rounded-md border px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                          unavailable
+                            ? 'cursor-not-allowed border-border/50 bg-muted/40 text-muted-foreground/55 opacity-60'
+                            : selected
+                              ? 'border-primary/70 bg-primary/15 text-foreground'
+                              : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                        }`}
+                      >
+                        <span className="flex max-w-full items-center justify-center gap-1">
+                          <LLMProviderLogo provider={opt.id} className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{opt.compactLabel}</span>
+                        </span>
+                        {unavailable && (
+                          <span
+                            data-testid={`agent-create-provider-uninstalled-${opt.id}`}
+                            className="text-[9px] leading-none text-muted-foreground/80"
+                          >
+                            {statusLabel}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                {hasNoAvailableProviders && (
+                  <p
+                    role="alert"
+                    data-testid="agent-create-no-providers"
+                    className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                  >
+                    当前节点暂未检测到已安装的可用 CLI 引擎，请先安装对应工具或切换其他在线节点。
+                  </p>
+                )}
               </div>
             </div>
 
@@ -808,8 +835,14 @@ export default function AgentCreateModal({
             <button
               type="submit"
               data-testid="agent-create-submit"
-              disabled={submitting || avatarPokemonId === null}
-              title={avatarPokemonId === null ? '请先选择初始伙伴精灵' : undefined}
+              disabled={submitting || avatarPokemonId === null || hasNoAvailableProviders}
+              title={
+                hasNoAvailableProviders
+                  ? '当前节点暂无已安装的可用 CLI 引擎'
+                  : avatarPokemonId === null
+                    ? '请先选择初始伙伴精灵'
+                    : undefined
+              }
               className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {submitting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}

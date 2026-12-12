@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { describe, test, vi } from 'vitest';
 
-import { shouldUseWindowsConpty } from '@/modules/shell/hooks/useShellTerminal';
+import { shouldUseWindowsConpty, TERMINAL_FONT_FAMILY } from '@/modules/shell/hooks/useShellTerminal';
 import { createApi } from '@/shared/api';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
@@ -114,6 +114,36 @@ describe('v2.9.0 target-node ConPTY detection & remote API nodeId passthrough', 
       assert.equal(fetchMock.mock.calls.at(-1)?.[0], '/api/assets/images');
     } finally {
       setCurrentSelfPeerId('');
+    }
+  });
+
+  test('TERMINAL_FONT_FAMILY preserves primary monospace stack and includes Nerd Font fallbacks before Menlo/Monaco', () => {
+    const families = TERMINAL_FONT_FAMILY.split(',').map((entry) => entry.trim().replace(/^"|"$/g, ''));
+
+    assert.deepEqual(families.slice(0, 3), ['SFMono-Regular', 'Cascadia Code', 'Consolas']);
+
+    const expectedNerdFonts = [
+      'MesloLGS Nerd Font Mono',
+      'MesloLGS Nerd Font',
+      'MesloLGS NF',
+      'JetBrainsMono Nerd Font Mono',
+      'JetBrainsMono Nerd Font',
+      'FiraCode Nerd Font Mono',
+      'Hack Nerd Font Mono',
+      'CaskaydiaCove Nerd Font Mono',
+      'Symbols Nerd Font Mono',
+      'Symbols Nerd Font',
+    ];
+    const consolasIdx = families.indexOf('Consolas');
+    const menloIdx = families.indexOf('Menlo');
+    assert.ok(consolasIdx >= 0 && menloIdx > consolasIdx);
+
+    for (const font of expectedNerdFonts) {
+      const idx = families.indexOf(font);
+      assert.ok(
+        idx > consolasIdx && idx < menloIdx,
+        `expected ${font} between Consolas and Menlo`,
+      );
     }
   });
 });

@@ -52,10 +52,13 @@ export function shouldUseWindowsConpty(options: {
     ?? (typeof navigator !== 'undefined' && /Win/i.test(navigator.platform));
 }
 
+export const TERMINAL_FONT_FAMILY =
+  '"SFMono-Regular", "Cascadia Code", Consolas, "MesloLGS Nerd Font Mono", "MesloLGS Nerd Font", "MesloLGS NF", "JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "FiraCode Nerd Font Mono", "Hack Nerd Font Mono", "CaskaydiaCove Nerd Font Mono", "Symbols Nerd Font Mono", "Symbols Nerd Font", Menlo, Monaco, "PingFang SC", "Microsoft YaHei", monospace';
+
 const TERMINAL_OPTIONS: ITerminalOptions = {
   cursorBlink: true,
   fontSize: 14,
-  fontFamily: '"SFMono-Regular", "Cascadia Code", Consolas, Menlo, Monaco, "PingFang SC", "Microsoft YaHei", monospace',
+  fontFamily: TERMINAL_FONT_FAMILY,
   allowProposedApi: true,
   allowTransparency: false,
   convertEol: false,

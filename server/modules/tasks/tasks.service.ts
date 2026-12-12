@@ -19,6 +19,7 @@ import {
   type WorkbenchTasksRepository,
 } from '@/modules/database/index.js';
 import { getLocalMachineName, type NodesService } from '@/modules/nodes/index.js';
+import { SUPPORTED_AGENT_PROVIDERS } from '@/modules/providers/index.js';
 import type { SyncService } from '@/modules/sync/index.js';
 import {
   syncNativeSessionTitle,
@@ -222,7 +223,7 @@ export type LegacyTasksMigrationResult = {
 const VALID_STATUSES = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
 const LEGACY_IN_PROGRESS_STATUSES = new Set(['backlog', 'waiting']);
 const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high']);
-const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
+const VALID_PROVIDERS = new Set<LLMProvider>([...SUPPORTED_AGENT_PROVIDERS, 'cursor']);
 const TASK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const VALID_PROJECT_EMBLEM_AVATARS = new Set([
   // Gen 1 — Kanto (8)

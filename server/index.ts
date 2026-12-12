@@ -14,6 +14,7 @@ import { AppError, findApplicationRoot, getModuleDirectory, IS_PLATFORM, termina
 import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
+    registerHandoffDigestExtractor,
 } from '@/modules/providers/index.js';
 import {
     broadcastToConnectedClients,
@@ -42,7 +43,12 @@ import { userRoutes } from './modules/user/index.js';
 import providerRoutes from './modules/providers/provider.routes.js';
 import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
-import { bootstrapNewAgentSession, createAgentExpEventWatcher, createAgentsModule } from './modules/agents/index.js';
+import {
+    bootstrapNewAgentSession,
+    createAdapterHandoffDigestExtractor,
+    createAgentExpEventWatcher,
+    createAgentsModule,
+} from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
 import { createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
@@ -213,7 +219,7 @@ function wireCrossModuleHooks(modules: {
             console.warn('[WARN] Agent creation project onboarding wakeup failed:', error);
         }
     });
-    agentsModule.setOnAgentCreated((createdAgent, { boundProjectIds }) => {
+    agentsModule.setOnAgentCreated(async (createdAgent, { boundProjectIds }) => {
         const recentOnboardedAt = recentlyProjectOnboardedAgents.get(createdAgent.id);
         if (recentOnboardedAt !== undefined) {
             recentlyProjectOnboardedAgents.delete(createdAgent.id);
@@ -221,15 +227,14 @@ function wireCrossModuleHooks(modules: {
                 return;
             }
         }
+        const availableProviders = await agentsModule.service.listAvailableProviders();
         bootstrapNewAgentSession({
             agent: createdAgent,
             boundProjectIds,
             agentsRepository: agentsModule.repository,
             broadcast: (payload) => broadcastToConnectedClients(JSON.stringify(payload)),
             isProviderInstalled: (provider) =>
-                agentsModule.service
-                    .listAvailableProviders()
-                    .providers.some((item) => item.id === provider && item.installed),
+                availableProviders.providers.some((item) => item.id === provider && item.installed),
             dispatchPty: (input) =>
                 dispatchManagedPtySession(input, {
                     resolveProviderSessionId: resolveShellProviderSessionId,
@@ -297,6 +302,7 @@ function wireCrossModuleHooks(modules: {
     });
 }
 
+registerHandoffDigestExtractor(createAdapterHandoffDigestExtractor());
 wireCrossModuleHooks({ nodesModule, syncModule, tasksModule, agentsModule, groupChatModule });
 const agentExpWatcher = createAgentExpEventWatcher({
     syncAgentExpBySession: agentsModule.service.syncAgentExpBySession,

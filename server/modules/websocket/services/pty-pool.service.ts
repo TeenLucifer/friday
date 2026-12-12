@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +12,6 @@ import {
   PTY_BUFFER_LIMIT_BYTES,
 } from '@shared/protocol.js';
 import {
-  ensurePerAgentClaudeMcpConfigFile,
   FRIDAY_ACTOR_TOKEN_ENV,
   getOrCreateLocalDispatchToken,
   mintMcpActorToken,
@@ -20,7 +20,13 @@ import {
 import { getDefaultLocalPeerId, workbenchAgentsDb } from '@/modules/database/index.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import {
+  ensurePiSessionFileInitialized,
+  FRIDAY_PI_SESSION_ID_ENV,
+  getProviderAdapter,
+  OPENCODE_CONFIG_ENV,
   readAgyConversationSummary,
+  resolvePiSessionFilePath,
+  SUPPORTED_AGENT_PROVIDERS,
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
 import {
@@ -32,12 +38,19 @@ import {
   type Dec2026SyncEmitMeta,
 } from '@/modules/websocket/services/dec2026-sync.service.js';
 import {
+  detectHeuristicBusyFromOutput,
   extractRecentOutput,
   isTerminalProtocolNoise,
   normalizeClaudeSessionBusyResult,
+  normalizePiSessionBusyResult,
   readClaudeSessionBusy,
+  readPiSessionBusy,
   startAgyLogSessionTracker,
+  startCodexSessionTracker,
+  startGeminiSessionTracker,
+  startOpenCodeSessionTracker,
   type ReadClaudeSessionBusyFn,
+  type ReadPiSessionBusyFn,
 } from '@/modules/websocket/services/provider-busy-probe.js';
 import {
   buildShellCommand,
@@ -45,6 +58,7 @@ import {
   readBoolean,
   resolvePlainShellLaunch,
   resolveWindowsPowerShellPath,
+  type ShellBuildInternalOptions,
   type ShellColorScheme,
   type ShellIncomingMessage,
   type ShellWebSocketDependencies,
@@ -71,6 +85,7 @@ const CURSOR_SHOW_MARKER = '\x1b[?25h';
 const TUI_REDRAW_CONTROL_REGEX =
   /\x1b(?:\[(?:[0-3]?[JK]|[0-9;]*[Hf]|[0-9]*[AEFGd]|\?25[lh]|\?1049[hl]|[su])|[78])/;
 const STALE_UNBOUND_DISPATCH_IDLE_MS = 10 * 60 * 1000;
+const HEURISTIC_PROVIDER_IDLE_SETTLE_MS = 6_000;
 const AGY_EXTERNAL_LOCK_REGEX = /conversation\s+is\s+already\s+open/i;
 const MAX_REPLAY_CHUNKS = 5000;
 const MAX_REPLAY_BYTES = PTY_BUFFER_LIMIT_BYTES;
@@ -97,6 +112,7 @@ export type PtySessionEntry = {
   sessionIdPrefix: string | null;
   resolveCodexSessionIdPrefix?: (prefix: string) => string | null;
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+  readPiSessionBusy?: ReadPiSessionBusyFn;
   provider: string;
   taskId: string | null;
   agentId: string | null;
@@ -652,6 +668,7 @@ export function isManagedPtyBusy(
   options?: {
     readAgySummary?: (conversationId: string) => AgyConversationStatusSummary | null;
     readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+    readPiSessionBusy?: ReadPiSessionBusyFn;
     busyGraceMs?: number;
     now?: number;
   },
@@ -707,6 +724,76 @@ export function isManagedPtyBusy(
       if (!completedAfterDispatch) {
         return true;
       }
+    }
+    return false;
+  }
+
+  if (session.provider === 'pi') {
+    const nativeId = session.providerSessionId ?? session.sessionId;
+    const pid =
+      typeof session.pty.pid === 'number' && Number.isInteger(session.pty.pid) && session.pty.pid > 0
+        ? session.pty.pid
+        : null;
+    const reader = options?.readPiSessionBusy ?? session.readPiSessionBusy ?? readPiSessionBusy;
+    const piStatus =
+      pid !== null || nativeId
+        ? normalizePiSessionBusyResult(reader({ pid, sessionId: nativeId }))
+        : null;
+    const wasBusy = session.busyStartedAt !== null;
+
+    if (piStatus?.busy) {
+      session.busyStartedAt = session.busyStartedAt ?? piStatus.startedAt ?? now;
+      return true;
+    }
+
+    if (wasBusy) {
+      session.busyStartedAt = null;
+      emitManagedPtyLifecycle({
+        type: 'turn_idle',
+        ptyKey: session.ptyKey,
+        taskId: session.taskId,
+        provider: session.provider,
+        sessionId: nativeId,
+        cwd: session.projectPath,
+        recentOutput: extractRecentOutput(session.buffer),
+        lastDispatchedAt: session.lastDispatchedAt,
+      });
+      return false;
+    }
+
+    if (session.lastDispatchedAt !== null && now - session.lastDispatchedAt < busyGraceMs) {
+      const completedAfterDispatch =
+        piStatus?.status === 'idle'
+        && piStatus.statusUpdatedAt !== null
+        && piStatus.statusUpdatedAt >= session.lastDispatchedAt;
+      if (!completedAfterDispatch) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (session.provider === 'opencode' || session.provider === 'gemini') {
+    if (session.busyStartedAt !== null) {
+      const lastActivity = session.lastOutputAt ?? session.busyStartedAt;
+      if (now - lastActivity < HEURISTIC_PROVIDER_IDLE_SETTLE_MS) {
+        return true;
+      }
+      session.busyStartedAt = null;
+      emitManagedPtyLifecycle({
+        type: 'turn_idle',
+        ptyKey: session.ptyKey,
+        taskId: session.taskId,
+        provider: session.provider,
+        sessionId: session.providerSessionId ?? session.sessionId,
+        cwd: session.projectPath,
+        recentOutput: extractRecentOutput(session.buffer),
+        lastDispatchedAt: session.lastDispatchedAt,
+      });
+      return false;
+    }
+    if (session.lastDispatchedAt !== null && now - session.lastDispatchedAt < busyGraceMs) {
+      return true;
     }
     return false;
   }
@@ -994,8 +1081,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
 
   const isPlainShellProvider = readBoolean(message.isPlainShell) || provider === 'plain-shell';
   let actorToken: string | undefined;
-  // Server-generated only; NEVER read from external WS `message` payload (v3.1.0 P0-2).
-  let claudeMcpConfigPath: string | undefined;
+  // Server-generated only; NEVER read from external WS `message` payload (v3.1.0 P0-2 / v3.3.0 CR-1).
+  let adapterEnv: Record<string, string> = {};
+  const internalBuildOptions: ShellBuildInternalOptions = {};
   let effectiveAgentId = agentId;
   let effectiveTaskId = taskId;
 
@@ -1015,12 +1103,56 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       try {
         const dispatchSecret = getOrCreateLocalDispatchToken();
         actorToken = mintMcpActorToken(actorIdentity, dispatchSecret);
-        if (provider === 'claude') {
-          claudeMcpConfigPath = ensurePerAgentClaudeMcpConfigFile({
+        const serverPort = Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001;
+        const adapter = getProviderAdapter(provider);
+        if (adapter) {
+          const effectivePiSessionId =
+            provider === 'pi'
+              ? (resumeSessionId || sessionId || crypto.randomUUID())
+              : (resumeSessionId || sessionId || null);
+          const injection = adapter.prepareMcpInjection({
             agentId: actorIdentity.agentId,
+            agentRole: actorIdentity.role,
             actorToken,
             dispatchToken: dispatchSecret,
+            serverPort,
+            cwd: resolvedProjectPath,
+            workspaceDir: resolvedProjectPath,
+            sessionId: effectivePiSessionId,
+            bypassPermissions: readBoolean(message.bypassPermissions),
+            colorScheme,
+            platform: os.platform(),
           });
+          adapterEnv = { ...injection.env };
+          if (provider === 'claude' && injection.privateConfigFiles?.[0]) {
+            internalBuildOptions.claudeMcpConfigPath = injection.privateConfigFiles[0];
+          } else if (provider === 'pi') {
+            const extIdx = injection.extraArgs.indexOf('-e');
+            if (extIdx >= 0 && injection.extraArgs[extIdx + 1]) {
+              internalBuildOptions.piExtensionPath = injection.extraArgs[extIdx + 1];
+            }
+            if (effectivePiSessionId) {
+              const piSessionFile = resolvePiSessionFilePath(effectivePiSessionId, resolvedProjectPath);
+              try {
+                ensurePiSessionFileInitialized(piSessionFile, effectivePiSessionId, resolvedProjectPath);
+              } catch {
+                // Best-effort Pi v3 session header initialization.
+              }
+              internalBuildOptions.piSessionFilePath = piSessionFile;
+              internalBuildOptions.piSessionId = effectivePiSessionId;
+              adapterEnv[FRIDAY_PI_SESSION_ID_ENV] = effectivePiSessionId;
+            }
+          }
+          if (injection.ensureGlobalBridge && provider === 'gemini') {
+            try {
+              injection.ensureGlobalBridge();
+            } catch (bridgeError) {
+              console.warn(
+                '[WARN] Shell: failed to ensure global MCP bridge for gemini:',
+                redactMcpActorTokens(bridgeError instanceof Error ? bridgeError.message : String(bridgeError)),
+              );
+            }
+          }
         }
       } catch (error) {
         console.warn(
@@ -1031,25 +1163,54 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     }
   }
 
+  const hasInternalBuildOptions = Boolean(
+    internalBuildOptions.claudeMcpConfigPath
+    || internalBuildOptions.piExtensionPath
+    || internalBuildOptions.piSessionFilePath,
+  );
   const {
     command: shellCommand,
     claudeFollowsAppTheme,
     pendingClaudeSessionId,
+    pendingPiSessionId,
     agyLogFile,
   } = buildShellCommand(
     message,
     dependencies,
     resolvedProjectPath,
-    claudeMcpConfigPath ? { claudeMcpConfigPath } : undefined,
+    hasInternalBuildOptions ? internalBuildOptions : undefined,
   );
+  // Ensure Pi's `--session <path>` JSONL file always exists with a valid Pi v3 header before launch,
+  // even for ad-hoc browser shells where `actorIdentity` was not resolved above (`v3.3.0 P0-4`).
+  if (provider === 'pi') {
+    const piInitSessionId = internalBuildOptions.piSessionId || pendingPiSessionId || resumeSessionId || null;
+    const piInitFilePath =
+      internalBuildOptions.piSessionFilePath
+      || (piInitSessionId ? resolvePiSessionFilePath(piInitSessionId, resolvedProjectPath) : null);
+    if (piInitSessionId && piInitFilePath) {
+      try {
+        ensurePiSessionFileInitialized(piInitFilePath, piInitSessionId, resolvedProjectPath);
+      } catch {
+        // Best-effort Pi v3 session header initialization.
+      }
+      if (!adapterEnv[FRIDAY_PI_SESSION_ID_ENV]) {
+        adapterEnv[FRIDAY_PI_SESSION_ID_ENV] = piInitSessionId;
+      }
+    }
+    if (!adapterEnv.FRIDAY_DATA_DIR) {
+      adapterEnv.FRIDAY_DATA_DIR = resolveFridayDataDir();
+    }
+  }
   const claudeColorScheme = claudeFollowsAppTheme ? colorScheme : null;
   const augmentedEnv = buildAugmentedCliEnv({
     env: process.env,
     platform: os.platform(),
     prioritizeNpmGlobal: true,
   });
-  // Never leak any ambient parent-process FRIDAY_ACTOR_TOKEN into spawned PTYs (especially plain-shell).
+  // Never leak ambient parent-process actor/config env vars into spawned PTYs (especially plain-shell).
   delete augmentedEnv[FRIDAY_ACTOR_TOKEN_ENV];
+  delete augmentedEnv[OPENCODE_CONFIG_ENV];
+  delete augmentedEnv[FRIDAY_PI_SESSION_ID_ENV];
   const pathKey = getPathEnvKey(augmentedEnv);
   const isPlainInteractiveShell =
     (readBoolean(message.isPlainShell) || provider === 'plain-shell') && !shellCommand;
@@ -1080,6 +1241,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     env: {
       ...augmentedEnv,
       ...(plainShellLaunch?.envShell ? { SHELL: plainShellLaunch.envShell } : {}),
+      ...adapterEnv,
       ...(actorToken ? { [FRIDAY_ACTOR_TOKEN_ENV]: actorToken } : {}),
       [pathKey]: augmentedEnv[pathKey],
       TERM: 'xterm-256color',
@@ -1096,12 +1258,13 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     buffer: [],
     bufferBytes: 0,
     projectPath: displayProjectPath,
-    sessionId,
+    sessionId: sessionId ?? null,
     providerSessionId: resumeSessionId || null,
     pendingClaudeSessionId: pendingClaudeSessionId ?? null,
     sessionIdPrefix: null,
     resolveCodexSessionIdPrefix: dependencies.resolveCodexSessionIdPrefix,
     readClaudeSessionBusy: dependencies.readClaudeSessionBusy,
+    readPiSessionBusy: dependencies.readPiSessionBusy,
     provider,
     taskId: effectiveTaskId,
     agentId: effectiveAgentId?.trim() || null,
@@ -1186,6 +1349,43 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     sessionEntry.checkClaudeSessionDrift = driftTracker.checkNow;
     cleanupTrackers.push(driftTracker.stop);
   }
+  if ((provider === 'opencode' || provider === 'gemini' || provider === 'codex') && !resumeSessionId) {
+    const targetProvider = provider;
+    const collectOtherProviderSessionIds = (): Set<string> => {
+      const excluded = new Set<string>();
+      for (const [otherKey, other] of ptySessionsMap.entries()) {
+        if (otherKey === ptyKey || other.provider !== targetProvider) continue;
+        for (const candidate of [other.providerSessionId, other.sessionId]) {
+          const clean = candidate?.trim();
+          if (clean) excluded.add(clean);
+        }
+      }
+      return excluded;
+    };
+    const trackerOptions = {
+      getExcludedSessionIds: collectOtherProviderSessionIds,
+      isAlreadyBound: () => Boolean(sessionEntry.providerSessionId),
+      pollIntervalMs: dependencies.sessionDiscoveryPollIntervalMs,
+      homeDir: dependencies.sessionDiscoveryHomeDir,
+      env: dependencies.sessionDiscoveryEnv,
+    };
+    const startTracker =
+      targetProvider === 'opencode'
+        ? startOpenCodeSessionTracker
+        : targetProvider === 'gemini'
+          ? startGeminiSessionTracker
+          : startCodexSessionTracker;
+    cleanupTrackers.push(
+      startTracker(
+        resolvedProjectPath,
+        sessionEntry.createdAt,
+        (discoveredSessionId) => {
+          bindProviderSession(sessionEntry, discoveredSessionId);
+        },
+        trackerOptions,
+      ),
+    );
+  }
   if (cleanupTrackers.length > 0) {
     sessionEntry.cleanupTracker = () => {
       for (const stopTracker of cleanupTrackers) {
@@ -1198,6 +1398,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     };
   }
   ptySessionsMap.set(ptyKey, sessionEntry);
+  if (provider === 'pi' && pendingPiSessionId && !resumeSessionId) {
+    bindProviderSession(sessionEntry, pendingPiSessionId);
+  }
   ensureHotPtySweeperStarted();
 
   const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
@@ -1266,6 +1469,17 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       if (wasBusy && !isNowBusy) {
         evictHotPtys({ readAgySummary, readClaudeSessionBusy: readClaudeBusy });
       }
+    } else if (session.provider === 'pi') {
+      const wasBusy = session.busyStartedAt !== null;
+      const isNowBusy = isManagedPtyBusy(session, { readPiSessionBusy: dependencies.readPiSessionBusy });
+      if (wasBusy && !isNowBusy) {
+        evictHotPtys({ readAgySummary, readClaudeSessionBusy: readClaudeBusy });
+      }
+    } else if (
+      (session.provider === 'opencode' || session.provider === 'gemini')
+      && detectHeuristicBusyFromOutput(session.provider, chunk)
+    ) {
+      session.busyStartedAt = session.busyStartedAt ?? Date.now();
     }
 
     if (!session.tuiStarted && (chunk.includes(DISPATCH_READY_BRACKETED_PASTE) || chunk.includes('\x1b[?1049h'))) {
@@ -1748,7 +1962,7 @@ export function getManagedPtySnapshot(options: {
         matchedSession = found[1];
       }
     } else {
-      for (const candidateProvider of ['agy', 'codex', 'claude', 'cursor', 'opencode']) {
+      for (const candidateProvider of [...SUPPORTED_AGENT_PROVIDERS, 'cursor']) {
         const found = findManagedPtyBySessionId(candidateProvider, [options.sessionId]);
         if (found) {
           matchedKey = found[0];

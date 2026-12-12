@@ -198,6 +198,7 @@ export function buildAugmentedCliEnv(options: BuildAugmentedCliEnvOptions = {}):
   if (!isWin32) {
     const extraDirs = [
       pathImpl.join(homeDir, '.local', 'bin'),
+      pathImpl.join(homeDir, '.opencode', 'bin'),
       '/opt/homebrew/bin',
       '/opt/homebrew/sbin',
       '/usr/local/bin',

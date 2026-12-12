@@ -1,5 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown } from 'lucide-react';
+import { ArrowDown, History } from 'lucide-react';
 
 import {
   isArchivedAgentTarget,
@@ -51,6 +51,10 @@ import {
 import type { ProjectFilesRootItem } from '@/modules/group-chat/GroupChatProjectFilesPanel';
 import { formatMentionDisplayName } from '@/modules/group-chat/GroupChatMentionMenu';
 import { GroupChatMessageCard, type OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
+import {
+  GroupChatSearchPanel,
+  type SearchSenderOption,
+} from '@/modules/group-chat/GroupChatSearchPanel';
 import { useChatComposer } from '@/modules/group-chat/hooks/useChatComposer';
 import { useChatScrollAnchor } from '@/modules/group-chat/hooks/useChatScrollAnchor';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
@@ -196,6 +200,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     resumeAutoWakeup,
     pendingFilesDrawerRequest,
     clearChatFilesDrawerRequest,
+    pendingSearchRequest,
+    clearChatMessageSearchRequest,
+    historyBrowse,
+    jumpToMessageAround,
+    loadHistoryBrowseBefore,
+    loadHistoryBrowseAfter,
+    exitHistoryBrowse,
   } = useGroupChat();
   const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const publishedAgents = usePublishedAgentsSnapshot();
@@ -284,6 +295,75 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const [rightSidebarTab, setRightSidebarTab] = useState<GroupChatRightSidebarTab>('members');
   const [selectedFilesRootPath, setSelectedFilesRootPath] = useState<string | null>(null);
   const [adHocFilesRoot, setAdHocFilesRoot] = useState<ProjectFilesRootItem | null>(null);
+  const [searchPanelOpen, setSearchPanelOpen] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
+  const [highlightedMsgUid, setHighlightedMsgUid] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Cmd/Ctrl+F opens in-chat search when chat panel is active, while strictly never hijacking
+  // .xterm terminals, CodeMirror editors, form inputs, dialogs, or already-handled events.
+  useEffect(() => {
+    if (!effectiveActive) return undefined;
+    const isBlockedFocusTarget = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      return Boolean(el.closest?.('.xterm, [role="dialog"], .cm-editor'));
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 'f') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const targetEl = event.target as HTMLElement | null;
+      if (isBlockedFocusTarget(activeEl) || isBlockedFocusTarget(targetEl)) {
+        return;
+      }
+      event.preventDefault();
+      setSearchPanelOpen(true);
+      setSearchFocusToken((token) => token + 1);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [effectiveActive]);
+
+  const pendingSearchRequestRef = useRef(pendingSearchRequest);
+  pendingSearchRequestRef.current = pendingSearchRequest;
+
+  // Reset/close search panel on channel switch unless switching via an explicit sidebar global search hit.
+  useEffect(() => {
+    const pendingReq = pendingSearchRequestRef.current;
+    if (pendingReq && (!pendingReq.channelId || pendingReq.channelId === activeChannelId)) {
+      return;
+    }
+    setSearchPanelOpen(false);
+    setSearchInitialQuery('');
+    setHighlightedMsgUid(null);
+  }, [activeChannelId]);
+
+  // Consume cross-component search open requests (e.g. clicking a message hit in left sidebar global search).
+  useEffect(() => {
+    if (!pendingSearchRequest) return;
+    if (pendingSearchRequest.channelId && pendingSearchRequest.channelId !== activeChannelId) {
+      return;
+    }
+    const req = pendingSearchRequest;
+    clearChatMessageSearchRequest?.(req.requestId);
+    setSearchInitialQuery(req.initialQuery ?? '');
+    setSearchPanelOpen(true);
+    setSearchFocusToken((token) => token + 1);
+  }, [activeChannelId, clearChatMessageSearchRequest, pendingSearchRequest]);
   const handleToggleMembersSidebar = useCallback(() => {
     if (isNarrowViewport) {
       setNarrowMembersOpen((prev) => !prev);
@@ -438,18 +518,84 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     [agentAvatarIndex, members, offlineRemoteNodeIds, unassignedTasks],
   );
 
+  const isHistoryBrowseMode = Boolean(historyBrowse && historyBrowse.channelId === activeChannelId);
+  const displayedMessages = isHistoryBrowseMode && historyBrowse ? historyBrowse.messages : messages;
+  const effectiveHasMore = isHistoryBrowseMode && historyBrowse ? historyBrowse.hasMoreBefore : hasMore;
+  const effectiveIsLoadingOlder = isHistoryBrowseMode && historyBrowse ? historyBrowse.isLoadingBefore : isLoadingOlder;
+  const effectiveLoadOlder = useCallback(
+    (targetChId?: string) =>
+      isHistoryBrowseMode
+        ? (loadHistoryBrowseBefore?.() ?? Promise.resolve())
+        : loadOlderMessages(targetChId),
+    [isHistoryBrowseMode, loadHistoryBrowseBefore, loadOlderMessages],
+  );
+
   const scroll = useChatScrollAnchor({
     activeChannelId,
     effectiveActive,
-    messages,
-    hasMore,
+    messages: displayedMessages,
+    hasMore: effectiveHasMore,
     isLoading,
-    isLoadingOlder,
+    isLoadingOlder: effectiveIsLoadingOlder,
     activeChannelUnread: activeChannel.unreadCount ?? 0,
     skipMarkRead: isTransparentAgentDm,
-    loadOlderMessages,
+    isHistoryBrowseMode,
+    hasMoreAfter: isHistoryBrowseMode ? Boolean(historyBrowse?.hasMoreAfter) : false,
+    isLoadingAfter: isHistoryBrowseMode ? Boolean(historyBrowse?.isLoadingAfter) : false,
+    loadNewerMessages: loadHistoryBrowseAfter,
+    loadOlderMessages: effectiveLoadOlder,
     markRead,
   });
+
+  const handleReturnToLatest = useCallback(() => {
+    setHighlightedMsgUid(null);
+    exitHistoryBrowse?.();
+    scroll.handleJumpToBottom();
+  }, [exitHistoryBrowse, scroll]);
+
+  const handleJumpToSearchMessage = useCallback(
+    async (msgUid: string) => {
+      const ok = await jumpToMessageAround?.(activeChannelId, msgUid);
+      if (ok === false) return;
+      setHighlightedMsgUid(msgUid);
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMsgUid((prev) => (prev === msgUid ? null : prev));
+        highlightTimerRef.current = null;
+      }, 3200);
+      setTimeout(() => {
+        const container = scroll.scrollContainerRef.current;
+        if (!container) return;
+        const targetEl = container.querySelector<HTMLElement>(
+          `[data-msg-uid="${msgUid.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`,
+        );
+        if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+          targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }
+      }, 40);
+    },
+    [activeChannelId, jumpToMessageAround, scroll.scrollContainerRef],
+  );
+
+  const searchSenderOptions = useMemo<SearchSenderOption[]>(() => {
+    const options: SearchSenderOption[] = [];
+    const seen = new Set<string>();
+    const push = (label?: string | null) => {
+      const trimmed = label?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      options.push({ value: trimmed, label: trimmed });
+    };
+    for (const p of activeChannel.participants) {
+      push(p.label);
+    }
+    for (const msg of messages) {
+      push(msg.senderName);
+    }
+    return options;
+  }, [activeChannel.participants, messages]);
 
   const composer = useChatComposer({
     activeChannelId,
@@ -471,6 +617,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       setMobileChannelsOpen(false);
       setNarrowMembersOpen(false);
       setProjectAvatarPickerOpen(false);
+      setSearchPanelOpen(false);
+      setSearchInitialQuery('');
+      setHighlightedMsgUid(null);
       selectChannel(channelId);
     },
     [composer, scroll, selectChannel],
@@ -1389,7 +1538,37 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onResumeAutoWakeup={resumeAutoWakeup}
           onOpenProjectFilesRoot={handleOpenProjectFilesRoot}
           activeProjectFilesPath={activeProjectFilesPath}
+          searchPanelOpen={searchPanelOpen}
+          onToggleSearchPanel={() => {
+            setSearchPanelOpen((prev) => {
+              const next = !prev;
+              if (next) {
+                setSearchFocusToken((token) => token + 1);
+              }
+              return next;
+            });
+          }}
         />
+
+        {isHistoryBrowseMode && (
+          <div
+            data-testid="chat-history-browse-banner"
+            className="flex items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <History className="h-3.5 w-3.5 shrink-0" />
+              <span>正在浏览历史消息上下文（已暂停自动滚底）</span>
+            </span>
+            <button
+              type="button"
+              data-testid="chat-history-banner-return-latest"
+              onClick={handleReturnToLatest}
+              className="rounded border border-amber-600/40 bg-background/90 px-2 py-0.5 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-500/15 dark:border-amber-400/40 dark:text-amber-100"
+            >
+              返回最新
+            </button>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1 flex-col">
           <div
@@ -1400,12 +1579,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             onPointerDown={scroll.handleMessageListPointerDown}
             onKeyDown={scroll.handleMessageListKeyDown}
             data-testid="group-chat-message-list"
-            className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-6 sm:py-4"
+            className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 sm:px-6 sm:py-4"
           >
             <div ref={scroll.messageListInnerRef} className="flex w-full flex-col gap-3">
               <div ref={scroll.topSentinelRef} aria-hidden="true" className="h-px w-full shrink-0" />
 
-              {isLoadingOlder ? (
+              {effectiveIsLoadingOlder ? (
                 <div
                   data-testid="group-chat-loading-older"
                   role="status"
@@ -1414,7 +1593,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                   <span>加载更早消息…</span>
                 </div>
-              ) : !hasMore && messages.length >= ALL_HISTORY_HINT_MIN_COUNT ? (
+              ) : !effectiveHasMore && displayedMessages.length >= ALL_HISTORY_HINT_MIN_COUNT ? (
                 <div
                   data-testid="group-chat-history-end"
                   className="flex items-center justify-center py-1 text-[11px] text-muted-foreground/65"
@@ -1423,12 +1602,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 </div>
               ) : null}
 
-              {isLoading && messages.length === 0 ? (
+              {isLoading && displayedMessages.length === 0 ? (
                 <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
                   <PixelBusyMatrix className="h-3 w-3 shrink-0" />
                   <span>正在加载消息…</span>
                 </div>
-              ) : messages.length === 0 ? (
+              ) : displayedMessages.length === 0 ? (
                 <div className="flex h-52 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/70 bg-card/40 px-6 text-center">
                   <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
                   <p className="text-[13px] font-medium text-foreground">
@@ -1447,8 +1626,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   </p>
                 </div>
               ) : (
-                messages.map((message, index) => {
-                  const prev = index > 0 ? messages[index - 1] : null;
+                displayedMessages.map((message, index) => {
+                  const prev = index > 0 ? displayedMessages[index - 1] : null;
                   const prevTs = prev ? Date.parse(prev.createdAt) : Number.NaN;
                   const currTs = Date.parse(message.createdAt);
                   const gapMs = Number.isFinite(prevTs) && Number.isFinite(currTs) ? currTs - prevTs : Number.POSITIVE_INFINITY;
@@ -1564,27 +1743,45 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                         }
                         onQuoteMessage={isComposerReadOnly ? undefined : composer.setReplyQuote}
                         onMentionSender={isComposerReadOnly ? undefined : composer.insertMentionIntoComposer}
+                        highlighted={highlightedMsgUid === message.msgUid}
                       />
                     </Fragment>
                   );
                 })
               )}
+
+              {isHistoryBrowseMode && historyBrowse?.isLoadingAfter && (
+                <div
+                  data-testid="group-chat-loading-newer"
+                  role="status"
+                  className="flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-muted-foreground"
+                >
+                  <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+                  <span>加载后续消息…</span>
+                </div>
+              )}
             </div>
           </div>
 
-          {(scroll.isAwayFromBottom || scroll.pendingNewCount > 0) && (
+          {(isHistoryBrowseMode || scroll.isAwayFromBottom || scroll.pendingNewCount > 0) && (
             <button
               type="button"
               data-testid="group-chat-scroll-to-bottom"
-              onClick={scroll.handleJumpToBottom}
+              onClick={isHistoryBrowseMode ? handleReturnToLatest : scroll.handleJumpToBottom}
               className={`absolute bottom-4 right-5 z-20 inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium shadow-md backdrop-blur-md transition-all hover:-translate-y-0.5 sm:right-6 ${
-                scroll.pendingNewCount > 0
+                isHistoryBrowseMode || scroll.pendingNewCount > 0
                   ? 'border-primary/40 bg-primary text-primary-foreground shadow-primary/20 hover:opacity-95'
                   : 'border-border/75 bg-card/95 text-foreground hover:border-primary/40 hover:text-primary'
               }`}
             >
               <ArrowDown className="h-3.5 w-3.5 shrink-0" />
-              <span>{scroll.pendingNewCount > 0 ? `${scroll.pendingNewCount} 条新消息` : '回到底部'}</span>
+              <span>
+                {isHistoryBrowseMode
+                  ? '回到底部最新'
+                  : scroll.pendingNewCount > 0
+                    ? `${scroll.pendingNewCount} 条新消息`
+                    : '回到底部'}
+              </span>
             </button>
           )}
         </div>
@@ -1632,11 +1829,56 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onPreviewPendingImage={composer.openPreviewPendingImage}
           onRemovePendingImage={composer.handleRemovePendingImage}
           onTriggerAtMention={composer.triggerAtMentionPicker}
-          onSend={() => void composer.handleSend()}
+          onSend={() => {
+            if (isHistoryBrowseMode) {
+              exitHistoryBrowse?.();
+            }
+            void composer.handleSend();
+          }}
         />
       </div>
 
-      {membersSidebarOpen && (
+      {searchPanelOpen && (
+        isNarrowViewport ? (
+          <div
+            data-testid="mobile-chat-search-drawer"
+            className="fixed inset-0 z-40 flex justify-end md:hidden"
+          >
+            <div
+              aria-hidden="true"
+              onClick={() => setSearchPanelOpen(false)}
+              className="absolute inset-0 bg-black/45 backdrop-blur-[1px]"
+            />
+            <div className="relative z-10 flex h-full max-w-[90vw] bg-card shadow-2xl">
+              <GroupChatSearchPanel
+                open
+                channelId={activeChannelId}
+                channelTitle={channelDisplay.title}
+                initialQuery={searchInitialQuery}
+                focusToken={searchFocusToken}
+                senderOptions={searchSenderOptions}
+                mentionContext={messageMentionContext}
+                onJumpToMessage={handleJumpToSearchMessage}
+                onClose={() => setSearchPanelOpen(false)}
+              />
+            </div>
+          </div>
+        ) : (
+          <GroupChatSearchPanel
+            open
+            channelId={activeChannelId}
+            channelTitle={channelDisplay.title}
+            initialQuery={searchInitialQuery}
+            focusToken={searchFocusToken}
+            senderOptions={searchSenderOptions}
+            mentionContext={messageMentionContext}
+            onJumpToMessage={handleJumpToSearchMessage}
+            onClose={() => setSearchPanelOpen(false)}
+          />
+        )
+      )}
+
+      {membersSidebarOpen && !searchPanelOpen && (
         isNarrowViewport ? (
           <div
             data-testid="mobile-chat-members-drawer"

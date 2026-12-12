@@ -199,6 +199,22 @@ export type ChatFilesDrawerRequest = {
   mode: 'project' | 'ad-hoc';
 };
 
+export type ChatMessageSearchRequest = {
+  requestId: number;
+  channelId?: string | null;
+  initialQuery?: string;
+};
+
+export type ChatHistoryBrowseState = {
+  channelId: string;
+  anchorMsgUid: string;
+  messages: GroupMessage[];
+  hasMoreBefore: boolean;
+  hasMoreAfter: boolean;
+  isLoadingBefore: boolean;
+  isLoadingAfter: boolean;
+};
+
 export type StartDmTarget = {
   toTaskId?: string;
   toNodeId?: string;
@@ -321,6 +337,16 @@ export type GroupChatContextValue = {
   pendingFilesDrawerRequest?: ChatFilesDrawerRequest | null;
   requestChatFilesDrawer?: (request: Omit<ChatFilesDrawerRequest, 'requestId'>) => void;
   clearChatFilesDrawerRequest?: (requestId?: number) => void;
+  /** Latest pending request to open the in-chat message search panel (used by left sidebar global search). */
+  pendingSearchRequest?: ChatMessageSearchRequest | null;
+  requestChatMessageSearch?: (request: Omit<ChatMessageSearchRequest, 'requestId'>) => void;
+  clearChatMessageSearchRequest?: (requestId?: number) => void;
+  /** Non-null while viewing historical context around a searched message (isolated from live tail). */
+  historyBrowse?: ChatHistoryBrowseState | null;
+  jumpToMessageAround?: (channelId: string, msgUid: string) => Promise<boolean>;
+  loadHistoryBrowseBefore?: () => Promise<void>;
+  loadHistoryBrowseAfter?: () => Promise<void>;
+  exitHistoryBrowse?: () => void;
 };
 
 const GroupChatContext = createContext<GroupChatContextValue | null>(null);
@@ -1473,6 +1499,11 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const [historyBrowse, setHistoryBrowse] = useState<ChatHistoryBrowseState | null>(null);
+  const historyBrowseRef = useRef<ChatHistoryBrowseState | null>(null);
+  historyBrowseRef.current = historyBrowse;
+  const historyBrowseSeqRef = useRef(0);
+
   const selectChannel = useCallback(
     (channelId: string) => {
       const prevChannelId = activeChannelIdRef.current;
@@ -1487,6 +1518,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       }
       if (prevChannelId && prevChannelId !== normalized) {
         trimOversizedChannelCache(prevChannelId);
+        historyBrowseSeqRef.current += 1;
+        setHistoryBrowse((prev) => (prev && prev.channelId !== normalized ? null : prev));
       }
       trimOversizedChannelCache(normalized);
       pendingRestoredChannelIdRef.current = null;
@@ -2632,6 +2665,148 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const [pendingFilesDrawerRequest, setPendingFilesDrawerRequest] = useState<ChatFilesDrawerRequest | null>(null);
   const filesDrawerReqSeqRef = useRef(0);
 
+  const [pendingSearchRequest, setPendingSearchRequest] = useState<ChatMessageSearchRequest | null>(null);
+  const searchReqSeqRef = useRef(0);
+
+  // Clear history browse window automatically when switching away to a different channel.
+  useEffect(() => {
+    setHistoryBrowse((prev) => (prev && prev.channelId !== activeChannelId ? null : prev));
+  }, [activeChannelId]);
+
+  const exitHistoryBrowse = useCallback(() => {
+    historyBrowseSeqRef.current += 1;
+    setHistoryBrowse(null);
+  }, []);
+
+  const jumpToMessageAround = useCallback(
+    async (channelId: string, msgUid: string): Promise<boolean> => {
+      const targetChannel = channelId.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      const targetUid = msgUid.trim();
+      if (!targetUid) return false;
+      if (targetChannel !== activeChannelIdRef.current) {
+        selectChannel(targetChannel);
+      }
+      const seq = ++historyBrowseSeqRef.current;
+      try {
+        const response = await api.groupChat.listMessages({
+          channelId: targetChannel,
+          aroundMsgUid: targetUid,
+          limit: 40,
+        });
+        const data = await readApiJson<GroupMessagesPayload>(response);
+        if (unmountedRef.current || historyBrowseSeqRef.current !== seq) {
+          return false;
+        }
+        const resolvedChannelId = data.channelId?.trim() || targetChannel;
+        const ordered = mergeMessagesOrdered(EMPTY_MESSAGES, Array.isArray(data.messages) ? data.messages : []);
+        const nextState: ChatHistoryBrowseState = {
+          channelId: resolvedChannelId,
+          anchorMsgUid: data.anchorMsgUid?.trim() || targetUid,
+          messages: ordered,
+          hasMoreBefore: Boolean(data.hasMoreBefore ?? data.hasMore),
+          hasMoreAfter: Boolean(data.hasMoreAfter),
+          isLoadingBefore: false,
+          isLoadingAfter: false,
+        };
+        historyBrowseRef.current = nextState;
+        setHistoryBrowse(nextState);
+        return true;
+      } catch (err) {
+        if (!unmountedRef.current && historyBrowseSeqRef.current === seq) {
+          setError(err instanceof Error ? err.message : '定位历史消息失败');
+        }
+        return false;
+      }
+    },
+    [selectChannel],
+  );
+
+  const loadHistoryBrowseBefore = useCallback(async () => {
+    const current = historyBrowseRef.current;
+    if (!current || !current.hasMoreBefore || current.isLoadingBefore) return;
+    const oldest = current.messages[0];
+    if (!oldest) return;
+    const seq = historyBrowseSeqRef.current;
+    setHistoryBrowse((prev) => (prev && prev.channelId === current.channelId ? { ...prev, isLoadingBefore: true } : prev));
+    try {
+      const response = await api.groupChat.listMessages({
+        channelId: current.channelId,
+        beforeCursor: resolveMessageSortKey(oldest),
+        limit: PAGE_SIZE,
+      });
+      const data = await readApiJson<GroupMessagesPayload>(response);
+      if (unmountedRef.current || historyBrowseSeqRef.current !== seq) return;
+      const nextHasMoreBefore = Boolean(data.hasMoreBefore ?? data.hasMore);
+      setHistoryBrowse((prev) => {
+        if (!prev || prev.channelId !== current.channelId) return prev;
+        return {
+          ...prev,
+          messages: mergeMessagesOrdered(prev.messages, Array.isArray(data.messages) ? data.messages : []),
+          hasMoreBefore: nextHasMoreBefore,
+          isLoadingBefore: false,
+        };
+      });
+    } catch {
+      if (!unmountedRef.current && historyBrowseSeqRef.current === seq) {
+        setHistoryBrowse((prev) => (prev ? { ...prev, isLoadingBefore: false } : prev));
+      }
+    }
+  }, []);
+
+  const loadHistoryBrowseAfter = useCallback(async () => {
+    const current = historyBrowseRef.current;
+    if (!current || !current.hasMoreAfter || current.isLoadingAfter) return;
+    const newest = current.messages[current.messages.length - 1];
+    if (!newest) return;
+    const seq = historyBrowseSeqRef.current;
+    setHistoryBrowse((prev) => (prev && prev.channelId === current.channelId ? { ...prev, isLoadingAfter: true } : prev));
+    try {
+      const response = await api.groupChat.listMessages({
+        channelId: current.channelId,
+        afterCursor: resolveMessageSortKey(newest),
+        limit: PAGE_SIZE,
+      });
+      const data = await readApiJson<GroupMessagesPayload>(response);
+      if (unmountedRef.current || historyBrowseSeqRef.current !== seq) return;
+      const nextHasMoreAfter = Boolean(data.hasMoreAfter ?? data.hasMore);
+      setHistoryBrowse((prev) => {
+        if (!prev || prev.channelId !== current.channelId) return prev;
+        return {
+          ...prev,
+          messages: mergeMessagesOrdered(prev.messages, Array.isArray(data.messages) ? data.messages : []),
+          hasMoreAfter: nextHasMoreAfter,
+          isLoadingAfter: false,
+        };
+      });
+    } catch {
+      if (!unmountedRef.current && historyBrowseSeqRef.current === seq) {
+        setHistoryBrowse((prev) => (prev ? { ...prev, isLoadingAfter: false } : prev));
+      }
+    }
+  }, []);
+
+  const requestChatMessageSearch = useCallback(
+    (request: Omit<ChatMessageSearchRequest, 'requestId'>) => {
+      if (request.channelId) {
+        openGroupChat(request.channelId);
+      }
+      const nextId = ++searchReqSeqRef.current;
+      setPendingSearchRequest({
+        ...request,
+        requestId: nextId,
+      });
+    },
+    [openGroupChat],
+  );
+
+  const clearChatMessageSearchRequest = useCallback((requestId?: number) => {
+    setPendingSearchRequest((prev) => {
+      if (!prev) return null;
+      if (requestId !== undefined && prev.requestId !== requestId) return prev;
+      return null;
+    });
+  }, []);
+
   const requestChatFilesDrawer = useCallback(
     (request: Omit<ChatFilesDrawerRequest, 'requestId'>) => {
       if (request.channelId) {
@@ -2759,6 +2934,14 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       pendingFilesDrawerRequest,
       requestChatFilesDrawer,
       clearChatFilesDrawerRequest,
+      pendingSearchRequest,
+      requestChatMessageSearch,
+      clearChatMessageSearchRequest,
+      historyBrowse,
+      jumpToMessageAround,
+      loadHistoryBrowseBefore,
+      loadHistoryBrowseAfter,
+      exitHistoryBrowse,
     }),
     [
       activeChannel,
@@ -2766,18 +2949,24 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       agentAvatarIndex,
       blobSyncVersion,
       clearChatFilesDrawerRequest,
+      clearChatMessageSearchRequest,
       clearSendNotice,
       connectionStatus,
       dismissNotification,
       error,
+      exitHistoryBrowse,
       hasMore,
+      historyBrowse,
       isLoading,
       isLoadingChannels,
       isLoadingMembers,
       isLoadingOlder,
       isOpen,
       isSending,
+      jumpToMessageAround,
       liveMembers,
+      loadHistoryBrowseAfter,
+      loadHistoryBrowseBefore,
       loadOlderMessages,
       markRead,
       memberNodes,
@@ -2786,12 +2975,14 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       notifications,
       openGroupChat,
       pendingFilesDrawerRequest,
+      pendingSearchRequest,
       refreshAgentAvatars,
       refreshChannels,
       refreshMembers,
       refreshMessages,
       registerOpenGroupChatPanel,
       requestChatFilesDrawer,
+      requestChatMessageSearch,
       resolvedChannels,
       resumeAutoWakeup,
       selectChannel,

@@ -36,6 +36,11 @@ export type UseChatScrollAnchorOptions = {
   activeChannelUnread: number;
   /** When true (e.g. boss reading agent-to-agent oversight DM), never fires markRead. */
   skipMarkRead?: boolean;
+  /** When true (viewing searched history around an anchor message), suspend auto-scroll-to-bottom and enable downward paging. */
+  isHistoryBrowseMode?: boolean;
+  hasMoreAfter?: boolean;
+  isLoadingAfter?: boolean;
+  loadNewerMessages?: () => Promise<void>;
   loadOlderMessages: (channelId?: string) => Promise<void>;
   markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
 };
@@ -56,6 +61,10 @@ export function useChatScrollAnchor({
   isLoadingOlder,
   activeChannelUnread,
   skipMarkRead = false,
+  isHistoryBrowseMode = false,
+  hasMoreAfter = false,
+  isLoadingAfter = false,
+  loadNewerMessages,
   loadOlderMessages,
   markRead,
 }: UseChatScrollAnchorOptions) {
@@ -72,6 +81,7 @@ export function useChatScrollAnchor({
   const programmaticScrollFrameRef = useRef<number | null>(null);
   const lastProgrammaticScrollTopRef = useRef<number | null>(null);
   const lastAutoLoadAtRef = useRef(0);
+  const lastAutoLoadAfterAtRef = useRef(0);
   const pendingAnchorRef = useRef<PendingScrollAnchor | null>(null);
   const prevTailRef = useRef<{ channelId: string; latestSortKey: string | null }>({
     channelId: activeChannelId,
@@ -142,14 +152,22 @@ export function useChatScrollAnchor({
   );
 
   const maybeMarkLatestRead = useCallback(() => {
-    if (skipMarkRead || !effectiveActive || !latestSortKey) return;
+    if (skipMarkRead || isHistoryBrowseMode || !effectiveActive || !latestSortKey) return;
     const prevMarked = lastMarkedByChannelRef.current[activeChannelId] ?? null;
     if (activeChannelUnread <= 0 && prevMarked !== null && compareHlc(prevMarked, latestSortKey) >= 0) {
       return;
     }
     lastMarkedByChannelRef.current[activeChannelId] = latestSortKey;
     void markRead(latestSortKey, activeChannelId);
-  }, [activeChannelId, activeChannelUnread, effectiveActive, latestSortKey, markRead, skipMarkRead]);
+  }, [activeChannelId, activeChannelUnread, effectiveActive, isHistoryBrowseMode, latestSortKey, markRead, skipMarkRead]);
+
+  const triggerLoadNewer = useCallback(() => {
+    if (!isHistoryBrowseMode || !hasMoreAfter || isLoadingAfter || isLoading || !loadNewerMessages) return;
+    const now = Date.now();
+    if (now - lastAutoLoadAfterAtRef.current < TOP_AUTOLOAD_COOLDOWN_MS) return;
+    lastAutoLoadAfterAtRef.current = now;
+    void loadNewerMessages();
+  }, [hasMoreAfter, isHistoryBrowseMode, isLoading, isLoadingAfter, loadNewerMessages]);
 
   const triggerLoadOlder = useCallback(() => {
     if (!hasMore || isLoadingOlder || isLoading || messages.length === 0) return;
@@ -198,15 +216,15 @@ export function useChatScrollAnchor({
 
   // Keep viewport tightly anchored to the bottom before paint on channel switch, tab activation, and async page load finish.
   useLayoutEffect(() => {
-    if (!effectiveActive) return;
+    if (!effectiveActive || isHistoryBrowseMode) return;
     if (pendingAnchorRef.current) return;
     if (!isAtBottomRef.current || hasUserScrolledRef.current) return;
     scrollToBottom('auto');
-  }, [activeChannelId, effectiveActive, isLoading, messages.length, scrollToBottom]);
+  }, [activeChannelId, effectiveActive, isHistoryBrowseMode, isLoading, messages.length, scrollToBottom]);
 
   // Keep viewport glued to the bottom when async images or collapsible Markdown blocks grow inner height while still anchored.
   useEffect(() => {
-    if (!effectiveActive || typeof ResizeObserver !== 'function') return undefined;
+    if (!effectiveActive || isHistoryBrowseMode || typeof ResizeObserver !== 'function') return undefined;
     const inner = messageListInnerRef.current;
     if (!inner) return undefined;
     const observer = new ResizeObserver(() => {
@@ -216,7 +234,7 @@ export function useChatScrollAnchor({
     });
     observer.observe(inner);
     return () => observer.disconnect();
-  }, [activeChannelId, effectiveActive, scrollToBottom]);
+  }, [activeChannelId, effectiveActive, isHistoryBrowseMode, scrollToBottom]);
 
   // Auto-load older messages when the top sentinel enters view after the user has actively scrolled.
   useEffect(() => {
@@ -243,9 +261,9 @@ export function useChatScrollAnchor({
     return () => observer.disconnect();
   }, [hasMore, isLoading, isLoadingOlder, messages.length, triggerLoadOlder]);
 
-  // Reset scroll anchor to latest message when switching channels or activating the chat tab.
+  // Reset scroll anchor to latest message when switching channels or activating the chat tab (skipped in history browse mode).
   useLayoutEffect(() => {
-    if (!effectiveActive) return;
+    if (!effectiveActive || isHistoryBrowseMode) return;
     pendingAnchorRef.current = null;
     hasUserScrolledRef.current = false;
     isAtBottomRef.current = true;
@@ -256,10 +274,11 @@ export function useChatScrollAnchor({
     }
     // Intentionally scoped to channel switch / tab activation so incoming messages never hijack history scroll.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChannelId, effectiveActive]);
+  }, [activeChannelId, effectiveActive, isHistoryBrowseMode]);
 
   // Handle newly arriving messages: follow bottom when anchored, or increment floating badge when reading history.
   useEffect(() => {
+    if (isHistoryBrowseMode) return;
     const prev = prevTailRef.current;
     if (prev.channelId !== activeChannelId) {
       prevTailRef.current = { channelId: activeChannelId, latestSortKey };
@@ -385,6 +404,18 @@ export function useChatScrollAnchor({
       return;
     }
 
+    if (isHistoryBrowseMode) {
+      isAtBottomRef.current = false;
+      setIsAwayFromBottom(true);
+      if (el.scrollTop <= TOP_AUTOLOAD_THRESHOLD_PX) {
+        triggerLoadOlder();
+      }
+      if (distanceFromBottom <= TOP_AUTOLOAD_THRESHOLD_PX) {
+        triggerLoadNewer();
+      }
+      return;
+    }
+
     // Ignore scroll events triggered by our own programmatic scrollToBottom / prepend-anchoring
     // or layout growth while scrollTop has not moved away from our programmatic anchor.
     if (!hasUserScrolledRef.current && matchesProgrammaticTop) {
@@ -407,7 +438,7 @@ export function useChatScrollAnchor({
     if (hasUserScrolledRef.current && el.scrollTop <= TOP_AUTOLOAD_THRESHOLD_PX) {
       triggerLoadOlder();
     }
-  }, [maybeMarkLatestRead, scrollToBottom, triggerLoadOlder]);
+  }, [isHistoryBrowseMode, maybeMarkLatestRead, scrollToBottom, triggerLoadNewer, triggerLoadOlder]);
 
   const snapToBottomAfterSend = useCallback(() => {
     isAtBottomRef.current = true;

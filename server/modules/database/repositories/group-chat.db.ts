@@ -383,6 +383,76 @@ function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
   };
 }
 
+const IMAGE_FILE_EXTENSION_SET = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.svg',
+  '.bmp',
+  '.ico',
+  '.avif',
+]);
+
+export type GroupMessageSearchKind = 'all' | 'image' | 'file';
+
+export type SearchGroupMessagesDbOptions = {
+  query?: string;
+  channelIds: readonly string[];
+  sender?: string;
+  kind?: GroupMessageSearchKind;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+};
+
+export type SearchGroupMessagesChannelCount = {
+  channelId: string;
+  matchCount: number;
+  latestPreview: string;
+  latestCreatedAt: string;
+  latestSortKey: string;
+};
+
+export type SearchGroupMessagesDbResult = {
+  items: GroupMessageRecord[];
+  total: number;
+  hasMore: boolean;
+  channelCounts: SearchGroupMessagesChannelCount[];
+};
+
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function hasImageExtension(rawPath: string | null | undefined): boolean {
+  if (!rawPath) return false;
+  const clean = rawPath.split(/[?#]/)[0]?.trim() || '';
+  const dotIdx = clean.lastIndexOf('.');
+  if (dotIdx <= 0) return false;
+  return IMAGE_FILE_EXTENSION_SET.has(clean.slice(dotIdx).toLowerCase());
+}
+
+function matchesSearchMediaKind(message: GroupMessageRecord, kind: GroupMessageSearchKind): boolean {
+  if (kind === 'all') return true;
+  const attachments = message.attachments ?? [];
+  const artifacts = message.artifacts ?? [];
+
+  const hasImage =
+    attachments.some((att) => att.kind === 'image' || hasImageExtension(att.path || att.name))
+    || artifacts.some((art) => hasImageExtension(art));
+  if (kind === 'image') {
+    return hasImage;
+  }
+
+  const hasFile =
+    attachments.some((att) => att.kind !== 'image' && !hasImageExtension(att.path || att.name))
+    || artifacts.some((art) => Boolean(art?.trim()) && !hasImageExtension(art));
+  return hasFile;
+}
+
 function clampLimit(limit: number | undefined, fallback = 50, max = 200): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) return fallback;
   return Math.max(1, Math.min(max, Math.floor(limit)));
@@ -877,6 +947,189 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     return {
       messages: rows.slice(0, limit).reverse().map(mapMessageRow),
       hasMore,
+    };
+  };
+
+  /**
+   * Loads a contiguous chronological window centered around `aroundMsgUid` inside `channelId`
+   * so the UI can jump directly to a searched historical message without paging from the tail.
+   */
+  const listMessagesAroundUid = (options: {
+    channelId: string;
+    aroundMsgUid: string;
+    limit?: number;
+  }): {
+    anchor: GroupMessageRecord;
+    messages: GroupMessageRecord[];
+    hasMoreBefore: boolean;
+    hasMoreAfter: boolean;
+  } | null => {
+    const db = resolveDb();
+    const channelId = normalizeChannelId(options.channelId);
+    const cleanUid = options.aroundMsgUid.trim();
+    if (!cleanUid) return null;
+
+    const anchorRow = db
+      .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND msg_uid = ? LIMIT 1')
+      .get(channelId, cleanUid) as GroupMessageRow | undefined;
+    if (!anchorRow) return null;
+
+    const limit = clampLimit(options.limit, 40, 200);
+    const beforeBudget = Math.floor((limit - 1) / 2);
+    const afterBudget = Math.max(0, limit - 1 - beforeBudget);
+
+    const beforeRows = beforeBudget > 0
+      ? (db
+          .prepare(
+            `SELECT * FROM group_messages
+             WHERE channel_id = ?
+               AND (sort_key < ? OR (sort_key = ? AND id < ?))
+             ORDER BY sort_key DESC, id DESC
+             LIMIT ?`,
+          )
+          .all(channelId, anchorRow.sort_key, anchorRow.sort_key, anchorRow.id, beforeBudget + 1) as GroupMessageRow[])
+      : [];
+
+    const afterRows = afterBudget > 0
+      ? (db
+          .prepare(
+            `SELECT * FROM group_messages
+             WHERE channel_id = ?
+               AND (sort_key > ? OR (sort_key = ? AND id > ?))
+             ORDER BY sort_key ASC, id ASC
+             LIMIT ?`,
+          )
+          .all(channelId, anchorRow.sort_key, anchorRow.sort_key, anchorRow.id, afterBudget + 1) as GroupMessageRow[])
+      : [];
+
+    const hasMoreBefore = beforeRows.length > beforeBudget;
+    const hasMoreAfter = afterRows.length > afterBudget;
+    const combined = [
+      ...beforeRows.slice(0, beforeBudget).reverse(),
+      anchorRow,
+      ...afterRows.slice(0, afterBudget),
+    ].map(mapMessageRow);
+
+    return {
+      anchor: mapMessageRow(anchorRow),
+      messages: combined,
+      hasMoreBefore,
+      hasMoreAfter,
+    };
+  };
+
+  /**
+   * Searches messages across an explicit caller-authorized list of `channelIds` with strict SQL
+   * `LIKE ... ESCAPE '\'` wildcard escaping, optional sender/media/time filters, pagination
+   * (`limit <= 50`), and per-channel hit aggregation for global sidebar summaries.
+   */
+  const searchMessages = (options: SearchGroupMessagesDbOptions): SearchGroupMessagesDbResult => {
+    const allowedChannels = Array.from(
+      new Set(options.channelIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    if (allowedChannels.length === 0) {
+      return { items: [], total: 0, hasMore: false, channelCounts: [] };
+    }
+
+    const db = resolveDb();
+    const limit = clampLimit(options.limit, 20, 50);
+    const offset =
+      typeof options.offset === 'number' && Number.isFinite(options.offset) && options.offset > 0
+        ? Math.floor(options.offset)
+        : 0;
+    const kind: GroupMessageSearchKind =
+      options.kind === 'image' || options.kind === 'file' ? options.kind : 'all';
+
+    const placeholders = allowedChannels.map(() => '?').join(', ');
+    const clauses: string[] = [`channel_id IN (${placeholders})`];
+    const params: unknown[] = [...allowedChannels];
+
+    const cleanQuery = options.query?.trim() || '';
+    if (cleanQuery) {
+      const escapedPattern = `%${escapeSqlLikePattern(cleanQuery.toLowerCase())}%`;
+      clauses.push(
+        `(
+          LOWER(content) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(background, '')) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(conclusion, '')) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(attachments_json, '')) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(artifacts_json, '')) LIKE ? ESCAPE '\\'
+        )`,
+      );
+      params.push(escapedPattern, escapedPattern, escapedPattern, escapedPattern, escapedPattern);
+    }
+
+    const cleanSender = options.sender?.trim() || '';
+    if (cleanSender) {
+      const lowerSender = cleanSender.toLowerCase();
+      if (lowerSender === USER_GLOBAL_ID || lowerSender === 'user') {
+        clauses.push("sender_type = 'user'");
+      } else {
+        const senderPattern = `%${escapeSqlLikePattern(lowerSender)}%`;
+        clauses.push(
+          `(LOWER(sender_name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(agent_id, '')) = ? OR LOWER(COALESCE(task_id, '')) = ?)`,
+        );
+        params.push(senderPattern, lowerSender, lowerSender);
+      }
+    }
+
+    if (kind !== 'all') {
+      clauses.push("(attachments_json <> '[]' OR artifacts_json <> '[]')");
+    }
+
+    const cleanFrom = options.from?.trim() || '';
+    if (cleanFrom) {
+      clauses.push('created_at >= ?');
+      params.push(cleanFrom);
+    }
+
+    const cleanTo = options.to?.trim() || '';
+    if (cleanTo) {
+      clauses.push('created_at <= ?');
+      params.push(cleanTo);
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT * FROM group_messages
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY sort_key DESC, id DESC`,
+      )
+      .all(...params) as GroupMessageRow[];
+
+    const matched: GroupMessageRecord[] = [];
+    const summaryMap = new Map<string, SearchGroupMessagesChannelCount>();
+
+    for (const row of rows) {
+      const mapped = mapMessageRow(row);
+      if (!matchesSearchMediaKind(mapped, kind)) continue;
+      matched.push(mapped);
+      const existing = summaryMap.get(mapped.channelId);
+      if (!existing) {
+        summaryMap.set(mapped.channelId, {
+          channelId: mapped.channelId,
+          matchCount: 1,
+          latestPreview: buildMessagePreview(mapped) ?? '',
+          latestCreatedAt: mapped.createdAt,
+          latestSortKey: mapped.sortKey,
+        });
+      } else {
+        existing.matchCount += 1;
+      }
+    }
+
+    const total = matched.length;
+    const items = matched.slice(offset, offset + limit);
+    const hasMore = offset + items.length < total;
+    const channelCounts = Array.from(summaryMap.values()).sort((a, b) =>
+      b.latestSortKey.localeCompare(a.latestSortKey),
+    );
+
+    return {
+      items,
+      total,
+      hasMore,
+      channelCounts,
     };
   };
 
@@ -1427,6 +1680,8 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     insertMessage,
     getMessageByUid,
     listMessages,
+    listMessagesAroundUid,
+    searchMessages,
     getLatestSortKey,
     countChannelMessages,
     getCursor,

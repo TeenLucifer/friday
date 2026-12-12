@@ -468,6 +468,22 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
     ) => post(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/evolve`, nodeId), payload ?? {}),
     resetSession: (agentId: string, nodeId?: string) =>
       post(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/reset-session`, nodeId), {}),
+    switchProvider: (
+      agentId: string,
+      payload: {
+        targetProvider: string;
+        generateHandoff?: boolean;
+        wakeForHandoff?: boolean;
+        forceInterrupt?: boolean;
+      },
+      nodeId?: string,
+    ) =>
+      post(
+        withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/switch-provider`, nodeId),
+        payload,
+      ),
+    sessionHistory: (agentId: string, nodeId?: string) =>
+      get(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/session-history`, nodeId)),
     delete: (agentId: string, nodeId?: string) =>
       del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
     remove: (agentId: string, nodeId?: string) =>
@@ -501,6 +517,19 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       del(withNodeApiPrefix(`/api/agents/templates/roles/${encodeURIComponent(roleName)}`, nodeId)),
   },
 
+  providers: {
+    available: (
+      nodeId?: string,
+      options?: { refresh?: boolean; signal?: AbortSignal },
+    ) => {
+      const qs = options?.refresh ? '?refresh=1' : '';
+      return get(
+        withNodeApiPrefix(`/api/providers/available${qs}`, nodeId),
+        options?.signal ? { signal: options.signal } : undefined,
+      );
+    },
+  },
+
   nodes: {
     list: () => get('/api/nodes'),
     self: () => get('/api/nodes/self'),
@@ -532,10 +561,25 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       channelId?: string;
       afterCursor?: string;
       beforeCursor?: string;
+      aroundMsgUid?: string;
       limit?: number;
       readerId?: string;
     }) =>
       get(`/api/group/messages${query(params ?? {})}`),
+    searchMessages: (
+      params: {
+        q?: string;
+        channelId?: string;
+        sender?: string;
+        kind?: 'all' | 'image' | 'file';
+        from?: string;
+        to?: string;
+        limit?: number;
+        offset?: number;
+      },
+      options?: ApiRequestOptions,
+    ) =>
+      get(`/api/group/messages/search${query(params)}`, options),
     sendMessage: (body: {
       channelId?: string;
       toTaskId?: string;

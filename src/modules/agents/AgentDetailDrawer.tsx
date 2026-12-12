@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
+  ArrowLeftRight,
   BookOpen,
   ChevronDown,
   ChevronRight,
   ExternalLink,
   FileText,
   FolderKanban,
+  History,
   MessageCircle,
   Pencil,
   RotateCcw,
@@ -15,14 +17,17 @@ import {
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
+import AgentSwitchProviderModal from '@/modules/agents/AgentSwitchProviderModal';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
   formatCompactTokens,
+  normalizeSessionHistoryList,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
   resolveAgentProgression,
   type AgentProjectStatus,
   type AgentRecord,
+  type AgentSessionHistoryEntry,
   type PokemonEvolutionEdge,
   type ProjectMemberRole,
 } from '@/modules/agents/types';
@@ -40,16 +45,22 @@ import {
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { api } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
   formatPlatformBadge,
   FRIDAY_SYNC_DELTA_EVENT,
+  isLocalNode,
   isRemoteNode,
   normalizePeerId,
+  toSupportedProvider,
   type PlatformBadge,
 } from '@/shared/nodeRouting';
 import type { SyncDeltaEvent } from '@shared/sync-contract';
 import {
+  getProviderBadgeClass,
+  getProviderDisplayLabel,
+  LLMProviderLogo,
   PixelBusyMatrix,
   PixelCloseIcon,
   PixelFolderIcon,
@@ -140,6 +151,27 @@ function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null, selfPe
   return formatPlatformBadge(nodePlatform, isRemoteNode(agent.nodeId, selfPeerId));
 }
 
+function formatHistoryTimestamp(iso?: string | null): string {
+  if (!iso) return '—';
+  const trimmed = iso.trim();
+  if (!trimmed) return '—';
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return trimmed.slice(0, 16);
+  const year = parsed.getFullYear();
+  const month = String(parsed.getMonth() + 1).padStart(2, '0');
+  const day = String(parsed.getDate()).padStart(2, '0');
+  const hours = String(parsed.getHours()).padStart(2, '0');
+  const minutes = String(parsed.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
+function getSwitchReasonLabel(reason: string): string {
+  const normalized = reason.trim().toLowerCase();
+  if (normalized === 'manual_reset') return '重置会话';
+  if (normalized === 'engine_switch') return '切换引擎';
+  return normalized || '会话归档';
+}
+
 function formatShortDate(iso?: string | null): string {
   if (!iso) return '';
   const trimmed = iso.trim();
@@ -212,6 +244,12 @@ function AgentDetailDrawerContent({
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [resettingSession, setResettingSession] = useState(false);
   const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
+  const [switchProviderOpen, setSwitchProviderOpen] = useState(false);
+  const [sessionHistoryOpen, setSessionHistoryOpen] = useState(false);
+  const [sessionHistory, setSessionHistory] = useState<AgentSessionHistoryEntry[]>([]);
+  const [loadingSessionHistory, setLoadingSessionHistory] = useState(false);
+  const [sessionHistoryError, setSessionHistoryError] = useState<string | null>(null);
+  const [sessionHistoryVersion, setSessionHistoryVersion] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [evolutionModal, setEvolutionModal] = useState<{
@@ -238,16 +276,52 @@ function AgentDetailDrawerContent({
     }
   }, [agentsCtx, liveAgentFromContext, onClose]);
 
-  // Close on Escape key (yield to nested evolution or Pokémon picker modal when open).
+  // Close on Escape key (yield to nested evolution, Pokémon picker, or engine switch modal when open).
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !evolutionModal && !pokemonPickerOpen) {
+      if (event.key === 'Escape' && !evolutionModal && !pokemonPickerOpen && !switchProviderOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [evolutionModal, onClose, pokemonPickerOpen]);
+  }, [evolutionModal, onClose, pokemonPickerOpen, switchProviderOpen]);
+
+  // Lazily fetch archived engine & session history when the collapsible panel is expanded or refreshed.
+  useEffect(() => {
+    if (!sessionHistoryOpen) return;
+    if (agentNodeOffline) {
+      setLoadingSessionHistory(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingSessionHistory(true);
+    setSessionHistoryError(null);
+    void api.agents.sessionHistory(
+      agent.id,
+      isLocalNode(nodeId, selfPeerId) ? undefined : nodeId,
+    )
+      .then(async (response) => {
+        if (cancelled) return;
+        if (!response?.ok) {
+          setSessionHistoryError(`读取历史记录失败（HTTP ${response?.status ?? 'ERR'}）`);
+          return;
+        }
+        const payload = await response.json().catch(() => null);
+        if (cancelled) return;
+        setSessionHistory(normalizeSessionHistoryList(payload));
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setSessionHistoryError(err instanceof Error ? err.message : '读取历史记录失败');
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSessionHistory(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.id, agentNodeOffline, nodeId, selfPeerId, sessionHistoryOpen, sessionHistoryVersion]);
 
   // Silently refresh full profile (`projects`, `archivedProjects`) on drawer open and on live updates.
   // When the owning node is offline, stay strictly read-only on the local mirror without hitting remote proxy routes.
@@ -313,6 +387,7 @@ function AgentDetailDrawerContent({
         ? {
             name: liveAgentFromContext.name,
             role: liveAgentFromContext.role,
+            provider: liveAgentFromContext.provider,
             status: liveAgentFromContext.status,
             avatarPokemonId: liveAgentFromContext.avatarPokemonId,
             sessionId: liveAgentFromContext.sessionId,
@@ -406,6 +481,7 @@ function AgentDetailDrawerContent({
         busy: false,
       }));
       setConfirmResetOpen(false);
+      setSessionHistoryVersion((v) => v + 1);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '重置会话失败，请重试');
     } finally {
@@ -516,10 +592,30 @@ function AgentDetailDrawerContent({
                   </span>
                   <span
                     data-testid="agent-drawer-provider-badge"
-                    className="rounded border border-border/70 bg-background px-1.5 py-0.5 font-mono uppercase text-muted-foreground"
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono uppercase ${getProviderBadgeClass(displayAgent.provider)}`}
                   >
-                    {displayAgent.provider || 'agy'}
+                    <LLMProviderLogo
+                      provider={toSupportedProvider(displayAgent.provider)}
+                      className="h-3 w-3 shrink-0"
+                    />
+                    <span>{displayAgent.provider || 'agy'}</span>
                   </span>
+                  {displayAgent.status !== 'archived' && (
+                    <button
+                      type="button"
+                      data-testid="agent-drawer-switch-provider-btn"
+                      disabled={agentNodeOffline}
+                      title={agentNodeOffline ? '节点离线不可切换' : '切换底层 CLI 引擎'}
+                      onClick={() => {
+                        setActionError(null);
+                        setSwitchProviderOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-border/80 bg-background px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
+                      <span>切换引擎</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -940,8 +1036,128 @@ function AgentDetailDrawerContent({
               ))}
             </div>
           </section>
+
+          {/* Collapsible Engine & Session History */}
+          <section data-testid="agent-drawer-session-history" className="space-y-2">
+            <button
+              type="button"
+              data-testid="agent-drawer-session-history-toggle"
+              aria-expanded={sessionHistoryOpen}
+              onClick={() => setSessionHistoryOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 text-left text-xs font-semibold text-foreground transition-colors hover:text-primary"
+            >
+              <span className="flex items-center gap-1.5">
+                {sessionHistoryOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                )}
+                <History className="h-3.5 w-3.5 text-muted-foreground" />
+                <span>历史引擎与会话记录</span>
+              </span>
+              {sessionHistory.length > 0 && (
+                <span className="font-mono text-[10px] font-normal text-muted-foreground">
+                  {sessionHistory.length}
+                </span>
+              )}
+            </button>
+
+            {sessionHistoryOpen && (
+              <div className="space-y-1.5">
+                {loadingSessionHistory ? (
+                  <div
+                    data-testid="agent-drawer-session-history-loading"
+                    className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground"
+                  >
+                    正在读取历史切换记录…
+                  </div>
+                ) : agentNodeOffline && sessionHistory.length === 0 ? (
+                  <div
+                    data-testid="agent-drawer-session-history-offline"
+                    className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground"
+                  >
+                    所属节点离线，暂无法读取远端历史切换记录
+                  </div>
+                ) : sessionHistoryError ? (
+                  <div
+                    data-testid="agent-drawer-session-history-error"
+                    className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive"
+                  >
+                    {sessionHistoryError}
+                  </div>
+                ) : sessionHistory.length === 0 ? (
+                  <div
+                    data-testid="agent-drawer-session-history-empty"
+                    className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground"
+                  >
+                    暂无历史引擎与会话归档记录
+                  </div>
+                ) : (
+                  <div className="space-y-1.5" data-testid="agent-drawer-session-history-list">
+                    {sessionHistory.map((entry) => (
+                      <div
+                        key={entry.id}
+                        data-testid={`agent-drawer-history-item-${entry.id}`}
+                        className="rounded border border-border/70 bg-background/60 px-2.5 py-2 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                            <LLMProviderLogo
+                              provider={toSupportedProvider(entry.provider)}
+                              className="h-3.5 w-3.5 shrink-0"
+                            />
+                            <span className="truncate">{getProviderDisplayLabel(entry.provider)}</span>
+                            <span className="rounded border border-border/60 bg-muted/50 px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                              {getSwitchReasonLabel(entry.switchReason)}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                            {formatHistoryTimestamp(entry.endedAt)}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+                          <span className="font-mono text-amber-600 dark:text-amber-300">
+                            {entry.expTokens > 0 ? `+${formatCompactTokens(entry.expTokens)} Token` : '0 Token'}
+                          </span>
+                          {entry.hasHandoff && (
+                            <span
+                              data-testid={`agent-drawer-history-handoff-${entry.id}`}
+                              className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300"
+                            >
+                              含交接单
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
         </div>
       </aside>
+
+      {switchProviderOpen && (
+        <AgentSwitchProviderModal
+          open
+          agent={displayAgent}
+          isOnlineOrBusy={liveStatus === 'busy' || liveStatus === 'idle'}
+          onSwitched={(result) => {
+            setFetchedProfile((prev) => ({
+              ...(prev ?? asFullAgentProfile(displayAgent)),
+              ...result.agent,
+              provider: result.agent.provider,
+              sessionId: result.agent.sessionId ?? null,
+              alive: result.agent.alive ?? false,
+              busy: result.agent.busy ?? false,
+            }));
+            setSessionHistoryVersion((v) => v + 1);
+            setActionError(null);
+          }}
+          onClose={() => setSwitchProviderOpen(false)}
+        />
+      )}
 
       {pokemonPickerOpen && (
         <PokemonAvatarPickerModal

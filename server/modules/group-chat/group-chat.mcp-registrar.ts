@@ -19,7 +19,7 @@ export const TASKS_MCP_SERVER_NAME = 'friday-tasks';
 /** Default MCP server identifier for FRIDAY persistent agents across local coding-agent CLIs. */
 export const AGENTS_MCP_SERVER_NAME = 'friday-agents';
 
-export type McpClientTarget = 'agy' | 'codex' | 'claude';
+export type McpClientTarget = 'agy' | 'codex' | 'claude' | 'gemini';
 
 export type McpClientRegistrationOutcome = {
   client: McpClientTarget;
@@ -40,6 +40,7 @@ export type RegisterLocalMcpOptions = {
   agyConfigPath?: string;
   codexConfigPath?: string;
   claudeConfigPath?: string;
+  geminiConfigPath?: string;
   /** Optional platform override for PATH lookup (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
 };
@@ -435,6 +436,117 @@ function registerClaudeMcp(options: {
 }
 
 /**
+ * Idempotently registers a single FRIDAY MCP server into Gemini CLI's `~/.gemini/settings.json`
+ * via `mcp-stdio-bridge` (NEVER writing any personal `FRIDAY_ACTOR_TOKEN` to disk).
+ * Also ensures `contextFileName` includes `AGENTS.md` and `GEMINI.md` when not explicitly configured.
+ */
+export function registerGeminiMcp(options: {
+  homeDir: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  explicitConfigPath?: string;
+  serverName: string;
+  url: string;
+  dispatchToken: string;
+}): McpClientRegistrationOutcome {
+  const explicitPath = options.explicitConfigPath?.trim();
+  const explicitHome = options.env.GEMINI_CLI_HOME?.trim()
+    ? path.resolve(options.env.GEMINI_CLI_HOME.trim())
+    : '';
+  const geminiSettingsPath =
+    explicitPath
+    || (explicitHome ? path.join(explicitHome, 'settings.json') : path.join(options.homeDir, '.gemini', 'settings.json'));
+  const geminiOAuthPath = explicitHome
+    ? path.join(explicitHome, 'oauth_creds.json')
+    : path.join(options.homeDir, '.gemini', 'oauth_creds.json');
+
+  const detected =
+    Boolean(explicitPath)
+    || fs.existsSync(geminiSettingsPath)
+    || fs.existsSync(geminiOAuthPath)
+    || isCommandInPath(['gemini'], options.env, options.platform);
+  if (!detected) {
+    return { client: 'gemini', configPath: geminiSettingsPath, status: 'skipped', reason: 'Gemini CLI and config not found' };
+  }
+
+  let root: Record<string, unknown> = {};
+  if (fs.existsSync(geminiSettingsPath)) {
+    const raw = fs.readFileSync(geminiSettingsPath, 'utf8');
+    if (raw.trim().length > 0) {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isPlainObject(parsed)) {
+        throw new Error(`Expected JSON object at ${geminiSettingsPath}`);
+      }
+      root = parsed;
+    }
+  }
+
+  const bridgeScriptPath = resolveMcpStdioBridgeScriptPath();
+  const serverEntry: Record<string, unknown> = {
+    command: process.execPath,
+    args: [bridgeScriptPath, options.url],
+    env: {
+      FRIDAY_DISPATCH_TOKEN: options.dispatchToken,
+    },
+  };
+
+  const existingServers = isPlainObject(root.mcpServers) ? root.mcpServers : {};
+  const existingEntry = existingServers[options.serverName];
+  const hasContextFileName =
+    typeof root.contextFileName === 'string'
+    || (Array.isArray(root.contextFileName) && root.contextFileName.length > 0);
+  const desiredContextFileName = hasContextFileName ? root.contextFileName : ['AGENTS.md', 'GEMINI.md'];
+
+  if (
+    deepEqualJsonValue(existingEntry, serverEntry)
+    && deepEqualJsonValue(root.contextFileName, desiredContextFileName)
+  ) {
+    return { client: 'gemini', serverName: options.serverName, configPath: geminiSettingsPath, status: 'unchanged' };
+  }
+
+  const nextRoot: Record<string, unknown> = {
+    ...root,
+    contextFileName: desiredContextFileName,
+    mcpServers: {
+      ...existingServers,
+      [options.serverName]: serverEntry,
+    },
+  };
+  writeFileAtomically(geminiSettingsPath, `${JSON.stringify(nextRoot, null, 2)}\n`);
+  return { client: 'gemini', serverName: options.serverName, configPath: geminiSettingsPath, status: 'updated' };
+}
+
+/**
+ * Idempotently registers all 3 FRIDAY Workbench MCP stdio bridges into Gemini CLI's `~/.gemini/settings.json`.
+ * Never writes any personal `FRIDAY_ACTOR_TOKEN` to disk (actor identity is injected per-PTY via env).
+ */
+export function registerGeminiWorkbenchMcps(
+  options: Omit<RegisterLocalMcpOptions, 'serverName' | 'endpointPath'> = {},
+): McpClientRegistrationOutcome[] {
+  const port = options.serverPort ?? (Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001);
+  const homeDir = options.homeDir ?? os.homedir();
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const dispatchToken = options.dispatchToken ?? getOrCreateLocalDispatchToken();
+  const servers: Array<{ serverName: string; endpointPath: string }> = [
+    { serverName: GROUP_MCP_SERVER_NAME, endpointPath: '/mcp/group' },
+    { serverName: TASKS_MCP_SERVER_NAME, endpointPath: '/mcp/tasks' },
+    { serverName: AGENTS_MCP_SERVER_NAME, endpointPath: '/mcp/agents' },
+  ];
+  return servers.map((server) =>
+    registerGeminiMcp({
+      homeDir,
+      env,
+      platform,
+      explicitConfigPath: options.geminiConfigPath,
+      serverName: server.serverName,
+      url: `http://127.0.0.1:${port}${server.endpointPath}`,
+      dispatchToken,
+    }),
+  );
+}
+
+/**
  * Idempotently registers the local FRIDAY group-chat Streamable HTTP MCP endpoint
  * (`http://127.0.0.1:<port>/mcp/group`) across installed local AI CLIs (AGY, Codex, Claude).
  *
@@ -513,6 +625,34 @@ export function registerGroupChatMcpForLocalClients(
       });
     }
   }
+
+  // Gemini CLI: register automatically when installed / configured or explicitly targeted,
+  // without polluting AGY/Codex/Claude-only outcome lists when Gemini CLI is absent.
+  try {
+    const geminiOutcome = registerGeminiMcp({
+      homeDir,
+      env,
+      platform,
+      explicitConfigPath: options.geminiConfigPath,
+      serverName,
+      url,
+      dispatchToken,
+    });
+    if (geminiOutcome.status !== 'skipped' || Boolean(options.geminiConfigPath)) {
+      outcomes.push({ ...geminiOutcome, serverName });
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.warn(`[WARN] Workbench MCP (${serverName}) auto-register skipped for gemini: ${reason}`);
+    outcomes.push({
+      client: 'gemini',
+      serverName,
+      configPath: '',
+      status: 'error',
+      reason,
+    });
+  }
+
   return outcomes;
 }
 

@@ -16,6 +16,8 @@ export { default as AgentDetailDrawer } from '@/modules/agents/AgentDetailDrawer
 export type { AgentDetailDrawerProps } from '@/modules/agents/AgentDetailDrawer';
 export { default as AgentEditModal } from '@/modules/agents/AgentEditModal';
 export type { AgentEditModalProps } from '@/modules/agents/AgentEditModal';
+export { default as AgentSwitchProviderModal } from '@/modules/agents/AgentSwitchProviderModal';
+export type { AgentSwitchProviderModalProps } from '@/modules/agents/AgentSwitchProviderModal';
 export {
   default as GlobalAutoEvolutionWatcher,
   addDismissedAutoEvolutionKey,
@@ -44,10 +46,15 @@ export { default as TeamBoard } from '@/modules/agents/TeamBoard';
 export type { TeamBoardProps } from '@/modules/agents/TeamBoard';
 export {
   AGENT_ROLE_PRESETS,
+  AgentProviderSwitchError,
   formatCompactTokens,
   getEvolutionTriggerLabel,
   getProjectMemberKey,
+  isAgentBusyConfirmError,
+  isSupportedAgentProvider,
   joinAgentPath,
+  normalizeProviderProbeList,
+  normalizeSessionHistoryList,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
   resolveAgentProgression,
@@ -61,6 +68,8 @@ export type {
   AgentProjectStatus,
   AgentProjectSummary,
   AgentRecord,
+  AgentSessionHistoryEntry,
+  AgentSessionHistorySwitchReason,
   AgentStatus,
   AgentTemplateRecord,
   AgentTemplatesResponse,
@@ -71,7 +80,12 @@ export type {
   PokemonEvolutionTrigger,
   ProjectMemberRecord,
   ProjectMemberRole,
+  ProviderInstallProbe,
   ResolvedAgentProgression,
+  SupportedAgentProvider,
+  SwitchAgentProviderInput,
+  SwitchAgentProviderResult,
+  SwitchAgentProviderSummary,
   TaskCloseMode,
   UpdateAgentInput,
 } from '@/modules/agents/types';

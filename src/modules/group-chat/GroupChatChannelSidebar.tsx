@@ -108,6 +108,8 @@ import type {
   GroupMemberNodeStatus,
   GroupMemberRecord,
   GroupMessage,
+  GroupMessageSearchChannelSummary,
+  GroupMessageSearchPayload,
   GroupUnassignedTaskRecord,
 } from '@/shared/types';
 
@@ -526,6 +528,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   // Filters the channel list by title or participant names when using the internal search bar.
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : internalSearchQuery;
+  const [messageSearchSummary, setMessageSearchSummary] = useState<GroupMessageSearchChannelSummary[]>([]);
+  const [messageSearchLoading, setMessageSearchLoading] = useState(false);
+  const messageSearchSeqRef = useRef(0);
+  const messageSearchAbortRef = useRef<AbortController | null>(null);
   // Controls the floating "+ 发起单聊" picker popover (supports controlled mode from desktop drawer header).
   const [internalPickerOpen, setInternalPickerOpen] = useState(false);
   const pickerOpen = controlledPickerOpen !== undefined ? controlledPickerOpen : internalPickerOpen;
@@ -565,6 +571,55 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
   const pickerDialogRef = useRef<HTMLDivElement | null>(null);
+
+  // Debounced global message search across accessible channels when the sidebar search query is non-empty.
+  useEffect(() => {
+    const trimmed = effectiveSearchQuery.trim();
+    if (!trimmed || typeof api.groupChat.searchMessages !== 'function') {
+      messageSearchAbortRef.current?.abort();
+      messageSearchSeqRef.current += 1;
+      setMessageSearchSummary([]);
+      setMessageSearchLoading(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      messageSearchAbortRef.current?.abort();
+      const controller = new AbortController();
+      messageSearchAbortRef.current = controller;
+      const seq = ++messageSearchSeqRef.current;
+      setMessageSearchLoading(true);
+      void api.groupChat
+        .searchMessages({ q: trimmed, limit: 20 }, { signal: controller.signal })
+        .then(async (response) => {
+          if (messageSearchSeqRef.current !== seq || !response.ok) return;
+          const raw = (await response.json().catch(() => null)) as
+            | (Partial<GroupMessageSearchPayload> & { data?: Partial<GroupMessageSearchPayload> })
+            | null;
+          if (messageSearchSeqRef.current !== seq || !raw) return;
+          const body = raw.data ?? raw;
+          const rawSummary = Array.isArray(body.channelSummary) ? body.channelSummary : [];
+          setMessageSearchSummary(
+            rawSummary.filter(
+              (entry): entry is GroupMessageSearchChannelSummary =>
+                Boolean(entry && typeof entry.channelId === 'string' && entry.matchCount > 0),
+            ),
+          );
+        })
+        .catch(() => {
+          if (messageSearchSeqRef.current === seq) {
+            setMessageSearchSummary([]);
+          }
+        })
+        .finally(() => {
+          if (messageSearchSeqRef.current === seq) {
+            setMessageSearchLoading(false);
+          }
+        });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [effectiveSearchQuery]);
+
+  useEffect(() => () => messageSearchAbortRef.current?.abort(), []);
 
   useEffect(() => {
     if (!pickerOpen) return undefined;
@@ -2033,7 +2088,21 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
 
-        {normalizedSearch && !mainGroupChannel && nodeChannelGroups.length === 0 && oversightDmChannels.length === 0 ? (
+        {normalizedSearch && (mainGroupChannel || nodeChannelGroups.length > 0 || oversightDmChannels.length > 0) && (
+          <div
+            data-testid="sidebar-search-channels-section"
+            className="px-1.5 pt-0.5 text-[10px] font-semibold text-muted-foreground"
+          >
+            群聊与联系人
+          </div>
+        )}
+
+        {normalizedSearch
+        && !mainGroupChannel
+        && nodeChannelGroups.length === 0
+        && oversightDmChannels.length === 0
+        && !messageSearchLoading
+        && messageSearchSummary.length === 0 ? (
           <div className="flex flex-col items-center gap-1.5 px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
             <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
             <span>没有匹配的会话</span>
@@ -2237,6 +2306,71 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               );
             })()}
           </div>
+        )}
+
+        {normalizedSearch && (messageSearchLoading || messageSearchSummary.length > 0) && (
+          <section
+            data-testid="sidebar-search-messages-section"
+            className="mt-2 space-y-1 border-t border-border/50 pt-2"
+          >
+            <div className="flex items-center justify-between px-1.5 text-[10px] font-semibold text-muted-foreground">
+              <span>聊天记录</span>
+              {messageSearchLoading && (
+                <span className="text-[9px] font-normal text-muted-foreground/75">搜索中…</span>
+              )}
+            </div>
+            <div className="space-y-0.5">
+              {messageSearchSummary.map((entry) => {
+                const matchedChannel = channels.find((ch) => ch.id === entry.channelId) ?? null;
+                const display = matchedChannel
+                  ? resolveChannelDisplay(matchedChannel, agentAvatarIndex)
+                  : null;
+                const title = matchedChannel
+                  ? formatSidebarChannelTitle(display?.title || matchedChannel.title, isProjectGroupChannel(matchedChannel))
+                  : entry.channelId;
+                const preview = entry.latestPreview?.trim() || entry.latestMessage?.content?.trim() || '';
+                return (
+                  <button
+                    key={entry.channelId}
+                    type="button"
+                    data-testid={`sidebar-search-channel-hit-${entry.channelId}`}
+                    onClick={() => {
+                      if (groupChatContext?.requestChatMessageSearch) {
+                        groupChatContext.requestChatMessageSearch({
+                          channelId: entry.channelId,
+                          initialQuery: effectiveSearchQuery.trim(),
+                        });
+                      }
+                      onSelectChannel(entry.channelId);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/70"
+                  >
+                    {matchedChannel ? (
+                      <GroupChannelAvatar
+                        channel={matchedChannel}
+                        members={members}
+                        agentAvatarIndex={agentAvatarIndex}
+                        size="sm"
+                      />
+                    ) : (
+                      <PixelSearchIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate text-xs font-medium text-foreground">{title}</span>
+                        <span className="shrink-0 rounded bg-primary/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
+                          {entry.matchCount} 条
+                        </span>
+                      </div>
+                      {preview && (
+                        <p className="truncate text-[10px] text-muted-foreground">{preview}</p>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
         )}
       </div>
 

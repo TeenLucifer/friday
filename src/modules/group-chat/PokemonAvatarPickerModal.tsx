@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Shuffle } from 'lucide-react';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
@@ -434,13 +435,13 @@ export function PokemonAvatarPickerModal({
     );
   };
 
-  return (
+  const modalContent = (
     <div
       data-testid="pokemon-avatar-picker-modal"
       role="dialog"
       aria-modal="true"
       aria-label={resolvedTitle}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-[9950] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
       onClick={() => {
         if (!savingKey) onClose();
       }}
@@ -943,6 +944,8 @@ export function PokemonAvatarPickerModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }
 
 export default PokemonAvatarPickerModal;

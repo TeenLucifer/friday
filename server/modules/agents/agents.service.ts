@@ -12,11 +12,24 @@ import {
   renderPokemonPersonaSection,
   upsertPokemonPersonaInAgentsMd,
 } from '@/modules/agents/pokemon-persona.js';
+import {
+  buildSilentHandoffPrompt,
+  extractHandoffDigest,
+  resolveProviderTranscriptPath,
+  writeHandoffDigestFile,
+  type ExtractHandoffDigestInput,
+  type HandoffDigestResult,
+} from '@/modules/agents/services/handoff-extractor.service.js';
+import {
+  refreshManagedRulesMirrors,
+  syncWorkspaceRulesFile,
+} from '@/modules/agents/services/rules-sync.service.js';
 import { removePerAgentClaudeMcpConfigFile } from '@/modules/auth/index.js';
 import {
   getConnection,
   workbenchAgentsDb,
   workbenchTasksDb,
+  type AgentSessionHistoryDbRecord,
   type WorkbenchAgentsRepository,
   type WorkbenchTasksRepository,
 } from '@/modules/database/index.js';
@@ -27,6 +40,9 @@ import {
 } from '@/modules/nodes/index.js';
 import {
   collectSessionNonCachedTokens,
+  getProviderAdapter,
+  listProviderAdapters,
+  probeAvailableProviders,
   type CollectSessionNonCachedTokensInput,
 } from '@/modules/providers/index.js';
 import type { SyncService } from '@/modules/sync/index.js';
@@ -72,7 +88,7 @@ const BOSS_PIKACHU_POKEMON_ID = 25;
 const POKEDEX_MIN_ID = 1;
 const POKEDEX_MAX_ID = 1025;
 const AGENT_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,79}$/;
-const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
+const VALID_PROVIDERS = new Set<string>(['claude', 'codex', 'cursor', 'opencode', 'agy', 'pi', 'gemini']);
 const VALID_AGENT_STATUSES = new Set<AgentStatus>(['active', 'archived']);
 
 const RESERVED_POKEMON_IDS = new Set<number>([BOSS_PIKACHU_POKEMON_ID, FRIDAY_POKEMON_ID]);
@@ -238,7 +254,57 @@ export type DeleteAgentResult = {
   syncOp?: SyncOpRecord;
 };
 
-export type SupportedAgentProviderId = 'agy' | 'claude' | 'codex';
+export type SupportedAgentProviderId = 'agy' | 'claude' | 'codex' | 'opencode' | 'pi' | 'gemini';
+
+export type SwitchAgentProviderInput = {
+  targetProvider: string;
+  generateHandoff?: boolean;
+  wakeForHandoff?: boolean;
+  forceInterrupt?: boolean;
+};
+
+export type AgentSessionHistoryItem = {
+  id: string;
+  agentId: string;
+  nodeId: string;
+  provider: string;
+  sessionId: string;
+  transcriptFilename: string | null;
+  handoffFilename: string | null;
+  hasHandoff: boolean;
+  expTokens: number;
+  switchReason: string;
+  startedAt: string | null;
+  endedAt: string;
+};
+
+export type SwitchAgentProviderSummary = {
+  fromProvider: string;
+  toProvider: string;
+  archivedSessionId: string | null;
+  flushedExpTokens: number;
+  handoffGenerated: boolean;
+  handoffBytes: number;
+  handoffTurnCount: number;
+  wakeDispatched: boolean;
+  historyId: string;
+};
+
+export type SwitchAgentProviderResult = {
+  ok: true;
+  agent: AgentRecord;
+  previousProvider: string;
+  previousSessionId: string | null;
+  handoffPath: string | null;
+  handoffFilename: string | null;
+  handoffByteLength: number;
+  rulesMirrorFilename: string | null;
+  rulesMirrorBackupFilename: string | null;
+  historyRecord: AgentSessionHistoryItem | null;
+  wakeDispatched: boolean;
+  switchResult: SwitchAgentProviderSummary;
+  syncOp?: SyncOpRecord;
+};
 
 export type AvailableProviderItem = {
   id: SupportedAgentProviderId;
@@ -261,7 +327,16 @@ const SUPPORTED_PROVIDER_SPECS: ReadonlyArray<{
   { id: 'agy', label: 'AGY', commands: ['agy', 'antigravity-cli'] },
   { id: 'claude', label: 'Claude Code', commands: ['claude'] },
   { id: 'codex', label: 'Codex', commands: ['codex'] },
+  { id: 'opencode', label: 'OpenCode', commands: ['opencode'] },
+  { id: 'pi', label: 'Pi', commands: ['pi'] },
+  { id: 'gemini', label: 'Gemini CLI', commands: ['gemini'] },
 ];
+
+const SUPPORTED_PROVIDER_SPEC_MAP = new Map<string, (typeof SUPPORTED_PROVIDER_SPECS)[number]>(
+  SUPPORTED_PROVIDER_SPECS.map((spec) => [spec.id, spec]),
+);
+
+const DEFAULT_SWITCH_FLUSH_DELAY_MS = 150;
 
 export type ListAgentsQueryOptions = {
   scope?: 'local' | 'all';
@@ -340,6 +415,18 @@ export type AgentsServiceOptions = {
   /** Optional SQLite connection provider for migrating bound `sessions.project_path` rows (defaults to global DB in production). */
   getSessionsDb?: () => Database | null;
   isCommandAvailable?: (commands: readonly string[]) => boolean;
+  /** Optional provider-level installation check override (used by `switchAgentProvider` and tests). */
+  isProviderInstalled?: (provider: SupportedAgentProviderId) => boolean;
+  /** Optional override for unified `probeAvailableProviders()` delegation (defaults to Track A's `probeAvailableProviders`). */
+  probeProviders?: typeof probeAvailableProviders;
+  /** Optional override for extracting handoff digest during engine switch (useful in tests). */
+  extractHandoff?: (input: ExtractHandoffDigestInput) => Promise<HandoffDigestResult>;
+  /** Optional override for cleaning up old provider private MCP artifacts during engine switch. */
+  cleanupProviderArtifacts?: (provider: string, agentId: string) => void | Promise<void>;
+  /** Optional override for PTY dispatch used during `wakeForHandoff: true`. */
+  dispatchPty?: (input: DispatchManagedPtyInput) => DispatchManagedPtyResult;
+  /** Post-stop transcript flush wait duration in ms (defaults to 150ms). */
+  switchFlushDelayMs?: number;
   getOnProjectMemberBound?: () =>
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
     | null
@@ -577,7 +664,14 @@ export function buildNewAgentOnboardingPrompt(agent: {
 }
 
 function isDispatchableAgentProvider(value: string | null | undefined): value is DispatchProvider {
-  return value === 'agy' || value === 'codex' || value === 'claude';
+  return (
+    value === 'agy'
+    || value === 'codex'
+    || value === 'claude'
+    || value === 'opencode'
+    || value === 'pi'
+    || value === 'gemini'
+  );
 }
 
 /**
@@ -817,10 +911,9 @@ function assertValidAgentId(agentId: string): string {
   return trimmed;
 }
 
-function normalizeProvider(raw: unknown, fallback: LLMProvider = 'agy'): LLMProvider {
-  return typeof raw === 'string' && VALID_PROVIDERS.has(raw.trim() as LLMProvider)
-    ? (raw.trim() as LLMProvider)
-    : fallback;
+function normalizeProvider(raw: unknown, fallback = 'agy'): string {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return clean && VALID_PROVIDERS.has(clean) ? clean : fallback;
 }
 
 function normalizeAgentStatus(raw: unknown, fallback: AgentStatus = 'active'): AgentStatus {
@@ -1317,14 +1410,128 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const collectSessionTokens = options.collectSessionTokens ?? collectSessionNonCachedTokens;
   const preTrustClaudeDir = options.ensureClaudeProjectTrusted ?? ensureClaudeProjectTrusted;
   const isCommandAvailable = options.isCommandAvailable ?? ((commands: readonly string[]) => isCommandInPath(commands));
+  const probeProviders = options.probeProviders ?? probeAvailableProviders;
+  const switchingAgentIds = new Set<string>();
+  const switchFlushDelayMs =
+    typeof options.switchFlushDelayMs === 'number' && options.switchFlushDelayMs >= 0
+      ? options.switchFlushDelayMs
+      : DEFAULT_SWITCH_FLUSH_DELAY_MS;
+  const extractHandoff = options.extractHandoff ?? extractHandoffDigest;
+  const dispatchPty = options.dispatchPty ?? ((input: DispatchManagedPtyInput) => dispatchManagedPtySession(input));
 
-  const listAvailableProviders = (): AvailableProvidersPayload => {
-    const providers: AvailableProviderItem[] = SUPPORTED_PROVIDER_SPECS.map((spec) => ({
-      id: spec.id,
-      label: spec.label,
-      installed: isCommandAvailable(spec.commands),
-      supported: true,
-    }));
+  const isManagedProviderInstalled = (provider: SupportedAgentProviderId): boolean => {
+    if (options.isProviderInstalled) {
+      return options.isProviderInstalled(provider);
+    }
+    const spec = SUPPORTED_PROVIDER_SPEC_MAP.get(provider);
+    return spec ? isCommandAvailable(spec.commands) : false;
+  };
+
+  /**
+   * Authoritative async install probe used by `switchAgentProvider` (P0-7):
+   * delegates to Track A's `probeAvailableProviders()` in production so `/api/providers/available`
+   * and `POST /api/agents/:id/switch-provider` share the exact same installation truth source.
+   */
+  const isProviderReadyForSwitch = async (provider: SupportedAgentProviderId): Promise<boolean> => {
+    if (options.isProviderInstalled) {
+      return options.isProviderInstalled(provider);
+    }
+    if (options.isCommandAvailable) {
+      const spec = SUPPORTED_PROVIDER_SPEC_MAP.get(provider);
+      return spec ? options.isCommandAvailable(spec.commands) : false;
+    }
+    try {
+      const probed = await probeProviders();
+      const match = probed.providers.find((item) => item.provider === provider);
+      return Boolean(match?.installed && match.supportsManagedAgent);
+    } catch {
+      return isManagedProviderInstalled(provider);
+    }
+  };
+
+  /**
+   * Cleans up per-agent private MCP/config artifacts via the provider adapter registry (P0-3).
+   * When `allProviders` is true (permanent deletion), sweeps every registered adapter so no
+   * residual `0600` configs survive from prior engine switches.
+   */
+  const cleanupOldProviderMcpArtifacts = async (
+    provider: string,
+    agentId: string,
+    cleanupOptions?: { allProviders?: boolean },
+  ): Promise<void> => {
+    const normalized = provider.trim().toLowerCase();
+    try {
+      if (cleanupOptions?.allProviders) {
+        for (const adapter of listProviderAdapters()) {
+          try {
+            adapter.cleanupAgentArtifacts?.(agentId);
+          } catch {
+            // Continue cleaning remaining adapters.
+          }
+        }
+        removePerAgentClaudeMcpConfigFile(agentId);
+      } else {
+        const adapter = getProviderAdapter(normalized);
+        if (adapter?.cleanupAgentArtifacts) {
+          adapter.cleanupAgentArtifacts(agentId);
+        } else if (normalized === 'claude') {
+          removePerAgentClaudeMcpConfigFile(agentId);
+        }
+      }
+      if (options.cleanupProviderArtifacts) {
+        await options.cleanupProviderArtifacts(normalized, agentId);
+      }
+    } catch {
+      // Best-effort cleanup of stale provider MCP artifacts must not fail lifecycle operations.
+    }
+  };
+
+  const toPublicSessionHistoryItem = (row: AgentSessionHistoryDbRecord): AgentSessionHistoryItem => ({
+    id: String(row.id),
+    agentId: row.agentId,
+    nodeId: row.nodeId,
+    provider: row.provider,
+    sessionId: row.sessionId,
+    transcriptFilename: row.transcriptPath ? path.basename(row.transcriptPath) : null,
+    handoffFilename: row.handoffPath ? path.basename(row.handoffPath) : null,
+    hasHandoff: Boolean(row.handoffPath),
+    expTokens: row.expTokens,
+    switchReason: row.switchReason,
+    startedAt: row.startedAt,
+    endedAt: row.endedAt,
+  });
+
+  const listAvailableProviders = async (): Promise<AvailableProvidersPayload> => {
+    let providers: AvailableProviderItem[];
+    if (options.isProviderInstalled || options.isCommandAvailable) {
+      providers = SUPPORTED_PROVIDER_SPECS.map((spec) => ({
+        id: spec.id,
+        label: spec.label,
+        installed: isManagedProviderInstalled(spec.id),
+        supported: true,
+      }));
+    } else {
+      try {
+        const probed = await probeProviders();
+        const probeById = new Map(probed.providers.map((item) => [item.provider, item]));
+        providers = SUPPORTED_PROVIDER_SPECS.map((spec) => {
+          const hit = probeById.get(spec.id);
+          return {
+            id: spec.id,
+            label: spec.label,
+            installed: Boolean(hit?.installed && hit.supportsManagedAgent),
+            supported: true,
+          };
+        });
+      } catch {
+        providers = SUPPORTED_PROVIDER_SPECS.map((spec) => ({
+          id: spec.id,
+          label: spec.label,
+          installed: isManagedProviderInstalled(spec.id),
+          supported: true,
+        }));
+      }
+    }
     const defaultProvider: SupportedAgentProviderId =
       providers.find((item) => item.installed)?.id ?? 'agy';
     return {
@@ -1671,7 +1878,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         : 'friday';
     }
 
-    const detectedProvider = listAvailableProviders().defaultProvider;
+    const detectedProvider = (await listAvailableProviders()).defaultProvider;
 
     const workspaceDir = path.join(agentsRoot, coordinatorId);
     const launchCwd = workspaceDir;
@@ -2322,6 +2529,12 @@ export function createAgentsService(options: AgentsServiceOptions) {
       extraInstructions: input.extraInstructions,
     });
 
+    try {
+      await syncWorkspaceRulesFile(workspaceDir, provider);
+    } catch {
+      // Non-fatal: mirror sync must never block agent creation.
+    }
+
     if (provider === 'claude') {
       try {
         preTrustClaudeDir(launchCwd);
@@ -2419,7 +2632,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       throw new AppError('Agent name cannot be empty', { code: 'INVALID_AGENT_NAME', statusCode: 400 });
     }
     const nextProvider = patch.provider !== undefined
-      ? normalizeProvider(patch.provider, existing.provider as LLMProvider)
+      ? normalizeProvider(patch.provider, existing.provider)
       : existing.provider;
     const nextSessionId = patch.sessionId !== undefined
       ? (patch.sessionId?.trim() || null)
@@ -2497,6 +2710,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         }
         if (nextAgentsMd !== currentAgentsMd) {
           await fs.writeFile(agentsMdPath, nextAgentsMd, 'utf8');
+          await refreshManagedRulesMirrors(existing.workspaceDir).catch(() => undefined);
         }
       } catch {
         // Missing or unreadable workspace AGENTS.md must never block updateAgent.
@@ -2510,7 +2724,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         sessionId: existing.sessionId,
         provider: existing.provider,
       });
-      removePerAgentClaudeMcpConfigFile(safeId);
+      await cleanupOldProviderMcpArtifacts(existing.provider, safeId);
       const activeProjects = agentsRepository
         .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
         .get(safeId) ?? [];
@@ -2617,6 +2831,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     await syncAgentPokemonPersonaFile(existing.workspaceDir, toPokemonId, {
       insertIfMissing: true,
     });
+    await refreshManagedRulesMirrors(existing.workspaceDir).catch(() => undefined);
 
     const updated = readAgent(safeId)!;
     const syncOp = emitAgentUpsertSyncOp(updated);
@@ -2664,10 +2879,42 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
     }
 
+    const settledRow = await syncAgentSessionTokens(existing);
+    if (previousSessionId && typeof agentsRepository.insertAgentSessionHistory === 'function') {
+      try {
+        const transcriptPath = await resolveProviderTranscriptPath({
+          provider: existing.provider,
+          sessionId: previousSessionId,
+        });
+        const sessionExp = settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0;
+        agentsRepository.insertAgentSessionHistory({
+          agentId: safeId,
+          nodeId: existing.nodeId,
+          provider: existing.provider,
+          sessionId: previousSessionId,
+          transcriptPath,
+          handoffPath: null,
+          expTokens: sessionExp,
+          switchReason: 'manual_reset',
+          startedAt: existing.updatedAt || existing.createdAt || null,
+          endedAt: new Date().toISOString(),
+        });
+      } catch {
+        // Non-fatal: history logging must never block session reset.
+      }
+    }
+
     agentsRepository.updateAgent(safeId, {
       sessionId: null,
       updatedAt: new Date().toISOString(),
     });
+    if (typeof agentsRepository.clearPendingHandoff === 'function') {
+      try {
+        agentsRepository.clearPendingHandoff(safeId);
+      } catch {
+        // Non-fatal.
+      }
+    }
 
     const updated = readAgent(safeId)!;
     const syncOp = emitAgentUpsertSyncOp(updated);
@@ -2679,6 +2926,367 @@ export function createAgentsService(options: AgentsServiceOptions) {
       await onUpdated(updated, existing);
     }
     return { ok: true, agent: updated, ...(syncOp ? { syncOp } : {}) };
+  };
+
+  /**
+   * Switches a local active agent's underlying CLI engine with a strict 8-step state machine:
+   * stop PTYs -> flush & monotonically settle EXP -> extract deterministic handoff digest & archive
+   * session history -> sync rules mirror (no symlinks) -> cleanup old private MCP config & update DB
+   * -> emit local-isolated sync_ops -> optional silent handoff wake (or remain cold for lazy injection).
+   */
+  const switchAgentProvider = async (
+    agentId: string,
+    input: SwitchAgentProviderInput,
+  ): Promise<SwitchAgentProviderResult> => {
+    const safeId = assertValidAgentId(agentId);
+    if (switchingAgentIds.has(safeId)) {
+      throw new AppError('该员工正在切换引擎，请稍后重试', {
+        code: 'AGENT_SWITCH_IN_PROGRESS',
+        statusCode: 409,
+      });
+    }
+
+    switchingAgentIds.add(safeId);
+    try {
+      const existing = agentsRepository.getAgent(safeId);
+      if (!existing) {
+        throw new AppError(`Agent "${agentId}" not found`, {
+          code: 'AGENT_NOT_FOUND',
+          statusCode: 404,
+        });
+      }
+      if (existing.nodeId !== nodeId) {
+        throw new AppError('仅支持在所属节点上切换该员工引擎', {
+          code: 'AGENT_REMOTE_SWITCH_UNSUPPORTED',
+          statusCode: 400,
+        });
+      }
+      if (existing.status === 'archived') {
+        throw new AppError('已归档员工不支持切换引擎', {
+          code: 'AGENT_ARCHIVED',
+          statusCode: 400,
+        });
+      }
+
+      const rawTarget = typeof input.targetProvider === 'string' ? input.targetProvider.trim().toLowerCase() : '';
+      const targetSpec = SUPPORTED_PROVIDER_SPEC_MAP.get(rawTarget);
+      if (!targetSpec || !(await isProviderReadyForSwitch(targetSpec.id))) {
+        throw new AppError(`目标引擎 "${rawTarget || input.targetProvider}" 未安装或不支持托管切换`, {
+          code: 'PROVIDER_NOT_INSTALLED',
+          statusCode: 400,
+        });
+      }
+      const targetProvider: SupportedAgentProviderId = targetSpec.id;
+      const previousProvider = existing.provider.trim().toLowerCase();
+      if (targetProvider === previousProvider) {
+        throw new AppError(`该员工当前已在使用 "${targetProvider}" 引擎`, {
+          code: 'SAME_PROVIDER',
+          statusCode: 400,
+        });
+      }
+
+      const ptyIndex = buildLivePtyIndex();
+      const livePty =
+        ptyIndex.byAgentId.get(safeId)
+        ?? (existing.sessionId ? ptyIndex.bySessionId.get(existing.sessionId.toLowerCase()) : undefined);
+      if (livePty?.busy && !input.forceInterrupt) {
+        throw new AppError('该员工当前正在执行任务，强制切换将中断当前回合，请确认是否继续', {
+          code: 'AGENT_BUSY_CONFIRM_REQUIRED',
+          statusCode: 409,
+          details: { busy: true },
+        });
+      }
+
+      const previousSessionId = existing.sessionId?.trim() || null;
+      const workspaceDir = existing.workspaceDir ? path.resolve(existing.workspaceDir) : path.join(agentsRoot, safeId);
+      const launchCwd = existing.launchCwd ? path.resolve(existing.launchCwd) : workspaceDir;
+
+      // Step 1: Stop all live PTYs for this agent & its previous session.
+      await stopAgentPtys({
+        agentId: safeId,
+        sessionId: previousSessionId,
+        provider: previousProvider,
+      });
+      if (previousSessionId && !options.stopManagedPtyForSession) {
+        try {
+          await stopManagedPtyForSession({
+            provider: previousProvider,
+            sessionId: previousSessionId,
+          });
+        } catch {
+          // Best-effort session PTY stop.
+        }
+      }
+
+      // Step 2: Allow brief transcript flush and settle non-cached EXP monotonically.
+      if (switchFlushDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, switchFlushDelayMs);
+          timer.unref?.();
+        });
+      }
+      const settledRow = await syncAgentSessionTokens(existing);
+
+      // Step 3 & 4: Deterministically extract & persist <= 12KB handoff digest (if enabled) and archive session history.
+      const shouldGenerateHandoff = input.generateHandoff !== false;
+      let persistedHandoffPath: string | null = null;
+      let persistedHandoffFilename: string | null = null;
+      let handoffByteLength = 0;
+      let handoffTurnCount = 0;
+      let flushedExpTokens = 0;
+      let resolvedTranscriptPath: string | null = null;
+      let historyRecord: AgentSessionHistoryItem | null = null;
+
+      if (previousSessionId) {
+        const previousAdapter = getProviderAdapter(previousProvider);
+        if (shouldGenerateHandoff) {
+          try {
+            let markdown: string;
+            if (options.extractHandoff) {
+              const digest = await extractHandoff({
+                agentId: safeId,
+                agentName: settledRow.name,
+                fromProvider: previousProvider,
+                targetProvider,
+                sessionId: previousSessionId,
+                workspaceDir,
+              });
+              resolvedTranscriptPath = digest.sourceTranscriptPath ?? digest.transcriptPath;
+              handoffTurnCount = digest.turnCountIncluded ?? digest.turnsExtracted;
+              markdown = digest.markdown;
+            } else {
+              const adapterDigest = previousAdapter
+                ? await previousAdapter.extractHandoffDigest(previousSessionId, {
+                    cwd: workspaceDir,
+                    agentId: safeId,
+                    agentName: settledRow.name,
+                    targetProvider,
+                  } as { cwd?: string | null; maxBytes?: number; recentTurns?: number })
+                : null;
+              if (adapterDigest) {
+                resolvedTranscriptPath = adapterDigest.sourceTranscriptPath;
+                handoffTurnCount = adapterDigest.turnCountIncluded;
+                markdown = adapterDigest.markdown;
+              } else {
+                const resolvedPath =
+                  (await previousAdapter?.resolveTranscriptPath(previousSessionId, workspaceDir).catch(() => null))
+                  ?? null;
+                const digest = await extractHandoffDigest({
+                  agentId: safeId,
+                  agentName: settledRow.name,
+                  fromProvider: previousProvider,
+                  targetProvider,
+                  sessionId: previousSessionId,
+                  workspaceDir,
+                  transcriptPath: resolvedPath,
+                });
+                resolvedTranscriptPath = digest.sourceTranscriptPath;
+                handoffTurnCount = digest.turnCountIncluded;
+                markdown = digest.markdown;
+              }
+            }
+            const persisted = await writeHandoffDigestFile({
+              workspaceDir,
+              fromProvider: previousProvider,
+              markdown,
+            });
+            persistedHandoffPath = persisted.handoffPath;
+            persistedHandoffFilename = persisted.filename;
+            handoffByteLength = persisted.byteLength;
+          } catch (error) {
+            console.warn(
+              `[WARN] Handoff digest extraction failed for agent "${safeId}" (${previousProvider} -> ${targetProvider}):`,
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        } else {
+          resolvedTranscriptPath =
+            (await previousAdapter?.resolveTranscriptPath(previousSessionId, workspaceDir).catch(() => null))
+            ?? (await resolveProviderTranscriptPath({
+              provider: previousProvider,
+              sessionId: previousSessionId,
+            }).catch(() => null));
+        }
+
+        const sessionExp = settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0;
+        flushedExpTokens = sessionExp;
+        if (typeof agentsRepository.insertAgentSessionHistory === 'function') {
+          const inserted = agentsRepository.insertAgentSessionHistory({
+            agentId: safeId,
+            nodeId: existing.nodeId,
+            provider: previousProvider,
+            sessionId: previousSessionId,
+            transcriptPath: resolvedTranscriptPath,
+            handoffPath: persistedHandoffPath,
+            expTokens: sessionExp,
+            switchReason: 'engine_switch',
+            startedAt: existing.updatedAt || existing.createdAt || null,
+            endedAt: new Date().toISOString(),
+          });
+          historyRecord = toPublicSessionHistoryItem(inserted);
+        }
+      }
+
+      // Step 5: Sync cross-platform rules mirror from canonical AGENTS.md (zero symlinks).
+      await ensureAgentWorkspaceFiles({
+        id: safeId,
+        name: settledRow.name,
+        role: settledRow.role,
+        workspaceDir,
+        avatarPokemonId: settledRow.avatarPokemonId,
+      });
+      const rulesSyncResult = await syncWorkspaceRulesFile(workspaceDir, targetProvider);
+      if (targetProvider === 'claude') {
+        try {
+          preTrustClaudeDir(launchCwd);
+          if (workspaceDir !== launchCwd) {
+            preTrustClaudeDir(workspaceDir);
+          }
+        } catch {
+          // Best-effort pre-trust must not block provider switch.
+        }
+      }
+
+      // Step 6: Clean up old provider private MCP artifacts & atomically update DB.
+      await cleanupOldProviderMcpArtifacts(previousProvider, safeId);
+      const nowIso = new Date().toISOString();
+      agentsRepository.updateAgent(safeId, {
+        provider: targetProvider,
+        sessionId: null,
+        updatedAt: nowIso,
+      });
+      if (typeof agentsRepository.setPendingHandoff === 'function') {
+        agentsRepository.setPendingHandoff(safeId, persistedHandoffPath, 0);
+      }
+
+      // Step 7: Emit cross-node sync op (strictly omitting local-only handoff paths) & notify clients.
+      const updated = readAgent(safeId)!;
+      const syncOp = emitAgentUpsertSyncOp(updated);
+      broadcast({ type: 'agents_updated', agentId: safeId });
+      broadcast({ type: 'tasks_updated' });
+      options.getOnTasksMutated?.()?.({});
+      const onUpdated = options.getOnAgentUpdated?.();
+      if (onUpdated) {
+        await onUpdated(updated, settledRow);
+      }
+
+      // Step 8: Optional immediate silent handoff wake (default false = cold lazy injection).
+      let wakeDispatched = false;
+      if (input.wakeForHandoff === true && persistedHandoffPath) {
+        const consumed = typeof agentsRepository.consumePendingHandoff === 'function'
+          ? agentsRepository.consumePendingHandoff(safeId, 1)
+          : { consumed: true, handoffPath: persistedHandoffPath, attempts: 1 };
+        if (consumed.consumed && consumed.handoffPath) {
+          const activeProjects = agentsRepository
+            .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
+            .get(safeId) ?? [];
+          const dispatchTaskId = activeProjects[0]?.projectId || safeId;
+          const silentPrompt = buildSilentHandoffPrompt({
+            agentName: updated.name,
+            fromProvider: previousProvider,
+            targetProvider,
+            handoffPath: consumed.handoffPath,
+          });
+          let lastBoundSessionId: string | null = null;
+          const persistSilentBoundSession = (boundId: string): void => {
+            const cleanId = boundId.trim();
+            if (!cleanId || lastBoundSessionId === cleanId) return;
+            lastBoundSessionId = cleanId;
+            try {
+              const current = agentsRepository.getAgent(safeId);
+              if (!current || current.status !== 'active' || current.provider !== targetProvider) return;
+              if (current.sessionId?.trim() && current.sessionId.trim() !== cleanId) return;
+              agentsRepository.updateAgent(safeId, {
+                sessionId: cleanId,
+                updatedAt: new Date().toISOString(),
+              });
+              const fresh = readAgent(safeId);
+              if (fresh) {
+                emitAgentUpsertSyncOp(fresh);
+                broadcast({ type: 'agents_updated', agentId: safeId });
+              }
+            } catch {
+              // Best-effort session binding persistence.
+            }
+          };
+          try {
+            const dispatchResult = dispatchPty({
+              taskId: dispatchTaskId,
+              agentId: safeId,
+              provider: targetProvider,
+              cwd: launchCwd,
+              prompt: silentPrompt,
+              bypassPermissions: true,
+              skipPendingHandoff: true,
+              onSessionBound: persistSilentBoundSession,
+            });
+            if (dispatchResult.sessionId?.trim()) {
+              persistSilentBoundSession(dispatchResult.sessionId);
+            }
+            wakeDispatched = dispatchResult.status !== 'busy';
+          } catch (error) {
+            console.warn(
+              `[WARN] Silent handoff wake failed for agent "${safeId}" (${targetProvider}):`,
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        agent: readAgent(safeId) ?? updated,
+        previousProvider,
+        previousSessionId,
+        handoffPath: persistedHandoffPath,
+        handoffFilename: persistedHandoffFilename,
+        handoffByteLength,
+        rulesMirrorFilename: rulesSyncResult.synced ? rulesSyncResult.mirrorFilename : null,
+        rulesMirrorBackupFilename: rulesSyncResult.backupPath ? path.basename(rulesSyncResult.backupPath) : null,
+        historyRecord,
+        wakeDispatched,
+        switchResult: {
+          fromProvider: previousProvider,
+          toProvider: targetProvider,
+          archivedSessionId: previousSessionId,
+          flushedExpTokens,
+          handoffGenerated: Boolean(persistedHandoffPath),
+          handoffBytes: handoffByteLength,
+          handoffTurnCount,
+          wakeDispatched,
+          historyId: historyRecord?.id ?? '',
+        },
+        ...(syncOp ? { syncOp } : {}),
+      };
+    } finally {
+      switchingAgentIds.delete(safeId);
+    }
+  };
+
+  /** Lists recent historical sessions for an agent (sanitizing absolute local disk paths to filenames). */
+  const listAgentSessionHistory = (
+    agentId: string,
+    queryOptions: { limit?: number } = {},
+  ): { agentId: string; history: AgentSessionHistoryItem[] } => {
+    const safeId = assertValidAgentId(agentId);
+    const existing = agentsRepository.getAgent(safeId);
+    if (!existing) {
+      throw new AppError(`Agent "${agentId}" not found`, {
+        code: 'AGENT_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const rows = typeof agentsRepository.listAgentSessionHistory === 'function'
+      ? agentsRepository.listAgentSessionHistory({
+          agentId: safeId,
+          nodeId: existing.nodeId,
+          limit: queryOptions.limit ?? 20,
+        })
+      : [];
+    return {
+      agentId: safeId,
+      history: rows.map(toPublicSessionHistoryItem),
+    };
   };
 
   /**
@@ -2703,7 +3311,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       sessionId: existing.sessionId,
       provider: existing.provider,
     });
-    removePerAgentClaudeMcpConfigFile(safeId);
+    await cleanupOldProviderMcpArtifacts(existing.provider, safeId, { allProviders: true });
 
     const deleted = agentsRepository.deleteAgent(safeId, existing.nodeId);
     if (!deleted) {
@@ -2827,6 +3435,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const { filename, filePath } = resolveSafeAgentFilePath(workspaceDir, rawFilename);
     await fs.mkdir(workspaceDir, { recursive: true });
     await fs.writeFile(filePath, content, 'utf8');
+    if (filename === 'AGENTS.md') {
+      await refreshManagedRulesMirrors(workspaceDir).catch(() => undefined);
+    }
     broadcast({ type: 'agents_updated', agentId: agent.id });
     return {
       agentId: agent.id,
@@ -2942,6 +3553,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
     updateAgent,
     deleteAgent,
     resetAgentSession,
+    switchAgentProvider,
+    listAgentSessionHistory,
     evolveAgent,
     listAgentFiles,
     readAgentFile,

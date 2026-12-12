@@ -1662,6 +1662,17 @@ export const runMigrations = (db: Database) => {
     upgradeWorkbenchTasksSchema(db, backupGuard);
     db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
     addWorkbenchAgentsEvolutionColumns(db);
+    {
+      const agentCols = getTableInfo(db, 'workbench_agents').map((col) => col.name);
+      addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'pending_handoff_path', 'TEXT');
+      addColumnToTableIfNotExists(
+        db,
+        'workbench_agents',
+        agentCols,
+        'pending_handoff_attempts',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+    }
     addGroupMessagesAgentIdColumn(db);
     addGroupMessagesAvatarPokemonIdColumn(db);
     upgradeWorkbenchProjectMembersPrimaryKey(db, backupGuard);

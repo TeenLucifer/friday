@@ -17,12 +17,17 @@ import type {
   AgentProgressionFields,
   GroupMemberPtyState,
   LLMProvider,
+  ProviderInstallProbe,
+  SupportedAgentProvider,
 } from '@/shared/types';
+import { MANAGED_AGENT_PROVIDER_ORDER } from '@/shared/ui';
 
 export type {
   AgentProgressionFields,
   PokemonEvolutionEdge,
   PokemonEvolutionTrigger,
+  ProviderInstallProbe,
+  SupportedAgentProvider,
 };
 
 /** Lifecycle status of a persistent workbench Agent (1 person = 1 CLI session = 1 Pokémon = 1 workspace). */
@@ -354,6 +359,189 @@ export function joinAgentPath(baseDir: string, filename: string): string {
   if (!trimmed) return filename;
   const separator = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
   return `${trimmed}${separator}${filename}`;
+}
+
+/** Request body for `POST /api/agents/:id/switch-provider`. */
+export type SwitchAgentProviderInput = {
+  targetProvider: SupportedAgentProvider;
+  generateHandoff?: boolean;
+  wakeForHandoff?: boolean;
+  forceInterrupt?: boolean;
+};
+
+/** Server switch summary returned inside `POST /api/agents/:id/switch-provider`. */
+export type SwitchAgentProviderSummary = {
+  fromProvider: SupportedAgentProvider;
+  toProvider: SupportedAgentProvider;
+  archivedSessionId: string | null;
+  flushedExpTokens: number;
+  handoffGenerated: boolean;
+  handoffBytes: number;
+  handoffTurnCount: number;
+  wakeDispatched: boolean;
+  historyId: string;
+};
+
+/** Response payload for `POST /api/agents/:id/switch-provider`. */
+export type SwitchAgentProviderResult = {
+  ok: boolean;
+  agent: AgentRecord;
+  switchResult?: SwitchAgentProviderSummary;
+};
+
+/** Reason code recorded in `agent_session_history`. */
+export type AgentSessionHistorySwitchReason = 'engine_switch' | 'manual_reset' | (string & {});
+
+/** Single archived engine/session record returned by `GET /api/agents/:id/session-history`. */
+export type AgentSessionHistoryEntry = {
+  id: string;
+  agentId: string;
+  nodeId?: string;
+  provider: string;
+  sessionId: string | null;
+  hasHandoff: boolean;
+  expTokens: number;
+  switchReason: AgentSessionHistorySwitchReason;
+  startedAt?: string | null;
+  endedAt: string;
+};
+
+/** Structured error thrown by `switchAgentProvider` preserving HTTP status and backend error code (e.g. `409 AGENT_BUSY_CONFIRM_REQUIRED`). */
+export class AgentProviderSwitchError extends Error {
+  status?: number;
+  code?: string;
+  busy?: boolean;
+
+  constructor(message: string, options?: { status?: number; code?: string; busy?: boolean }) {
+    super(message);
+    this.name = 'AgentProviderSwitchError';
+    this.status = options?.status;
+    this.code = options?.code;
+    this.busy = options?.busy;
+  }
+}
+
+/** Returns true when an error indicates the target agent is busy and requires explicit force-interrupt confirmation. */
+export function isAgentBusyConfirmError(err: unknown): err is AgentProviderSwitchError {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { status?: unknown; code?: unknown; busy?: unknown };
+  return (
+    candidate.code === 'AGENT_BUSY_CONFIRM_REQUIRED'
+    || (candidate.status === 409 && candidate.busy === true)
+  );
+}
+
+const SUPPORTED_AGENT_PROVIDER_SET = new Set<string>(MANAGED_AGENT_PROVIDER_ORDER);
+
+/** Type guard checking whether a string is one of the 6 managed Agent CLI engine ids. */
+export function isSupportedAgentProvider(value: unknown): value is SupportedAgentProvider {
+  return typeof value === 'string' && SUPPORTED_AGENT_PROVIDER_SET.has(value.trim().toLowerCase());
+}
+
+/** Normalizes a `GET /api/providers/available` response payload (unwrapping `{ success, data }`) into typed `ProviderInstallProbe` entries. */
+export function normalizeProviderProbeList(payload: unknown): {
+  probes: ProviderInstallProbe[];
+  defaultProvider: SupportedAgentProvider | null;
+} {
+  const body =
+    payload && typeof payload === 'object' && 'data' in payload && (payload as { data?: unknown }).data != null
+      ? (payload as { data: unknown }).data
+      : payload;
+
+  const rawList = Array.isArray(body)
+    ? body
+    : body && typeof body === 'object' && Array.isArray((body as { providers?: unknown }).providers)
+      ? ((body as { providers: unknown[] }).providers)
+      : [];
+
+  const probes: ProviderInstallProbe[] = [];
+  const seen = new Set<SupportedAgentProvider>();
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawProvider = typeof rec.provider === 'string' ? rec.provider.trim().toLowerCase() : '';
+    if (!isSupportedAgentProvider(rawProvider) || seen.has(rawProvider)) continue;
+    seen.add(rawProvider);
+    probes.push({
+      provider: rawProvider,
+      installed: Boolean(rec.installed),
+      binaryPath: typeof rec.binaryPath === 'string' && rec.binaryPath.trim() ? rec.binaryPath.trim() : null,
+      version: typeof rec.version === 'string' && rec.version.trim() ? rec.version.trim() : null,
+      supportsManagedAgent: rec.supportsManagedAgent === undefined ? true : Boolean(rec.supportsManagedAgent),
+      diagnostics: typeof rec.diagnostics === 'string' && rec.diagnostics.trim() ? rec.diagnostics.trim() : undefined,
+    });
+  }
+
+  let defaultProvider: SupportedAgentProvider | null = null;
+  if (body && typeof body === 'object') {
+    const rawDefault = (body as { defaultProvider?: unknown }).defaultProvider;
+    if (typeof rawDefault === 'string') {
+      const normalized = rawDefault.trim().toLowerCase();
+      if (isSupportedAgentProvider(normalized)) {
+        defaultProvider = normalized;
+      }
+    }
+  }
+
+  if (!defaultProvider) {
+    const firstUsable = probes.find((p) => p.installed && p.supportsManagedAgent);
+    defaultProvider = firstUsable?.provider ?? null;
+  }
+
+  return { probes, defaultProvider };
+}
+
+/** Normalizes a `GET /api/agents/:id/session-history` response into camelCase entries without exposing raw filesystem paths. */
+export function normalizeSessionHistoryList(payload: unknown): AgentSessionHistoryEntry[] {
+  const body =
+    payload && typeof payload === 'object' && 'data' in payload && (payload as { data?: unknown }).data != null
+      ? (payload as { data: unknown }).data
+      : payload;
+
+  const rawList = Array.isArray(body)
+    ? body
+    : body && typeof body === 'object' && Array.isArray((body as { history?: unknown }).history)
+      ? ((body as { history: unknown[] }).history)
+      : [];
+
+  const entries: AgentSessionHistoryEntry[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    if (!id) continue;
+    const provider = typeof rec.provider === 'string' && rec.provider.trim()
+      ? rec.provider.trim().toLowerCase()
+      : 'agy';
+    const expTokens = typeof rec.expTokens === 'number' && Number.isFinite(rec.expTokens)
+      ? Math.max(0, rec.expTokens)
+      : 0;
+    const sessionId = typeof rec.sessionId === 'string' && rec.sessionId.trim()
+      ? rec.sessionId.trim()
+      : null;
+    const switchReason: AgentSessionHistorySwitchReason =
+      typeof rec.switchReason === 'string' && rec.switchReason.trim()
+        ? rec.switchReason.trim()
+        : 'engine_switch';
+    const hasHandoff = Boolean(
+      rec.hasHandoff
+      || (typeof rec.handoffFilename === 'string' && rec.handoffFilename.trim()),
+    );
+    entries.push({
+      id,
+      agentId: typeof rec.agentId === 'string' ? rec.agentId : '',
+      nodeId: typeof rec.nodeId === 'string' ? rec.nodeId : undefined,
+      provider,
+      sessionId,
+      hasHandoff,
+      expTokens,
+      switchReason,
+      startedAt: typeof rec.startedAt === 'string' ? rec.startedAt : null,
+      endedAt: typeof rec.endedAt === 'string' ? rec.endedAt : '',
+    });
+  }
+  return entries;
 }
 
 /** Normalizes any backend provider string to a supported frontend `LLMProvider`. */

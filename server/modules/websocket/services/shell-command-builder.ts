@@ -8,9 +8,13 @@ import { WebSocket, type RawData } from 'ws';
 
 import {
   resolveCodexCommandLine,
+  resolvePiSessionFilePath,
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
-import type { ReadClaudeSessionBusyFn } from '@/modules/websocket/services/provider-busy-probe.js';
+import type {
+  ReadClaudeSessionBusyFn,
+  ReadPiSessionBusyFn,
+} from '@/modules/websocket/services/provider-busy-probe.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import { parseIncomingJsonObject } from '@/shared/utils.js';
 
@@ -37,6 +41,12 @@ export type ShellIncomingMessage = {
 export type ShellBuildInternalOptions = {
   /** Per-agent Claude Code `--mcp-config` path carrying signed `X-Friday-Actor-Token`. */
   claudeMcpConfigPath?: string;
+  /** Server-materialized Pi `-e <extPath>` extension script path. */
+  piExtensionPath?: string;
+  /** Server-computed Pi `--session <filePath>` deterministic JSONL path. */
+  piSessionFilePath?: string;
+  /** Pre-allocated Pi session ID corresponding to `piSessionFilePath`. */
+  piSessionId?: string;
 };
 
 export type ShellColorScheme = 'light' | 'dark';
@@ -74,6 +84,8 @@ export type ShellWebSocketDependencies = {
   }) => { id: string; nodeId?: string | null; role?: string | null } | null;
   /** Reads Claude Code's real-time session busy state from `~/.claude/sessions/` (overrideable in tests). */
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+  /** Reads Pi's real-time session busy state from `~/.cloudcli/runtime-status/pi-<pid>.json` (overrideable in tests). */
+  readPiSessionBusy?: ReadPiSessionBusyFn;
   /** Resolves shell executable and login arguments for plain interactive terminals (overrideable in tests). */
   resolvePlainShellLaunch?: () => PlainShellLaunch;
   /** Pre-trusts a Claude workspace directory in `~/.claude.json` (overrideable in tests). */
@@ -84,6 +96,12 @@ export type ShellWebSocketDependencies = {
   claudeConfigDir?: string;
   /** Override polling interval (ms) for Claude session ID drift detection (overrideable in tests). */
   claudeDriftPollIntervalMs?: number;
+  /** Override polling interval (ms) for OpenCode/Gemini session discovery trackers (overrideable in tests). */
+  sessionDiscoveryPollIntervalMs?: number;
+  /** Override home directory for OpenCode/Gemini session discovery trackers (overrideable in tests). */
+  sessionDiscoveryHomeDir?: string;
+  /** Override environment for OpenCode/Gemini session discovery trackers (overrideable in tests). */
+  sessionDiscoveryEnv?: NodeJS.ProcessEnv;
   /**
    * Resolves persisted local agent directories (`launchCwd`, `workspaceDir`) for
    * a `(provider, sessionIds)` pair when cold-starting with a stale/moved `projectPath`
@@ -104,11 +122,13 @@ export type ShellLaunch = {
   claudeFollowsAppTheme: boolean;
   /** Pre-allocated Claude `--session-id` UUID to bind once the user submits a prompt. */
   pendingClaudeSessionId?: string;
+  /** Pre-allocated Pi `--session` ID bound deterministically to its JSONL path. */
+  pendingPiSessionId?: string;
   /** Per-PTY AGY `--log-file` path tailed to discover the conversation UUID. */
   agyLogFile?: string;
 };
 
-export const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9_.\-:]+$/;
+export const SAFE_SESSION_ID_PATTERN = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9_.\-:]{0,127}$/;
 export const SHELL_URL_PARSE_BUFFER_LIMIT = 4096;
 export const MAX_ANNOUNCED_AUTH_URLS = 200;
 
@@ -426,7 +446,11 @@ export function resolveResumeSessionId(
   }
 
   const resolvedSessionId = resumeSessionId === undefined ? sessionId : resumeSessionId;
-  if (!resolvedSessionId || !SAFE_SESSION_ID_PATTERN.test(resolvedSessionId)) {
+  if (
+    !resolvedSessionId
+    || resolvedSessionId.includes('..')
+    || !SAFE_SESSION_ID_PATTERN.test(resolvedSessionId)
+  ) {
     return '';
   }
 
@@ -620,9 +644,39 @@ export function buildShellCommand(
 
   if (provider === 'opencode') {
     if (resumeSessionId) {
-      return otherProgram(`opencode --session "${resumeSessionId}"`);
+      return otherProgram(`opencode --session ${quoteShellArgument(resumeSessionId)}`);
     }
-    return otherProgram(initialCommand || 'opencode');
+    return otherProgram('opencode');
+  }
+
+  if (provider === 'pi') {
+    const extPath = internalOptions?.piExtensionPath?.trim() || '';
+    const extFlag = extPath ? ` -e ${quoteShellArgument(extPath)}` : '';
+    let sessionFilePath = internalOptions?.piSessionFilePath?.trim() || '';
+    let pendingPiSessionId = internalOptions?.piSessionId?.trim() || undefined;
+    if (!sessionFilePath) {
+      const targetId = resumeSessionId || (readBoolean(message.trackNewSession) ? crypto.randomUUID() : '');
+      if (targetId) {
+        sessionFilePath = resolvePiSessionFilePath(targetId, projectPath);
+        if (!resumeSessionId) {
+          pendingPiSessionId = targetId;
+        }
+      }
+    }
+    const sessionFlag = sessionFilePath ? ` --session ${quoteShellArgument(sessionFilePath)}` : '';
+    return {
+      command: `pi${extFlag}${sessionFlag}`,
+      claudeFollowsAppTheme: false,
+      ...(pendingPiSessionId ? { pendingPiSessionId } : {}),
+    };
+  }
+
+  if (provider === 'gemini') {
+    const yoloFlag = readBoolean(message.bypassPermissions) ? ' --yolo' : '';
+    if (resumeSessionId) {
+      return otherProgram(`gemini --resume ${quoteShellArgument(resumeSessionId)}${yoloFlag}`);
+    }
+    return otherProgram(`gemini${yoloFlag}`);
   }
 
   if (provider === 'agy') {

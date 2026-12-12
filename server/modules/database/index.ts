@@ -59,8 +59,12 @@ export {
   workbenchAgentsDb,
 } from '@/modules/database/repositories/agents.db.js';
 export type {
+  AgentPendingHandoffRecord,
+  AgentSessionHistoryDbRecord,
   BindProjectMemberDbInput,
+  ConsumePendingHandoffResult,
   CreateWorkbenchAgentDbInput,
+  InsertAgentSessionHistoryInput,
   ListWorkbenchAgentsDbOptions,
   RecordSessionTokensResult,
   UpdateWorkbenchAgentDbPatch,

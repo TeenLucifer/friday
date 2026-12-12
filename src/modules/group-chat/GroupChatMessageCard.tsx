@@ -135,6 +135,8 @@ type GroupChatMessageCardProps = {
   onQuoteMessage?: (quote: ComposerReplyQuote) => void;
   /** Programmatically inserts a structured `@` mention pill for this sender into the composer. */
   onMentionSender?: (attrs: FridayMentionAttrs) => void;
+  /** True while temporarily flashing this bubble after jumping from message search. */
+  highlighted?: boolean;
 };
 
 const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
@@ -164,6 +166,11 @@ const MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['components'] = 
       </a>
     );
   },
+  table: ({ children, ...rest }) => (
+    <div data-testid="group-chat-markdown-table-wrap" className="my-2 max-w-full overflow-x-auto">
+      <table {...rest}>{children}</table>
+    </div>
+  ),
 };
 const COLLAPSED_CONTENT_MAX_HEIGHT_PX = 420;
 const COLLAPSED_BACKGROUND_MAX_HEIGHT_PX = 220;
@@ -465,7 +472,11 @@ function BubbleAssetImage({
           displayName: item.displayName,
         })
       }
-      className="group relative block shrink-0 overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md"
+      className={
+        single
+          ? 'group relative block w-fit max-w-full min-w-0 overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md'
+          : 'group relative block shrink-0 overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md'
+      }
     >
       <img
         src={blobUrl}
@@ -474,7 +485,7 @@ function BubbleAssetImage({
         decoding="async"
         className={
           single
-            ? 'max-h-64 max-w-[min(320px,100%)] rounded-lg object-cover transition-transform duration-150 group-hover:scale-[1.01]'
+            ? 'block max-h-64 max-w-full w-auto h-auto rounded-lg object-contain transition-transform duration-150 group-hover:scale-[1.01]'
             : 'h-20 w-20 object-cover transition-transform duration-150 group-hover:scale-[1.03] sm:h-28 sm:w-28 md:h-32 md:w-32'
         }
       />
@@ -500,6 +511,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onOpenTerminal,
   onQuoteMessage,
   onMentionSender,
+  highlighted = false,
 }: GroupChatMessageCardProps) {
   const { nodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
   const groupChatContext = useGroupChatOptional();
@@ -1106,7 +1118,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             data-testid="group-chat-image-grid"
             className={`${
               isPureImageMessage ? '' : 'mt-2'
-            } ${singleImage ? 'flex' : 'flex flex-wrap gap-1.5'}`}
+            } ${singleImage ? 'flex max-w-[320px] min-w-0' : 'flex flex-wrap gap-1.5'}`}
           >
             {assetImages.map((item) => (
               <BubbleAssetImage
@@ -1206,11 +1218,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     return (
       <article
         data-testid={`group-message-${message.msgUid}`}
+        data-msg-uid={message.msgUid}
+        data-highlighted={highlighted ? 'true' : undefined}
         data-sender-type={message.senderType}
         data-message-kind={message.kind}
         data-bubble-align="center"
         data-grouped="false"
-        className="flex w-full justify-center py-0.5"
+        className={`flex w-full justify-center py-0.5 ${
+          highlighted ? 'rounded-xl bg-amber-500/12 ring-2 ring-amber-400/75 transition-all' : ''
+        }`}
       >
         <div
           data-testid={`group-message-bubble-${message.msgUid}`}
@@ -1287,11 +1303,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     return (
       <article
         data-testid={`group-message-${message.msgUid}`}
+        data-msg-uid={message.msgUid}
+        data-highlighted={highlighted ? 'true' : undefined}
         data-sender-type={message.senderType}
         data-message-kind={message.kind}
         data-bubble-align="right"
         data-grouped={grouped ? 'true' : 'false'}
-        className={`flex w-full flex-col items-end gap-1 sm:flex-row sm:items-start sm:justify-end sm:gap-2.5 ${grouped ? '-mt-2' : ''}`}
+        className={`flex w-full flex-col items-end gap-1 sm:flex-row sm:items-start sm:justify-end sm:gap-2.5 ${grouped ? '-mt-2' : ''} ${
+          highlighted ? 'rounded-xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+        }`}
       >
         {grouped ? (
           <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:order-2 sm:inline-block" />
@@ -1327,7 +1347,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           <div
             data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
-            className="w-fit max-w-full rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors"
+            className="w-fit max-w-full min-w-0 rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors"
           >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
@@ -1407,12 +1427,16 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   return (
     <article
       data-testid={`group-message-${message.msgUid}`}
+      data-msg-uid={message.msgUid}
+      data-highlighted={highlighted ? 'true' : undefined}
       data-sender-type={message.senderType}
       data-message-kind={message.kind}
       data-bubble-align="left"
       data-grouped={grouped ? 'true' : 'false'}
       data-mobile-fullwidth="true"
-      className={`flex w-full flex-col items-start gap-1 sm:flex-row sm:items-start sm:justify-start sm:gap-2.5 ${grouped ? '-mt-2' : ''}`}
+      className={`flex w-full flex-col items-start gap-1 sm:flex-row sm:items-start sm:justify-start sm:gap-2.5 ${grouped ? '-mt-2' : ''} ${
+        highlighted ? 'rounded-xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+      }`}
     >
       {grouped ? (
         <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:inline-block" />
@@ -1575,7 +1599,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         <div
           data-testid={`group-message-bubble-${message.msgUid}`}
           onContextMenu={handleBubbleContextMenu}
-          className={`w-fit max-w-full rounded-lg rounded-tl-sm border px-3.5 py-2 text-[13px] shadow-sm transition-colors ${bubbleSurfaceClass} ${
+          className={`w-fit max-w-full min-w-0 rounded-lg rounded-tl-sm border px-3.5 py-2 text-[13px] shadow-sm transition-colors ${bubbleSurfaceClass} ${
             isReport ? 'min-w-[min(320px,100%)]' : ''
           }`}
         >

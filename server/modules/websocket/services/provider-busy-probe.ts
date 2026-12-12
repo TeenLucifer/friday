@@ -1,10 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import {
+  findRecentCodexSessionForCwd,
+  findRecentGeminiSessionForCwd,
+  findRecentOpenCodeSessionForCwd,
+  type SessionDiscoveryOptions,
+} from '@/modules/providers/index.js';
 import { resolveClaudeConfigDir } from '@/shared/cli-paths.js';
+import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import { stripAnsiSequences } from '@/shared/utils.js';
 
 const AGY_LOG_POLL_INTERVAL_MS = 400;
+const SESSION_DISCOVERY_POLL_INTERVAL_MS = 1000;
 const AGY_CONVERSATION_LOG_REGEX =
   /(?:Created conversation|Streaming conversation|Starting conversation update stream for)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 
@@ -273,6 +281,124 @@ export function createClaudeSessionBusyReader(
 
 export const readClaudeSessionBusy = createClaudeSessionBusyReader();
 
+export type PiSessionBusyLookup = {
+  pid?: number | null;
+  sessionId?: string | null;
+};
+
+export type PiSessionBusyState = {
+  busy: boolean;
+  status: 'busy' | 'idle';
+  pid: number;
+  sessionId: string;
+  statusUpdatedAt: number | null;
+  startedAt: number | null;
+};
+
+export type ReadPiSessionBusyFn = (
+  lookup: PiSessionBusyLookup,
+) => boolean | PiSessionBusyState | null;
+
+export type CreatePiSessionBusyReaderOptions = {
+  runtimeStatusDir?: string;
+  cacheTtlMs?: number;
+  now?: () => number;
+  isPidAlive?: (pid: number, procStart: unknown) => boolean;
+};
+
+/**
+ * Builds a cached 0ms reader for Pi's `friday-pi-bridge.ts` runtime status files
+ * (`~/.cloudcli/runtime-status/pi-<pid>.json`), mirroring Claude Code's session liveness probe.
+ */
+export function createPiSessionBusyReader(
+  options?: CreatePiSessionBusyReaderOptions,
+): (lookup: PiSessionBusyLookup) => PiSessionBusyState | null {
+  const resolveDir = () => {
+    if (options?.runtimeStatusDir) return options.runtimeStatusDir;
+    return path.join(resolveFridayDataDir(), 'runtime-status');
+  };
+  const cacheTtlMs = options?.cacheTtlMs ?? CLAUDE_SESSION_STATUS_CACHE_TTL_MS;
+  const getNow = options?.now ?? Date.now;
+  const isPidAlive = options?.isPidAlive ?? isRecordedProcessAliveSync;
+
+  const pidCache = new Map<number, { loadedAt: number; state: PiSessionBusyState | null }>();
+  let dirCache: { loadedAt: number; bySessionId: Map<string, PiSessionBusyState> } | null = null;
+
+  const readByPid = (pid: number, now: number): PiSessionBusyState | null => {
+    const cached = pidCache.get(pid);
+    if (cached && now - cached.loadedAt < cacheTtlMs) {
+      return cached.state;
+    }
+    const filePath = path.join(resolveDir(), `pi-${pid}.json`);
+    const state = readClaudeSessionRegistryFileSync(filePath, isPidAlive);
+    if (pidCache.size >= CLAUDE_SESSION_PID_CACHE_MAX_ENTRIES) {
+      pidCache.clear();
+    }
+    pidCache.set(pid, { loadedAt: now, state });
+    return state;
+  };
+
+  const readBySessionId = (sessionId: string, now: number): PiSessionBusyState | null => {
+    if (!dirCache || now - dirCache.loadedAt >= cacheTtlMs) {
+      const bySessionId = new Map<string, PiSessionBusyState>();
+      const dir = resolveDir();
+      let entries: string[] = [];
+      try {
+        entries = fs.readdirSync(dir);
+      } catch {
+        entries = [];
+      }
+      const piFiles = entries
+        .filter((entry) => entry.startsWith('pi-') && entry.endsWith('.json'))
+        .slice(0, CLAUDE_SESSION_MAX_REGISTRY_FILES);
+      for (const entry of piFiles) {
+        const state = readClaudeSessionRegistryFileSync(path.join(dir, entry), isPidAlive);
+        if (!state || !state.sessionId) continue;
+        if (isPreferredClaudeSessionState(state, bySessionId.get(state.sessionId))) {
+          bySessionId.set(state.sessionId, state);
+        }
+      }
+      dirCache = { loadedAt: now, bySessionId };
+    }
+    return dirCache.bySessionId.get(sessionId) ?? null;
+  };
+
+  return (lookup: PiSessionBusyLookup): PiSessionBusyState | null => {
+    const now = getNow();
+    const pid =
+      typeof lookup.pid === 'number' && Number.isInteger(lookup.pid) && lookup.pid > 0
+        ? lookup.pid
+        : null;
+    if (pid !== null) {
+      const byPid = readByPid(pid, now);
+      if (byPid) return byPid;
+    }
+    const sessionId = typeof lookup.sessionId === 'string' ? lookup.sessionId.trim() : '';
+    if (!sessionId) return null;
+    return readBySessionId(sessionId, now);
+  };
+}
+
+export const readPiSessionBusy = createPiSessionBusyReader();
+
+export function normalizePiSessionBusyResult(
+  result: boolean | PiSessionBusyState | null | undefined,
+): PiSessionBusyState | null {
+  return normalizeClaudeSessionBusyResult(result);
+}
+
+const OPENCODE_BUSY_OUTPUT_REGEX = /(?:esc to (?:cancel|interrupt)|ctrl\+c to interrupt|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|thinking|generating|running tool)/i;
+const GEMINI_BUSY_OUTPUT_REGEX = /(?:esc to cancel|ctrl\+c to cancel|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|thinking|working|responding)/i;
+
+/** Heuristic PTY output check for OpenCode / Gemini CLI when no native status file exists. */
+export function detectHeuristicBusyFromOutput(provider: string, rawChunk: string): boolean {
+  const plain = stripAnsiSequences(rawChunk);
+  if (!plain.trim()) return false;
+  if (provider === 'opencode') return OPENCODE_BUSY_OUTPUT_REGEX.test(plain);
+  if (provider === 'gemini') return GEMINI_BUSY_OUTPUT_REGEX.test(plain);
+  return false;
+}
+
 export function normalizeClaudeSessionBusyResult(
   result: boolean | ClaudeSessionBusyState | null | undefined,
 ): ClaudeSessionBusyState | null {
@@ -298,6 +424,113 @@ export function extractRecentOutput(buffer: string[]): string {
   const trimmed = stripped.trim();
   if (trimmed.length <= RECENT_OUTPUT_MAX_CHARS) return trimmed;
   return trimmed.slice(-RECENT_OUTPUT_MAX_CHARS);
+}
+
+export type PollingSessionTrackerOptions = SessionDiscoveryOptions & {
+  pollIntervalMs?: number;
+  getExcludedSessionIds?: () => ReadonlySet<string>;
+  isAlreadyBound?: () => boolean;
+};
+
+function startPeriodicSessionDiscoveryTracker(
+  finder: (cwd: string, sinceMs: number, options?: SessionDiscoveryOptions) => string | null,
+  cwd: string,
+  sinceMs: number,
+  onSessionId: (sessionId: string) => void,
+  options?: PollingSessionTrackerOptions,
+): () => void {
+  let stopped = false;
+  let bound = false;
+
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+  };
+
+  const poll = (): void => {
+    if (stopped || bound) return;
+    if (options?.isAlreadyBound?.()) {
+      bound = true;
+      stop();
+      return;
+    }
+    try {
+      const dynamicExcluded = options?.getExcludedSessionIds?.();
+      let excludeSessionIds = options?.excludeSessionIds;
+      if (dynamicExcluded && dynamicExcluded.size > 0) {
+        excludeSessionIds = excludeSessionIds
+          ? new Set([...excludeSessionIds, ...dynamicExcluded])
+          : dynamicExcluded;
+      }
+      const discovered = finder(cwd, sinceMs, {
+        homeDir: options?.homeDir,
+        env: options?.env,
+        excludeSessionIds,
+      });
+      if (discovered && !stopped) {
+        bound = true;
+        stop();
+        onSessionId(discovered);
+      }
+    } catch {
+      // Best-effort polling; retry on next tick.
+    }
+  };
+
+  const intervalMs = Math.max(50, options?.pollIntervalMs ?? SESSION_DISCOVERY_POLL_INTERVAL_MS);
+  const timer = setInterval(poll, intervalMs);
+  timer.unref?.();
+
+  return stop;
+}
+
+/** Polls OpenCode's local SQLite/JSON storage to discover and bind the newly created session ID. */
+export function startOpenCodeSessionTracker(
+  cwd: string,
+  sinceMs: number,
+  onSessionId: (sessionId: string) => void,
+  options?: PollingSessionTrackerOptions,
+): () => void {
+  return startPeriodicSessionDiscoveryTracker(
+    findRecentOpenCodeSessionForCwd,
+    cwd,
+    sinceMs,
+    onSessionId,
+    options,
+  );
+}
+
+/** Polls Gemini CLI's `~/.gemini/tmp/<project>/chats/session-*.json` to discover and bind the newly created session ID. */
+export function startGeminiSessionTracker(
+  cwd: string,
+  sinceMs: number,
+  onSessionId: (sessionId: string) => void,
+  options?: PollingSessionTrackerOptions,
+): () => void {
+  return startPeriodicSessionDiscoveryTracker(
+    findRecentGeminiSessionForCwd,
+    cwd,
+    sinceMs,
+    onSessionId,
+    options,
+  );
+}
+
+/** Polls Codex's `~/.codex/sessions/<date>/rollout-*.jsonl` to discover and bind headless Codex sessions without OSC titles. */
+export function startCodexSessionTracker(
+  cwd: string,
+  sinceMs: number,
+  onSessionId: (sessionId: string) => void,
+  options?: PollingSessionTrackerOptions,
+): () => void {
+  return startPeriodicSessionDiscoveryTracker(
+    findRecentCodexSessionForCwd,
+    cwd,
+    sinceMs,
+    onSessionId,
+    options,
+  );
 }
 
 export function isTerminalProtocolNoise(input: string): boolean {

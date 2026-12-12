@@ -6,6 +6,7 @@ import {
   workbenchAgentsDb,
   type WorkbenchAgentsRepository,
 } from '@/modules/database/index.js';
+import { SUPPORTED_AGENT_PROVIDERS } from '@/modules/providers/index.js';
 import {
   buildAgentParticipantKey,
   buildSessionParticipantKey,
@@ -103,7 +104,7 @@ export type {
   ProjectOnboardingWakeupResult,
 };
 
-const VALID_DISPATCH_PROVIDERS = new Set<DispatchProvider>(['agy', 'codex', 'claude']);
+const VALID_DISPATCH_PROVIDERS = new Set<DispatchProvider>(SUPPORTED_AGENT_PROVIDERS);
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_WAKEUP_DEBOUNCE_MS = 150;
 const DEFAULT_MAX_AGENT_DM_HOPS = 30;

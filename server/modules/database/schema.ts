@@ -282,6 +282,8 @@ CREATE TABLE IF NOT EXISTS workbench_agents (
     workspace_dir TEXT NOT NULL DEFAULT '',
     launch_cwd TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    pending_handoff_path TEXT,
+    pending_handoff_attempts INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -289,6 +291,22 @@ CREATE INDEX IF NOT EXISTS idx_workbench_agents_node_status ON workbench_agents(
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workbench_agents_node_provider_session
     ON workbench_agents(node_id, provider, session_id)
     WHERE session_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS agent_session_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    transcript_path TEXT,
+    handoff_path TEXT,
+    exp_tokens INTEGER NOT NULL DEFAULT 0,
+    switch_reason TEXT NOT NULL DEFAULT 'engine_switch',
+    started_at TEXT,
+    ended_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_session_history_agent
+    ON agent_session_history(agent_id, ended_at DESC);
 
 CREATE TABLE IF NOT EXISTS workbench_project_members (
     project_node_id TEXT NOT NULL DEFAULT '',

@@ -13,7 +13,12 @@ import {
   parseCanonicalDmChannelId,
   USER_GLOBAL_ID,
 } from '@shared/sync-contract.js';
-import { authenticateGroupChatRequest } from '@/modules/auth/index.js';
+import {
+  authenticateGroupChatRequest,
+  extractMcpActorTokenFromHeaders,
+  getOrCreateLocalDispatchToken,
+  verifyMcpActorToken,
+} from '@/modules/auth/index.js';
 import { isAgentToAgentDmParticipants } from '@/modules/group-chat/dm-routing-policy.js';
 import {
   GROUP_IMAGE_MIME_BY_EXT,
@@ -552,14 +557,66 @@ export function createGroupChatRouter(
     response.json(payload);
   }));
 
+  router.get('/messages/search', asyncHandler(async (request, response) => {
+    const isLocalDispatch = (request as Request & { isLocalDispatch?: boolean }).isLocalDispatch === true;
+    let callerActorKey: string;
+    if (isLocalDispatch) {
+      const rawActorToken = extractMcpActorTokenFromHeaders(request.headers);
+      const verified = rawActorToken
+        ? verifyMcpActorToken(rawActorToken, getOrCreateLocalDispatchToken())
+        : null;
+      if (!verified) {
+        throw new AppError('Authenticated user JWT or valid X-Friday-Actor-Token is required for message search', {
+          code: 'SEARCH_ACTOR_REQUIRED',
+          statusCode: 403,
+        });
+      }
+      callerActorKey = verified.actorKey;
+    } else {
+      callerActorKey = USER_GLOBAL_ID;
+    }
+
+    const q = readOptionalString(request.query.q) ?? '';
+    const channelId = readOptionalString(request.query.channelId);
+    const sender = readOptionalString(request.query.sender);
+    const rawKind = readOptionalString(request.query.kind)?.toLowerCase();
+    const kind: 'all' | 'image' | 'file' =
+      rawKind === 'image' || rawKind === 'file' ? rawKind : 'all';
+    const from = readOptionalString(request.query.from);
+    const to = readOptionalString(request.query.to);
+    const limit = readOptionalInt(request.query.limit);
+    const offset = readOptionalInt(request.query.offset);
+
+    const payload = service.searchMessages({
+      q,
+      channelId,
+      sender,
+      kind,
+      from,
+      to,
+      limit,
+      offset,
+      callerActorKey,
+    });
+    response.json(payload);
+  }));
+
   router.get('/messages', asyncHandler(async (request, response) => {
     const channelId = readOptionalString(request.query.channelId) ?? MAIN_GROUP_CHANNEL_ID;
     const afterCursor = readOptionalString(request.query.afterCursor);
     const beforeCursor = readOptionalString(request.query.beforeCursor);
+    const aroundMsgUid = readOptionalString(request.query.aroundMsgUid);
     const limit = readOptionalInt(request.query.limit);
     const readerId = readOptionalString(request.query.readerId) ?? USER_READER_ID;
 
-    const payload = service.readMessages({ channelId, afterCursor, beforeCursor, limit, readerId });
+    const payload = service.readMessages({
+      channelId,
+      afterCursor,
+      beforeCursor,
+      aroundMsgUid,
+      limit,
+      readerId,
+    });
     response.json(payload);
   }));
 

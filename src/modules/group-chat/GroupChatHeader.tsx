@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Eye, FileText, Folder, MoreHorizontal, PanelLeft, Play, WifiOff } from 'lucide-react';
+import { AlertTriangle, Eye, FileText, Folder, MoreHorizontal, PanelLeft, Play, Search, WifiOff } from 'lucide-react';
 
 import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import {
@@ -102,6 +102,8 @@ export type GroupChatHeaderProps = {
   onResumeAutoWakeup?: (channelId: string) => Promise<unknown>;
   onOpenProjectFilesRoot?: (target: TaskContextDirectoryTarget) => void;
   activeProjectFilesPath?: string | null;
+  searchPanelOpen?: boolean;
+  onToggleSearchPanel?: () => void;
 };
 
 /** Top channel bar for GroupChatPanel: avatar/title, project/DM quick actions, pin/members/terminal controls, and socket warning. */
@@ -139,6 +141,8 @@ export function GroupChatHeader({
   onResumeAutoWakeup,
   onOpenProjectFilesRoot,
   activeProjectFilesPath = null,
+  searchPanelOpen = false,
+  onToggleSearchPanel,
 }: GroupChatHeaderProps) {
   const dmPeer = !isGroupChannel ? (channelDisplay.focusAgent ?? channelDisplay.primaryAgent) : null;
   const dmPeerNodeId = dmPeer ? normalizePeerId(dmPeer.nodeId) : null;
@@ -469,6 +473,24 @@ export function GroupChatHeader({
         )}
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onToggleSearchPanel && (
+            <button
+              type="button"
+              data-testid="chat-header-search-button"
+              aria-label="查找聊天记录"
+              aria-pressed={searchPanelOpen}
+              title="查找聊天记录 (Cmd/Ctrl+F)"
+              onClick={onToggleSearchPanel}
+              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                searchPanelOpen
+                  ? 'border-primary/50 bg-primary/15 text-primary'
+                  : 'border-border/65 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'
+              }`}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           {isGroupChannel && !membersSidebarOpen && (
             <button
               type="button"

@@ -3,7 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { readAgyConversationSummary } from '@/modules/providers/index.js';
+import {
+  buildSilentHandoffPrompt,
+  HANDOFF_START_MARKER,
+  prependLazyHandoffPrompt,
+} from '@/modules/agents/index.js';
+import { workbenchAgentsDb } from '@/modules/database/index.js';
+import {
+  getProviderAdapter,
+  readAgyConversationSummary,
+  type ProviderDispatchProfile,
+} from '@/modules/providers/index.js';
 import {
   ensureClaudeProjectTrusted,
   hasClaudeSessionTranscript,
@@ -32,7 +42,7 @@ import {
 } from '@/modules/websocket/services/shell-command-builder.js';
 import { stripAnsiSequences } from '@/shared/utils.js';
 
-export { BRACKETED_PASTE_END, BRACKETED_PASTE_START };
+export { BRACKETED_PASTE_END, BRACKETED_PASTE_START, buildSilentHandoffPrompt, prependLazyHandoffPrompt };
 
 const DEFAULT_DISPATCH_SUBMIT_DELAY_MS = 80;
 const DEFAULT_CLAUDE_DISPATCH_SUBMIT_DELAY_MS = 150;
@@ -73,7 +83,42 @@ const CLAUDE_INPUT_READY_REGEX =
 const CLAUDE_BUSY_OUTPUT_REGEX =
   /(?:esc to interrupt|ctrl\+c to interrupt|thinking\.\.\.|compacting\.\.\.)/i;
 
-export type DispatchProvider = 'agy' | 'codex' | 'claude';
+const ADAPTER_DISPATCH_PROFILES: Partial<Record<DispatchProvider, ProviderDispatchProfile>> = {
+  opencode: {
+    inputReadyRegex: /(?:>\s*$|❯|›|\x1b\[\?2004h)/,
+    busyOutputRegex: /(?:esc to (?:cancel|interrupt)|ctrl\+c to interrupt|thinking|generating)/i,
+    readySettleMs: 700,
+    submitDelayMs: 300,
+    maxWaitMs: 35_000,
+  },
+  pi: {
+    inputReadyRegex: /(?:>\s*$|❯|›|escape interrupt|\/ commands|\x1b\[\?2004h)/i,
+    busyOutputRegex: /(?:working\.\.\.|thinking\.\.\.|esc to abort)/i,
+    readySettleMs: 500,
+    submitDelayMs: 250,
+    maxWaitMs: 30_000,
+  },
+  gemini: {
+    inputReadyRegex: /(?:>\s*$|❯|›|\x1b\[\?2004h)/,
+    busyOutputRegex: /(?:esc to cancel|ctrl\+c to cancel|thinking|working|responding)/i,
+    readySettleMs: 700,
+    submitDelayMs: 300,
+    maxWaitMs: 35_000,
+  },
+};
+
+function resolveAdapterDispatchProfile(provider: string): ProviderDispatchProfile | null {
+  const normalized = provider.trim().toLowerCase() as DispatchProvider;
+  const adapter = getProviderAdapter(normalized) as
+    | ({ dispatchProfile?: ProviderDispatchProfile } | null)
+    | undefined;
+  if (adapter?.dispatchProfile) {
+    return adapter.dispatchProfile;
+  }
+  return ADAPTER_DISPATCH_PROFILES[normalized] ?? null;
+}
+
+export type DispatchProvider = 'agy' | 'codex' | 'claude' | 'opencode' | 'pi' | 'gemini';
 
 export type DispatchManagedPtyTiming = {
   submitDelayMs?: number;
@@ -91,6 +136,10 @@ export type DispatchManagedPtyTiming = {
   postSubmitNudgeDelayMs?: number;
 };
 
+export type ConsumePendingHandoffFn = (
+  agentId: string,
+) => { consumed: boolean; handoffPath: string | null; attempts: number };
+
 export type DispatchManagedPtyInput = {
   taskId: string;
   agentId?: string;
@@ -104,6 +153,10 @@ export type DispatchManagedPtyInput = {
   rows?: number;
   onSessionBound?: (sessionId: string) => void;
   timing?: DispatchManagedPtyTiming;
+  /** Skips automatic lazy handoff consumption (used by explicit silent handoff turns). */
+  skipPendingHandoff?: boolean;
+  /** Optional dependency override for consuming pending handoff state in isolated tests. */
+  consumePendingHandoff?: ConsumePendingHandoffFn;
 };
 
 export type DispatchManagedPtyResult = {
@@ -422,15 +475,21 @@ function injectBracketedPastePrompt(
   return cancel;
 }
 
-function schedulePromptInjectionWhenReady(
+export function schedulePromptInjectionWhenReady(
   session: PtySessionEntry,
   prompt: string,
   timing?: DispatchManagedPtyTiming,
 ): void {
-  const isAgy = session.provider === 'agy';
-  const isClaude = session.provider === 'claude';
+  const normalizedProvider = session.provider.trim().toLowerCase();
+  const isAgy = normalizedProvider === 'agy';
+  const isClaude = normalizedProvider === 'claude';
+  const adapterProfile = !isAgy && !isClaude ? resolveAdapterDispatchProfile(normalizedProvider) : null;
   const platform = timing?.platform ?? process.platform;
   const isWin32Claude = isClaude && platform === 'win32';
+  const effectiveTiming: DispatchManagedPtyTiming | undefined =
+    adapterProfile && timing?.submitDelayMs === undefined
+      ? { ...timing, submitDelayMs: adapterProfile.submitDelayMs }
+      : timing;
   const readySettleMs =
     timing?.readySettleMs
     ?? (isAgy
@@ -439,7 +498,9 @@ function schedulePromptInjectionWhenReady(
         ? DEFAULT_WINDOWS_CLAUDE_READY_SETTLE_MS
         : isClaude
           ? DEFAULT_CLAUDE_READY_SETTLE_MS
-          : DEFAULT_DISPATCH_READY_SETTLE_MS);
+          : adapterProfile
+            ? adapterProfile.readySettleMs
+            : DEFAULT_DISPATCH_READY_SETTLE_MS);
   const idleSettleMs = timing?.idleSettleMs ?? DEFAULT_DISPATCH_IDLE_SETTLE_MS;
   const preTuiClaudeIdleSettleMs =
     timing?.idleSettleMs ?? (isWin32Claude ? DEFAULT_WINDOWS_CLAUDE_PRE_TUI_IDLE_SETTLE_MS : idleSettleMs);
@@ -449,7 +510,9 @@ function schedulePromptInjectionWhenReady(
       ? DEFAULT_AGY_MAX_WAIT_MS
       : isClaude
         ? DEFAULT_CLAUDE_MAX_WAIT_MS
-        : DEFAULT_DISPATCH_MAX_WAIT_MS);
+        : adapterProfile
+          ? adapterProfile.maxWaitMs
+          : DEFAULT_DISPATCH_MAX_WAIT_MS);
 
   let done = false;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -459,6 +522,8 @@ function schedulePromptInjectionWhenReady(
   let cancelSubmit: (() => void) | null = null;
   let agyRecentPlain = '';
   let agyReadyDetected = false;
+  let adapterRecentPlain = '';
+  let adapterReadyDetected = false;
   let trustPromptConfirmed = false;
   let claudeRecentPlain = '';
   let claudeInputReadySeen = false;
@@ -497,7 +562,7 @@ function schedulePromptInjectionWhenReady(
       session.pendingInjection = false;
       return;
     }
-    cancelSubmit = injectBracketedPastePrompt(session, prompt, timing, { isColdStart: true });
+    cancelSubmit = injectBracketedPastePrompt(session, prompt, effectiveTiming, { isColdStart: true });
   };
 
   const scheduleReadyInjection = (overrideDelayMs?: number) => {
@@ -698,6 +763,46 @@ function schedulePromptInjectionWhenReady(
       return;
     }
 
+    if (adapterProfile) {
+      const plainChunk = stripAnsiSequences(chunk);
+      if (chunk.includes('\x1b[2J') || chunk.includes('\x1b[H\x1b[J')) {
+        adapterRecentPlain = plainChunk.slice(-2048);
+      } else {
+        adapterRecentPlain = `${adapterRecentPlain}${plainChunk}`.slice(-2048);
+      }
+
+      // G2-P0-1: Explicit bracketed-paste readiness (`\x1b[?2004h`) signals that the TUI input
+      // prompt is active and must never be swallowed by static footer/help text matching busy regexes.
+      if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE)) {
+        adapterReadyDetected = true;
+        scheduleReadyInjection();
+        return;
+      }
+
+      if (adapterProfile.busyOutputRegex?.test(plainChunk)) {
+        adapterReadyDetected = false;
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        return;
+      }
+
+      if (
+        adapterProfile.inputReadyRegex.test(chunk)
+        || adapterProfile.inputReadyRegex.test(adapterRecentPlain)
+      ) {
+        adapterReadyDetected = true;
+        scheduleReadyInjection();
+        return;
+      }
+
+      if (adapterReadyDetected && chunk.length > 0) {
+        scheduleReadyInjection();
+      }
+      return;
+    }
+
     if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE)) {
       scheduleReadyInjection();
       return;
@@ -742,6 +847,37 @@ function schedulePromptInjectionWhenReady(
  * - Spawns a new headless (`ws === null`) managed PTY in `ptySessionsMap` when none exists so the
  *   browser sidebar can seamlessly reattach to the exact same process later.
  */
+function defaultConsumePendingHandoff(
+  agentId: string,
+): { consumed: boolean; handoffPath: string | null; attempts: number } {
+  try {
+    return workbenchAgentsDb.consumePendingHandoff(agentId, 1);
+  } catch {
+    // Non-fatal: isolated tests without initialized SQLite skip pending handoff cleanly.
+    return { consumed: false, handoffPath: null, attempts: 0 };
+  }
+}
+
+function resolvePromptWithLazyHandoff(input: DispatchManagedPtyInput, basePrompt: string): string {
+  const cleanAgentId = input.agentId?.trim();
+  if (!cleanAgentId || input.skipPendingHandoff || basePrompt.includes(HANDOFF_START_MARKER)) {
+    return basePrompt;
+  }
+  const consume = input.consumePendingHandoff ?? defaultConsumePendingHandoff;
+  try {
+    const result = consume(cleanAgentId);
+    if (!result.consumed || !result.handoffPath) {
+      return basePrompt;
+    }
+    if (!fs.existsSync(result.handoffPath)) {
+      return basePrompt;
+    }
+    return prependLazyHandoffPrompt(basePrompt, result.handoffPath);
+  } catch {
+    return basePrompt;
+  }
+}
+
 export function dispatchManagedPtySession(
   input: DispatchManagedPtyInput,
   dependencies: ShellWebSocketDependencies = { resolveProviderSessionId: (id) => id },
@@ -829,7 +965,8 @@ export function dispatchManagedPtySession(
       }
       const dispatchedAt = Date.now();
       existingSession.lastDispatchedAt = dispatchedAt;
-      injectBracketedPastePrompt(existingSession, prompt, input.timing);
+      const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
+      injectBracketedPastePrompt(existingSession, effectivePrompt, input.timing);
       return logDispatchOutcome({
         status: 'reused',
         ptyKey: existingKey,
@@ -882,7 +1019,8 @@ export function dispatchManagedPtySession(
       }
       const dispatchedAt = Date.now();
       unboundSession.lastDispatchedAt = dispatchedAt;
-      injectBracketedPastePrompt(unboundSession, prompt, input.timing);
+      const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
+      injectBracketedPastePrompt(unboundSession, effectivePrompt, input.timing);
       return logDispatchOutcome({
         status: 'reused',
         ptyKey: unboundKey,
@@ -972,7 +1110,8 @@ export function dispatchManagedPtySession(
 
   const dispatchedAt = Date.now();
   sessionEntry.lastDispatchedAt = dispatchedAt;
-  schedulePromptInjectionWhenReady(sessionEntry, prompt, input.timing);
+  const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
+  schedulePromptInjectionWhenReady(sessionEntry, effectivePrompt, input.timing);
 
   return logDispatchOutcome({
     status: 'created',

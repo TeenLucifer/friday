@@ -26,6 +26,8 @@ import {
   type EvolveAgentResult,
   type PokemonEvolutionEdge,
   type ProjectMemberRecord,
+  type SwitchAgentProviderInput,
+  type SwitchAgentProviderResult,
   type TaskCloseMode,
   type UpdateAgentInput,
 } from '@/modules/agents/types';
@@ -33,6 +35,7 @@ import {
   normalizeRemoteAgentRecord,
   normalizeRemoteProjectMemberRecord,
 } from '@/modules/agents/utils/agentTemplatesApi';
+import { submitSwitchAgentProvider } from '@/modules/agents/utils/switchProviderApi';
 
 type AgentsListResponse = {
   agents?: AgentRecord[];
@@ -84,6 +87,11 @@ export type AgentsContextValue = {
   createAgent: (input: CreateAgentInput, nodeId?: string) => Promise<AgentRecord>;
   updateAgent: (agentId: string, patch: UpdateAgentInput, nodeId?: string) => Promise<AgentRecord>;
   resetAgentSession: (agentId: string, nodeId?: string) => Promise<AgentRecord>;
+  switchAgentProvider: (
+    agentId: string,
+    input: SwitchAgentProviderInput,
+    nodeId?: string,
+  ) => Promise<SwitchAgentProviderResult>;
   deleteAgent: (agentId: string, nodeId?: string) => Promise<void>;
   toggleEverstone: (agentId: string, everstone: boolean, nodeId?: string) => Promise<AgentRecord>;
   evolveAgent: (
@@ -815,6 +823,41 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     [refreshAgents, selfPeerId],
   );
 
+  const switchAgentProvider = useCallback(
+    async (
+      agentId: string,
+      input: SwitchAgentProviderInput,
+      nodeId?: string,
+    ): Promise<SwitchAgentProviderResult> => {
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
+      const result = await submitSwitchAgentProvider(agentId, input, targetNode, selfPeerId);
+      const updated = result.agent;
+      if (mountedRef.current && updated?.id) {
+        setRawAgents((prev) => {
+          const next = prev.map((item) =>
+            item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
+              ? {
+                  ...item,
+                  ...updated,
+                  provider: updated.provider,
+                  sessionId: updated.sessionId ?? null,
+                  alive: updated.alive ?? false,
+                  busy: updated.busy ?? false,
+                  nodeId: targetNode,
+                  nodeName: updated.nodeName || item.nodeName,
+                }
+              : item,
+          );
+          publishAgentsSnapshot(next);
+          return next;
+        });
+      }
+      await refreshAgents();
+      return result;
+    },
+    [refreshAgents, selfPeerId],
+  );
+
   const deleteAgent = useCallback(
     async (agentId: string, nodeId?: string): Promise<void> => {
       const targetNode = normalizePeerId(nodeId, selfPeerId);
@@ -1119,6 +1162,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       createAgent,
       updateAgent,
       resetAgentSession,
+      switchAgentProvider,
       deleteAgent,
       toggleEverstone,
       evolveAgent,
@@ -1148,6 +1192,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       renameRoleGroup,
       resetAgentSession,
       roleTemplates,
+      switchAgentProvider,
       toggleEverstone,
       updateAgent,
     ],

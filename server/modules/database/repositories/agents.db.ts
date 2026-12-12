@@ -103,8 +103,62 @@ type AgentRow = {
   workspace_dir: string;
   launch_cwd: string;
   status: AgentStatus;
+  pending_handoff_path?: string | null;
+  pending_handoff_attempts?: number | null;
   created_at: string;
   updated_at: string;
+};
+
+type AgentSessionHistoryRow = {
+  id: number;
+  agent_id: string;
+  node_id: string;
+  provider: string;
+  session_id: string;
+  transcript_path: string | null;
+  handoff_path: string | null;
+  exp_tokens: number;
+  switch_reason: string;
+  started_at: string | null;
+  ended_at: string;
+};
+
+export type AgentSessionHistoryDbRecord = {
+  id: number;
+  agentId: string;
+  nodeId: string;
+  provider: string;
+  sessionId: string;
+  transcriptPath: string | null;
+  handoffPath: string | null;
+  expTokens: number;
+  switchReason: string;
+  startedAt: string | null;
+  endedAt: string;
+};
+
+export type InsertAgentSessionHistoryInput = {
+  agentId: string;
+  nodeId?: string;
+  provider: string;
+  sessionId: string;
+  transcriptPath?: string | null;
+  handoffPath?: string | null;
+  expTokens?: number;
+  switchReason?: string;
+  startedAt?: string | null;
+  endedAt?: string;
+};
+
+export type AgentPendingHandoffRecord = {
+  pendingHandoffPath: string | null;
+  pendingHandoffAttempts: number;
+};
+
+export type ConsumePendingHandoffResult = {
+  consumed: boolean;
+  handoffPath: string | null;
+  attempts: number;
 };
 
 type ProjectMemberRow = {
@@ -245,6 +299,22 @@ function parseSessionTokenSnapshotsJson(raw: string | null | undefined): Record<
   } catch {
     return {};
   }
+}
+
+function mapAgentSessionHistoryRow(row: AgentSessionHistoryRow): AgentSessionHistoryDbRecord {
+  return {
+    id: row.id,
+    agentId: row.agent_id,
+    nodeId: row.node_id,
+    provider: row.provider,
+    sessionId: row.session_id,
+    transcriptPath: row.transcript_path ?? null,
+    handoffPath: row.handoff_path ?? null,
+    expTokens: normalizeNonNegativeInt(row.exp_tokens),
+    switchReason: row.switch_reason || 'engine_switch',
+    startedAt: row.started_at ?? null,
+    endedAt: row.ended_at,
+  };
 }
 
 function mapAgentRow(row: AgentRow): WorkbenchAgentDbRecord {
@@ -576,6 +646,11 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
             'UPDATE workbench_tasks SET assignee_agent_id = NULL WHERE node_id = ? AND assignee_agent_id = ?',
           ).run(nId, cleanId);
         }
+      }
+      if (hasTable(db, 'agent_session_history')) {
+        db.prepare(
+          'DELETE FROM agent_session_history WHERE agent_id = ? AND node_id = ?',
+        ).run(cleanId, nId);
       }
       const info = db
         .prepare('DELETE FROM workbench_agents WHERE id = ? AND node_id = ?')
@@ -1216,6 +1291,190 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     return info.changes > 0;
   };
 
+  const hasHandoffColumns = (db: Database): boolean => {
+    const cols = (db.prepare('PRAGMA table_info(workbench_agents)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    return cols.includes('pending_handoff_path') && cols.includes('pending_handoff_attempts');
+  };
+
+  /**
+   * Reads the node-local pending handoff state for one agent.
+   * Local-only: never serialized into cross-node `sync_ops`.
+   */
+  const getPendingHandoff = (agentId: string): AgentPendingHandoffRecord => {
+    const cleanId = agentId.trim();
+    if (!cleanId) {
+      return { pendingHandoffPath: null, pendingHandoffAttempts: 0 };
+    }
+    const db = resolveDb();
+    if (!hasHandoffColumns(db)) {
+      return { pendingHandoffPath: null, pendingHandoffAttempts: 0 };
+    }
+    const row = db
+      .prepare('SELECT pending_handoff_path, pending_handoff_attempts FROM workbench_agents WHERE id = ?')
+      .get(cleanId) as { pending_handoff_path: string | null; pending_handoff_attempts: number | null } | undefined;
+    if (!row) {
+      return { pendingHandoffPath: null, pendingHandoffAttempts: 0 };
+    }
+    return {
+      pendingHandoffPath: row.pending_handoff_path?.trim() || null,
+      pendingHandoffAttempts: normalizeNonNegativeInt(row.pending_handoff_attempts),
+    };
+  };
+
+  /**
+   * Persists node-local pending handoff path and attempt counter for one agent.
+   */
+  const setPendingHandoff = (
+    agentId: string,
+    handoffPath: string | null,
+    attempts = 0,
+  ): boolean => {
+    const cleanId = agentId.trim();
+    if (!cleanId) return false;
+    const db = resolveDb();
+    if (!hasHandoffColumns(db)) return false;
+    const cleanPath = handoffPath?.trim() || null;
+    const safeAttempts = normalizeNonNegativeInt(attempts);
+    const info = db
+      .prepare(
+        `UPDATE workbench_agents
+         SET pending_handoff_path = ?, pending_handoff_attempts = ?
+         WHERE id = ?`,
+      )
+      .run(cleanPath, safeAttempts, cleanId);
+    return info.changes > 0;
+  };
+
+  /**
+   * Atomically consumes a pending handoff digest (at most `maxAttempts`, default 1) and clears
+   * `pending_handoff_path` so subsequent turns never re-inject the handoff preamble.
+   */
+  const consumePendingHandoff = (
+    agentId: string,
+    maxAttempts = 1,
+  ): ConsumePendingHandoffResult => {
+    const cleanId = agentId.trim();
+    const limit = Math.max(1, Math.floor(maxAttempts));
+    if (!cleanId) {
+      return { consumed: false, handoffPath: null, attempts: 0 };
+    }
+    const db = resolveDb();
+    if (!hasHandoffColumns(db)) {
+      return { consumed: false, handoffPath: null, attempts: 0 };
+    }
+
+    const runTx = db.transaction((): ConsumePendingHandoffResult => {
+      const row = db
+        .prepare('SELECT pending_handoff_path, pending_handoff_attempts FROM workbench_agents WHERE id = ?')
+        .get(cleanId) as { pending_handoff_path: string | null; pending_handoff_attempts: number | null } | undefined;
+      if (!row) {
+        return { consumed: false, handoffPath: null, attempts: 0 };
+      }
+      const pendingPath = row.pending_handoff_path?.trim() || null;
+      const attempts = normalizeNonNegativeInt(row.pending_handoff_attempts);
+      if (!pendingPath) {
+        return { consumed: false, handoffPath: null, attempts };
+      }
+      if (attempts >= limit) {
+        db.prepare('UPDATE workbench_agents SET pending_handoff_path = NULL WHERE id = ?').run(cleanId);
+        return { consumed: false, handoffPath: null, attempts };
+      }
+      const nextAttempts = attempts + 1;
+      db.prepare(
+        `UPDATE workbench_agents
+         SET pending_handoff_path = NULL, pending_handoff_attempts = ?
+         WHERE id = ?`,
+      ).run(nextAttempts, cleanId);
+      return { consumed: true, handoffPath: pendingPath, attempts: nextAttempts };
+    });
+
+    return runTx();
+  };
+
+  const clearPendingHandoff = (agentId: string): boolean => {
+    const cleanId = agentId.trim();
+    if (!cleanId) return false;
+    const db = resolveDb();
+    if (!hasHandoffColumns(db)) return false;
+    const info = db
+      .prepare('UPDATE workbench_agents SET pending_handoff_path = NULL WHERE id = ?')
+      .run(cleanId);
+    return info.changes > 0;
+  };
+
+  const insertAgentSessionHistory = (
+    input: InsertAgentSessionHistoryInput,
+  ): AgentSessionHistoryDbRecord => {
+    const db = resolveDb();
+    const nId = normalizeNodeId(input.nodeId);
+    const endedAt = input.endedAt?.trim() || new Date().toISOString();
+    const startedAt = input.startedAt?.trim() || null;
+    const expTokens = normalizeNonNegativeInt(input.expTokens);
+    const switchReason = input.switchReason?.trim() || 'engine_switch';
+    const info = db
+      .prepare(
+        `INSERT INTO agent_session_history (
+          agent_id, node_id, provider, session_id,
+          transcript_path, handoff_path, exp_tokens,
+          switch_reason, started_at, ended_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.agentId.trim(),
+        nId,
+        input.provider.trim(),
+        input.sessionId.trim(),
+        input.transcriptPath?.trim() || null,
+        input.handoffPath?.trim() || null,
+        expTokens,
+        switchReason,
+        startedAt,
+        endedAt,
+      );
+    const insertedId = Number(info.lastInsertRowid);
+    const row = db
+      .prepare('SELECT * FROM agent_session_history WHERE id = ?')
+      .get(insertedId) as AgentSessionHistoryRow;
+    return mapAgentSessionHistoryRow(row);
+  };
+
+  const listAgentSessionHistory = (options: {
+    agentId: string;
+    nodeId?: string;
+    limit?: number;
+  }): AgentSessionHistoryDbRecord[] => {
+    const db = resolveDb();
+    if (!hasTable(db, 'agent_session_history')) {
+      return [];
+    }
+    const cleanId = options.agentId.trim();
+    if (!cleanId) return [];
+    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 20)));
+    const cleanNodeId = options.nodeId?.trim();
+    const rows = (
+      cleanNodeId
+        ? db
+            .prepare(
+              `SELECT * FROM agent_session_history
+               WHERE agent_id = ? AND node_id = ?
+               ORDER BY ended_at DESC, id DESC
+               LIMIT ?`,
+            )
+            .all(cleanId, cleanNodeId, limit)
+        : db
+            .prepare(
+              `SELECT * FROM agent_session_history
+               WHERE agent_id = ?
+               ORDER BY ended_at DESC, id DESC
+               LIMIT ?`,
+            )
+            .all(cleanId, limit)
+    ) as AgentSessionHistoryRow[];
+    return rows.map(mapAgentSessionHistoryRow);
+  };
+
   return {
     hasAgent,
     getAgent,
@@ -1225,6 +1484,12 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     updateAgent,
     deleteAgent,
     recordSessionTokens,
+    getPendingHandoff,
+    setPendingHandoff,
+    consumePendingHandoff,
+    clearPendingHandoff,
+    insertAgentSessionHistory,
+    listAgentSessionHistory,
     hasProjectMembershipRecord,
     bindProjectMember,
     unbindProjectMember,

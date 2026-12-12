@@ -14,6 +14,7 @@ const mockAgentsUpdate = vi.fn();
 const mockAgentsResetSession = vi.fn();
 const mockAgentsDelete = vi.fn();
 const mockAgentsAvailableProviders = vi.fn();
+const mockProvidersAvailable = vi.fn();
 const mockAuthenticatedFetch = vi.fn();
 const mockTaskListMembers = vi.fn();
 const mockTaskAddMember = vi.fn();
@@ -86,6 +87,9 @@ vi.mock('@/shared/api', async (importOriginal) => {
         delete: (...args: unknown[]) => mockAgentsDelete(...args),
         availableProviders: (...args: unknown[]) => mockAgentsAvailableProviders(...args),
         remove: vi.fn(),
+      },
+      providers: {
+        available: (...args: unknown[]) => mockProvidersAvailable(...args),
       },
       tasks: {
         ...proxiedTasks,
@@ -1847,19 +1851,25 @@ test('AgentCreateModal probes available providers per node, auto-switches to cla
     resolveSlowLocal = resolve;
   });
 
-  mockAgentsAvailableProviders.mockImplementation(async (nodeId?: string) => {
-    if (nodeId === 'local') {
+  mockProvidersAvailable.mockImplementation(async (nodeId?: string) => {
+    if (!nodeId || nodeId === 'local') {
       return slowLocalPromise;
     }
     if (nodeId === 'node-win') {
       return makeJsonResponse({
-        nodeId: 'node-win',
-        defaultProvider: 'claude',
-        providers: [
-          { id: 'agy', label: 'AGY', installed: false, supported: false },
-          { id: 'codex', label: 'Codex', installed: false, supported: false },
-          { id: 'claude', label: 'Claude Code', installed: true, supported: true },
-        ],
+        success: true,
+        data: {
+          probedAt: '2026-12-12T10:00:00.000Z',
+          cached: false,
+          providers: [
+            { provider: 'agy', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'codex', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'claude', installed: true, binaryPath: '/usr/bin/claude', version: '2.1.0', supportsManagedAgent: true },
+            { provider: 'opencode', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'pi', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'gemini', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+          ],
+        },
       });
     }
     return new Response('Not Found', { status: 404 });
@@ -1895,13 +1905,19 @@ test('AgentCreateModal probes available providers per node, auto-switches to cla
   await act(async () => {
     resolveSlowLocal(
       makeJsonResponse({
-        nodeId: 'local',
-        defaultProvider: 'agy',
-        providers: [
-          { id: 'agy', label: 'AGY', installed: true, supported: true },
-          { id: 'codex', label: 'Codex', installed: true, supported: true },
-          { id: 'claude', label: 'Claude Code', installed: true, supported: true },
-        ],
+        success: true,
+        data: {
+          probedAt: '2026-12-12T10:00:00.000Z',
+          cached: false,
+          providers: [
+            { provider: 'agy', installed: true, binaryPath: '/usr/local/bin/agy', version: '1.0.0', supportsManagedAgent: true },
+            { provider: 'codex', installed: true, binaryPath: '/usr/local/bin/codex', version: '1.0.0', supportsManagedAgent: true },
+            { provider: 'claude', installed: true, binaryPath: '/usr/local/bin/claude', version: '2.1.0', supportsManagedAgent: true },
+            { provider: 'opencode', installed: true, binaryPath: '/usr/local/bin/opencode', version: '0.5.0', supportsManagedAgent: true },
+            { provider: 'pi', installed: true, binaryPath: '/usr/local/bin/pi', version: '0.3.0', supportsManagedAgent: true },
+            { provider: 'gemini', installed: true, binaryPath: '/usr/local/bin/gemini', version: '0.9.0', supportsManagedAgent: true },
+          ],
+        },
       }),
     );
     await Promise.resolve();
@@ -1924,7 +1940,7 @@ test('AgentCreateModal probes available providers per node, auto-switches to cla
   firstRender.unmount();
 
   // Graceful degradation when endpoint errors / returns 404 on older or offline node: all buttons remain enabled.
-  mockAgentsAvailableProviders.mockRejectedValueOnce(new Error('node offline'));
+  mockProvidersAvailable.mockRejectedValueOnce(new Error('node offline'));
   render(
     <AgentsProvider>
       <AgentCreateModal open onClose={vi.fn()} />
@@ -1939,31 +1955,20 @@ test('AgentCreateModal probes available providers per node, auto-switches to cla
   assert.equal((screen.getByTestId('agent-create-provider-claude') as HTMLButtonElement).disabled, false);
 });
 
-test('AgentEditModal disables uninstalled providers, keeps currently saved uninstalled provider highlighted with 未安装, and submits switched installed provider', async () => {
-  const remoteAgentWithUninstalledProvider: AgentRecord = {
+test('AgentEditModal displays read-only 6-engine badge and never bypasses switch-provider via PATCH', async () => {
+  const remoteAgentWithGemini: AgentRecord = {
     ...SAMPLE_AGENTS[1]!,
     id: 'agent-xiaoxin-1',
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '小新全栈',
-    provider: 'agy',
+    provider: 'gemini',
     sessionId: null,
   };
-  let currentAgents: AgentRecord[] = [remoteAgentWithUninstalledProvider];
+  let currentAgents: AgentRecord[] = [remoteAgentWithGemini];
   mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
-  mockAgentsAvailableProviders.mockImplementation(async () =>
-    makeJsonResponse({
-      nodeId: 'node-win',
-      defaultProvider: 'claude',
-      providers: [
-        { id: 'agy', label: 'AGY', installed: false, supported: false },
-        { id: 'codex', label: 'Codex', installed: false, supported: false },
-        { id: 'claude', label: 'Claude Code', installed: true, supported: true },
-      ],
-    }),
-  );
   mockAgentsUpdate.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
-    const updated = { ...remoteAgentWithUninstalledProvider, ...patch };
+    const updated = { ...remoteAgentWithGemini, ...patch };
     currentAgents = [updated];
     return makeJsonResponse({ agent: updated });
   });
@@ -1971,30 +1976,13 @@ test('AgentEditModal disables uninstalled providers, keeps currently saved unins
   const onClose = vi.fn();
   render(
     <AgentsProvider>
-      <AgentEditModal open agent={remoteAgentWithUninstalledProvider} onClose={onClose} />
+      <AgentEditModal open agent={remoteAgentWithGemini} onClose={onClose} />
     </AgentsProvider>,
   );
 
-  // Wait for provider probe on agent.nodeId ('node-win').
-  await screen.findByTestId('agent-edit-provider-uninstalled-agy');
-  assert.deepEqual(mockAgentsAvailableProviders.mock.calls, [['node-win']]);
-
-  // Saved provider 'agy' stays highlighted (aria-pressed=true) while marked 未安装 and disabled; 'codex' is disabled + 未安装.
-  const agyBtn = screen.getByTestId('agent-edit-provider-agy') as HTMLButtonElement;
-  const codexBtn = screen.getByTestId('agent-edit-provider-codex') as HTMLButtonElement;
-  const claudeBtn = screen.getByTestId('agent-edit-provider-claude') as HTMLButtonElement;
-  assert.equal(agyBtn.getAttribute('aria-pressed'), 'true');
-  assert.equal(agyBtn.disabled, true);
-  assert.equal(codexBtn.getAttribute('aria-pressed'), 'false');
-  assert.equal(codexBtn.disabled, true);
-  assert.equal(screen.getByTestId('agent-edit-provider-uninstalled-codex').textContent, '未安装');
-  assert.equal(claudeBtn.disabled, false);
-  assert.equal(screen.queryByTestId('agent-edit-provider-uninstalled-claude'), null);
-
-  // One-click switch to installed 'claude' and save.
-  fireEvent.click(claudeBtn);
-  assert.equal(claudeBtn.getAttribute('aria-pressed'), 'true');
-  assert.equal(agyBtn.getAttribute('aria-pressed'), 'false');
+  const readonlyBox = screen.getByTestId('agent-edit-provider-readonly');
+  assert.ok(readonlyBox.textContent?.includes('Gemini CLI'));
+  assert.equal(screen.queryByTestId('agent-edit-provider-claude'), null);
 
   fireEvent.click(screen.getByTestId('agent-edit-submit'));
   await waitFor(() => {
@@ -2006,7 +1994,6 @@ test('AgentEditModal disables uninstalled providers, keeps currently saved unins
       name: '小新全栈',
       role: '工程全栈',
       status: 'active',
-      provider: 'claude',
     },
     'node-win',
   ]);

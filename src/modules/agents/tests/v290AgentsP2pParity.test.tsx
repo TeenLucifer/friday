@@ -110,6 +110,9 @@ vi.mock('@/shared/api', async (importOriginal) => {
         listTemplates: (...args: unknown[]) => mockAgentsListTemplates(...args),
         availableProviders: (...args: unknown[]) => mockAgentsAvailableProviders(...args),
       },
+      providers: {
+        available: (...args: unknown[]) => mockAgentsAvailableProviders(...args),
+      },
     },
   };
 });

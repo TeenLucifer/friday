@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 
+import { probeAvailableProviders } from '@/modules/providers/adapters/index.js';
 import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import { AppError, asyncHandler, createApiSuccessResponse } from '@/shared/index.js';
@@ -110,6 +111,18 @@ const parseSessionSearchQuery = (value: unknown): string => {
 
 const parseSessionSearchLimit = (value: unknown): number =>
   parseBoundedIntegerQuery(value, 'limit', 50, 1, 200);
+
+// ----------------- Available provider probes (v3.3.0) -----------------
+
+router.get(
+  '/available',
+  asyncHandler(async (req: Request, res: Response) => {
+    const rawRefresh = readOptionalQueryString(req.query.refresh);
+    const refresh = rawRefresh === '1' || rawRefresh === 'true';
+    const result = await probeAvailableProviders({ refresh });
+    res.json(createApiSuccessResponse(result));
+  }),
+);
 
 // ----------------- Live session & search routes -----------------
 

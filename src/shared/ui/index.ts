@@ -43,7 +43,14 @@ export {
 } from '@/shared/ui/FridaySelect';
 export { ImageLightboxModal, type ImageLightboxModalProps } from '@/shared/ui/ImageLightboxModal';
 export { Input } from '@/shared/ui/Input';
-export { LLMProviderLogo } from '@/shared/ui/LLMProviderLogo';
+export {
+  getProviderBadgeClass,
+  getProviderDisplayLabel,
+  LLM_PROVIDER_DISPLAY_META,
+  LLMProviderLogo,
+  MANAGED_AGENT_PROVIDER_ORDER,
+  type LLMProviderDisplayMeta,
+} from '@/shared/ui/LLMProviderLogo';
 export { PillBar, Pill } from '@/shared/ui/PillBar';
 export {
   PixelDinoMark,

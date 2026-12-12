@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArchiveRestore, RotateCcw, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeftRight, RotateCcw, Trash2 } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -11,31 +11,15 @@ import {
   type AgentStatus,
 } from '@/modules/agents/types';
 import { PokemonAvatar, PokemonAvatarPickerModal } from '@/modules/group-chat';
-import { api } from '@/shared/api';
-import { normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
-import type { LLMProvider } from '@/shared/types';
-import { LLMProviderLogo, PixelBusyMatrix, PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
-
-const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string }> = [
-  { id: 'agy', label: 'AGY' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'claude', label: 'Claude Code' },
-];
-
-type NodeCliProviderId = 'agy' | 'claude' | 'codex';
-
-type AvailableProviderEntry = {
-  id: NodeCliProviderId;
-  label: string;
-  installed: boolean;
-  supported: boolean;
-};
-
-type AvailableProvidersPayload = {
-  nodeId?: string;
-  defaultProvider?: NodeCliProviderId;
-  providers?: AvailableProviderEntry[];
-};
+import { toSupportedProvider } from '@/shared/nodeRouting';
+import {
+  getProviderBadgeClass,
+  getProviderDisplayLabel,
+  LLMProviderLogo,
+  PixelBusyMatrix,
+  PixelCloseIcon,
+  PixelUsersIcon,
+} from '@/shared/ui';
 
 export type AgentEditModalProps = {
   open: boolean;
@@ -45,6 +29,8 @@ export type AgentEditModalProps = {
   onClose: () => void;
   onUpdated?: (agent: AgentRecord) => void;
   onDeleted?: (agent: AgentRecord) => void;
+  /** Optional shortcut to close edit modal and open the 8-step hot-swap engine modal. */
+  onRequestSwitchProvider?: (agent: AgentRecord) => void;
 };
 
 /** Lightweight FRIDAY 2.0 modal for editing an existing team Agent's name, custom/preset role category, session lifecycle, and archive/delete status. */
@@ -55,16 +41,12 @@ export default function AgentEditModal({
   onClose,
   onUpdated,
   onDeleted,
+  onRequestSwitchProvider,
 }: AgentEditModalProps) {
   const agentsCtx = useAgentsOptional();
-  const initialProvider = toSupportedProvider(agent.provider);
+  const currentProvider = toSupportedProvider(agent.provider);
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
-  const [provider, setProvider] = useState<LLMProvider>(initialProvider);
-  const [providerInstalledMap, setProviderInstalledMap] = useState<Partial<Record<LLMProvider, boolean>> | null>(
-    null,
-  );
-  const providerProbeSeqRef = useRef(0);
   const [status, setStatus] = useState<AgentStatus>(agent.status);
   const [lockedPokemonId, setLockedPokemonId] = useState<number | null>(agent.avatarPokemonId ?? null);
   const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
@@ -101,40 +83,6 @@ export default function AgentEditModal({
     }
     return merged;
   }, [existingRoles]);
-
-  useEffect(() => {
-    if (!open) return;
-    const seq = ++providerProbeSeqRef.current;
-    let cancelled = false;
-    setProviderInstalledMap(null);
-
-    const targetNode = normalizePeerId(agent.nodeId);
-    void (async () => {
-      try {
-        const response = await api.agents.availableProviders?.(targetNode);
-        if (cancelled || providerProbeSeqRef.current !== seq || !response?.ok) {
-          return;
-        }
-        const payload = (await response.json().catch(() => null)) as AvailableProvidersPayload | null;
-        if (cancelled || providerProbeSeqRef.current !== seq || !payload || !Array.isArray(payload.providers)) {
-          return;
-        }
-        const nextMap: Partial<Record<LLMProvider, boolean>> = {};
-        for (const entry of payload.providers) {
-          if (entry && typeof entry.id === 'string') {
-            nextMap[entry.id] = Boolean(entry.installed);
-          }
-        }
-        setProviderInstalledMap(nextMap);
-      } catch {
-        // Older or offline nodes may not support /api/agents/available-providers: degrade gracefully.
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [agent.nodeId, open]);
 
   if (!open) return null;
 
@@ -222,15 +170,11 @@ export default function AgentEditModal({
         name: string;
         role: string;
         status: AgentStatus;
-        provider?: LLMProvider;
       } = {
         name: trimmedName,
         role: trimmedRole,
         status,
       };
-      if (provider !== initialProvider) {
-        patch.provider = provider;
-      }
       const updated = await agentsCtx.updateAgent(
         agent.id,
         patch,
@@ -398,47 +342,38 @@ export default function AgentEditModal({
             </div>
 
             <div className="space-y-1.5">
-              <span className="block text-xs font-medium text-foreground">工具</span>
-              <div className="grid grid-cols-3 gap-1">
-                {PROVIDER_OPTIONS.map((opt) => {
-                  const selected = provider === opt.id;
-                  const uninstalled = providerInstalledMap?.[opt.id] === false;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`agent-edit-provider-${opt.id}`}
-                      aria-pressed={selected}
-                      disabled={uninstalled || busyAction}
-                      title={uninstalled ? `${opt.label} 在当前节点未安装` : opt.label}
-                      onClick={() => {
-                        if (!uninstalled) setProvider(opt.id);
-                      }}
-                      className={`flex min-h-8 flex-col items-center justify-center gap-0.5 rounded-md border px-1 py-1 text-[11px] font-medium transition-colors ${
-                        uninstalled
-                          ? selected
-                            ? 'cursor-not-allowed border-primary/70 bg-primary/15 text-foreground opacity-85'
-                            : 'cursor-not-allowed border-border/50 bg-muted/40 text-muted-foreground/55 opacity-60'
-                          : selected
-                            ? 'border-primary/70 bg-primary/15 text-foreground'
-                            : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
-                      }`}
-                    >
-                      <span className="flex max-w-full items-center justify-center gap-1">
-                        <LLMProviderLogo provider={opt.id} className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{opt.id === 'claude' ? 'Claude' : opt.label}</span>
-                      </span>
-                      {uninstalled && (
-                        <span
-                          data-testid={`agent-edit-provider-uninstalled-${opt.id}`}
-                          className="text-[9px] leading-none text-muted-foreground/80"
-                        >
-                          未安装
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+              <span className="block text-xs font-medium text-foreground">底层引擎</span>
+              <div
+                data-testid="agent-edit-provider-readonly"
+                className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-2.5 py-2"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium ${getProviderBadgeClass(currentProvider)}`}
+                  >
+                    <LLMProviderLogo provider={currentProvider} className="h-3.5 w-3.5 shrink-0" />
+                    <span>{getProviderDisplayLabel(currentProvider)}</span>
+                  </span>
+                </div>
+                {onRequestSwitchProvider ? (
+                  <button
+                    type="button"
+                    data-testid="agent-edit-switch-provider-link"
+                    disabled={busyAction || isArchived}
+                    onClick={() => {
+                      onClose();
+                      onRequestSwitchProvider(agent);
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-border/80 bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <ArrowLeftRight className="h-3 w-3 shrink-0" />
+                    <span>切换引擎</span>
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-muted-foreground">
+                    请在人员详情抽屉点击「切换引擎」无损热切
+                  </span>
+                )}
               </div>
             </div>
 
@@ -623,19 +558,17 @@ export default function AgentEditModal({
       </div>
 
       {pokemonPickerOpen && (
-        <div className="relative z-[9950]">
-          <PokemonAvatarPickerModal
-            open
-            title="选择伙伴宝可梦"
-            mode="pokemon-only"
-            hideRandom
-            currentPokemonId={lockedPokemonId}
-            onSelectPokemon={(pokemonId) => {
-              void handleSelectInitialPokemon(pokemonId);
-            }}
-            onClose={() => setPokemonPickerOpen(false)}
-          />
-        </div>
+        <PokemonAvatarPickerModal
+          open
+          title="选择伙伴宝可梦"
+          mode="pokemon-only"
+          hideRandom
+          currentPokemonId={lockedPokemonId}
+          onSelectPokemon={(pokemonId) => {
+            void handleSelectInitialPokemon(pokemonId);
+          }}
+          onClose={() => setPokemonPickerOpen(false)}
+        />
       )}
     </>
   );

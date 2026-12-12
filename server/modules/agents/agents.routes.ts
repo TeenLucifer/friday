@@ -129,7 +129,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
   }));
 
   router.get('/available-providers', asyncHandler(async (_request, response) => {
-    response.json(service.listAvailableProviders());
+    response.json(await service.listAvailableProviders());
   }));
 
   router.get('/:agentId', asyncHandler(async (request, response) => {
@@ -187,6 +187,31 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(result);
   }));
 
+  router.post('/:agentId/switch-provider', asyncHandler(async (request, response) => {
+    const body = readBody(request);
+    const targetProvider = typeof body.targetProvider === 'string' ? body.targetProvider.trim() : '';
+    if (!targetProvider) {
+      throw new AppError('targetProvider is required', {
+        code: 'INVALID_TARGET_PROVIDER',
+        statusCode: 400,
+      });
+    }
+    const result = await service.switchAgentProvider(String(request.params.agentId), {
+      targetProvider,
+      generateHandoff: typeof body.generateHandoff === 'boolean' ? body.generateHandoff : undefined,
+      wakeForHandoff: typeof body.wakeForHandoff === 'boolean' ? body.wakeForHandoff : undefined,
+      forceInterrupt: typeof body.forceInterrupt === 'boolean' ? body.forceInterrupt : undefined,
+    });
+    response.json(result);
+  }));
+
+  router.get('/:agentId/session-history', asyncHandler(async (request, response) => {
+    const rawLimit = typeof request.query.limit === 'string' ? Number.parseInt(request.query.limit, 10) : undefined;
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined;
+    const result = service.listAgentSessionHistory(String(request.params.agentId), { limit });
+    response.json(result);
+  }));
+
   router.delete('/:agentId', asyncHandler(async (request, response) => {
     const result = await service.deleteAgent(String(request.params.agentId));
     response.json(result);
@@ -223,7 +248,16 @@ export function createAgentsRouter(service: AgentsService): express.Router {
 
   router.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
     if (error instanceof AppError) {
-      response.status(error.statusCode).json({ error: error.message, code: error.code });
+      const extraDetails =
+        error.details && typeof error.details === 'object' && !Array.isArray(error.details)
+          ? (error.details as Record<string, unknown>)
+          : undefined;
+      response.status(error.statusCode).json({
+        error: error.message,
+        message: error.message,
+        code: error.code,
+        ...(extraDetails ?? {}),
+      });
       return;
     }
     next(error);

@@ -51,6 +51,8 @@ export function toSupportedProvider(
     || normalized === 'cursor'
     || normalized === 'opencode'
     || normalized === 'agy'
+    || normalized === 'pi'
+    || normalized === 'gemini'
   ) {
     return normalized;
   }

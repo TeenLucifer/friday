@@ -5,9 +5,11 @@ import path from 'node:path';
 import type { IPty } from 'node-pty';
 import { WebSocket } from 'ws';
 
+import { buildSilentHandoffPrompt } from '@/modules/agents/index.js';
 import { workbenchAgentsDb } from '@/modules/database/index.js';
-import { readAgyConversationSummary } from '@/modules/providers/index.js';
+import { getProviderAdapter, readAgyConversationSummary } from '@/modules/providers/index.js';
 import { DEC_SYNC_QUERY } from '@/modules/websocket/services/dec2026-sync.service.js';
+import { schedulePromptInjectionWhenReady } from '@/modules/websocket/services/pty-dispatch.service.js';
 import {
   applyBrowserUserInputState,
   bindIndexedCodexShellSession,
@@ -157,6 +159,81 @@ function defaultResolveAgentFallbackDirectories(
  * Connects the standalone Shell UI WebSocket to a retained managed PTY while
  * keeping process lifecycle ownership on the server.
  */
+function resolveInteractiveProviderDisplayName(provider: string): string {
+  const normalized = provider.trim().toLowerCase();
+  const adapter = getProviderAdapter(normalized);
+  if (adapter?.displayName) {
+    return adapter.displayName;
+  }
+  if (normalized === 'cursor') return 'Cursor';
+  if (normalized === 'codex') return 'Codex';
+  if (normalized === 'opencode') return 'OpenCode';
+  if (normalized === 'pi') return 'Pi';
+  if (normalized === 'gemini') return 'Gemini CLI';
+  if (normalized === 'agy') return 'AGY';
+  return 'Claude';
+}
+
+/**
+ * Consumes a pending engine-switch handoff digest for an agent bound to an interactive terminal
+ * (P0-8 / CR-7), ensuring at most 1 attempt via `consumePendingHandoff(agentId, 1)` and scheduling
+ * the controlled silent handoff prompt once the TUI input prompt is ready.
+ */
+export function maybeScheduleInteractivePendingHandoff(options: {
+  sessionEntry: PtySessionEntry;
+  agentId: string | null | undefined;
+  provider: string;
+  ws: WebSocket;
+  agentsRepository?: Pick<
+    typeof workbenchAgentsDb,
+    'getPendingHandoff' | 'consumePendingHandoff' | 'clearPendingHandoff' | 'getAgent'
+  >;
+  timing?: { readySettleMs?: number; submitDelayMs?: number; pasteChunkDelayMs?: number; maxWaitMs?: number };
+}): boolean {
+  const cleanAgentId = options.agentId?.trim();
+  if (!cleanAgentId || options.sessionEntry.pendingInjection || options.sessionEntry.externalLockDetected) {
+    return false;
+  }
+  const repo = options.agentsRepository ?? workbenchAgentsDb;
+  try {
+    const pending = repo.getPendingHandoff(cleanAgentId);
+    if (!pending.pendingHandoffPath || pending.pendingHandoffAttempts >= 1) {
+      return false;
+    }
+    if (!fs.existsSync(pending.pendingHandoffPath)) {
+      repo.clearPendingHandoff(cleanAgentId);
+      return false;
+    }
+    const consumed = repo.consumePendingHandoff(cleanAgentId, 1);
+    if (!consumed.consumed || !consumed.handoffPath) {
+      return false;
+    }
+    const agentRow = repo.getAgent(cleanAgentId);
+    const filenameMatch = path.basename(consumed.handoffPath).match(/^handoff-\d+-([a-z0-9_-]+)\.md$/i);
+    const fromProvider = filenameMatch?.[1] || 'previous-engine';
+    const handoffPrompt = buildSilentHandoffPrompt({
+      agentName: agentRow?.name || cleanAgentId,
+      fromProvider,
+      targetProvider: options.provider,
+      handoffPath: consumed.handoffPath,
+    });
+    if (options.ws.readyState === WebSocket.OPEN) {
+      options.ws.send(
+        JSON.stringify({
+          type: 'output',
+          data: `\x1b[36m[FRIDAY] 检测到引擎切换交接摘要（${path.basename(consumed.handoffPath)}），终端就绪后将自动加载上下文...\x1b[0m\r\n`,
+        }),
+      );
+    }
+    options.sessionEntry.lastDispatchedAt = Date.now();
+    schedulePromptInjectionWhenReady(options.sessionEntry, handoffPrompt, options.timing);
+    return true;
+  } catch {
+    // Best-effort: isolated tests without initialized DB skip pending handoff cleanly.
+    return false;
+  }
+}
+
 export function handleShellConnection(
   ws: WebSocket,
   dependencies: ShellWebSocketDependencies,
@@ -232,6 +309,14 @@ export function handleShellConnection(
           sendClaudeColorScheme(ws, targetSession.claudeColorScheme);
           if (targetSession.providerSessionId) {
             ws.send(JSON.stringify({ type: 'session', sessionId: targetSession.providerSessionId, provider }));
+          }
+          if (!isPlainShell && !isLoginCommand && targetSession.agentId) {
+            maybeScheduleInteractivePendingHandoff({
+              sessionEntry: targetSession,
+              agentId: targetSession.agentId,
+              provider,
+              ws,
+            });
           }
         };
 
@@ -445,16 +530,7 @@ export function handleShellConnection(
 
         let welcomeMsg = `\x1b[36mStarting terminal in: ${projectPath}\x1b[0m\r\n`;
         if (!isPlainShell) {
-          const providerName =
-            provider === 'cursor'
-              ? 'Cursor'
-              : provider === 'codex'
-                ? 'Codex'
-                : provider === 'opencode'
-                  ? 'OpenCode'
-                  : provider === 'agy'
-                    ? 'AGY'
-                    : 'Claude';
+          const providerName = resolveInteractiveProviderDisplayName(provider);
           welcomeMsg =
             hasSession && resumeSessionId
               ? `\x1b[36mResuming ${providerName} session ${resumeSessionId} in: ${projectPath}\x1b[0m\r\n`
@@ -468,6 +544,14 @@ export function handleShellConnection(
           }),
         );
         sendClaudeColorScheme(ws, claudeColorScheme);
+        if (!isPlainShell && !isLoginCommand && authoritativeAgent?.agentId) {
+          maybeScheduleInteractivePendingHandoff({
+            sessionEntry,
+            agentId: authoritativeAgent.agentId,
+            provider,
+            ws,
+          });
+        }
         return;
       }
 

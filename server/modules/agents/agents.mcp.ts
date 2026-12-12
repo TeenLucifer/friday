@@ -16,6 +16,7 @@ import {
 } from '@/modules/auth/index.js';
 import { isCoordinatorAgentId } from '@/modules/group-chat/index.js';
 import type { NodesService, StoredRemoteNode } from '@/modules/nodes/index.js';
+import { SUPPORTED_AGENT_PROVIDERS } from '@/modules/providers/index.js';
 import type { TasksService } from '@/modules/tasks/index.js';
 import type { WorkbenchAgentDbRecord } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
@@ -25,7 +26,7 @@ const AGENTS_MCP_SERVER_VERSION = '2.0.0';
 const COORDINATOR_ROLE_NAME = '总控';
 const REMOTE_ROLE_SYNC_TIMEOUT_MS = 5_000;
 
-const AGENT_PROVIDER_SCHEMA = z.enum(['agy', 'claude', 'codex', 'cursor', 'opencode']);
+const AGENT_PROVIDER_SCHEMA = z.enum([...SUPPORTED_AGENT_PROVIDERS, 'cursor'] as const);
 const AGENT_STATUS_SCHEMA = z.enum(['active', 'archived']);
 const POKEDEX_ID_SCHEMA = z.number().int().min(1).max(1025);
 

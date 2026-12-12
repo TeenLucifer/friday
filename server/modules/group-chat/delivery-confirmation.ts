@@ -17,6 +17,8 @@ import {
 import type { GroupMessageRecord } from '@/shared/types.js';
 
 export const DEFAULT_DELIVERY_CONFIRM_DELAY_MS = 2_800;
+export const DEFAULT_OPENCODE_COLD_CONFIRM_DELAY_MS = 6_000;
+const OPENCODE_POST_SUBMIT_ACTIVITY_GRACE_MS = 1_200;
 export const DEFAULT_DELIVERY_RETRY_DELAY_MS = 3_000;
 export const DEFAULT_DELIVERY_INJECTION_POLL_MS = 250;
 export const DEFAULT_DELIVERY_INJECTION_MAX_WAIT_MS = 25_000;
@@ -47,7 +49,7 @@ export type PendingDeliveryConfirmation = {
 
 type DeliveryCheckOutcome =
   | { status: 'pending_injection' }
-  | { status: 'confirmed'; reason: 'turn_idle' | 'replied' | 'pty_busy' | 'agy_activity' | 'claude_activity' }
+  | { status: 'confirmed'; reason: 'turn_idle' | 'replied' | 'pty_busy' | 'pty_activity' | 'agy_activity' | 'claude_activity' }
   | { status: 'aborted'; reason: 'pty_exited' | 'user_typing' | 'external_locked' }
   | { status: 'unconfirmed'; snapshot: ManagedPtyStatusSnapshot };
 
@@ -253,6 +255,18 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       return { status: 'confirmed', reason: 'claude_activity' };
     }
 
+    // G2-P2-2: OpenCode cold-start turns stream TUI output while connecting to MCP/LLM before
+    // emitting explicit busy keywords; sustained output > 1.2s after paste confirms delivery.
+    if (conf.provider === 'opencode' && snapshot.lastOutputAt) {
+      const lastOutputMs = Date.parse(snapshot.lastOutputAt);
+      if (
+        Number.isFinite(lastOutputMs)
+        && lastOutputMs >= conf.dispatchedAt + OPENCODE_POST_SUBMIT_ACTIVITY_GRACE_MS
+      ) {
+        return { status: 'confirmed', reason: 'pty_activity' };
+      }
+    }
+
     return { status: 'unconfirmed', snapshot };
   };
 
@@ -390,6 +404,13 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       }
     };
 
+    const effectiveConfirmDelayMs =
+      deliveryConfirmDelayMs === DEFAULT_DELIVERY_CONFIRM_DELAY_MS
+      && conf.provider === 'opencode'
+      && conf.dispatchStatus === 'created'
+        ? DEFAULT_OPENCODE_COLD_CONFIRM_DELAY_MS
+        : deliveryConfirmDelayMs;
+
     const runStage1ConfirmCheck = (): void => {
       const outcome = evaluateDeliveryConfirmation(conf);
       if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
@@ -409,7 +430,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       const targetPtyKey = conf.ptyKey ?? outcome.snapshot.ptyKey;
       if (!targetPtyKey) {
         console.warn(
-          `[WARN] GroupChat delivery unconfirmed after ${deliveryConfirmDelayMs}ms (stage 1 skipped: missing ptyKey) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} channelId=${conf.channelId}`,
+          `[WARN] GroupChat delivery unconfirmed after ${effectiveConfirmDelayMs}ms (stage 1 skipped: missing ptyKey) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} channelId=${conf.channelId}`,
         );
         completeDeliveryConfirmation(conf);
         return;
@@ -417,7 +438,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
 
       const nudge = nudgePtyEnter(targetPtyKey);
       console.warn(
-        `[WARN] GroupChat delivery unconfirmed after ${deliveryConfirmDelayMs}ms (stage 1: Enter nudge) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${targetPtyKey} channelId=${conf.channelId} nudged=${nudge.nudged}${nudge.reason ? ` reason=${nudge.reason}` : ''}`,
+        `[WARN] GroupChat delivery unconfirmed after ${effectiveConfirmDelayMs}ms (stage 1: Enter nudge) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${targetPtyKey} channelId=${conf.channelId} nudged=${nudge.nudged}${nudge.reason ? ` reason=${nudge.reason}` : ''}`,
       );
       if (
         !nudge.nudged
@@ -490,14 +511,14 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
         return;
       }
       conf.stage = 'awaiting_confirm';
-      scheduleStep(deliveryConfirmDelayMs, runStage1ConfirmCheck);
+      scheduleStep(effectiveConfirmDelayMs, runStage1ConfirmCheck);
     };
 
     pendingDeliveryConfirmations.set(confirmKey, conf);
     if (shouldAwaitInjection) {
       scheduleStep(Math.max(10, deliveryInjectionPollMs), runInjectionWaitPoll);
     } else {
-      scheduleStep(deliveryConfirmDelayMs, runStage1ConfirmCheck);
+      scheduleStep(effectiveConfirmDelayMs, runStage1ConfirmCheck);
     }
     return conf;
   };

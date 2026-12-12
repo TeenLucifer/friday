@@ -1,7 +1,20 @@
 import type { NavigateFunction } from 'react-router-dom';
 
 /** Identifies which coding-agent CLI backs a session, project selection or model list. */
-export type LLMProvider = 'claude' | 'cursor' | 'codex' | 'opencode' | 'agy';
+export type LLMProvider = 'claude' | 'cursor' | 'codex' | 'opencode' | 'agy' | 'pi' | 'gemini';
+
+/** Canonical set of 6 coding-agent CLI engines supported for FRIDAY v3.3.0 managed Agents. */
+export type SupportedAgentProvider = 'agy' | 'claude' | 'codex' | 'opencode' | 'pi' | 'gemini';
+
+/** Result entry returned by `GET /api/providers/available` for a single CLI engine on a node. */
+export type ProviderInstallProbe = {
+  provider: SupportedAgentProvider;
+  installed: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  supportsManagedAgent: boolean;
+  diagnostics?: string;
+};
 
 /** A single conversation inside a project, as returned by the sessions API and rendered in the sidebar and chat. */
 export type ProjectSession = {
@@ -714,11 +727,34 @@ export type GroupMessagesPayload = {
   messages: GroupMessage[];
   hasMore: boolean;
   hasMoreBefore: boolean;
+  hasMoreAfter?: boolean;
+  anchorMsgUid?: string | null;
   latestSortKey: string;
   oldestSortKey: string;
   cursor: GroupCursor;
   unreadCount: number;
   totalUnreadCount?: number;
+};
+
+/** Filter category accepted by `GET /api/group/messages/search`. */
+export type GroupMessageSearchKind = 'all' | 'image' | 'file';
+
+/** Per-channel match aggregation returned inside `GET /api/group/messages/search`. */
+export type GroupMessageSearchChannelSummary = {
+  channelId: string;
+  matchCount: number;
+  latestMessage?: GroupMessage | null;
+  latestCreatedAt?: string | null;
+  latestPreview?: string | null;
+};
+
+/** Response returned by `GET /api/group/messages/search`. */
+export type GroupMessageSearchPayload = {
+  ok?: boolean;
+  items: GroupMessage[];
+  total: number;
+  hasMore: boolean;
+  channelSummary: GroupMessageSearchChannelSummary[];
 };
 
 /** Response returned by POST /api/group/messages. */

@@ -1514,6 +1514,18 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         nodeName: 'Linux-Claude-Only',
         broadcast: () => undefined,
         listAllPtySnapshots: () => [],
+        probeProviders: async () => ({
+          providers: [
+            { provider: 'agy', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'claude', installed: true, binaryPath: fakeClaudeBin, version: '1.0.0', supportsManagedAgent: true },
+            { provider: 'codex', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'opencode', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'pi', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+            { provider: 'gemini', installed: false, binaryPath: null, version: null, supportsManagedAgent: true },
+          ],
+          probedAt: new Date().toISOString(),
+          cached: false,
+        }),
         ensureClaudeProjectTrusted: (cwd) => {
           trustedDirs.push(cwd);
           return true;
@@ -1548,6 +1560,9 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
           { id: 'agy', label: 'AGY', installed: false, supported: true },
           { id: 'claude', label: 'Claude Code', installed: true, supported: true },
           { id: 'codex', label: 'Codex', installed: false, supported: true },
+          { id: 'opencode', label: 'OpenCode', installed: false, supported: true },
+          { id: 'pi', label: 'Pi', installed: false, supported: true },
+          { id: 'gemini', label: 'Gemini CLI', installed: false, supported: true },
         ]);
       } finally {
         await server.close();
@@ -1566,7 +1581,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             listAllPtySnapshots: () => [],
             isCommandAvailable: (cmds) => cmds.some((cmd) => available.includes(cmd)),
           });
-          assert.equal(svc.listAvailableProviders().defaultProvider, expected);
+          assert.equal((await svc.listAvailableProviders()).defaultProvider, expected);
           const res = await svc.ensureLocalCoordinatorAgent();
           assert.equal(res.agent.provider, expected);
         } finally {
