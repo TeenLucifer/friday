@@ -249,6 +249,7 @@ test('GroupChatPanel launches a new terminal via launchTaskTerminal (instead of 
 
   unmount();
   render(<GroupChatPanel isActive />);
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   fireEvent.click(screen.getByTestId('chat-header-open-terminal'));
 
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 2);

@@ -79,6 +79,7 @@
   color: inherit;
 }
 
+.katex-display,
 .group-chat-markdown .katex-display {
   max-width: 100%;
   margin: 0.45rem 0;

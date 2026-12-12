@@ -326,15 +326,14 @@ describe('v3.1.0 Track 3: oversight DM grouping, unread isolation, zero markRead
       assert.equal(screen.getByTestId('harness-total-unread').textContent, '5');
     });
 
-    // Boss 1v1 DM appears under "我的私聊" with its red unread badge (3).
-    assert.ok(screen.getByTestId('chat-node-dms-heading-peer-mac').textContent?.includes('我的私聊'));
+    // Boss 1v1 DM appears in the flat channel list with its red unread badge (3), separate from folded Oversight DMs.
     const bossDmRow = screen.getByTestId(`chat-channel-item-${BOSS_DM.id}`);
     assert.ok(within(bossDmRow).getByTestId(`chat-channel-unread-${BOSS_DM.id}`).textContent?.includes('3'));
 
-    // Oversight section exists, is collapsed by default, shows paused count, and hides oversight row until expanded.
+    // Oversight section exists at the bottom, is collapsed by default, shows paused count, and hides oversight row until expanded.
     const oversightToggle = screen.getByTestId('chat-oversight-toggle');
     assert.equal(oversightToggle.getAttribute('aria-expanded'), 'false');
-    assert.ok(oversightToggle.textContent?.includes('员工协作（旁观）'));
+    assert.ok(oversightToggle.textContent?.includes('员工协作'));
     assert.ok(screen.getByTestId('chat-oversight-paused-indicator').textContent?.includes('已暂停 1'));
     assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${AGENT_COLLAB_DM.id}`)), false);
 

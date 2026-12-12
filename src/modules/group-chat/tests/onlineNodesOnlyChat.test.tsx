@@ -513,15 +513,12 @@ test('v3 paired-offline visibility: offline remote node (小新 Linux) stays vis
     </GroupChatProvider>,
   );
 
-  // Wait for hydration: local + online Win + paired offline Linux all appear, main group stays pinned at top.
+  // Wait for hydration: flat channel list renders main group + active channels, and paired offline Linux DM stays visible with "离线" badge.
   assert.ok(await screen.findByTestId('chat-channel-item-group'));
-  assert.ok(await screen.findByTestId('chat-node-group-local'));
-  assert.ok(await screen.findByTestId('chat-node-group-node-win'));
+  assert.ok(await screen.findByTestId('chat-flat-channel-list'));
 
-  // 1. Paired offline Linux node stays visible in left channel sidebar with explicit "离线" badges (readable offline mirror).
-  assert.ok(await screen.findByTestId('chat-node-group-node-linux'));
-  assert.equal(screen.getByTestId('chat-node-offline-badge-node-linux').textContent?.trim(), '离线');
-  const linuxDmItem = screen.getByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global');
+  // 1. Paired offline Linux DM stays visible in left channel sidebar with explicit "离线" badge (readable offline mirror).
+  const linuxDmItem = await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global');
   assert.equal(linuxDmItem.getAttribute('data-owner-offline'), 'true');
   assert.equal(
     screen.getByTestId('chat-channel-offline-badge-dm:agent:node-linux:friday-linux__user:global').textContent?.trim(),
@@ -572,11 +569,11 @@ test('v3 paired-offline visibility: offline remote node (小新 Linux) stays vis
     </GroupChatProvider>,
   );
 
-  assert.ok(await screen.findByTestId('chat-node-group-node-linux'));
+  const onlineLinuxDm = await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global');
   await waitFor(() => {
-    assert.equal(Boolean(screen.queryByTestId('chat-node-offline-badge-node-linux')), false);
+    assert.equal(onlineLinuxDm.getAttribute('data-owner-offline'), 'false');
+    assert.equal(Boolean(screen.queryByTestId('chat-channel-offline-badge-dm:agent:node-linux:friday-linux__user:global')), false);
   });
-  assert.ok(await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global'));
   const onlineMembersGroup = await within(screen.getByTestId('group-chat-members-sidebar')).findByTestId(
     'chat-members-node-group-node-linux',
   );

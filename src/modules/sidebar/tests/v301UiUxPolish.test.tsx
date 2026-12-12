@@ -170,15 +170,23 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     expect(css).not.toMatch(/\bbody,\s*div,\s*section/);
     expect(css).not.toContain('background-color: rgb(20 20 20) !important');
     expect(css).not.toContain('color: rgb(75 85 99) !important');
-    expect(css).toContain('--primary: 224 78% 55%');
-    expect(css).toContain('--secondary: 40 13% 92%');
+    expect(css).toContain('--primary: 221 83% 53%');
+    expect(css).toContain('--surface-rail: #0F1013');
+    expect(css).toContain('--surface-sidebar: #15171B');
+    expect(css).toContain('--surface-chat: #111215');
+    expect(css).toContain('--surface-bubble: #1E2026');
+    expect(css).toContain('--surface-rail: #ECEEF2');
+    expect(css).toContain('--surface-sidebar: #F5F6F9');
+    expect(css).toContain('--surface-chat: #FFFFFF');
+    expect(css).toContain('--surface-bubble: #F2F4F7');
 
     const dockCss = fs.readFileSync(
       path.join(REPO_ROOT, 'src/modules/project-workspace/workspaceDock.css'),
       'utf8',
     );
-    expect(dockCss).toContain('.workspace-dockview-mobile .dv-tabs-and-actions-container');
-    expect(dockCss).toContain('min-width: 112px');
+    expect(dockCss).not.toContain('.workspace-dockview-mobile');
+    expect(dockCss).toContain('min-width: 104px');
+    expect(dockCss).toContain('--dv-tabs-and-actions-container-background-color: var(--surface-chat');
   });
 
   test('SidebarActivityRail renders permanent bottom theme toggle and settings buttons', () => {

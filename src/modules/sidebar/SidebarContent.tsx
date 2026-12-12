@@ -34,6 +34,7 @@ import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
 const WORKBENCH_SECTIONS_STORAGE_KEY = 'friday.v3.sidebar-workbench-sections';
+const CHAT_SEARCH_SHORTCUT_HINT = '/';
 
 type WorkbenchSectionsState = {
   projects: boolean;
@@ -396,7 +397,8 @@ export default function SidebarContent({
     }
   };
 
-  // Minimalist desktop 40px drawer header right action; Workbench keeps "+ 新建" on each collapsible section header.
+  // Minimalist desktop header right action: frameless "+" icon in Chat mode; Workbench keeps "+ 新建" on each section header.
+  const isDesktopChat = !isMobile && effectiveMode === 'chat';
   const headerRightSlot = isMobile ? (
     effectiveMode === 'tasks' ? (
       <SidebarNodeSwitcherMenu />
@@ -409,25 +411,24 @@ export default function SidebarContent({
       aria-expanded={isDmPickerOpen}
       title="发起单聊"
       onClick={() => setDmPickerOpen((prev) => !prev)}
-      className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
+      className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
         isDmPickerOpen
           ? 'bg-primary/15 text-primary'
-          : 'text-muted-foreground hover:bg-accent/80 hover:text-foreground'
+          : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
       }`}
     >
-      <PixelPlusIcon className="h-3 w-3" />
-      <span>发起单聊</span>
+      <PixelPlusIcon className="h-3.5 w-3.5" />
     </button>
   ) : null;
 
-  const drawerTitle = effectiveMode === 'chat' ? '聊天' : '工作台';
+  const drawerTitle = effectiveMode === 'chat' ? '消息' : '工作台';
 
   const searchPlaceholder = effectiveMode === 'chat'
-    ? '搜索会话或成员…'
+    ? '搜索'
     : '搜索项目或人员…';
 
   return (
-    <div className="relative flex h-full flex-col bg-background/80 md:w-full md:select-none">
+    <div className="relative flex h-full flex-col bg-[var(--surface-sidebar)] md:w-full md:select-none">
       <SidebarHeader
         isPWA={isPWA}
         isMobile={isMobile}
@@ -440,7 +441,10 @@ export default function SidebarContent({
         headerRightSlot={headerRightSlot}
         modeSwitcher={modeSwitcher}
         drawerTitle={!isMobile ? drawerTitle : undefined}
-        showSearchToggleButton
+        showSearchToggleButton={!isDesktopChat}
+        alwaysShowSearchCapsule={isDesktopChat}
+        searchShortcutHint={isDesktopChat ? CHAT_SEARCH_SHORTCUT_HINT : undefined}
+        hideTopBarBorder={isDesktopChat}
         disableGlobalSearchShortcut={Boolean(onSearchExpandedChange)}
         searchPlaceholder={searchPlaceholder}
         searchExpanded={searchExpanded}
@@ -533,7 +537,7 @@ export default function SidebarContent({
             )}
           </section>
 
-          <div aria-hidden="true" className="friday-pixel-divider my-1.5 shrink-0" />
+          <div aria-hidden="true" className="mx-2.5 my-1.5 h-px shrink-0 bg-[var(--surface-hairline)]" />
 
           <section data-testid="workbench-team-section">
             <div className="flex items-center justify-between gap-1 px-2.5 pb-1 pt-0.5">

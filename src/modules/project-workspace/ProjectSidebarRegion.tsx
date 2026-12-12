@@ -1,9 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
-  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
-  TouchEvent as ReactTouchEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -103,7 +101,7 @@ function ProjectSidebarRegion({
   isMobile,
 }: Pick<ProjectWorkspaceShellProps, 'isMobile'>) {
   const { t } = useTranslation('common');
-  const { sidebarOpen, setSidebarOpen, sidebarSharedProps, openSettings } = useProjectSidebarState();
+  const { sidebarSharedProps, openSettings } = useProjectSidebarState();
   const { activeRepoDrawer, openRepoDrawer, workspaceActions } = useTasks();
   const { isDarkMode, toggleDarkMode } = useSidebarThemeState();
   const groupChat = useGroupChatOptional();
@@ -199,17 +197,6 @@ function ProjectSidebarRegion({
     }
     prevGroupChatOpenRef.current = isNowOpen;
   }, [groupChat?.isOpen, isMobile, openRepoDrawer, setPreference]);
-
-  const handleBackdropClick = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
-    setSidebarOpen(false);
-  }, [setSidebarOpen]);
-
-  const handleBackdropTouch = useCallback((event: ReactTouchEvent<HTMLButtonElement>) => {
-    event.preventDefault();
-    event.stopPropagation();
-    setSidebarOpen(false);
-  }, [setSidebarOpen]);
 
   // Sidebar resizing (desktop only). Pointer capture keeps the drag alive when
   // the cursor leaves the 4px handle, and the width is only written to storage
@@ -331,7 +318,7 @@ function ProjectSidebarRegion({
           || target.tagName === 'TEXTAREA'
           || target.tagName === 'SELECT'
           || target.isContentEditable
-          || Boolean(typeof target.closest === 'function' && target.closest('.xterm')))
+          || Boolean(typeof target.closest === 'function' && (target.closest('.xterm') || target.closest('[role="dialog"]'))))
       ) {
         return;
       }
@@ -406,92 +393,65 @@ function ProjectSidebarRegion({
     }
   }, [openSettings, workspaceActions]);
 
-  if (!isMobile) {
-    return (
-      <div
-        data-testid="project-sidebar-region"
-        data-collapsed={sidebarVisible ? 'false' : 'true'}
-        className="relative flex h-full flex-shrink-0"
-        style={{ marginRight: sidebarVisible && activeRepoDrawer && effectiveMode !== 'chat' ? sessionPanelWidth : 0 }}
-      >
-        <SidebarActivityRail
-          activeMode={effectiveMode}
-          sidebarVisible={sidebarVisible}
-          activeDockPanel={activeDockPanel}
-          isDarkMode={isDarkMode}
-          onSelectMode={handleRailSelectMode}
-          onOpenQuotaBoard={handleRailOpenQuotaBoard}
-          onOpenPokedexBoard={handleRailOpenPokedexBoard}
-          onNewTerminal={handleRailNewTerminal}
-          onToggleSidebar={handleRailToggleSidebar}
-          onToggleTheme={handleRailToggleTheme}
-          onOpenSettings={handleRailOpenSettings}
-        />
-
-        <div
-          data-testid="sidebar-drawer"
-          data-collapsed={sidebarVisible ? 'false' : 'true'}
-          className={`relative h-full flex-shrink-0 ${sidebarVisible ? 'border-r border-border/50' : 'overflow-hidden'}`}
-          style={{ width: sidebarVisible ? sidebarWidth : 0 }}
-        >
-          <Sidebar
-            {...sidebarSharedProps}
-            sessionPanelWidth={sessionPanelWidth}
-            onSessionPanelWidthChange={setSessionPanelWidth}
-            sidebarMode={effectiveMode}
-            onSidebarModeChange={setSidebarMode}
-            activeDockPanel={activeDockPanelState}
-            searchExpanded={searchExpanded}
-            onSearchExpandedChange={setSearchExpanded}
-          />
-          {isSidebarResizable && (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label={t('versionUpdate.ariaLabels.resizeSidebar')}
-              aria-valuenow={sidebarWidth}
-              aria-valuemin={SIDEBAR_WIDTH_MIN}
-              aria-valuemax={SIDEBAR_WIDTH_MAX}
-              tabIndex={0}
-              className="absolute inset-y-0 -right-0.5 z-10 w-1 cursor-col-resize hover:bg-primary/40 focus-visible:bg-primary/60 focus-visible:outline-none"
-              onPointerDown={handleResizeStart}
-              onPointerMove={handleResizeMove}
-              onPointerUp={handleResizeEnd}
-              onPointerCancel={handleResizeEnd}
-              onDoubleClick={resetSidebarWidth}
-              onKeyDown={handleResizeKeyDown}
-            />
-          )}
-        </div>
-      </div>
-    );
+  if (isMobile) {
+    return null;
   }
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex transition-all duration-150 ease-out ${
-        sidebarOpen ? 'visible opacity-100' : 'invisible opacity-0'
-      }`}
+      data-testid="project-sidebar-region"
+      data-collapsed={sidebarVisible ? 'false' : 'true'}
+      className="relative flex h-full flex-shrink-0"
+      style={{ marginRight: sidebarVisible && activeRepoDrawer && effectiveMode !== 'chat' ? sessionPanelWidth : 0 }}
     >
-      <button
-        className="fixed inset-0 bg-background/60 backdrop-blur-sm transition-opacity duration-150 ease-out"
-        onClick={handleBackdropClick}
-        onTouchStart={handleBackdropTouch}
-        aria-label={t('versionUpdate.ariaLabels.closeSidebar')}
+      <SidebarActivityRail
+        activeMode={effectiveMode}
+        sidebarVisible={sidebarVisible}
+        activeDockPanel={activeDockPanel}
+        isDarkMode={isDarkMode}
+        onSelectMode={handleRailSelectMode}
+        onOpenQuotaBoard={handleRailOpenQuotaBoard}
+        onOpenPokedexBoard={handleRailOpenPokedexBoard}
+        onNewTerminal={handleRailNewTerminal}
+        onToggleSidebar={handleRailToggleSidebar}
+        onToggleTheme={handleRailToggleTheme}
+        onOpenSettings={handleRailOpenSettings}
       />
+
       <div
-        className={`relative h-full w-[85vw] max-w-sm transform border-r border-border/40 bg-card transition-transform duration-150 ease-out sm:w-80 ${
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
-        onClick={(event) => event.stopPropagation()}
-        onTouchStart={(event) => event.stopPropagation()}
+        data-testid="sidebar-drawer"
+        data-collapsed={sidebarVisible ? 'false' : 'true'}
+        className={`relative h-full flex-shrink-0 ${sidebarVisible ? 'border-r border-[var(--surface-hairline)]' : 'overflow-hidden'}`}
+        style={{ width: sidebarVisible ? sidebarWidth : 0 }}
       >
         <Sidebar
           {...sidebarSharedProps}
-          activeDockPanel={activeDockPanelState}
           sessionPanelWidth={sessionPanelWidth}
           onSessionPanelWidthChange={setSessionPanelWidth}
+          sidebarMode={effectiveMode}
+          onSidebarModeChange={setSidebarMode}
+          activeDockPanel={activeDockPanelState}
+          searchExpanded={searchExpanded}
+          onSearchExpandedChange={setSearchExpanded}
         />
+        {isSidebarResizable && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('versionUpdate.ariaLabels.resizeSidebar')}
+            aria-valuenow={sidebarWidth}
+            aria-valuemin={SIDEBAR_WIDTH_MIN}
+            aria-valuemax={SIDEBAR_WIDTH_MAX}
+            tabIndex={0}
+            className="absolute inset-y-0 -right-0.5 z-10 w-1 cursor-col-resize hover:bg-primary/40 focus-visible:bg-primary/60 focus-visible:outline-none"
+            onPointerDown={handleResizeStart}
+            onPointerMove={handleResizeMove}
+            onPointerUp={handleResizeEnd}
+            onPointerCancel={handleResizeEnd}
+            onDoubleClick={resetSidebarWidth}
+            onKeyDown={handleResizeKeyDown}
+          />
+        )}
       </div>
     </div>
   );

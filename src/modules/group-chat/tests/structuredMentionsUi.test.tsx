@@ -556,15 +556,9 @@ test('multi-machine sessionless remote Friday appears in DM picker, DM list, and
     </>,
   );
 
-  // Remote Win DM lives under the node-win machine group header (`WIN` badge on header, no duplicate per-row badge).
-  assert.equal(
-    screen.getByTestId('chat-node-platform-badge-node-win').textContent,
-    'WIN',
-  );
-  assert.ok(
-    within(screen.getByTestId('chat-node-group-node-win')).getByTestId(`chat-channel-item-${winDmChannel.id}`),
-  );
-  assert.equal(screen.queryByTestId(`chat-channel-node-badge-${winDmChannel.id}`), null);
+  // Remote Win DM lives in the flat channel list with a quiet subtle `WIN` text tag and header badge.
+  assert.ok(screen.getByTestId(`chat-channel-item-${winDmChannel.id}`));
+  assert.equal(screen.getByTestId(`chat-channel-node-badge-${winDmChannel.id}`).textContent, 'WIN');
   assert.equal(screen.getByTestId('chat-header-node-badge').textContent, 'WIN');
 
   // Open New DM picker -> all 3 nodes' Friday appear with MAC / WIN / LINUX badges.

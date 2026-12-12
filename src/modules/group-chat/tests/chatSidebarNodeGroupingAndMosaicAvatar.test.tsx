@@ -480,56 +480,22 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
   assert.equal(screen.queryByTestId('chat-project-groups-section'), null);
   assert.equal(screen.queryByTestId('chat-dms-section'), null);
 
-  // 2. Machine node groups ordered local (MAC) first, then remote nodes.
-  const nodeToggles = screen.getAllByTestId(/^chat-node-toggle-/);
-  assert.deepEqual(
-    nodeToggles.map((el) => el.getAttribute('data-testid')),
-    ['chat-node-toggle-local', 'chat-node-toggle-node-linux', 'chat-node-toggle-node-win'],
-  );
-  assert.equal(screen.getByTestId('chat-node-platform-badge-local').textContent, 'MAC');
-  assert.equal(screen.getByTestId('chat-node-platform-badge-node-linux').textContent, 'LINUX');
-  assert.equal(screen.getByTestId('chat-node-platform-badge-node-win').textContent, 'WIN');
-
-  // 3. Inside Mac group: project groups sit on top, followed by lightweight `私聊` divider + active DMs;
-  //    messageless empty DM (`macDmEmpty`) is hidden while inactive!
-  const macGroupEl = screen.getByTestId('chat-node-group-local');
-  assert.ok(within(macGroupEl).getByTestId('chat-node-projects-section-local'));
-  assert.ok(within(macGroupEl).getByTestId('chat-node-dms-section-local'));
-  assert.ok(within(macGroupEl).getByTestId('chat-node-dms-heading-local').textContent?.includes('私聊'));
-  const macRowIds = within(macGroupEl)
-    .getAllByTestId(/^chat-channel-item-/)
-    .map((el) => el.getAttribute('data-testid'));
-  assert.deepEqual(macRowIds, [
-    'chat-channel-item-project:mac-app',
-    'chat-channel-item-dm:local:t1:s1',
-  ]);
-  assert.equal(within(macGroupEl).queryByTestId('chat-channel-item-dm:local:t2:s2'), null);
+  // 2. v3.4.0 flat minimalist channel list: zero node group headers; remote channels show quiet subtle WIN/LINUX text tags.
+  const flatList = screen.getByTestId('chat-flat-channel-list');
+  assert.equal(screen.queryAllByTestId(/^chat-node-toggle-/).length, 0);
+  assert.ok(within(flatList).getByTestId('chat-channel-item-project:mac-app'));
+  assert.ok(within(flatList).getByTestId('chat-channel-item-dm:local:t1:s1'));
+  // Messageless empty DM (`macDmEmpty`) stays hidden while inactive.
+  assert.equal(within(flatList).queryByTestId('chat-channel-item-dm:local:t2:s2'), null);
   // Project group displays IM mosaic avatar while DM displays single Pokémon avatar.
   assert.ok(screen.getByTestId('chat-channel-item-project:mac-app').querySelector('[data-avatar-kind="group-mosaic"]'));
 
-  // 4. Inside Win group: project group on top, followed by `私聊` DM below, without redundant per-row WIN badges.
-  const winGroupEl = screen.getByTestId('chat-node-group-node-win');
-  const winRowIds = within(winGroupEl)
-    .getAllByTestId(/^chat-channel-item-/)
-    .map((el) => el.getAttribute('data-testid'));
-  assert.deepEqual(winRowIds, [
-    'chat-channel-item-project:win-desktop',
-    'chat-channel-item-dm:node-win:t-win:sw1',
-  ]);
-  assert.equal(screen.queryByTestId('chat-channel-node-badge-dm:node-win:t-win:sw1'), null);
+  // 3. Remote Win/Linux channels appear cleanly with muted platform labels (`WIN` / `LINUX`).
+  assert.ok(within(flatList).getByTestId('chat-channel-item-project:win-desktop'));
+  assert.ok(within(flatList).getByTestId('chat-channel-item-dm:node-win:t-win:sw1'));
+  assert.equal(screen.getByTestId('chat-channel-node-badge-dm:node-win:t-win:sw1').textContent, 'WIN');
 
-  // 5. Collapsing Win group hides rows, surfaces aggregated unread badge (5 + 1 = 6), and persists to localStorage.
-  assert.equal(screen.queryByTestId('chat-node-unread-node-win'), null);
-  fireEvent.click(screen.getByTestId('chat-node-toggle-node-win'));
-  assert.equal(screen.getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId('chat-channel-item-project:win-desktop'), null);
-  assert.equal(screen.getByTestId('chat-node-unread-node-win').textContent, '6');
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem(CHAT_SIDEBAR_NODE_EXPANDED_STORAGE_KEY) ?? '{}'),
-    { 'node-win': false },
-  );
-
-  // 6. Active search query auto-expands collapsed Win node to reveal matching results.
+  // 4. Search query filters flat channel list to matching results.
   rerender(
     <GroupChatChannelSidebar
       channels={allChannels}
@@ -542,10 +508,9 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('chat-channel-item-project:win-desktop'));
 
-  // 7. Remounting restores collapsed Win group + unread badge from localStorage; bottom "已归档 (1)" expands on click.
+  // 5. Remounting shows archived projects folded in collapsed `已归档` section, expandable on click.
   unmount();
   render(
     <GroupChatChannelSidebar
@@ -558,22 +523,9 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.getByTestId('chat-node-unread-node-win').textContent, '6');
-
-  // Global bottom archived section is removed; `project:old-archived` (on `node-win`) stays hidden while `node-win` is collapsed,
-  // and `local` (with 0 archived projects) renders no archived subsection.
-  assert.equal(screen.queryByTestId('chat-archived-groups-section'), null);
-  assert.equal(screen.queryByTestId('chat-node-archived-section-local'), null);
-  assert.equal(screen.queryByTestId('chat-node-archived-section-node-win'), null);
-
-  // Expanding `node-win` reveals its nested `已归档 (1)` subgroup (collapsed by default), which expands on click.
-  fireEvent.click(screen.getByTestId('chat-node-toggle-node-win'));
-  const winGroupAfterExpand = screen.getByTestId('chat-node-group-node-win');
-  const archivedToggle = within(winGroupAfterExpand).getByTestId('chat-node-archived-toggle-node-win');
+  const archivedToggle = screen.getByTestId('chat-archived-toggle');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
   assert.equal(screen.queryByTestId('chat-channel-item-project:old-archived'), null);
   fireEvent.click(archivedToggle);
-  assert.ok(within(winGroupAfterExpand).getByTestId('chat-channel-item-project:old-archived'));
+  assert.ok(screen.getByTestId('chat-channel-item-project:old-archived'));
 });

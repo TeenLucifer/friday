@@ -11,6 +11,7 @@ import {
   Terminal,
   UserMinus,
   UserRound,
+  X,
 } from 'lucide-react';
 
 import type { AgentRecord } from '@/modules/agents';
@@ -61,6 +62,7 @@ import {
   type SessionMemberItem,
 } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
+import { TaskContextQuickActions, type TaskContextDirectoryTarget } from '@/modules/tasks';
 import { api, readApiJson } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
@@ -81,15 +83,14 @@ import type {
 import {
   AppContextMenu,
   PixelChatIcon,
-  PixelChevronsRightIcon,
   useContextMenu,
   type ContextMenuItem,
 } from '@/shared/ui';
 
 export const CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY = 'friday.v3.chat.membersSidebarWidth';
 export const CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.chat.membersNodeExpanded';
-export const DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH = 228;
-export const MIN_CHAT_MEMBERS_SIDEBAR_WIDTH = 180;
+export const DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH = 260;
+export const MIN_CHAT_MEMBERS_SIDEBAR_WIDTH = 220;
 export const MAX_CHAT_MEMBERS_SIDEBAR_WIDTH = 420;
 const KEYBOARD_RESIZE_STEP = 12;
 
@@ -176,6 +177,7 @@ type GroupChatMembersSidebarProps = {
   onSelectedFilesRootPathChange?: (path: string | null) => void;
   onInsertFileReference?: (filePath: string) => void;
   onOpenTaskFile?: (filePath: string, nodeId: string) => void;
+  onOpenProjectFilesRoot?: (target: TaskContextDirectoryTarget) => void;
   onOpenAdHocFilesRoot?: (root: ProjectFilesRootItem) => void;
   adHocFilesRoot?: ProjectFilesRootItem | null;
   /** Whether the hosting GroupChat Dockview tab is currently active (guards global Escape shortcut). */
@@ -721,6 +723,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onSelectedFilesRootPathChange,
   onInsertFileReference,
   onOpenTaskFile,
+  onOpenProjectFilesRoot,
   onOpenAdHocFilesRoot,
   adHocFilesRoot = null,
   isPanelActive = true,
@@ -878,7 +881,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     });
   }, []);
 
-  const { nodes: workbenchNodes } = useNodes();
+  const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const offlineRemoteNodeIds = useMemo(
     () => buildOfflineRemoteNodeIdSet(nodes, workbenchNodes),
     [nodes, workbenchNodes],
@@ -1250,18 +1253,47 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     tasksCtx,
   ]);
 
+  const resolveMemberDisplayMeta = (session: SessionMemberItem) => {
+    const nid = normalizeParticipantNode(session.nodeId);
+    const authMeta = lookupAuthoritativeAgentMeta(
+      {
+        nodeId: nid,
+        agentId: session.agentId,
+        taskId: session.isOwner ? COORDINATOR_TASK_ID : session.taskId,
+        sessionId: session.sessionId,
+      },
+      agentAvatarIndex,
+    );
+    const rawLevel = authMeta?.level ?? null;
+    const level = typeof rawLevel === 'number' && Number.isInteger(rawLevel) && rawLevel >= 1 && rawLevel <= 100
+      ? rawLevel
+      : null;
+    const isMaxLevel = level === 100 || Boolean(authMeta?.isMaxLevel);
+    const roleLabel = authMeta?.role?.trim() || session.agentRole?.trim() || (session.isOwner ? '总控' : null);
+    return { level, isMaxLevel, roleLabel };
+  };
+
   const renderSessionRow = (session: SessionMemberItem, nodeOffline = false) => {
     const isOffline = nodeOffline || session.status === 'offline';
     const effectiveStatus = nodeOffline ? 'offline' : session.status;
-    const statusLabel = nodeOffline ? '节点离线' : getTaskStatusLabel(session.status);
+    const statusLabel = nodeOffline
+      ? '节点离线'
+      : effectiveStatus === 'busy'
+        ? '正在输入…'
+        : effectiveStatus === 'idle'
+          ? '空闲'
+          : getTaskStatusLabel(session.status);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
     const resolvedPokemon =
       getPokemonAvatarById(sessionAvatarId)
       ?? getPokemonAvatarForTask(session.taskId, session.nodeId, session.displayName, session.sessionId);
     const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
+    const { level, isMaxLevel, roleLabel } = resolveMemberDisplayMeta(session);
+    const subtitleParts = [roleLabel, statusLabel].filter(Boolean);
     const rowTitle = [
       session.displayName,
+      level !== null ? `Lv.${level}` : null,
       easterEggTitle,
       statusLabel,
       providerTag,
@@ -1279,8 +1311,8 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-node-offline={nodeOffline ? 'true' : 'false'}
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
-        className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors ${
-          nodeOffline ? 'opacity-70' : 'hover:bg-accent/70'
+        className={`group relative flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors ${
+          nodeOffline ? 'opacity-65' : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
         }`}
       >
         <button
@@ -1295,7 +1327,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           onClick={() => {
             if (!nodeOffline) handleOpenSessionTerminal(session);
           }}
-          className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
+          className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
             nodeOffline ? 'cursor-not-allowed' : 'cursor-pointer'
           }`}
         >
@@ -1306,28 +1338,53 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               sessionId={session.sessionId}
               avatarPokemonId={sessionAvatarId}
               label={session.displayName}
-              size="xs"
+              size="lg"
+              boxClassName="h-9 w-9"
               status={effectiveStatus}
             />
           </span>
 
-          <div className="flex min-w-0 flex-1 items-center gap-1">
-            <span
-              className={`truncate text-xs leading-tight ${
-                isOffline
-                  ? 'font-normal text-muted-foreground'
-                  : 'font-medium text-foreground'
-              }`}
-            >
-              {session.displayName}
-            </span>
-            {easterEggTitle && (
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center justify-between gap-1.5">
               <span
-                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+                className={`min-w-0 flex-1 truncate text-[13px] leading-tight ${
+                  isOffline
+                    ? 'font-normal text-muted-foreground'
+                    : 'font-medium text-foreground'
+                }`}
               >
-                {easterEggTitle}
+                {session.displayName}
               </span>
+              {level !== null && (
+                <span
+                  data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                  data-max-level={isMaxLevel ? 'true' : 'false'}
+                  className={`shrink-0 text-[11px] font-normal tabular-nums leading-none ${
+                    isMaxLevel
+                      ? 'text-amber-500 dark:text-amber-400'
+                      : 'text-muted-foreground/65'
+                  }`}
+                >
+                  Lv.{level}
+                </span>
+              )}
+            </div>
+            {(easterEggTitle || subtitleParts.length > 0) && (
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                {easterEggTitle && (
+                  <span
+                    data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                    className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                  >
+                    {easterEggTitle}
+                  </span>
+                )}
+                {subtitleParts.length > 0 && (
+                  <span className="min-w-0 truncate text-[11px] leading-tight text-muted-foreground/70">
+                    {subtitleParts.join(' · ')}
+                  </span>
+                )}
+              </div>
             )}
           </div>
         </button>
@@ -1341,9 +1398,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               event.stopPropagation();
               handleStartSessionDm(session);
             }}
-            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
           >
-            <PixelChatIcon className="h-3 w-3" />
+            <PixelChatIcon className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
@@ -1364,37 +1421,31 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           data-testid={`chat-members-node-toggle-${group.nodeId}`}
           aria-expanded={isExpanded}
           onClick={() => toggleNodeExpanded(group.nodeId)}
-          className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/45 px-1.5 py-1 text-left transition-colors hover:bg-accent/60"
+          className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
         >
           <div className="flex min-w-0 items-center gap-1.5">
             {isExpanded ? (
-              <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+              <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground/75" />
             ) : (
-              <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+              <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground/75" />
             )}
             <span
-              data-testid={`chat-members-node-platform-${group.nodeId}`}
-              className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
-                group.isOffline
-                  ? 'border-border/75 bg-muted/75 text-muted-foreground'
-                  : group.isRemote
-                    ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
-                    : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-              }`}
-            >
-              {group.platformBadge}
-            </span>
-            <span
-              className={`truncate text-[11px] font-semibold ${
-                group.isOffline ? 'text-muted-foreground' : 'text-foreground/90'
+              className={`truncate text-[11px] font-medium ${
+                group.isOffline ? 'text-muted-foreground/70' : 'text-muted-foreground'
               }`}
             >
               {group.nodeName}
             </span>
+            <span
+              data-testid={`chat-members-node-platform-${group.nodeId}`}
+              className="shrink-0 text-[10px] font-normal uppercase tracking-wide text-muted-foreground/55"
+            >
+              {group.platformBadge}
+            </span>
             {group.isOffline && (
               <span
                 data-testid={`chat-members-node-offline-${group.nodeId}`}
-                className="shrink-0 rounded-[2px] border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[9px] font-medium leading-none text-muted-foreground dark:bg-white/[0.07]"
               >
                 离线
               </span>
@@ -1403,14 +1454,14 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           <span
             data-testid={`chat-members-node-count-${group.nodeId}`}
             title={`在线 ${group.onlineCount} / 共 ${group.members.length} 人`}
-            className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/80"
+            className="shrink-0 text-[11px] tabular-nums text-muted-foreground/60"
           >
             {group.onlineCount > 0 ? `${group.onlineCount}/${group.members.length}` : group.members.length}
           </span>
         </button>
 
         {isExpanded && (
-          <div className="space-y-0.5 pl-0.5">
+          <div className="space-y-0.5">
             {group.members.map((member) => renderSessionRow(member, group.isOffline))}
           </div>
         )}
@@ -1425,7 +1476,14 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       || Boolean(tasksCtx?.getNodeSnapshot?.(session.nodeId)?.isOffline);
     const isOffline = session.status === 'offline' || isNodeOffline;
     const isPm = session.memberRole?.toLowerCase() === 'pm';
-    const statusLabel = isNodeOffline ? '节点离线' : getTaskStatusLabel(session.status);
+    const effectiveStatus = isNodeOffline ? 'offline' : session.status;
+    const statusLabel = isNodeOffline
+      ? '节点离线'
+      : effectiveStatus === 'busy'
+        ? '正在输入…'
+        : effectiveStatus === 'idle'
+          ? '空闲'
+          : getTaskStatusLabel(session.status);
     const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
@@ -1433,8 +1491,14 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       getPokemonAvatarById(sessionAvatarId)
       ?? getPokemonAvatarForTask(session.taskId, session.nodeId, session.displayName, session.sessionId);
     const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
+    const { level, isMaxLevel, roleLabel } = resolveMemberDisplayMeta(session);
+    const subtitleParts = [
+      nodeTag && roleLabel ? `${nodeTag} ${roleLabel}` : (roleLabel || nodeTag),
+      isArchivedProjectGroup ? null : statusLabel,
+    ].filter(Boolean);
     const rowTitle = [
       session.displayName,
+      level !== null ? `Lv.${level}` : null,
       isPm ? 'PM' : null,
       easterEggTitle,
       statusLabel,
@@ -1453,53 +1517,71 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             sessionId={session.sessionId}
             avatarPokemonId={sessionAvatarId}
             label={session.displayName}
-            size="xs"
+            size="lg"
+            boxClassName="h-9 w-9"
             status={isArchivedProjectGroup ? null : isNodeOffline ? 'offline' : session.status}
           />
         </span>
 
-        <div className="flex min-w-0 flex-1 items-center gap-1">
-          <span
-            className={`truncate text-xs leading-tight ${
-              isArchivedProjectGroup || isOffline
-                ? 'font-normal text-muted-foreground'
-                : 'font-medium text-foreground'
-            }`}
-          >
-            {session.displayName}
-          </span>
-          {isPm && (
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center justify-between gap-1.5">
             <span
-              data-testid={`project-member-pm-badge-${session.agentId || session.taskId}`}
-              className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
-            >
-              PM
-            </span>
-          )}
-          {easterEggTitle && (
-            <span
-              data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-              className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
-            >
-              {easterEggTitle}
-            </span>
-          )}
-          {nodeTag && (
-            <span
-              className={`shrink-0 text-muted-foreground/70 ${
-                /^[A-Za-z0-9._-]+$/.test(nodeTag) ? 'font-pixel text-[8px]' : 'text-[9px]'
+              className={`min-w-0 flex-1 truncate text-[13px] leading-tight ${
+                isArchivedProjectGroup || isOffline
+                  ? 'font-normal text-muted-foreground'
+                  : 'font-medium text-foreground'
               }`}
             >
-              {nodeTag}
+              {session.displayName}
             </span>
-          )}
-          {!isArchivedProjectGroup && isNodeOffline && (
-            <span
-              data-testid={`project-member-offline-badge-${session.nodeId}-${session.agentId || session.taskId}`}
-              className="shrink-0 rounded-[2px] border border-border/70 bg-muted/70 px-1 py-0.5 text-[9px] leading-none text-muted-foreground"
-            >
-              离线
-            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              {level !== null && (
+                <span
+                  data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                  data-max-level={isMaxLevel ? 'true' : 'false'}
+                  className={`shrink-0 text-[11px] font-normal tabular-nums leading-none ${
+                    isMaxLevel
+                      ? 'text-amber-500 dark:text-amber-400'
+                      : 'text-muted-foreground/65'
+                  }`}
+                >
+                  Lv.{level}
+                </span>
+              )}
+              {!isArchivedProjectGroup && isNodeOffline && (
+                <span
+                  data-testid={`project-member-offline-badge-${session.nodeId}-${session.agentId || session.taskId}`}
+                  className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground dark:bg-white/[0.07]"
+                >
+                  离线
+                </span>
+              )}
+            </div>
+          </div>
+          {(isPm || easterEggTitle || subtitleParts.length > 0) && (
+            <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+              {isPm && (
+                <span
+                  data-testid={`project-member-pm-badge-${session.agentId || session.taskId}`}
+                  className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                >
+                  PM
+                </span>
+              )}
+              {easterEggTitle && (
+                <span
+                  data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                  className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                >
+                  {easterEggTitle}
+                </span>
+              )}
+              {subtitleParts.length > 0 && (
+                <span className="min-w-0 truncate text-[11px] leading-tight text-muted-foreground/70">
+                  {subtitleParts.join(' · ')}
+                </span>
+              )}
+            </div>
           )}
         </div>
       </>
@@ -1514,12 +1596,14 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-node-offline={isNodeOffline ? 'true' : 'false'}
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
-        className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors ${
-          isArchivedProjectGroup || isNodeOffline ? '' : 'hover:bg-accent/70'
+        className={`group relative flex items-center gap-1 rounded-xl px-2 py-1.5 transition-colors ${
+          isArchivedProjectGroup || isNodeOffline
+            ? ''
+            : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
         }`}
       >
         {isArchivedProjectGroup ? (
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
             {rowBody}
           </div>
         ) : (
@@ -1539,7 +1623,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             onClick={() => {
               if (!isNodeOffline) handleOpenSessionTerminal(session);
             }}
-            className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
+            className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
               isNodeOffline ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
             }`}
           >
@@ -1557,9 +1641,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 event.stopPropagation();
                 handleStartSessionDm(session);
               }}
-              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
             >
-              <PixelChatIcon className="h-3 w-3" />
+              <PixelChatIcon className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
@@ -1574,6 +1658,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       || Boolean(tasksCtx?.snapshotsByNode?.[normalizeParticipantNode(projectTarget.nodeId)]?.isOffline)
       || Boolean(tasksCtx?.getNodeSnapshot?.(normalizeParticipantNode(projectTarget.nodeId))?.isOffline)
     ),
+  );
+  const totalGlobalMembersCount = useMemo(
+    () => globalNodeGroups.reduce((sum, group) => sum + group.members.length, 0),
+    [globalNodeGroups],
   );
 
   return (
@@ -1592,7 +1680,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               : '在线成员面板'
       }
       style={{ width: sidebarWidth }}
-      className="relative flex h-full shrink-0 flex-col border-l border-border/60 bg-card/45"
+      className="relative flex h-full shrink-0 flex-col border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)]"
     >
       {/* Left-edge drag resize handle */}
       <div
@@ -1619,16 +1707,18 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         />
       </div>
 
-      <header className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
+      <header className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-black/[0.06] px-3 dark:border-white/[0.06]">
         {isDmOnlyFilesMode ? (
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate text-xs font-semibold text-foreground">文件</span>
+            <span className="truncate rounded-lg bg-black/[0.06] px-2.5 py-1 text-[13px] font-medium text-foreground dark:bg-white/[0.08]">
+              文件
+            </span>
           </div>
         ) : canShowFilesTab ? (
           <div
             role="tablist"
             aria-label="项目群右侧面板"
-            className="flex h-full min-w-0 items-stretch gap-3"
+            className="flex min-w-0 items-center gap-1"
           >
             <button
               type="button"
@@ -1636,10 +1726,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               data-testid="group-chat-right-tab-members"
               aria-selected={effectiveTab === 'members'}
               onClick={() => handleSelectTab('members')}
-              className={`-mb-px inline-flex h-full min-w-0 items-center gap-1 border-b-2 text-xs transition-colors focus:outline-none ${
+              className={`inline-flex min-w-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[13px] transition-colors focus:outline-none ${
                 effectiveTab === 'members'
-                  ? 'border-primary font-semibold text-foreground'
-                  : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
+                  ? 'bg-black/[0.07] font-medium text-foreground dark:bg-white/[0.09]'
+                  : 'font-normal text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.05]'
               }`}
             >
               <span
@@ -1647,13 +1737,13 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 className="truncate"
               >
                 {isProjectGroup
-                  ? (isArchivedProjectGroup ? `历史成员 (${projectMembers.length})` : `成员 (${projectMembers.length})`)
+                  ? (isArchivedProjectGroup ? `历史成员 ${projectMembers.length}` : `成员 ${projectMembers.length}`)
                   : '成员'}
               </span>
               {isProjectGroup && isArchivedProjectGroup && (
                 <span
                   data-testid="project-group-members-readonly-badge"
-                  className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                  className="shrink-0 rounded-md bg-black/[0.06] px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground dark:bg-white/[0.08]"
                 >
                   只读
                 </span>
@@ -1665,10 +1755,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               data-testid="group-chat-right-tab-files"
               aria-selected={effectiveTab === 'files'}
               onClick={() => handleSelectTab('files')}
-              className={`-mb-px inline-flex h-full shrink-0 items-center border-b-2 text-xs transition-colors focus:outline-none ${
+              className={`inline-flex shrink-0 items-center rounded-lg px-2.5 py-1 text-[13px] transition-colors focus:outline-none ${
                 effectiveTab === 'files'
-                  ? 'border-primary font-semibold text-foreground'
-                  : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
+                  ? 'bg-black/[0.07] font-medium text-foreground dark:bg-white/[0.09]'
+                  : 'font-normal text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.05]'
               }`}
             >
               文件
@@ -1676,7 +1766,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           </div>
         ) : (
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="text-xs font-semibold text-foreground">成员</span>
+            <span className="rounded-lg bg-black/[0.06] px-2.5 py-1 text-[13px] font-medium text-foreground dark:bg-white/[0.08]">
+              {totalGlobalMembersCount > 0 ? `成员 ${totalGlobalMembersCount}` : '成员'}
+            </span>
           </div>
         )}
         <div className="flex shrink-0 items-center gap-0.5">
@@ -1687,9 +1779,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               aria-label="刷新文件列表"
               title="刷新文件列表"
               onClick={() => setFilesRefreshVersion((prev) => prev + 1)}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
             >
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className="h-3.5 w-3.5" />
             </button>
           )}
           {onCollapse && (
@@ -1699,49 +1791,72 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               aria-label="收起群成员"
               title={effectiveTab === 'files' ? '收起面板 (Esc)' : '收起群成员'}
               onClick={onCollapse}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
             >
-              <PixelChevronsRightIcon className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" strokeWidth={1.75} />
             </button>
           )}
         </div>
       </header>
 
       {canShowFilesTab && effectiveTab === 'files' && (projectTarget || adHocFilesRoot) ? (
-        <GroupChatProjectFilesPanel
-          projectTaskId={projectTarget?.taskId ?? ''}
-          projectNodeId={adHocFilesRoot?.nodeId ?? projectTarget?.nodeId ?? 'local'}
-          selectedRootPath={adHocFilesRoot ? adHocFilesRoot.path : selectedFilesRootPath}
-          onSelectedRootPathChange={onSelectedFilesRootPathChange}
-          refreshVersion={filesRefreshVersion}
-          isReadOnly={isComposerReadOnly || isArchivedProjectGroup}
-          isNodeOffline={
-            adHocFilesRoot
-              ? isRemoteNodeOffline(adHocFilesRoot.nodeId, offlineRemoteNodeIds)
-              : isProjectNodeOffline
-          }
-          onInsertFileReference={onInsertFileReference}
-          onOpenTaskFile={onOpenTaskFile}
-          adHocRoot={adHocFilesRoot}
-        />
+        <div className="flex min-h-0 flex-1 flex-col">
+          {isProjectGroup && projectTarget && !adHocFilesRoot && !isArchivedProjectGroup && (
+            <div
+              data-testid="group-chat-files-bind-bar"
+              className="shrink-0 border-b border-[var(--surface-hairline)] px-2.5 py-2"
+            >
+              <TaskContextQuickActions
+                taskId={projectTarget.taskId}
+                nodeId={projectTarget.nodeId}
+                popoverAlign="right"
+                mode="project"
+                onOpenDirectoryTarget={onOpenProjectFilesRoot}
+                activeDirectoryPath={selectedFilesRootPath}
+                className="flex-wrap"
+              />
+            </div>
+          )}
+          <GroupChatProjectFilesPanel
+            projectTaskId={projectTarget?.taskId ?? ''}
+            projectNodeId={adHocFilesRoot?.nodeId ?? projectTarget?.nodeId ?? selfPeerId}
+            selectedRootPath={adHocFilesRoot ? adHocFilesRoot.path : selectedFilesRootPath}
+            onSelectedRootPathChange={onSelectedFilesRootPathChange}
+            refreshVersion={filesRefreshVersion}
+            isReadOnly={isComposerReadOnly || isArchivedProjectGroup}
+            isNodeOffline={
+              adHocFilesRoot
+                ? isRemoteNodeOffline(adHocFilesRoot.nodeId, offlineRemoteNodeIds)
+                : isProjectNodeOffline
+            }
+            onInsertFileReference={onInsertFileReference}
+            onOpenTaskFile={onOpenTaskFile}
+            adHocRoot={adHocFilesRoot}
+          />
+        </div>
       ) : (
-        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-1.5 pb-2.5 pt-1.5">
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3 pt-2.5">
           {isProjectGroup ? (
             projectMembers.length > 0 ? (
-              <div data-testid="project-members-list" className="space-y-0.5">
-                {projectMembers.map(renderProjectMemberRow)}
+              <div>
+                <div className="mb-1.5 px-2 text-[11px] font-medium text-muted-foreground/70">
+                  {isArchivedProjectGroup ? '历史成员' : '项目成员'}
+                </div>
+                <div data-testid="project-members-list" className="space-y-0.5">
+                  {projectMembers.map(renderProjectMemberRow)}
+                </div>
               </div>
             ) : (
-              <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">
+              <div className="px-2 py-6 text-center text-[12px] text-muted-foreground">
                 {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
               </div>
             )
           ) : globalNodeGroups.length > 0 ? (
-            <div data-testid="members-flat-list" className="space-y-2">
+            <div data-testid="members-flat-list" className="space-y-2.5">
               {globalNodeGroups.map(renderNodeGroup)}
             </div>
           ) : (
-            <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">
+            <div className="px-2 py-6 text-center text-[12px] text-muted-foreground">
               {isLoading ? '正在查询实时成员…' : '暂无活跃成员'}
             </div>
           )}

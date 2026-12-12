@@ -49,30 +49,40 @@
 
 @layer base {
   :root {
-    --background: 44 22% 96%;
-    --foreground: 36 25% 4%;
-    --card: 0 0% 100%;
-    --card-foreground: 36 25% 4%;
+    --background: 0 0% 100%;
+    --foreground: 222 47% 11%;
+    --card: 225 25% 96.9%;
+    --card-foreground: 222 47% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 36 25% 4%;
-    --primary: 224 76% 52%;
+    --popover-foreground: 222 47% 11%;
+    --primary: 221 83% 53%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 40 13% 92%;
-    --secondary-foreground: 36 20% 14%;
-    --muted: 40 13% 92%;
-    --muted-foreground: 36 10% 38%;
-    --accent: 40 13% 90%;
-    --accent-foreground: 36 20% 14%;
+    --secondary: 216 24% 95.5%;
+    --secondary-foreground: 222 35% 18%;
+    --muted: 216 24% 95.5%;
+    --muted-foreground: 220 9% 46%;
+    --accent: 216 25% 92.5%;
+    --accent-foreground: 222 35% 18%;
     --destructive: 0 84% 58%;
     --destructive-foreground: 0 0% 100%;
-    --border: 40 11% 85%;
-    --input: 40 11% 85%;
-    --ring: 224 76% 52%;
+    --border: 220 14% 90%;
+    --input: 220 14% 89%;
+    --ring: 221 83% 53%;
     --radius: 0.5rem;
 
+    /* FRIDAY v3.4.0 three-tier soft grayscale tokens (Light) */
+    --surface-rail: #ECEEF2;
+    --surface-sidebar: #F5F6F9;
+    --surface-chat: #FFFFFF;
+    --surface-bubble: #F2F4F7;
+    --surface-hover: #E9ECF2;
+    --surface-active: #E5E9F0;
+    --surface-pinned: #EEF1F6;
+    --surface-hairline: rgba(15, 23, 42, 0.07);
+
     /* Nav input design tokens */
-    --nav-input-bg: 40 13% 92% / 0.75;
-    --nav-input-focus-ring: 224 76% 52% / 0.22;
+    --nav-input-bg: 220 18% 92.5% / 0.85;
+    --nav-input-focus-ring: 221 83% 53% / 0.2;
 
     /* Safe area CSS variables */
     --safe-area-inset-top: env(safe-area-inset-top);
@@ -98,29 +108,39 @@
 
   .dark {
     color-scheme: dark;
-    --background: 225 14% 11%;
-    --foreground: 220 18% 94%;
-    --card: 225 13% 14.5%;
-    --card-foreground: 220 18% 94%;
-    --popover: 225 13% 16.5%;
-    --popover-foreground: 220 18% 94%;
-    --primary: 224 78% 55%;
+    --background: 225 10.5% 7.5%;
+    --foreground: 220 16% 92%;
+    --card: 220 12.5% 9.4%;
+    --card-foreground: 220 16% 92%;
+    --popover: 225 12% 13.5%;
+    --popover-foreground: 220 16% 92%;
+    --primary: 221 83% 53%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 225 11% 19%;
-    --secondary-foreground: 220 18% 94%;
-    --muted: 225 11% 18.5%;
-    --muted-foreground: 220 11% 68%;
-    --accent: 225 11% 21%;
-    --accent-foreground: 220 18% 94%;
+    --secondary: 225 11.8% 13.3%;
+    --secondary-foreground: 220 16% 92%;
+    --muted: 225 11.8% 13.3%;
+    --muted-foreground: 220 9% 58%;
+    --accent: 222 13% 15.5%;
+    --accent-foreground: 220 16% 92%;
     --destructive: 0 84% 62%;
     --destructive-foreground: 0 0% 100%;
-    --border: 225 10% 22%;
-    --input: 225 10% 22%;
-    --ring: 224 78% 58%;
+    --border: 225 10% 17%;
+    --input: 225 10% 18%;
+    --ring: 221 83% 58%;
+
+    /* FRIDAY v3.4.0 three-tier soft grayscale tokens (Dark) */
+    --surface-rail: #0F1013;
+    --surface-sidebar: #15171B;
+    --surface-chat: #111215;
+    --surface-bubble: #1E2026;
+    --surface-hover: #1C1E24;
+    --surface-active: #22252C;
+    --surface-pinned: #191B21;
+    --surface-hairline: rgba(255, 255, 255, 0.06);
 
     /* Nav input design tokens — dark overrides */
-    --nav-input-bg: 225 11% 18.5% / 0.75;
-    --nav-input-focus-ring: 224 78% 58% / 0.3;
+    --nav-input-bg: 225 11.8% 13.3% / 0.92;
+    --nav-input-focus-ring: 221 83% 58% / 0.28;
   }
 }
 

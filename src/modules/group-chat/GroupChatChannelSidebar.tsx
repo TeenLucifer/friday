@@ -5,7 +5,6 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronRight,
-  Eye,
   EyeOff,
   FolderOpen,
   Info,
@@ -143,36 +142,6 @@ type GroupChatChannelSidebarProps = {
 
 export const CHAT_SIDEBAR_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.chat.sidebarNodeExpanded';
 
-function readPersistedChatNodeExpandedMap(): Record<string, boolean> {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return {};
-  }
-  try {
-    const raw = window.localStorage.getItem(CHAT_SIDEBAR_NODE_EXPANDED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const result: Record<string, boolean> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'boolean') {
-        result[key] = value;
-      }
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-function writePersistedChatNodeExpandedMap(state: Record<string, boolean>): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    window.localStorage.setItem(CHAT_SIDEBAR_NODE_EXPANDED_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage quota or restricted storage errors.
-  }
-}
-
 function formatSidebarChannelTitle(title: string, isProjectGroup: boolean): string {
   if (!isProjectGroup) return title;
   const stripped = title.replace(/\s*[·•]\s*项目群\s*$/, '').trim();
@@ -189,19 +158,6 @@ function isEmptyUnreadDmChannel(channel: GroupChannelSummary): boolean {
   return !hasMessageAt && !hasMessagePreview && !hasUnread;
 }
 
-type ChatNodeChannelGroup = {
-  nodeId: string;
-  label: string;
-  isRemote: boolean;
-  isOffline: boolean;
-  platformBadge: string;
-  projectChannels: GroupChannelSummary[];
-  dmChannels: GroupChannelSummary[];
-  archivedChannels: GroupChannelSummary[];
-  totalActiveCount: number;
-  unreadCount: number;
-};
-
 function formatShortChannelTime(iso: string | null | undefined): string {
   if (!iso) return '';
   const ts = Date.parse(iso);
@@ -213,7 +169,15 @@ function formatShortChannelTime(iso: string | null | undefined): string {
     && date.getMonth() === now.getMonth()
     && date.getDate() === now.getDate();
   if (sameDay) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (
+    date.getFullYear() === yesterday.getFullYear()
+    && date.getMonth() === yesterday.getMonth()
+    && date.getDate() === yesterday.getDate()
+  ) {
+    return '昨天';
   }
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
@@ -547,26 +511,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [pickerQuery, setPickerQuery] = useState('');
   // Tracks which target key is currently opening a DM channel.
   const [startingKey, setStartingKey] = useState<string | null>(null);
-  // Tracks manual expansion of each node's nested "已归档" subsection (collapsed by default).
-  const [archivedExpandedByNode, setArchivedExpandedByNode] = useState<Record<string, boolean>>({});
-  const toggleNodeArchivedCollapse = (nodeId: string) => {
-    setArchivedExpandedByNode((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }));
-  };
-  // Collapsible "员工协作（旁观）" section for agent-to-agent DMs (collapsed by default to reduce noise).
+  // Tracks manual expansion of the flat "已归档" section (collapsed by default).
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  // Collapsible "员工协作（旁观）" footer for agent-to-agent DMs (pinned to bottom, collapsed by default).
   const [oversightExpanded, setOversightExpanded] = useState<boolean>(false);
   const [trackedOversightChannelId, setTrackedOversightChannelId] = useState<string | null>(null);
-  // Persisted per-node expand/collapse state matching SidebarAgentsPanel & SidebarTaskList.
-  const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
-    readPersistedChatNodeExpandedMap,
-  );
-  const toggleNodeCollapse = (nodeId: string) => {
-    setNodeExpandedMap((prev) => {
-      const next = { ...prev, [nodeId]: prev[nodeId] === false };
-      writePersistedChatNodeExpandedMap(next);
-      return next;
-    });
-  };
-  // Tracks activeChannelId so selecting/opening an archived project group auto-expands its owning node & nested "已归档".
+  // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档".
   const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -853,7 +803,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     return result;
   }, [agentAvatarIndex, busyChannelByMember, channels, members]);
 
-  const mainGroupChannel = filteredChannels.find((ch) => ch.id === GROUP_MAIN_CHANNEL_ID) ?? null;
   const sortChannelBucket = useMemo(() => {
     const pinnedIndexById = new Map(pinnedIds.map((id, idx) => [id, idx]));
     const getLastMessageTs = (ch: GroupChannelSummary) => {
@@ -868,6 +817,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const msgA = getLastMessageTs(a);
       const msgB = getLastMessageTs(b);
       if (msgA !== msgB) return msgB - msgA;
+      if (a.id === GROUP_MAIN_CHANNEL_ID && b.id !== GROUP_MAIN_CHANNEL_ID) return -1;
+      if (b.id === GROUP_MAIN_CHANNEL_ID && a.id !== GROUP_MAIN_CHANNEL_ID) return 1;
       const createdA = getCreatedTs(a);
       const createdB = getCreatedTs(b);
       if (createdA !== createdB) return createdB - createdA;
@@ -909,20 +860,37 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   if (trackedActiveChannelId !== activeArchivedChannelId) {
     setTrackedActiveChannelId(activeArchivedChannelId);
     if (activeArchivedChannel) {
-      const ownerNodeId = resolveChannelOwnerNodeId(activeArchivedChannel);
-      setArchivedExpandedByNode((prev) => (prev[ownerNodeId] ? prev : { ...prev, [ownerNodeId]: true }));
-      if (nodeExpandedMap[ownerNodeId] === false) {
-        setNodeExpandedMap((prev) => {
-          const next = { ...prev, [ownerNodeId]: true };
-          writePersistedChatNodeExpandedMap(next);
-          return next;
-        });
-      }
+      setArchivedExpanded(true);
     }
   }
 
-  const { nodeChannelGroups, oversightDmChannels } = useMemo<{
-    nodeChannelGroups: ChatNodeChannelGroup[];
+  const remotePlatformTagByNodeId = useMemo(() => {
+    const wbNodeById = new Map(workbenchNodes.map((n) => [normalizePeerId(n.id, selfPeerId), n]));
+    const statusNodeById = new Map(effectiveNodes.map((n) => [normalizePeerId(n.nodeId, selfPeerId), n]));
+    const tags = new Map<string, string>();
+    const nodeIds = new Set<string>([...wbNodeById.keys(), ...statusNodeById.keys()]);
+    for (const ch of channels) {
+      if (ch.id === GROUP_MAIN_CHANNEL_ID) continue;
+      nodeIds.add(resolveChannelOwnerNodeId(ch));
+    }
+    for (const nodeId of nodeIds) {
+      if (!isRemoteNode(nodeId, selfPeerId)) continue;
+      const wbNode = wbNodeById.get(nodeId);
+      const statusNode = statusNodeById.get(nodeId);
+      const label = wbNode?.displayName?.trim() || wbNode?.name?.trim() || statusNode?.nodeName?.trim() || nodeId;
+      const platform = wbNode?.platform ?? statusNode?.platform;
+      const inferred = platform
+        ? formatPlatformBadge(platform, true)
+        : resolveNodeMachineBadge(nodeId, label, effectiveNodes);
+      const isKnownOsBadge = inferred === 'MAC' || inferred === 'WIN' || inferred === 'LINUX';
+      tags.set(nodeId, isKnownOsBadge ? inferred : formatPlatformBadge(platform, true));
+    }
+    return tags;
+  }, [channels, effectiveNodes, selfPeerId, workbenchNodes]);
+
+  const { flatActiveChannels, archivedChannels, oversightDmChannels } = useMemo<{
+    flatActiveChannels: GroupChannelSummary[];
+    archivedChannels: GroupChannelSummary[];
     oversightDmChannels: GroupChannelSummary[];
   }>(() => {
     const hasDraftForChannel = (channelId: string): boolean => {
@@ -935,12 +903,27 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       );
     };
 
-    const activeMixedChannels = filteredChannels.filter((ch) => {
-      if (ch.id === GROUP_MAIN_CHANNEL_ID || isArchivedProjectChannel(ch)) {
-        return false;
+    const activeFlat: GroupChannelSummary[] = [];
+    const rawOversightDms: GroupChannelSummary[] = [];
+    const rawArchived: GroupChannelSummary[] = [];
+
+    for (const ch of filteredChannels) {
+      if (ch.id === GROUP_MAIN_CHANNEL_ID) {
+        activeFlat.push(ch);
+        continue;
+      }
+      if (isArchivedProjectChannel(ch)) {
+        if (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)) {
+          rawArchived.push(ch);
+        }
+        continue;
       }
       if (!normalizedSearch && isChannelHidden(ch, hiddenMap)) {
-        return false;
+        continue;
+      }
+      if (isAgentToAgentDmChannel(ch)) {
+        rawOversightDms.push(ch);
+        continue;
       }
       if (!isProjectGroupChannel(ch)) {
         if (
@@ -948,7 +931,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           && ch.id !== activeChannelId
           && !hasDraftForChannel(ch.id)
         ) {
-          return false;
+          continue;
         }
         const hasArchivedPeer = ch.participants.some((participant) => {
           if (participant.kind === 'user') return false;
@@ -964,144 +947,24 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             agentAvatarIndex,
           );
         });
-        if (hasArchivedPeer) return false;
+        if (hasArchivedPeer) continue;
       }
-      return true;
-    });
-
-    const archivedProjectChannels = filteredChannels.filter(
-      (ch) =>
-        ch.id !== GROUP_MAIN_CHANNEL_ID
-        && isArchivedProjectChannel(ch)
-        && (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
-    );
-
-    const projectChannelsByNode = new Map<string, GroupChannelSummary[]>();
-    const dmChannelsByNode = new Map<string, GroupChannelSummary[]>();
-    const rawOversightDms: GroupChannelSummary[] = [];
-    const archivedByNode = new Map<string, GroupChannelSummary[]>();
-    const nodeNameHintById = new Map<string, string>();
-    const recordNodeNameHint = (ownerNodeId: string, ch: GroupChannelSummary) => {
-      if (nodeNameHintById.has(ownerNodeId)) return;
-      const matchingParticipant = ch.participants.find(
-        (p) => p.kind !== 'user' && normalizePeerId(p.nodeId, selfPeerId) === ownerNodeId && p.nodeName?.trim(),
-      );
-      if (matchingParticipant?.nodeName?.trim()) {
-        nodeNameHintById.set(ownerNodeId, matchingParticipant.nodeName.trim());
-      }
-    };
-
-    for (const ch of activeMixedChannels) {
-      if (isAgentToAgentDmChannel(ch)) {
-        rawOversightDms.push(ch);
-        continue;
-      }
-      const ownerNodeId = resolveChannelOwnerNodeId(ch);
-      const targetMap = isProjectGroupChannel(ch) ? projectChannelsByNode : dmChannelsByNode;
-      const bucket = targetMap.get(ownerNodeId);
-      if (bucket) bucket.push(ch);
-      else targetMap.set(ownerNodeId, [ch]);
-      recordNodeNameHint(ownerNodeId, ch);
+      activeFlat.push(ch);
     }
-
-    for (const ch of archivedProjectChannels) {
-      const ownerNodeId = resolveChannelOwnerNodeId(ch);
-      const bucket = archivedByNode.get(ownerNodeId);
-      if (bucket) bucket.push(ch);
-      else archivedByNode.set(ownerNodeId, [ch]);
-      recordNodeNameHint(ownerNodeId, ch);
-    }
-
-    const wbNodeById = new Map(workbenchNodes.map((n) => [normalizePeerId(n.id, selfPeerId), n]));
-    const statusNodeById = new Map(effectiveNodes.map((n) => [normalizePeerId(n.nodeId, selfPeerId), n]));
-
-    // Keep ALL paired nodes visible (including offline peers) so users can browse offline mirror history & clear unread.
-    const nodeIdSet = new Set<string>();
-    for (const n of workbenchNodes) {
-      nodeIdSet.add(normalizePeerId(n.id, selfPeerId));
-    }
-    for (const n of effectiveNodes) {
-      nodeIdSet.add(normalizePeerId(n.nodeId, selfPeerId));
-    }
-    for (const nid of projectChannelsByNode.keys()) {
-      nodeIdSet.add(nid);
-    }
-    for (const nid of dmChannelsByNode.keys()) {
-      nodeIdSet.add(nid);
-    }
-    for (const nid of archivedByNode.keys()) {
-      nodeIdSet.add(nid);
-    }
-
-    const groups: ChatNodeChannelGroup[] = Array.from(nodeIdSet).map((nodeId) => {
-      const isRemote = isRemoteNode(nodeId, selfPeerId);
-      const isOffline = isRemoteNodeOffline(nodeId, offlineRemoteNodeIds);
-      const wbNode = wbNodeById.get(nodeId);
-      const statusNode = statusNodeById.get(nodeId);
-      const wbLabel = wbNode?.displayName?.trim() || wbNode?.name?.trim() || '';
-      const statusLabel = statusNode?.nodeName?.trim() || '';
-      const hintLabel = nodeNameHintById.get(nodeId) || '';
-      const label =
-        (wbLabel && wbLabel !== '本机' ? wbLabel : '')
-        || statusLabel
-        || hintLabel
-        || wbLabel
-        || (isRemote ? nodeId : '本机');
-      const platform = wbNode?.platform ?? statusNode?.platform;
-      const inferredBadge = platform
-        ? formatPlatformBadge(platform, isRemote)
-        : resolveNodeMachineBadge(nodeId, label, effectiveNodes);
-      // Avoid double truncation like `FRIDAY-N… friday-no…` when no OS platform is known.
-      const isKnownOsBadge = inferredBadge === 'MAC' || inferredBadge === 'WIN' || inferredBadge === 'LINUX';
-      const platformBadge = isKnownOsBadge
-        ? inferredBadge
-        : formatPlatformBadge(platform, isRemote);
-      const sortedProjects = sortChannelBucket(projectChannelsByNode.get(nodeId) ?? []);
-      const sortedDms = sortChannelBucket(dmChannelsByNode.get(nodeId) ?? []);
-      const sortedArchived = sortChannelBucket(archivedByNode.get(nodeId) ?? []);
-      const unreadCount =
-        sortedProjects.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
-        + sortedDms.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0);
-      return {
-        nodeId,
-        label,
-        isRemote,
-        isOffline,
-        platformBadge,
-        projectChannels: sortedProjects,
-        dmChannels: sortedDms,
-        archivedChannels: sortedArchived,
-        totalActiveCount: sortedProjects.length + sortedDms.length,
-        unreadCount,
-      };
-    });
-
-    groups.sort((a, b) => {
-      if (a.isRemote !== b.isRemote) return a.isRemote ? 1 : -1;
-      if (a.isOffline !== b.isOffline) return a.isOffline ? 1 : -1;
-      return a.label.localeCompare(b.label, 'zh-CN');
-    });
-
-    const filteredGroups = normalizedSearch
-      ? groups.filter((group) => group.totalActiveCount > 0 || group.archivedChannels.length > 0)
-      : groups;
 
     return {
-      nodeChannelGroups: filteredGroups,
+      flatActiveChannels: sortChannelBucket(activeFlat),
+      archivedChannels: sortChannelBucket(rawArchived),
       oversightDmChannels: sortChannelBucket(rawOversightDms),
     };
   }, [
     activeChannelId,
     agentAvatarIndex,
     effectiveDraftsByChannel,
-    effectiveNodes,
     filteredChannels,
     hiddenMap,
     normalizedSearch,
-    offlineRemoteNodeIds,
-    selfPeerId,
     sortChannelBucket,
-    workbenchNodes,
   ]);
 
   const dmCandidates = useMemo(() => {
@@ -1616,8 +1479,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const formattedLastMessagePreview = channel.lastMessagePreview
       ? stripMarkdownForPreview(formatStructuredMentionPreview(channel.lastMessagePreview, previewMentionContext))
       : null;
+    const sidebarTitle = formatSidebarChannelTitle(display.title, isProjectGroup);
+    const shouldPrefixSender = Boolean(
+      resolvedLastSender
+      && (isGroupRow || isOversight || resolvedLastSender !== sidebarTitle),
+    );
     const subtitle = formattedLastMessagePreview
-      ? (resolvedLastSender ? `${resolvedLastSender}: ${formattedLastMessagePreview}` : formattedLastMessagePreview)
+      ? (shouldPrefixSender ? `${resolvedLastSender}: ${formattedLastMessagePreview}` : formattedLastMessagePreview)
       : isMainGroup
         ? (onlineMemberCount > 0 ? `${onlineMemberCount} 位在线` : '全员协作总群')
         : isProjectGroup
@@ -1640,19 +1508,15 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     ]
       .filter(Boolean)
       .join(' ');
-    const dmPeer = !isGroupRow ? (display.focusAgent ?? display.primaryAgent) : null;
-    const dmPeerNodeId = dmPeer ? normalizeAvatarNodeId(dmPeer.nodeId) : null;
-    const dmPeerIsOwner = Boolean(dmPeer && (dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID));
-    const dmPeerNodeBadge = dmPeer && dmPeerNodeId
-      ? resolveNodeMachineBadge(dmPeerNodeId, dmPeer.nodeName, effectiveNodes)
-      : null;
-    const showDmPeerNodeBadge = Boolean(
+    const ownerNodeId = !isMainGroup ? resolveChannelOwnerNodeId(channel) : null;
+    const remoteNodeTag =
       !options?.hideNodeBadge
-      && dmPeerNodeBadge
-      && dmPeerNodeId
-      && (!isLocalNode(dmPeerNodeId, selfPeerId) || (dmPeerIsOwner && hasMultipleNodes)),
-    );
-    const sidebarTitle = formatSidebarChannelTitle(display.title, isProjectGroup);
+      && !isMainGroup
+      && !isOversight
+      && ownerNodeId
+      && isRemoteNode(ownerNodeId, selfPeerId)
+        ? (remotePlatformTagByNodeId.get(ownerNodeId) ?? null)
+        : null;
 
     return (
       <div
@@ -1676,14 +1540,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             }
             onSelectChannel(channel.id);
           }}
-          className={`group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+          className={`group flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors ${
             isActive
-              ? 'bg-primary/15 text-foreground'
+              ? 'bg-[var(--surface-active)] text-foreground'
               : isArchivedProject || isChannelOwnerOffline
-                ? 'text-muted-foreground opacity-80 hover:bg-accent/55 hover:text-foreground/90'
+                ? 'text-muted-foreground opacity-75 hover:bg-[var(--surface-hover)] hover:text-foreground/90'
                 : isPinned
-                  ? 'bg-card/50 text-foreground/90 hover:bg-accent/65'
-                  : 'text-foreground/85 hover:bg-accent/65'
+                  ? 'bg-[var(--surface-pinned)] text-foreground/90 hover:bg-[var(--surface-hover)]'
+                  : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
           }`}
         >
           <GroupChannelAvatar
@@ -1706,20 +1570,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 !isMainGroup ? 'group-focus-within/row:pr-11 group-hover/row:pr-11' : ''
               }`}
             >
-              <span className="flex min-w-0 items-center gap-1 truncate text-[13px] font-medium">
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-[13px] font-medium">
                 <span className="truncate" title={display.title}>{sidebarTitle}</span>
-                {showDmPeerNodeBadge && (
+                {remoteNodeTag && (
                   <span
                     data-testid={`chat-channel-node-badge-${channel.id}`}
-                    className="font-pixel shrink-0 rounded bg-muted/90 px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
+                    className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/50"
                   >
-                    {dmPeerNodeBadge}
+                    {remoteNodeTag}
                   </span>
                 )}
                 {isChannelOwnerOffline && (
                   <span
                     data-testid={`chat-channel-offline-badge-${channel.id}`}
-                    className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                    className="shrink-0 text-[10px] font-medium text-muted-foreground/60"
                   >
                     离线
                   </span>
@@ -1727,20 +1591,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 {isArchivedProject && (
                   <span
                     data-testid={`chat-channel-archived-badge-${channel.id}`}
-                    className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                    className="shrink-0 text-[10px] font-medium text-muted-foreground/60"
                   >
                     已结项
                   </span>
                 )}
                 {display.badge && (
-                  <span className="shrink-0 rounded bg-muted/90 px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                  <span className="shrink-0 text-[10px] font-normal text-muted-foreground/60">
                     {display.badge}
                   </span>
                 )}
                 {channel.autoWakePausedAt && (
                   <span
                     data-testid={`chat-channel-paused-badge-${channel.id}`}
-                    className="shrink-0 rounded-[2px] border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
+                    className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
                   >
                     已暂停
                   </span>
@@ -1755,11 +1619,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                   <PixelPinIcon
                     data-testid={`chat-channel-pinned-indicator-${channel.id}`}
                     aria-hidden="true"
-                    className="h-3 w-3 shrink-0 text-primary/70"
+                    className="h-2.5 w-2.5 shrink-0 text-muted-foreground/50"
                   />
                 )}
                 {timeLabel && (
-                  <span className="font-pixel text-[9px] text-muted-foreground">
+                  <span className="text-[11px] tabular-nums text-muted-foreground/60">
                     {timeLabel}
                   </span>
                 )}
@@ -1767,7 +1631,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             </div>
 
             <div className="mt-0.5 flex items-center justify-between gap-1.5">
-              <p className="truncate text-[11px] text-muted-foreground">
+              <p className="truncate text-[12px] text-muted-foreground/75">
                 {hasVisibleDraft ? (
                   <>
                     <span
@@ -1787,7 +1651,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               {!isOversight && channel.unreadCount > 0 && (
                 <span
                   data-testid={`chat-channel-unread-${channel.id}`}
-                  className="font-pixel inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-sm bg-destructive px-1 text-[8px] font-semibold leading-none tabular-nums text-destructive-foreground"
+                  className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[10px] font-semibold tabular-nums leading-none text-primary-foreground"
                 >
                   {channel.unreadCount > 99 ? '99+' : channel.unreadCount}
                 </span>
@@ -1797,7 +1661,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         </button>
 
         {!isMainGroup && (
-          <div className="absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md bg-background/90 px-0.5 opacity-0 shadow-sm transition-all focus-within:opacity-100 group-focus-within/row:opacity-100 group-hover/row:opacity-100">
+          <div className="absolute right-1.5 top-2 flex items-center gap-0.5 rounded-md bg-[var(--surface-active)] px-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-focus-within/row:opacity-100 group-hover/row:opacity-100">
             <button
               type="button"
               data-testid={`chat-channel-pin-${channel.id}`}
@@ -1811,7 +1675,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               className={`flex h-5 w-5 items-center justify-center rounded transition-colors ${
                 isPinned
                   ? 'text-primary hover:bg-primary/15'
-                  : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
             >
               {isPinned ? <PixelPinOffIcon className="h-3 w-3" /> : <PixelPinIcon className="h-3 w-3" />}
@@ -1993,6 +1857,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         : dmPickerDialogNode)
     : null;
 
+  const isArchivedOpen = archivedExpanded || (Boolean(normalizedSearch) && archivedChannels.length > 0);
+  const isOversightOpen = oversightExpanded || (Boolean(normalizedSearch) && oversightDmChannels.length > 0);
+  const oversightPausedCount = oversightDmChannels.filter((ch) => Boolean(ch.autoWakePausedAt)).length;
+  const hasVisibleMatchedChannels =
+    flatActiveChannels.length > 0 || archivedChannels.length > 0 || oversightDmChannels.length > 0;
+
   return (
     <aside
       data-testid="group-chat-channel-sidebar"
@@ -2001,7 +1871,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       className={
         embedded
           ? 'relative flex h-full w-full flex-col bg-transparent'
-          : 'relative flex h-full w-[244px] shrink-0 flex-col border-r border-border/60 bg-card/65'
+          : 'relative flex h-full w-[256px] shrink-0 flex-col border-r border-[var(--surface-hairline)] bg-[var(--surface-sidebar)]'
       }
     >
       {hideSearchBar && hideInlineNewDmButton && (
@@ -2010,16 +1880,16 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         </div>
       )}
       {!hideSearchBar && (
-        <div className="relative flex items-center gap-1.5 px-3 py-2.5" ref={pickerContainerRef}>
+        <div className="relative flex items-center gap-1.5 px-2.5 py-2.5" ref={pickerContainerRef}>
           <div className="relative flex-1">
-            <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/75" />
+            <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/60" />
             <input
               type="text"
               aria-label="搜索会话"
               value={effectiveSearchQuery}
               onChange={(event) => setInternalSearchQuery(event.target.value)}
-              placeholder="搜索会话或成员"
-              className="h-8 w-full rounded-lg border border-border/60 bg-background/80 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-primary/50 focus:outline-none"
+              placeholder="搜索"
+              className="h-8 w-full rounded-lg border-0 bg-[var(--surface-bubble)] pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/55 focus:outline-none focus:ring-1 focus:ring-primary/30"
             />
             {effectiveSearchQuery && (
               <button
@@ -2040,10 +1910,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             aria-expanded={pickerOpen}
             title="发起单聊"
             onClick={() => setPickerOpen((prev) => !prev)}
-            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
               pickerOpen
-                ? 'border-primary/50 bg-primary/15 text-primary'
-                : 'border-border/60 bg-background/80 text-muted-foreground hover:border-primary/40 hover:text-foreground'
+                ? 'bg-primary/15 text-primary'
+                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
             }`}
           >
             <MessageSquarePlus className="h-4 w-4" />
@@ -2055,18 +1925,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
       <div
         data-testid="chat-channel-list-scroll"
-        className={`friday-chat-channel-scroll min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pb-3 pl-2 pr-1.5 [scrollbar-gutter:stable] ${hideSearchBar ? 'pt-2' : ''}`}
+        className={`friday-chat-channel-scroll min-h-0 flex-1 space-y-1 overflow-y-auto overflow-x-hidden pb-2 pl-2 pr-1.5 [scrollbar-gutter:stable] ${hideSearchBar ? 'pt-0.5' : ''}`}
       >
-        {mainGroupChannel && (
-          <div className="pb-0.5">
-            {renderChannelItem(mainGroupChannel)}
-          </div>
-        )}
-
         {hideSearchBar && !hideInlineNewDmButton && (
           <div
             ref={pickerContainerRef}
-            className="relative flex items-center justify-end px-1"
+            className="relative flex items-center justify-end px-1 pb-1"
           >
             <button
               type="button"
@@ -2078,7 +1942,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
                 pickerOpen
                   ? 'bg-primary/15 text-primary'
-                  : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
             >
               <MessageSquarePlus className="h-3.5 w-3.5" />
@@ -2088,19 +1952,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
 
-        {normalizedSearch && (mainGroupChannel || nodeChannelGroups.length > 0 || oversightDmChannels.length > 0) && (
+        {normalizedSearch && hasVisibleMatchedChannels && (
           <div
             data-testid="sidebar-search-channels-section"
-            className="px-1.5 pt-0.5 text-[10px] font-semibold text-muted-foreground"
+            className="px-2 pt-0.5 text-[10px] font-medium text-muted-foreground/75"
           >
             群聊与联系人
           </div>
         )}
 
         {normalizedSearch
-        && !mainGroupChannel
-        && nodeChannelGroups.length === 0
-        && oversightDmChannels.length === 0
+        && !hasVisibleMatchedChannels
         && !messageSearchLoading
         && messageSearchSummary.length === 0 ? (
           <div className="flex flex-col items-center gap-1.5 px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
@@ -2108,215 +1970,49 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             <span>没有匹配的会话</span>
           </div>
         ) : (
-          <div className="space-y-2.5">
-            {nodeChannelGroups.map((group) => {
-              const isExpanded = Boolean(normalizedSearch) || nodeExpandedMap[group.nodeId] !== false;
-              const isNodeArchivedOpen =
-                Boolean(archivedExpandedByNode[group.nodeId])
-                || (Boolean(normalizedSearch) && group.archivedChannels.length > 0);
-              return (
-                <section
-                  key={group.nodeId}
-                  data-testid={`chat-node-group-${group.nodeId}`}
-                  className="space-y-1"
-                >
-                  <button
-                    type="button"
-                    data-testid={`chat-node-toggle-${group.nodeId}`}
-                    aria-expanded={isExpanded}
-                    onClick={() => toggleNodeCollapse(group.nodeId)}
-                    className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/45 px-1.5 py-1 text-left transition-colors hover:bg-accent/60"
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      {isExpanded ? (
-                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      )}
-                      <span
-                        data-testid={`chat-node-platform-badge-${group.nodeId}`}
-                        className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
-                          group.isOffline
-                            ? 'border-border/75 bg-muted/75 text-muted-foreground'
-                            : group.isRemote
-                              ? 'bg-amber-500/12 border-amber-500/45 text-amber-600 dark:text-amber-300'
-                              : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                        }`}
-                      >
-                        {group.platformBadge}
-                      </span>
-                      <span
-                        className={`truncate text-[11px] font-semibold ${
-                          group.isOffline ? 'text-muted-foreground' : 'text-foreground/90'
-                        }`}
-                      >
-                        {group.label}
-                      </span>
-                      {group.isOffline && (
-                        <span
-                          data-testid={`chat-node-offline-badge-${group.nodeId}`}
-                          className="shrink-0 rounded-[2px] border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
-                        >
-                          离线
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {!isExpanded && group.unreadCount > 0 && (
-                        <span
-                          data-testid={`chat-node-unread-${group.nodeId}`}
-                          className="font-pixel inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-sm bg-destructive px-1 text-[8px] font-semibold tabular-nums leading-none text-destructive-foreground"
-                        >
-                          {group.unreadCount > 99 ? '99+' : group.unreadCount}
-                        </span>
-                      )}
-                      <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
-                        {group.totalActiveCount}
-                      </span>
-                    </div>
-                  </button>
+          <div data-testid="chat-flat-channel-list" className="space-y-0.5">
+            {flatActiveChannels.map((channel) => renderChannelItem(channel))}
 
-                  {isExpanded && (
-                    group.totalActiveCount === 0 && group.archivedChannels.length === 0 ? (
-                      <p className="px-2 py-1.5 text-[11px] text-muted-foreground/70">暂无会话</p>
-                    ) : (
-                      <div className="space-y-0.5">
-                        {group.projectChannels.length > 0 && (
-                          <div
-                            data-testid={`chat-node-projects-section-${group.nodeId}`}
-                            className="space-y-0.5"
-                          >
-                            {group.projectChannels.map((channel) =>
-                              renderChannelItem(channel, { hideNodeBadge: true }),
-                            )}
-                          </div>
-                        )}
-                        {group.dmChannels.length > 0 && (
-                          <div
-                            data-testid={`chat-node-dms-section-${group.nodeId}`}
-                            className={
-                              group.projectChannels.length > 0
-                                ? 'mt-1.5 space-y-0.5 border-t border-border/40 pt-1.5'
-                                : 'space-y-0.5'
-                            }
-                          >
-                            <div
-                              data-testid={`chat-node-dms-heading-${group.nodeId}`}
-                              className="flex items-center justify-between px-1.5 pb-0.5 text-[10px] font-medium text-muted-foreground/75"
-                            >
-                              <span className="font-pixel-zh">我的私聊</span>
-                              <span className="font-pixel text-[8px] tabular-nums opacity-75">
-                                {group.dmChannels.length}
-                              </span>
-                            </div>
-                            {group.dmChannels.map((channel) =>
-                              renderChannelItem(channel, { hideNodeBadge: true }),
-                            )}
-                          </div>
-                        )}
-                        {group.archivedChannels.length > 0 && (
-                          <div
-                            data-testid={`chat-node-archived-section-${group.nodeId}`}
-                            className="mt-1 border-t border-border/40 pt-1"
-                          >
-                            <button
-                              type="button"
-                              data-testid={`chat-node-archived-toggle-${group.nodeId}`}
-                              aria-expanded={isNodeArchivedOpen}
-                              onClick={() => toggleNodeArchivedCollapse(group.nodeId)}
-                              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-                            >
-                              {isNodeArchivedOpen ? (
-                                <ChevronDown className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <ChevronRight className="h-3 w-3 shrink-0" />
-                              )}
-                              <span className="truncate">
-                                已归档 ({group.archivedChannels.length})
-                              </span>
-                            </button>
-                            {isNodeArchivedOpen && (
-                              <div className="mt-0.5 space-y-0.5">
-                                {group.archivedChannels.map((channel) =>
-                                  renderChannelItem(channel, { hideNodeBadge: true }),
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  )}
-                </section>
-              );
-            })}
-            {oversightDmChannels.length > 0 && (() => {
-              const isOversightOpen =
-                oversightExpanded || (Boolean(normalizedSearch) && oversightDmChannels.length > 0);
-              const pausedCount = oversightDmChannels.filter((ch) => Boolean(ch.autoWakePausedAt)).length;
-              return (
-                <section
-                  data-testid="chat-oversight-section"
-                  className="space-y-1 border-t border-border/50 pt-2"
+            {archivedChannels.length > 0 && (
+              <div
+                data-testid="chat-archived-section"
+                className="mt-2 border-t border-[var(--surface-hairline)] pt-1.5"
+              >
+                <button
+                  type="button"
+                  data-testid="chat-archived-toggle"
+                  aria-expanded={isArchivedOpen}
+                  onClick={() => setArchivedExpanded((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] font-medium text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
-                  <button
-                    type="button"
-                    data-testid="chat-oversight-toggle"
-                    aria-expanded={isOversightOpen}
-                    onClick={() => setOversightExpanded((prev) => !prev)}
-                    className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/35 px-1.5 py-1 text-left transition-colors hover:bg-accent/55"
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      {isOversightOpen ? (
-                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      )}
-                      <Eye className="h-3 w-3 shrink-0 text-muted-foreground/85" />
-                      <span className="truncate text-[11px] font-semibold text-muted-foreground">
-                        员工协作（旁观）
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {pausedCount > 0 && (
-                        <span
-                          data-testid="chat-oversight-paused-indicator"
-                          className="shrink-0 rounded-[2px] border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
-                        >
-                          已暂停 {pausedCount}
-                        </span>
-                      )}
-                      <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
-                        {oversightDmChannels.length}
-                      </span>
-                    </div>
-                  </button>
-
-                  {isOversightOpen && (
-                    <div
-                      data-testid="chat-oversight-list"
-                      className="space-y-0.5"
-                    >
-                      {oversightDmChannels.map((channel) =>
-                        renderChannelItem(channel, { hideNodeBadge: true, isOversight: true }),
-                      )}
-                    </div>
+                  <span className="truncate">
+                    已归档 ({archivedChannels.length})
+                  </span>
+                  {isArchivedOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                   )}
-                </section>
-              );
-            })()}
+                </button>
+                {isArchivedOpen && (
+                  <div className="mt-0.5 space-y-0.5">
+                    {archivedChannels.map((channel) => renderChannelItem(channel))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         {normalizedSearch && (messageSearchLoading || messageSearchSummary.length > 0) && (
           <section
             data-testid="sidebar-search-messages-section"
-            className="mt-2 space-y-1 border-t border-border/50 pt-2"
+            className="mt-2 space-y-1 border-t border-[var(--surface-hairline)] pt-2"
           >
-            <div className="flex items-center justify-between px-1.5 text-[10px] font-semibold text-muted-foreground">
+            <div className="flex items-center justify-between px-2 text-[10px] font-medium text-muted-foreground/75">
               <span>聊天记录</span>
               {messageSearchLoading && (
-                <span className="text-[9px] font-normal text-muted-foreground/75">搜索中…</span>
+                <span className="text-[9px] font-normal text-muted-foreground/70">搜索中…</span>
               )}
             </div>
             <div className="space-y-0.5">
@@ -2343,7 +2039,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                       }
                       onSelectChannel(entry.channelId);
                     }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/70"
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
                   >
                     {matchedChannel ? (
                       <GroupChannelAvatar
@@ -2358,7 +2054,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-1">
                         <span className="truncate text-xs font-medium text-foreground">{title}</span>
-                        <span className="shrink-0 rounded bg-primary/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
+                        <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
                           {entry.matchCount} 条
                         </span>
                       </div>
@@ -2373,6 +2069,51 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </section>
         )}
       </div>
+
+      {oversightDmChannels.length > 0 && (
+        <section
+          data-testid="chat-oversight-section"
+          className="shrink-0 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)]"
+        >
+          <button
+            type="button"
+            data-testid="chat-oversight-toggle"
+            aria-expanded={isOversightOpen}
+            onClick={() => setOversightExpanded((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-[12px] font-medium text-muted-foreground/80">
+                员工协作（旁观 · {oversightDmChannels.length}）
+              </span>
+              {oversightPausedCount > 0 && (
+                <span
+                  data-testid="chat-oversight-paused-indicator"
+                  className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
+                >
+                  已暂停 {oversightPausedCount}
+                </span>
+              )}
+            </div>
+            {isOversightOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
+            )}
+          </button>
+
+          {isOversightOpen && (
+            <div
+              data-testid="chat-oversight-list"
+              className="friday-chat-channel-scroll max-h-[38vh] space-y-0.5 overflow-y-auto overflow-x-hidden px-2 pb-2"
+            >
+              {oversightDmChannels.map((channel) =>
+                renderChannelItem(channel, { hideNodeBadge: true, isOversight: true }),
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       <AppContextMenu
         anchor={channelContextMenu.state?.anchor ?? null}

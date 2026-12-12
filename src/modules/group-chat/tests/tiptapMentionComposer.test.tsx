@@ -395,8 +395,9 @@ test('Tiptap composer supports inline multi-mention interleaving, atomic single-
   fireEvent.mouseDown(within(menu).getByTestId('mention-option-_friday-mac-friday-sess'));
   appendComposerText(editor, '看 Mac，再请 ');
 
-  // Trigger `@` via toolbar button -> inserts `@` with smart space and opens menu.
-  fireEvent.click(screen.getByRole('button', { name: '插入 @' }));
+  // Standalone `@` toolbar button is removed in v3.4.0 minimal composer; typing `@` triggers the mention menu directly.
+  assert.equal(screen.queryByRole('button', { name: '插入 @' }), null);
+  appendComposerText(editor, '@');
   menu = await screen.findByTestId('group-chat-mention-menu');
   fireEvent.mouseDown(within(menu).getByTestId('mention-option-_friday-win-friday-sess'));
   appendComposerText(editor, '看 Win');

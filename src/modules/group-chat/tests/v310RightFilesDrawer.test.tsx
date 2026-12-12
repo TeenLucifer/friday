@@ -469,7 +469,7 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
         onCollapse={() => undefined}
       />,
     );
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (1)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 1');
     assert.ok(screen.getByTestId('group-chat-right-tab-files'));
     // Refresh icon only shows in Files tab
     assert.equal(screen.queryByTestId('group-chat-files-refresh'), null);
@@ -506,20 +506,21 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       </GroupChatProvider>,
     );
 
-    const projectActions = await screen.findByTestId('task-context-quick-actions');
-    // Collapse right sidebar first to prove header buttons expand it into Files tab
+    // Collapse right sidebar first to prove header Files icon expands it into Files tab
+    await screen.findByTestId('group-chat-members-sidebar');
     fireEvent.click(screen.getByTestId('group-chat-members-sidebar-collapse'));
     assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
 
-    // Click topbar `项目目录` -> expands right sidebar into Files tab without touching toggleRepoDrawer
     // v3.2.0: project group header must NOT render any Feishu group-sync trigger button
     assert.equal(screen.queryByTestId('feishu-sync-trigger'), null);
     assert.equal(screen.queryByText(/同步飞书/), null);
     assert.equal(screen.queryByText(/飞书已连/), null);
 
-    fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
+    // Click borderless topbar `📁 文件` icon -> expands right sidebar directly into Files tab without touching toggleRepoDrawer
+    fireEvent.click(screen.getByTestId('chat-header-files-button'));
     const rightSidebar = await screen.findByTestId('group-chat-members-sidebar');
     assert.equal(rightSidebar.getAttribute('data-active-tab'), 'files');
+    const projectActions = within(rightSidebar).getByTestId('task-context-quick-actions');
     assert.equal(mockToggleRepoDrawer.mock.calls.length, 0);
     assert.equal(mockToggleRepoByName.mock.calls.length, 0);
 

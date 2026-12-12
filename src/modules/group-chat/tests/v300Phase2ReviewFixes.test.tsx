@@ -768,6 +768,7 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (group-chat)', () => {
       />,
     );
 
+    fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
     const macBtn = screen.getByTestId('chat-header-open-terminal-task-mac-sess-mac') as HTMLButtonElement;
     const winBtn = screen.getByTestId('chat-header-open-terminal-task-win-sess-win') as HTMLButtonElement;
     assert.equal(macBtn.disabled, false);
@@ -849,13 +850,11 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (group-chat)', () => {
       />,
     );
 
-    // Collapse Win node group -> unread badge MUST show 2 (active project only), NOT 9 (2 + 7 archived)!
-    const winToggle = screen.getByTestId('chat-node-toggle-peer-win');
-    fireEvent.click(winToggle);
-    assert.equal(screen.getByTestId('chat-node-unread-peer-win').textContent?.trim(), '2');
+    // Active offline Win project is visible in flat list with unread=2; archived project is collapsed under `chat-archived-section`.
+    assert.equal(screen.getByTestId(`chat-channel-unread-${winActiveProject.id}`).textContent?.trim(), '2');
+    assert.equal(screen.queryByTestId(`chat-channel-item-${winArchivedProject.id}`), null);
 
-    // Re-expand and open context menu on offline active project group.
-    fireEvent.click(winToggle);
+    // Open context menu on offline active project group.
     fireEvent.contextMenu(screen.getByTestId(`chat-channel-item-${winActiveProject.id}`), {
       clientX: 120,
       clientY: 160,

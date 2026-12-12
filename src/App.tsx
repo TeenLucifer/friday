@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter as Router, Navigate, Route, Routes } from 'react-router-dom';
 import { I18nextProvider } from 'react-i18next';
 
@@ -6,8 +7,11 @@ import { UiPreferencesProvider } from '@/shared/context/UiPreferencesContext';
 import { AuthProvider, ProtectedRoute } from '@/modules/auth';
 import { WebSocketProvider } from '@/shared/context/WebSocketContext';
 import { ProjectWorkspaceRoute } from '@/modules/project-workspace';
-import { StandaloneEditor } from '@/modules/code-editor';
 import { i18n } from '@/modules/i18n';
+
+const LazyStandaloneEditor = lazy(() =>
+  import('@/modules/code-editor').then((mod) => ({ default: mod.StandaloneEditor })),
+);
 
 const DEPLOYMENT_ASSET_DIRECTORIES = new Set(['assets', 'static', 'icons', 'images']);
 
@@ -119,7 +123,14 @@ export default function App() {
                 <Routes>
                   <Route path="/" element={<ProjectWorkspaceRoute />} />
                   <Route path="/session/:sessionId" element={<Navigate to="/" replace />} />
-                  <Route path="/editor" element={<StandaloneEditor />} />
+                  <Route
+                    path="/editor"
+                    element={
+                      <Suspense fallback={null}>
+                        <LazyStandaloneEditor />
+                      </Suspense>
+                    }
+                  />
                 </Routes>
               </Router>
             </ProtectedRoute>

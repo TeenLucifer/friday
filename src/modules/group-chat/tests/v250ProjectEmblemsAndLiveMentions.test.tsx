@@ -450,28 +450,24 @@ test('GroupChatChannelSidebar nests archived project groups inside each paired n
     />,
   );
 
-  // 1. No global bottom archived section; local has 0 archived -> no archived subgroup; offline Linux paired node remains visible with `离线` badge & its archived subgroup for history browsing.
-  assert.equal(Boolean(screen.queryByTestId('chat-archived-groups-section')), false);
-  assert.equal(Boolean(screen.queryByTestId('chat-node-archived-section-local')), false);
-  const offlineLinuxGroup = screen.getByTestId('chat-node-group-node-linux-off');
-  assert.equal(within(offlineLinuxGroup).getByTestId('chat-node-offline-badge-node-linux-off').textContent, '离线');
-  const offlineLinuxArchivedToggle = within(offlineLinuxGroup).getByTestId('chat-node-archived-toggle-node-linux-off');
-  assert.equal(offlineLinuxArchivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(offlineLinuxArchivedToggle.textContent?.includes('已归档 (1)'));
-
-  // 2. Win node group hosts its own nested `已归档 (1)`, collapsed by default.
-  const winGroup = screen.getByTestId('chat-node-group-node-win');
-  const winArchivedToggle = within(winGroup).getByTestId('chat-node-archived-toggle-node-win');
-  assert.equal(winArchivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(winArchivedToggle.textContent?.includes('已归档 (1)'));
+  // 1. In v3.4.0 flat channel sidebar, archived project groups across nodes are folded into a single collapsed `已归档` section.
+  const archivedToggle = screen.getByTestId('chat-archived-toggle');
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:win-archived')), false);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:linux-offline-archived')), false);
 
-  // 3. Collapsing the Win node hides its nested archived subsection too.
-  fireEvent.click(within(winGroup).getByTestId('chat-node-toggle-node-win'));
-  assert.equal(within(winGroup).getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'false');
-  assert.equal(Boolean(within(winGroup).queryByTestId('chat-node-archived-section-node-win')), false);
+  // 2. Expanding archived section reveals both Win and offline Linux archived projects (with offline badge on offline Linux).
+  fireEvent.click(archivedToggle);
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('chat-channel-item-project:win-archived'));
+  assert.equal(
+    screen.getByTestId('chat-channel-offline-badge-project:linux-offline-archived').textContent,
+    '离线',
+  );
 
-  // 4. Opening the Win archived channel auto-expands BOTH the Win parent node AND its nested `已归档 (1)`!
+  // 3. Re-collapsing and selecting an archived channel auto-expands the archived section and marks it active.
+  fireEvent.click(archivedToggle);
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
   rerender(
     <GroupChatChannelSidebar
       channels={channels}
@@ -484,8 +480,7 @@ test('GroupChatChannelSidebar nests archived project groups inside each paired n
       onStartDm={async () => null}
     />,
   );
-  assert.equal(screen.getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'true');
-  assert.equal(screen.getByTestId('chat-node-archived-toggle-node-win').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'true');
   assert.equal(
     screen.getByTestId('chat-channel-item-project:win-archived').getAttribute('data-active'),
     'true',

@@ -332,17 +332,35 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(Boolean(container.querySelector('button[title="tooltips.refresh"]')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-session-dm-sess-sidebar-1')), false);
 
-  // 2. Switching to Chat mode via Dockview sync shows minimalist "聊天" header + single "+ 发起单聊" button and no empty footer.
+  // 2. Switching to Chat mode via Dockview sync shows minimalist "消息" header + frameless "+" icon + always-visible search capsule and no empty footer.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
   });
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
+  assert.ok(screen.getByTestId('sidebar-search-bar'));
+  assert.equal(screen.getByTestId('sidebar-search-shortcut-hint').textContent, '/');
+  assert.equal(Boolean(screen.queryByTestId('sidebar-inline-search-toggle')), false);
+  const chatCapsuleInput = within(screen.getByTestId('sidebar-search-bar')).getByRole('textbox');
+  assert.equal(chatCapsuleInput.getAttribute('placeholder'), '搜索');
+  // D-P0-1: Cmd/Ctrl+K belongs exclusively to global CommandPalette and MUST NOT hijack focus into sidebar search.
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, metaKey: false, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, ctrlKey: false, bubbles: true, cancelable: true }));
+  });
+  assert.notEqual(document.activeElement, chatCapsuleInput);
+  // Pressing "/" focuses the permanent chat search capsule cleanly.
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+  });
+  assert.equal(document.activeElement, chatCapsuleInput);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
   assert.equal(Boolean(screen.queryByTestId('sidebar-chat-footer')), false);
   fireEvent.click(screen.getByTestId('sidebar-header-collapse-button'));
   assert.equal(onCollapseSidebar.mock.calls.length, 2);
   const newDmButtons = screen.getAllByTestId('chat-new-dm-button');
   assert.equal(newDmButtons.length, 1);
+  assert.equal(newDmButtons[0]?.textContent?.trim(), '');
   fireEvent.click(newDmButtons[0]!);
   assert.ok(screen.getByTestId('chat-new-dm-popover'));
   fireEvent.keyDown(document, { key: 'Escape' });
@@ -367,7 +385,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
   });
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
   assert.equal(
     screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday').getAttribute('data-active'),
@@ -382,7 +400,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'pokedex-board' } }));
   });
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
   fireEvent.click(screen.getByTestId('chat-channel-item-group'));
   assert.equal(mockOpenGroupChat.mock.calls.length, 3);
@@ -392,7 +410,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
   });
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
 
   // Switching back to Kanban returns drawer to unified Workbench mode.

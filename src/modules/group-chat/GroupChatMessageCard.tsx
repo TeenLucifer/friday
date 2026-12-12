@@ -53,7 +53,7 @@ import {
   useGroupChatOptional,
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
-import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
 import {
   buildInlineMentionPlan,
@@ -64,7 +64,6 @@ import { preprocessMathMarkdown } from '@/modules/group-chat/mathMarkdown';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
-  getPokemonEasterEggTitle,
   USER_RESERVED_POKEMON_ID,
 } from '@/modules/group-chat/pokemonAvatars';
 import {
@@ -80,9 +79,7 @@ import type { FridayMentionAttrs } from '@/modules/group-chat/tiptap/composerDoc
 import { useNodes } from '@/modules/nodes';
 import { api } from '@/shared/api';
 import {
-  formatPlatformDisplayName,
   getCurrentSelfPeerId,
-  isLocalNode,
   isRemoteNode,
   normalizePeerId,
 } from '@/shared/nodeRouting';
@@ -106,6 +103,8 @@ type GroupChatMessageCardProps = {
   message: GroupMessage;
   /** True when the previous message in the timeline came from the same sender within 3 minutes. */
   grouped?: boolean;
+  /** True in 1v1 DM channels where repeating the peer's sender name above every bubble is redundant. */
+  hideSenderName?: boolean;
   /** Optional session label resolved from live members for owner (`_friday`) messages whose raw `senderName` is bare `星期五`. */
   ownerSessionLabel?: string | null;
   /** Optional latest member display name resolved from channel participants when authoritative agent meta is temporarily unavailable. */
@@ -177,13 +176,17 @@ const COLLAPSED_BACKGROUND_MAX_HEIGHT_PX = 220;
 const OVERFLOW_TOLERANCE_PX = 6;
 
 const GROUP_MARKDOWN_PROSE_CLASS =
-  'group-chat-markdown prose prose-sm max-w-none break-words text-[13px] leading-relaxed text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[13px] prose-headings:font-semibold prose-p:my-1 prose-p:text-[13px] prose-blockquote:my-1.5 prose-blockquote:border-l-border prose-blockquote:text-[13px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:text-xs prose-li:text-[13px] prose-table:text-xs';
+  'group-chat-markdown prose prose-sm max-w-none break-words text-[14px] leading-[1.55] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[14px] prose-headings:font-semibold prose-p:my-1 prose-p:text-[14px] prose-blockquote:my-1.5 prose-blockquote:border-l-border prose-blockquote:text-[13.5px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:text-xs prose-li:text-[14px] prose-table:text-xs';
+
+const USER_MARKDOWN_PROSE_CLASS =
+  'group-chat-markdown prose prose-sm prose-invert max-w-none break-words text-[14px] leading-[1.55] text-white prose-headings:my-1.5 prose-headings:text-[14px] prose-headings:font-semibold prose-headings:text-white prose-p:my-1 prose-p:text-[14px] prose-p:text-white prose-strong:text-white prose-a:text-white prose-a:underline prose-blockquote:my-1.5 prose-blockquote:border-l-white/40 prose-blockquote:text-[13.5px] prose-blockquote:text-white/90 prose-code:rounded prose-code:bg-white/15 prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:text-white prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:bg-black/25 prose-pre:text-xs prose-li:text-[14px] prose-li:text-white prose-table:text-xs';
 
 type CollapsibleContentProps = {
   maxHeightPx: number;
   fadeFromClass: string;
   contentSignature: string;
   testId?: string;
+  variant?: 'default' | 'onPrimary';
   children: ReactNode;
 };
 
@@ -192,6 +195,7 @@ function CollapsibleContent({
   fadeFromClass,
   contentSignature,
   testId,
+  variant = 'default',
   children,
 }: CollapsibleContentProps) {
   // Tracks whether the user manually expanded an overflowing block in this card.
@@ -242,12 +246,20 @@ function CollapsibleContent({
       </div>
 
       {isOverflowing && (
-        <div className="mt-2 flex items-center justify-center border-t border-border/50 pt-2">
+        <div
+          className={`mt-2 flex items-center justify-center border-t pt-2 ${
+            variant === 'onPrimary' ? 'border-white/25' : 'border-border/50'
+          }`}
+        >
           <button
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10"
+            className={
+              variant === 'onPrimary'
+                ? 'inline-flex items-center gap-1 rounded-md border border-white/30 bg-white/15 px-3 py-0.5 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-white/25'
+                : 'inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10'
+            }
           >
             {expanded ? (
               <>
@@ -474,8 +486,8 @@ function BubbleAssetImage({
       }
       className={
         single
-          ? 'group relative block w-fit max-w-full min-w-0 overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md'
-          : 'group relative block shrink-0 overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md'
+          ? 'group relative block w-fit max-w-full min-w-0 overflow-hidden rounded-xl bg-black/[0.04] transition-opacity hover:opacity-95 dark:bg-white/[0.04]'
+          : 'group relative block shrink-0 overflow-hidden rounded-xl bg-black/[0.04] transition-opacity hover:opacity-95 dark:bg-white/[0.04]'
       }
     >
       <img
@@ -493,14 +505,15 @@ function BubbleAssetImage({
   );
 }
 
-/** Rendered by GroupChatPanel as decluttered Feishu/Linear-style chat bubbles with Pokémon & Poké Ball avatars. */
+/** Rendered by GroupChatPanel as minimal modern IM chat bubbles with clean solid fills, hover quick actions, and pixel Pokémon avatars. */
 export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   message,
   grouped = false,
+  hideSenderName = false,
   ownerSessionLabel = null,
   participantNameFallback = null,
   senderAvatarPokemonId = null,
-  senderLevel = null,
+  senderLevel: _senderLevel = null,
   agentAvatarIndex,
   resolvedMentions,
   mentionContext,
@@ -513,6 +526,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onMentionSender,
   highlighted = false,
 }: GroupChatMessageCardProps) {
+  void _senderLevel;
   const { nodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
   const groupChatContext = useGroupChatOptional();
   const effectiveAgentAvatarIndex = agentAvatarIndex ?? groupChatContext?.agentAvatarIndex ?? null;
@@ -522,6 +536,18 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const isSystem = message.senderType === 'system' || message.kind === 'system_fallback';
   const isReport = message.kind === 'report';
   const timeLabel = formatMessageTime(message.createdAt);
+  const [copiedHover, setCopiedHover] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
   const targetNodeId = normalizePeerId(message.nodeId, selfPeerId);
@@ -569,16 +595,6 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             message.sessionId,
           ).id
         );
-  const senderEasterEggTitle = getPokemonEasterEggTitle(resolvedSenderPokemonId);
-  const resolvedSenderLevel = (() => {
-    if (isUser || isSystem) return null;
-    const candidate = senderLevel ?? authoritativeAgentMeta?.level ?? null;
-    return typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1 && candidate <= 100
-      ? candidate
-      : null;
-  })();
-  const isMaxSenderLevel =
-    resolvedSenderLevel === 100 || Boolean(authoritativeAgentMeta?.isMaxLevel);
 
   const fallbackUserDisplayName = (() => {
     const pick = (raw?: string | null): string | null => {
@@ -633,9 +649,6 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     () => resolvedMentions ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext),
     [effectiveMentionContext, message.mentions, resolvedMentions],
   );
-  const ownerMachineBadge = isOwner && isRemoteNode(targetNodeId, selfPeerId)
-    ? resolveNodeMachineBadge(targetNodeId, message.nodeName, effectiveMentionContext.nodes)
-    : null;
 
   const isPureImageMessageCheck = !isReport && (
     (Array.isArray(message.attachments) && message.attachments.some((a) => a.kind === 'image'))
@@ -679,11 +692,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             data-testid={`group-message-mention-badge-${badge.id}`}
             data-mention-id={badge.id}
             className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none ${
-              badge.isAll
-                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                : badge.isUser || isUser
-                  ? 'bg-primary/20 text-primary'
-                  : 'bg-primary/10 text-primary'
+              isUser
+                ? 'bg-white/20 text-white'
+                : badge.isAll
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : 'bg-primary/12 text-primary'
             }`}
           >
             <span>@{badge.displayName}</span>
@@ -775,34 +788,12 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   }
   const isPureImageMessage = !isReport && assetImages.length > 0 && message.content.trim() === '[图片]';
 
-  const isRemoteSender = isRemoteNode(normalizeAvatarNodeId(targetNodeId), selfPeerId);
-  const matchedSenderNode = nodes.find(
-    (node) => normalizePeerId(node.id, selfPeerId) === normalizeAvatarNodeId(targetNodeId),
-  );
-  const compactRemoteLabel = (() => {
-    if (matchedSenderNode?.platform) {
-      return formatPlatformDisplayName(matchedSenderNode.platform, isRemoteSender);
-    }
-    const rawNodeName = message.nodeName?.trim() || '';
-    const probe = `${rawNodeName} ${targetNodeId || ''}`;
-    if (/mac|darwin|macbook|imac/i.test(probe)) {
-      return 'Mac';
-    }
-    if (/(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i.test(probe)) {
-      return 'Win';
-    }
-    if (/linux|ubuntu|debian|centos|arch|fedora|wsl|小新/i.test(probe)) {
-      return 'Linux';
-    }
-    return rawNodeName || targetNodeId;
-  })();
-  const sourceParts = authoritativeName
-    ? (isRemoteSender ? [compactRemoteLabel] : [])
-    : [
-        message.nodeName || (!isLocalNode(message.nodeId, selfPeerId) ? message.nodeId : '本机'),
-        message.taskTitle && message.taskTitle !== senderDisplayName ? message.taskTitle : null,
-      ].filter(Boolean);
-  const sourceLabel = sourceParts.join(' · ');
+  const sourceLabel = [
+    message.nodeName || (!isRemoteNode(normalizeAvatarNodeId(targetNodeId), selfPeerId) ? '本机' : targetNodeId),
+    message.taskTitle && message.taskTitle !== senderDisplayName ? message.taskTitle : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const resolvedUserSenderName =
     rawSenderName && rawSenderName !== '我'
@@ -1138,7 +1129,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           <div
             className={
               withTopBorder || assetImages.length > 0
-                ? 'mt-2 flex flex-wrap gap-1.5 border-t border-border/35 pt-2'
+                ? `mt-2 flex flex-wrap gap-1.5 border-t pt-2 ${
+                    isUser ? 'border-white/20' : 'border-black/[0.06] dark:border-white/[0.07]'
+                  }`
                 : 'mt-2 flex flex-wrap gap-1.5 pt-0.5'
             }
           >
@@ -1150,12 +1143,16 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   type="button"
                   title={`在工作区打开 ${path}`}
                   onClick={() => onOpenArtifact(path, nodeId)}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-background/85 px-2.5 py-1 font-mono text-[11px] text-foreground/90 shadow-sm transition-all hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
+                  className={`inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                    isUser
+                      ? 'bg-white/15 text-white hover:bg-white/25'
+                      : 'bg-black/[0.05] text-foreground/90 hover:bg-black/[0.09] dark:bg-white/[0.06] dark:hover:bg-white/[0.11]'
+                  }`}
                 >
                   {isImg ? (
-                    <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                    <ImageIcon className={`h-3.5 w-3.5 shrink-0 ${isUser ? 'text-white/90' : 'text-primary/80'}`} />
                   ) : (
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                    <FileCode2 className={`h-3.5 w-3.5 shrink-0 ${isUser ? 'text-white/90' : 'text-primary/80'}`} />
                   )}
                   <span className="truncate">{displayName}</span>
                 </button>
@@ -1298,7 +1295,84 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     );
   }
 
-  // 2. User-authored message: right-aligned primary bubble + right Poké Ball trainer avatar.
+  const handleTriggerMentionSender = () => {
+    if (!onMentionSender || !senderMentionId || isUser || isSystem) return;
+    onMentionSender({
+      id: senderMentionId,
+      label: senderDisplayName || dmTaskId || senderMentionId,
+      nodeTag: senderNodeTag,
+      nodeId: normalizedTargetNodeId,
+      taskId: dmTaskId || '',
+      sessionId: message.sessionId ?? null,
+      avatarPokemonId: resolvedSenderPokemonId,
+      isOwner,
+      isAll: false,
+    });
+  };
+
+  const handleTriggerHoverCopy = () => {
+    void copyTextToClipboard(fullCopyMarkdown);
+    setCopiedHover(true);
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = setTimeout(() => {
+      setCopiedHover(false);
+      copiedTimerRef.current = null;
+    }, 1500);
+  };
+
+  const renderHoverActionCapsule = () => {
+    if (isSystem) return null;
+    const canQuote = Boolean(onQuoteMessage);
+    const canMention = Boolean(!isUser && onMentionSender && senderMentionId);
+    return (
+      <div
+        data-testid={`group-message-hover-actions-${message.msgUid}`}
+        className={`pointer-events-none absolute -top-3.5 ${isUser ? 'right-2' : 'left-2'} z-20 inline-flex w-max whitespace-nowrap items-center gap-0.5 rounded-full bg-white/95 px-1.5 py-0.5 text-[11px] font-medium text-[#4B5563] opacity-0 shadow-md ring-1 ring-black/[0.06] backdrop-blur-sm transition-opacity duration-150 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 dark:bg-[#272A33]/95 dark:text-[#D1D5DB] dark:ring-white/[0.08]`}
+      >
+        {canQuote && (
+          <button
+            type="button"
+            data-testid={`group-message-hover-quote-${message.msgUid}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              handleTriggerQuoteReply();
+            }}
+            className="rounded-full px-2 py-0.5 transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] dark:hover:text-white"
+          >
+            引用
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid={`group-message-hover-copy-${message.msgUid}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            handleTriggerHoverCopy();
+          }}
+          className="rounded-full px-2 py-0.5 transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] dark:hover:text-white"
+        >
+          {copiedHover ? '已复制' : '复制'}
+        </button>
+        {canMention && (
+          <button
+            type="button"
+            data-testid={`group-message-hover-mention-${message.msgUid}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              handleTriggerMentionSender();
+            }}
+            className="rounded-full px-2 py-0.5 transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] dark:hover:text-white"
+          >
+            @TA
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  // 2. User-authored message: right-aligned pure solid blue bubble (zero avatar, zero name, zero easter-egg pill, zero border).
   if (isUser) {
     return (
       <article
@@ -1309,56 +1383,29 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         data-message-kind={message.kind}
         data-bubble-align="right"
         data-grouped={grouped ? 'true' : 'false'}
-        className={`flex w-full flex-col items-end gap-1 sm:flex-row sm:items-start sm:justify-end sm:gap-2.5 ${grouped ? '-mt-2' : ''} ${
-          highlighted ? 'rounded-xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+        className={`group/msg flex w-full justify-end ${grouped ? '-mt-1.5' : ''} ${
+          highlighted ? 'rounded-2xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
         }`}
       >
-        {grouped ? (
-          <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:order-2 sm:inline-block" />
-        ) : (
-          <PokeBallAvatar size="lg" className="mt-0.5 hidden sm:order-2 sm:inline-flex" />
-        )}
-
-        <div className="flex w-full max-w-[94%] min-w-0 flex-col items-end sm:order-1 sm:w-auto sm:max-w-[min(74%,640px)]">
-          {!grouped && (
-            <header className="mb-1 flex items-center justify-end gap-1.5 px-1 sm:gap-2">
-              {timeLabel && (
-                <time className="font-pixel text-[9px] text-muted-foreground/80" dateTime={message.createdAt}>
-                  {timeLabel}
-                </time>
-              )}
-              {senderEasterEggTitle && (
-                <span
-                  data-testid={`pokemon-easter-egg-badge-${message.msgUid}`}
-                  className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
-                >
-                  {senderEasterEggTitle}
-                </span>
-              )}
-              <span className="text-xs font-medium text-foreground/85">
-                {rawSenderName && rawSenderName !== '我'
-                  ? rawSenderName
-                  : cleanParticipantName || rawSenderName || '我'}
-              </span>
-              <PokeBallAvatar size="xs" className="sm:hidden" />
-            </header>
-          )}
+        <div className="relative flex w-auto max-w-[min(74%,640px)] min-w-0 flex-col items-end">
+          {renderHoverActionCapsule()}
 
           <div
             data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
-            className="w-fit max-w-full min-w-0 rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors"
+            className="w-fit max-w-full min-w-0 rounded-[16px] rounded-tr-[5px] bg-[#2563EB] px-4 py-2.5 text-[14px] leading-[1.55] text-white transition-colors"
           >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
               <CollapsibleContent
                 key={`content:${message.msgUid}`}
                 maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                fadeFromClass="from-background via-background/85"
+                fadeFromClass="from-[#2563EB] via-[#2563EB]/85"
                 contentSignature={message.content}
                 testId="group-message-body"
+                variant="onPrimary"
               >
-                <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                <div className={USER_MARKDOWN_PROSE_CLASS}>
                   <ReactMarkdown
                     remarkPlugins={REMARK_PLUGINS}
                     rehypePlugins={bodyRehypePlugins as never}
@@ -1378,18 +1425,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     );
   }
 
-  // 3. Owner (_friday) & Agent member messages: left-aligned Pokémon avatar + clean bubble.
+  // 3. Owner (_friday) & Agent member messages: 36px pixel Pokémon avatar + quiet gray name (group only) + borderless soft bubble.
   const hasRichBlock = isReport
     || message.content.includes('```')
     || message.content.includes('\n|')
     || message.content.includes('$$')
     || message.content.includes('\\[');
   const columnWidthClass = hasRichBlock
-    ? 'w-full sm:w-auto sm:max-w-[min(88%,780px)]'
-    : 'w-full sm:w-auto sm:max-w-[min(78%,680px)]';
-  const bubbleSurfaceClass = isOwner
-    ? 'border-border/70 border-l-2 border-l-primary/70 bg-card'
-    : 'border-border/60 bg-card';
+    ? 'w-auto max-w-[min(86%,780px)]'
+    : 'w-auto max-w-[min(76%,680px)]';
   const canOpenTerminal = Boolean(onOpenTerminal && dmTaskId);
   const canStartDm = Boolean(!canOpenTerminal && onStartDirectMessage && dmTaskId);
   const handleAvatarOrSenderClick = () => {
@@ -1423,6 +1467,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const senderActionTestId = canOpenTerminal
     ? `group-message-sender-terminal-${message.msgUid}`
     : `group-message-sender-dm-${message.msgUid}`;
+  const showSenderHeader = !grouped && (!hideSenderName || Boolean(message.needsUserAttention));
 
   return (
     <article
@@ -1433,15 +1478,14 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       data-message-kind={message.kind}
       data-bubble-align="left"
       data-grouped={grouped ? 'true' : 'false'}
-      data-mobile-fullwidth="true"
-      className={`flex w-full flex-col items-start gap-1 sm:flex-row sm:items-start sm:justify-start sm:gap-2.5 ${grouped ? '-mt-2' : ''} ${
-        highlighted ? 'rounded-xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+      className={`group/msg flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
+        highlighted ? 'rounded-2xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
       }`}
     >
       {grouped ? (
-        <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:inline-block" />
+        <span aria-hidden="true" className="h-9 w-9 shrink-0" />
       ) : (
-        <div className="mt-0.5 hidden w-8 shrink-0 flex-col items-center gap-0.5 sm:flex">
+        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center">
           {isActionableSender ? (
             <button
               type="button"
@@ -1449,7 +1493,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               title={senderActionTitle}
               aria-label={avatarActionAriaLabel}
               onClick={handleAvatarOrSenderClick}
-              className="shrink-0 cursor-pointer rounded-md transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+              className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
             >
               <PokemonAvatar
                 taskId={isOwner ? '_friday' : message.taskId}
@@ -1458,6 +1502,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 avatarPokemonId={resolvedAvatarPokemonId}
                 label={senderDisplayName || message.taskTitle}
                 size="lg"
+                boxClassName="h-9 w-9"
               />
             </button>
           ) : (
@@ -1468,209 +1513,120 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               avatarPokemonId={resolvedAvatarPokemonId}
               label={senderDisplayName || message.taskTitle}
               size="lg"
+              boxClassName="h-9 w-9"
             />
-          )}
-          {resolvedSenderLevel !== null && (
-            <span
-              data-testid="message-sender-level"
-              data-max-level={isMaxSenderLevel ? 'true' : 'false'}
-              className={`font-pixel select-none text-[8px] leading-none tabular-nums ${
-                isMaxSenderLevel
-                  ? 'text-amber-500 dark:text-amber-400'
-                  : 'text-muted-foreground/85'
-              }`}
-            >
-              Lv.{resolvedSenderLevel}
-            </span>
           )}
         </div>
       )}
 
-      <div className={`flex min-w-0 ${columnWidthClass} flex-col items-start`}>
-        {!grouped && (
-          <header className="mb-1 flex flex-wrap items-center gap-1.5 px-0.5">
-            <span
-              data-testid={`group-message-mobile-avatar-${message.msgUid}`}
-              className="inline-flex shrink-0 items-center gap-1 sm:hidden"
-            >
-              {isActionableSender ? (
+      <div className={`relative flex min-w-0 ${columnWidthClass} flex-col items-start`}>
+        {showSenderHeader && (
+          <header className="mb-1 flex items-center gap-1.5 px-0.5">
+            {!hideSenderName && (
+              isActionableSender ? (
                 <button
                   type="button"
+                  data-testid={senderActionTestId}
                   title={senderActionTitle}
-                  aria-label={avatarActionAriaLabel}
                   onClick={handleAvatarOrSenderClick}
-                  className="shrink-0 cursor-pointer rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                  className="cursor-pointer truncate text-[12px] font-medium text-muted-foreground/85 transition-colors hover:text-foreground"
                 >
-                  <PokemonAvatar
-                    taskId={isOwner ? '_friday' : message.taskId}
-                    nodeId={targetNodeId}
-                    sessionId={message.sessionId}
-                    avatarPokemonId={resolvedAvatarPokemonId}
-                    label={senderDisplayName || message.taskTitle}
-                    size="xs"
-                  />
+                  {senderDisplayName}
                 </button>
               ) : (
-                <PokemonAvatar
-                  taskId={isOwner ? '_friday' : message.taskId}
-                  nodeId={targetNodeId}
-                  sessionId={message.sessionId}
-                  avatarPokemonId={resolvedAvatarPokemonId}
-                  label={senderDisplayName || message.taskTitle}
-                  size="xs"
-                />
-              )}
-              {resolvedSenderLevel !== null && (
-                <span
-                  className={`font-pixel select-none text-[8px] leading-none tabular-nums ${
-                    isMaxSenderLevel
-                      ? 'text-amber-500 dark:text-amber-400'
-                      : 'text-muted-foreground/85'
-                  }`}
-                >
-                  Lv.{resolvedSenderLevel}
+                <span className="truncate text-[12px] font-medium text-muted-foreground/85">
+                  {senderDisplayName}
                 </span>
-              )}
-            </span>
-            {isActionableSender ? (
-              <button
-                type="button"
-                data-testid={senderActionTestId}
-                title={senderActionTitle}
-                onClick={handleAvatarOrSenderClick}
-                className="cursor-pointer truncate text-xs font-semibold text-foreground transition-colors hover:text-primary hover:underline"
-              >
-                {senderDisplayName}
-              </button>
-            ) : (
-              <span className="truncate text-xs font-semibold text-foreground">
-                {senderDisplayName}
-              </span>
-            )}
-
-            {senderEasterEggTitle && (
-              <span
-                data-testid={`pokemon-easter-egg-badge-${message.msgUid}`}
-                className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
-              >
-                {senderEasterEggTitle}
-              </span>
-            )}
-
-            {ownerMachineBadge && (
-              <span
-                data-testid={`group-message-owner-node-badge-${message.msgUid}`}
-                className="font-pixel rounded-sm bg-muted px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
-              >
-                {ownerMachineBadge}
-              </span>
-            )}
-
-            {!isOwner && sourceLabel && (
-              <button
-                type="button"
-                disabled={!message.taskId || !onFocusTask}
-                onClick={() => {
-                  if (message.taskId && onFocusTask) {
-                    onFocusTask(message.taskId, message.nodeId);
-                  }
-                }}
-                title={`点击定位到 ${sourceLabel}`}
-                className="max-w-[320px] truncate text-[11px] text-muted-foreground/80 transition-colors hover:text-primary disabled:cursor-default disabled:hover:text-muted-foreground/80"
-              >
-                · {sourceLabel}
-              </button>
+              )
             )}
 
             {message.needsUserAttention && (
-              <span className="rounded-sm bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-destructive">
+              <span className="rounded-md bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-destructive">
                 需关注
               </span>
-            )}
-
-            {timeLabel && (
-              <time className="font-pixel text-[9px] text-muted-foreground/75" dateTime={message.createdAt}>
-                {timeLabel}
-              </time>
             )}
           </header>
         )}
 
-        <div
-          data-testid={`group-message-bubble-${message.msgUid}`}
-          onContextMenu={handleBubbleContextMenu}
-          className={`w-fit max-w-full min-w-0 rounded-lg rounded-tl-sm border px-3.5 py-2 text-[13px] shadow-sm transition-colors ${bubbleSurfaceClass} ${
-            isReport ? 'min-w-[min(320px,100%)]' : ''
-          }`}
-        >
-          {renderStructuredMentionStrip()}
-          {isReport ? (
-            <div data-testid="group-report-card" className="space-y-2">
-              {message.background && (
-                <div className="rounded-lg border border-border/50 bg-background/60 px-3 py-2">
-                  <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    背景
-                  </div>
-                  <CollapsibleContent
-                    key={`bg:${message.msgUid}`}
-                    maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
-                    fadeFromClass="from-background via-background/85"
-                    contentSignature={message.background}
-                    testId="group-report-background"
-                  >
-                    <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground/90">
-                      {formatStructuredMentionPreview(message.background, effectiveMentionContext)}
-                    </p>
-                  </CollapsibleContent>
-                </div>
-              )}
+        <div className="relative max-w-full min-w-0">
+          {renderHoverActionCapsule()}
 
-              {message.conclusion && (
-                <div className="rounded-lg border border-border/50 bg-background/80 px-3 py-2">
-                  <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary">
-                    结论
-                  </div>
-                  <CollapsibleContent
-                    key={`conclusion:${message.msgUid}`}
-                    maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                    fadeFromClass="from-background via-background/85"
-                    contentSignature={message.conclusion}
-                    testId="group-report-conclusion"
-                  >
-                    <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                      <ReactMarkdown
-                        remarkPlugins={REMARK_PLUGINS}
-                        rehypePlugins={bodyRehypePlugins as never}
-                        components={MARKDOWN_COMPONENTS}
-                      >
-                        {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.conclusion))}
-                      </ReactMarkdown>
+          <div
+            data-testid={`group-message-bubble-${message.msgUid}`}
+            onContextMenu={handleBubbleContextMenu}
+            className={`w-fit max-w-full min-w-0 rounded-[16px] rounded-tl-[5px] bg-[var(--surface-bubble)] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors ${
+              isReport ? 'min-w-[min(320px,100%)]' : ''
+            }`}
+          >
+            {renderStructuredMentionStrip()}
+            {isReport ? (
+              <div data-testid="group-report-card" className="space-y-2">
+                {message.background && (
+                  <div className="rounded-xl bg-black/[0.04] px-3 py-2 dark:bg-white/[0.04]">
+                    <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      背景
                     </div>
-                  </CollapsibleContent>
-                </div>
-              )}
-            </div>
-          ) : !isPureImageMessage ? (
-            <CollapsibleContent
-              key={`content:${message.msgUid}`}
-              maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-              fadeFromClass="from-card via-card/90"
-              contentSignature={message.content}
-              testId="group-message-body"
-            >
-              <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                <ReactMarkdown
-                  remarkPlugins={REMARK_PLUGINS}
-                  rehypePlugins={bodyRehypePlugins as never}
-                  components={MARKDOWN_COMPONENTS}
-                >
-                  {preprocessMathMarkdown(message.content)}
-                </ReactMarkdown>
-              </div>
-            </CollapsibleContent>
-          ) : null}
+                    <CollapsibleContent
+                      key={`bg:${message.msgUid}`}
+                      maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
+                      fadeFromClass="from-[var(--surface-bubble)] via-[var(--surface-bubble)]"
+                      contentSignature={message.background}
+                      testId="group-report-background"
+                    >
+                      <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-foreground/90">
+                        {formatStructuredMentionPreview(message.background, effectiveMentionContext)}
+                      </p>
+                    </CollapsibleContent>
+                  </div>
+                )}
 
-          {renderArtifacts(!isReport && !isPureImageMessage)}
+                {message.conclusion && (
+                  <div className="rounded-xl bg-black/[0.04] px-3 py-2 dark:bg-white/[0.04]">
+                    <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary">
+                      结论
+                    </div>
+                    <CollapsibleContent
+                      key={`conclusion:${message.msgUid}`}
+                      maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+                      fadeFromClass="from-[var(--surface-bubble)] via-[var(--surface-bubble)]"
+                      contentSignature={message.conclusion}
+                      testId="group-report-conclusion"
+                    >
+                      <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                        <ReactMarkdown
+                          remarkPlugins={REMARK_PLUGINS}
+                          rehypePlugins={bodyRehypePlugins as never}
+                          components={MARKDOWN_COMPONENTS}
+                        >
+                          {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.conclusion))}
+                        </ReactMarkdown>
+                      </div>
+                    </CollapsibleContent>
+                  </div>
+                )}
+              </div>
+            ) : !isPureImageMessage ? (
+              <CollapsibleContent
+                key={`content:${message.msgUid}`}
+                maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+                fadeFromClass="from-[var(--surface-bubble)] via-[var(--surface-bubble)]"
+                contentSignature={message.content}
+                testId="group-message-body"
+              >
+                <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    rehypePlugins={bodyRehypePlugins as never}
+                    components={MARKDOWN_COMPONENTS}
+                  >
+                    {preprocessMathMarkdown(message.content)}
+                  </ReactMarkdown>
+                </div>
+              </CollapsibleContent>
+            ) : null}
+
+            {renderArtifacts(!isReport && !isPureImageMessage)}
+          </div>
         </div>
       </div>
       {contextMenuPortal}

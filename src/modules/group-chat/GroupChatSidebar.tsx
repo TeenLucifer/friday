@@ -34,7 +34,6 @@ import {
   readAvatarPokemonId,
   readChannelAvatar,
 } from '@/modules/group-chat/GroupChatAvatar';
-import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
 import {
   GroupChatComposer,
   type ComposerBusyActor,
@@ -130,7 +129,7 @@ export type GroupChatPanelProps = {
   isActive?: boolean;
 };
 
-function formatTimeDivider(iso: string): string {
+function formatTimeDivider(iso: string, isFirstOnToday = false): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
   const date = new Date(ts);
@@ -140,7 +139,7 @@ function formatTimeDivider(iso: string): string {
     date.getFullYear() === now.getFullYear()
     && date.getMonth() === now.getMonth()
     && date.getDate() === now.getDate();
-  if (sameDay) return time;
+  if (sameDay) return isFirstOnToday ? `今天 ${time}` : time;
   return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
 }
 
@@ -190,7 +189,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     unassignedTasks,
     memberNodes,
     agentAvatarIndex,
-    selectChannel,
     startDmChannel,
     refreshChannels,
     refreshMembers,
@@ -253,13 +251,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const effectiveActive = isActive ?? isOpen;
 
-  // Mobile-only slide-over channel drawer (desktop hosts GroupChatChannelSidebar inside the main left sidebar).
-  const [mobileChannelsOpen, setMobileChannelsOpen] = useState(false);
   // Controls the universal avatar picker modal when clicking the project group header avatar.
   const [projectAvatarPickerOpen, setProjectAvatarPickerOpen] = useState(false);
-  // Tracks whether the viewport is narrow (<768px) so the right members sidebar auto-collapses and opens as an overlay drawer.
+  // Tracks whether the desktop viewport is narrow (<768px) to default-collapse the right members panel without mobile nested overlays.
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(readIsNarrowViewport);
-  // Controls the overlay members drawer on narrow viewports without clobbering the desktop collapse preference.
   const [narrowMembersOpen, setNarrowMembersOpen] = useState<boolean>(false);
 
   useEffect(() => {
@@ -365,16 +360,52 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     setSearchFocusToken((token) => token + 1);
   }, [activeChannelId, clearChatMessageSearchRequest, pendingSearchRequest]);
   const handleToggleMembersSidebar = useCallback(() => {
+    setSearchPanelOpen(false);
     if (isNarrowViewport) {
+      if (narrowMembersOpen && rightSidebarTab !== 'members') {
+        setRightSidebarTab('members');
+        setAdHocFilesRoot(null);
+        return;
+      }
+      setRightSidebarTab('members');
+      setAdHocFilesRoot(null);
       setNarrowMembersOpen((prev) => !prev);
       return;
     }
+    if (!membersSidebarCollapsed && rightSidebarTab !== 'members') {
+      setRightSidebarTab('members');
+      setAdHocFilesRoot(null);
+      return;
+    }
+    setRightSidebarTab('members');
+    setAdHocFilesRoot(null);
     setMembersSidebarCollapsed((prev) => {
       const next = !prev;
       writeStoredMembersSidebarCollapsed(next);
       return next;
     });
-  }, [isNarrowViewport]);
+  }, [isNarrowViewport, membersSidebarCollapsed, narrowMembersOpen, rightSidebarTab]);
+  const handleToggleProjectFilesSidebar = useCallback(() => {
+    setSearchPanelOpen(false);
+    setAdHocFilesRoot(null);
+    if (isNarrowViewport) {
+      if (narrowMembersOpen && rightSidebarTab === 'files') {
+        setNarrowMembersOpen(false);
+        return;
+      }
+      setRightSidebarTab('files');
+      setNarrowMembersOpen(true);
+      return;
+    }
+    if (!membersSidebarCollapsed && rightSidebarTab === 'files') {
+      setMembersSidebarCollapsed(true);
+      writeStoredMembersSidebarCollapsed(true);
+      return;
+    }
+    setRightSidebarTab('files');
+    setMembersSidebarCollapsed(false);
+    writeStoredMembersSidebarCollapsed(false);
+  }, [isNarrowViewport, membersSidebarCollapsed, narrowMembersOpen, rightSidebarTab]);
   const handleCollapseMembersSidebar = useCallback(() => {
     setAdHocFilesRoot(null);
     if (isNarrowViewport) {
@@ -386,6 +417,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   }, [isNarrowViewport]);
   const handleOpenProjectFilesRoot = useCallback(
     (target: TaskContextDirectoryTarget) => {
+      setSearchPanelOpen(false);
       setAdHocFilesRoot(null);
       if (isNarrowViewport) {
         setNarrowMembersOpen(true);
@@ -400,6 +432,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   );
   const handleOpenAdHocFilesRoot = useCallback(
     (root: ProjectFilesRootItem) => {
+      setSearchPanelOpen(false);
       setAdHocFilesRoot(root);
       if (isNarrowViewport) {
         setNarrowMembersOpen(true);
@@ -415,6 +448,19 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const handleOpenDmPersonalDir = useCallback(
     (target: { name: string; path: string; nodeId?: string }) => {
       const normalizedNode = normalizePeerId(target.nodeId, selfPeerId);
+      const isRightOpen = isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed;
+      const isSamePersonalDirOpen = Boolean(
+        isRightOpen
+        && !searchPanelOpen
+        && rightSidebarTab === 'files'
+        && adHocFilesRoot
+        && normalizePeerId(adHocFilesRoot.nodeId, selfPeerId) === normalizedNode
+        && normalizePathKey(adHocFilesRoot.path) === normalizePathKey(target.path),
+      );
+      if (isSamePersonalDirOpen) {
+        handleCollapseMembersSidebar();
+        return;
+      }
       handleOpenAdHocFilesRoot({
         id: `personal-dir:${normalizedNode}:${normalizePathKey(target.path)}`,
         kind: 'project-dir',
@@ -423,7 +469,17 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         nodeId: normalizedNode,
       });
     },
-    [handleOpenAdHocFilesRoot, selfPeerId],
+    [
+      adHocFilesRoot,
+      handleCollapseMembersSidebar,
+      handleOpenAdHocFilesRoot,
+      isNarrowViewport,
+      membersSidebarCollapsed,
+      narrowMembersOpen,
+      rightSidebarTab,
+      searchPanelOpen,
+      selfPeerId,
+    ],
   );
   const handleRightTabChange = useCallback((nextTab: GroupChatRightSidebarTab) => {
     setRightSidebarTab(nextTab);
@@ -609,21 +665,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     sendMessage,
     onSentInActiveChannel: scroll.snapToBottomAfterSend,
   });
-
-  const handleSelectChannel = useCallback(
-    (channelId: string) => {
-      composer.resetComposerTransientState();
-      scroll.resetScrollOnChannelSwitch();
-      setMobileChannelsOpen(false);
-      setNarrowMembersOpen(false);
-      setProjectAvatarPickerOpen(false);
-      setSearchPanelOpen(false);
-      setSearchInitialQuery('');
-      setHighlightedMsgUid(null);
-      selectChannel(channelId);
-    },
-    [composer, scroll, selectChannel],
-  );
 
   const handleOpenArtifact = useCallback(
     (artifactPath: string, nodeId?: string) => {
@@ -912,25 +953,31 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     () => activeChannel.participants.filter((p) => p.kind !== 'user'),
     [activeChannel.participants],
   );
+  const activeProjectAgentParticipants = useMemo(() => {
+    if (!isProjectGroup || isArchivedProjectGroup) {
+      return agentParticipants;
+    }
+    return agentParticipants.filter((participant) => {
+      const pMeta = participant as typeof participant & { agentId?: string | null };
+      const keyParts = participant.key?.trim().startsWith('agent:') ? participant.key.trim().split(':') : [];
+      const agentId = pMeta.agentId?.trim() || (keyParts.length === 3 ? keyParts[2]?.trim() || null : null);
+      const rawTaskId = participant.taskId?.trim() || participant.key;
+      return !isArchivedAgentTarget(
+        {
+          nodeId: normalizePeerId(participant.nodeId, selfPeerId),
+          agentId,
+          taskId: rawTaskId,
+          sessionId: participant.sessionId,
+          key: participant.key,
+        },
+        agentAvatarIndex,
+      );
+    });
+  }, [agentAvatarIndex, agentParticipants, isArchivedProjectGroup, isProjectGroup, selfPeerId]);
   const projectGroupTarget = useMemo(
     () => (isProjectGroup ? resolveProjectChannelTarget(activeChannel) : null),
     [activeChannel, isProjectGroup],
   );
-
-  const activeProjectFilesPath = useMemo(() => {
-    if (!isProjectGroup || !membersSidebarOpen || rightSidebarTab !== 'files') return null;
-    if (selectedFilesRootPath) return selectedFilesRootPath;
-    if (!projectGroupTarget) return null;
-    const { tasks: nodeTasks } = getNodeTasksAndRepos(projectGroupTarget.nodeId);
-    return nodeTasks.find((task) => task.id === projectGroupTarget.taskId)?.taskDir ?? null;
-  }, [
-    getNodeTasksAndRepos,
-    isProjectGroup,
-    membersSidebarOpen,
-    projectGroupTarget,
-    rightSidebarTab,
-    selectedFilesRootPath,
-  ]);
 
   // Sync TasksContext focus whenever viewing or switching to a project group so cross-node
   // headers (e.g. a Win project group opened while activeNodeId stays on Mac) hydrate repos and Git badges.
@@ -1057,7 +1104,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const headerSubtitle = isProjectGroup
     ? isArchivedProjectGroup
       ? `${agentParticipants.length > 0 ? `${agentParticipants.length} 位历史成员 · ` : ''}已结项项目群`
-      : `${agentParticipants.length > 0 ? `${agentParticipants.length} 位项目成员 · ` : ''}项目专属群聊`
+      : `${activeProjectAgentParticipants.length > 0 ? `${activeProjectAgentParticipants.length} 位项目成员 · ` : ''}项目专属群聊`
     : isMainGroup
       ? `${onlineMemberCount} 位在线 · 全员协作总群`
       : isTransparentAgentDm
@@ -1287,8 +1334,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const names = items.map((item) => item.displayName);
       const label =
         items.length <= 2
-          ? `${names.join('、')} 正在处理中…`
-          : `${names.slice(0, 2).join('、')} 等 ${items.length} 位正在处理中…`;
+          ? `${names.join('、')} 正在输入…`
+          : `${names.slice(0, 2).join('、')} 等 ${items.length} 位正在输入…`;
       return { items, label };
     }
 
@@ -1326,8 +1373,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const names = items.map((item) => item.displayName);
       const label =
         items.length <= 2
-          ? `${names.join('、')} 正在处理中…`
-          : `${names.slice(0, 2).join('、')} 等 ${items.length} 位正在处理中…`;
+          ? `${names.join('、')} 正在输入…`
+          : `${names.slice(0, 2).join('、')} 等 ${items.length} 位正在输入…`;
       return { items, label };
     }
 
@@ -1365,8 +1412,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     }
     if (matchedItems.length === 0) return null;
     const label = isTransparentAgentDm
-      ? `${matchedItems.map((item) => item.displayName).join('、')} 正在处理中…`
-      : '对方正在处理中…';
+      ? `${matchedItems.map((item) => item.displayName).join('、')} 正在输入…`
+      : '对方正在输入…';
     return { items: matchedItems, label };
   }, [
     activeChannel.id,
@@ -1470,45 +1517,16 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     <section
       data-testid="group-chat-panel"
       aria-label="FRIDAY 聊天工作区"
-      className="relative flex h-full w-full overflow-hidden bg-background text-foreground"
+      className="relative flex h-full w-full overflow-hidden bg-[var(--surface-chat)] text-foreground"
     >
-      {mobileChannelsOpen && (
-        <div
-          data-testid="mobile-chat-channels-drawer"
-          className="fixed inset-0 z-40 flex md:hidden"
-        >
-          <div
-            aria-hidden="true"
-            onClick={() => setMobileChannelsOpen(false)}
-            className="absolute inset-0 bg-black/45 backdrop-blur-[1px]"
-          />
-          <div className="relative z-10 h-full w-[260px] max-w-[82vw] bg-card shadow-2xl">
-            <GroupChatChannelSidebar
-              channels={channels}
-              activeChannelId={activeChannelId}
-              members={members}
-              unassignedTasks={unassignedTasks}
-              nodes={effectiveMemberNodes}
-              agentAvatarIndex={agentAvatarIndex}
-              onlineMemberCount={onlineMemberCount}
-              messagesByChannel={messagesByChannel}
-              draftsByChannel={composer.draftsByChannel}
-              onSelectChannel={handleSelectChannel}
-              onStartDm={async (target) => {
-                setMobileChannelsOpen(false);
-                return startDmChannel(target);
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      <div className="flex min-w-0 flex-1 flex-col bg-background">
+      <div className="flex min-w-0 flex-1 flex-col bg-[var(--surface-chat)]">
         <GroupChatHeader
           activeChannel={activeChannel}
           activeChannelId={activeChannelId}
           channelDisplay={channelDisplay}
           headerSubtitle={headerSubtitle}
+          busyStatus={isArchivedProjectGroup || isOwnerOffline ? null : busyStatus}
+          groupMemberCount={isProjectGroup ? activeProjectAgentParticipants.length : onlineMemberCount}
           members={members}
           nodes={effectiveMemberNodes}
           agentAvatarIndex={agentAvatarIndex}
@@ -1521,23 +1539,23 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           isTransparentAgentDm={isTransparentAgentDm}
           isActiveDmPinned={isActiveDmPinned}
           membersSidebarOpen={membersSidebarOpen}
-          mobileChannelsOpen={mobileChannelsOpen}
+          rightSidebarTab={rightSidebarTab}
+          mobileChannelsOpen={false}
           connectionStatus={connectionStatus}
           projectGroupTarget={projectGroupTarget}
           primaryDmTarget={primaryDmTarget}
           dmPersonalContext={dmPersonalContext}
           isDmPersonalDirActive={isDmPersonalDirActive}
-          onToggleMobileChannels={() => setMobileChannelsOpen((prev) => !prev)}
+          onToggleMobileChannels={() => undefined}
           onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
           onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
           onToggleRepoDrawer={handleOpenDmPersonalDir}
           onOpenTaskFile={workspaceActions.openTaskFile}
           onToggleMembersSidebar={handleToggleMembersSidebar}
+          onToggleFilesSidebar={handleToggleProjectFilesSidebar}
           onToggleChannelPin={toggleChannelPin}
           onOpenMessageTerminal={handleOpenMessageTerminal}
           onResumeAutoWakeup={resumeAutoWakeup}
-          onOpenProjectFilesRoot={handleOpenProjectFilesRoot}
-          activeProjectFilesPath={activeProjectFilesPath}
           searchPanelOpen={searchPanelOpen}
           onToggleSearchPanel={() => {
             setSearchPanelOpen((prev) => {
@@ -1579,9 +1597,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             onPointerDown={scroll.handleMessageListPointerDown}
             onKeyDown={scroll.handleMessageListKeyDown}
             data-testid="group-chat-message-list"
-            className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 sm:px-6 sm:py-4"
+            className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--surface-chat)] px-5 py-4 sm:px-7"
           >
-            <div ref={scroll.messageListInnerRef} className="flex w-full flex-col gap-3">
+            <div ref={scroll.messageListInnerRef} className="flex w-full flex-col gap-3.5">
               <div ref={scroll.topSentinelRef} aria-hidden="true" className="h-px w-full shrink-0" />
 
               {effectiveIsLoadingOlder ? (
@@ -1638,20 +1656,16 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                     && gapMs <= CONSECUTIVE_GROUP_WINDOW_MS
                     && isSameSender(prev, message),
                   );
-                  const dividerLabel = showTimeDivider ? formatTimeDivider(message.createdAt) : '';
+                  const dividerLabel = showTimeDivider ? formatTimeDivider(message.createdAt, index === 0) : '';
 
                   return (
                     <Fragment key={message.msgUid}>
                       {dividerLabel && (
                         <div
                           data-testid="group-time-divider"
-                          className="flex justify-center py-1"
+                          className="flex justify-center py-1.5"
                         >
-                          <span
-                            className={`rounded-sm bg-muted/65 px-2.5 py-0.5 text-[10px] text-muted-foreground/85 ${
-                              /^[0-9:\s/APMapm-]+$/.test(dividerLabel) ? 'font-pixel text-[9px]' : 'font-mono'
-                            }`}
-                          >
+                          <span className="text-[11px] font-normal tabular-nums text-muted-foreground/55">
                             {dividerLabel}
                           </span>
                         </div>
@@ -1659,6 +1673,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                       <GroupChatMessageCard
                         message={message}
                         grouped={grouped}
+                        hideSenderName={!isGroupChannel && !isTransparentAgentDm}
                         ownerSessionLabel={
                           message.senderType === 'owner' && message.sessionId
                             ? (
@@ -1789,12 +1804,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         <GroupChatComposer
           activeChannel={activeChannel}
           channelDisplay={channelDisplay}
-          members={members}
-          agentAvatarIndex={agentAvatarIndex}
-          busyChannelByMember={busyChannelByMember}
-          busyStatus={busyStatus}
-          isProjectGroup={isProjectGroup}
-          isMainGroup={isMainGroup}
           isTransparentAgentDm={isTransparentAgentDm}
           isReadOnly={isComposerReadOnly}
           readOnlyReason={composerReadOnlyReason}
@@ -1828,7 +1837,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onFileInputChange={composer.handleFileInputChange}
           onPreviewPendingImage={composer.openPreviewPendingImage}
           onRemovePendingImage={composer.handleRemovePendingImage}
-          onTriggerAtMention={composer.triggerAtMentionPicker}
           onSend={() => {
             if (isHistoryBrowseMode) {
               exitHistoryBrowse?.();
@@ -1839,108 +1847,44 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       </div>
 
       {searchPanelOpen && (
-        isNarrowViewport ? (
-          <div
-            data-testid="mobile-chat-search-drawer"
-            className="fixed inset-0 z-40 flex justify-end md:hidden"
-          >
-            <div
-              aria-hidden="true"
-              onClick={() => setSearchPanelOpen(false)}
-              className="absolute inset-0 bg-black/45 backdrop-blur-[1px]"
-            />
-            <div className="relative z-10 flex h-full max-w-[90vw] bg-card shadow-2xl">
-              <GroupChatSearchPanel
-                open
-                channelId={activeChannelId}
-                channelTitle={channelDisplay.title}
-                initialQuery={searchInitialQuery}
-                focusToken={searchFocusToken}
-                senderOptions={searchSenderOptions}
-                mentionContext={messageMentionContext}
-                onJumpToMessage={handleJumpToSearchMessage}
-                onClose={() => setSearchPanelOpen(false)}
-              />
-            </div>
-          </div>
-        ) : (
-          <GroupChatSearchPanel
-            open
-            channelId={activeChannelId}
-            channelTitle={channelDisplay.title}
-            initialQuery={searchInitialQuery}
-            focusToken={searchFocusToken}
-            senderOptions={searchSenderOptions}
-            mentionContext={messageMentionContext}
-            onJumpToMessage={handleJumpToSearchMessage}
-            onClose={() => setSearchPanelOpen(false)}
-          />
-        )
+        <GroupChatSearchPanel
+          open
+          channelId={activeChannelId}
+          channelTitle={channelDisplay.title}
+          initialQuery={searchInitialQuery}
+          focusToken={searchFocusToken}
+          senderOptions={searchSenderOptions}
+          mentionContext={messageMentionContext}
+          onJumpToMessage={handleJumpToSearchMessage}
+          onClose={() => setSearchPanelOpen(false)}
+        />
       )}
 
       {membersSidebarOpen && !searchPanelOpen && (
-        isNarrowViewport ? (
-          <div
-            data-testid="mobile-chat-members-drawer"
-            className="fixed inset-0 z-40 flex justify-end md:hidden"
-          >
-            <div
-              aria-hidden="true"
-              data-testid="mobile-chat-members-backdrop"
-              onClick={handleCollapseMembersSidebar}
-              className="absolute inset-0 bg-black/45 backdrop-blur-[1px]"
-            />
-            <div className="relative z-10 flex h-full max-w-[82vw] bg-card shadow-2xl">
-              <GroupChatMembersSidebar
-                activeChannel={activeChannel}
-                members={members}
-                unassignedTasks={unassignedTasks}
-                nodes={effectiveMemberNodes}
-                agentAvatarIndex={agentAvatarIndex}
-                isLoading={isLoadingMembers}
-                onStartDm={startDmChannel}
-                onOpenTerminal={handleOpenMemberTerminal}
-                onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
-                onFocusTask={handleFocusTask}
-                onCollapse={handleCollapseMembersSidebar}
-                activeTab={rightSidebarTab}
-                onActiveTabChange={handleRightTabChange}
-                selectedFilesRootPath={selectedFilesRootPath}
-                onSelectedFilesRootPathChange={handleSelectedFilesRootPathChange}
-                onInsertFileReference={isComposerReadOnly ? undefined : composer.insertTextIntoComposer}
-                onOpenTaskFile={workspaceActions.openTaskFile}
-                onOpenAdHocFilesRoot={handleOpenAdHocFilesRoot}
-                adHocFilesRoot={adHocFilesRoot}
-                isPanelActive={effectiveActive}
-                isComposerReadOnly={isComposerReadOnly}
-              />
-            </div>
-          </div>
-        ) : (
-          <GroupChatMembersSidebar
-            activeChannel={activeChannel}
-            members={members}
-            unassignedTasks={unassignedTasks}
-            nodes={effectiveMemberNodes}
-            agentAvatarIndex={agentAvatarIndex}
-            isLoading={isLoadingMembers}
-            onStartDm={startDmChannel}
-            onOpenTerminal={handleOpenMemberTerminal}
-            onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
-            onFocusTask={handleFocusTask}
-            onCollapse={handleCollapseMembersSidebar}
-            activeTab={rightSidebarTab}
-            onActiveTabChange={handleRightTabChange}
-            selectedFilesRootPath={selectedFilesRootPath}
-            onSelectedFilesRootPathChange={handleSelectedFilesRootPathChange}
-            onInsertFileReference={isComposerReadOnly ? undefined : composer.insertTextIntoComposer}
-            onOpenTaskFile={workspaceActions.openTaskFile}
-            onOpenAdHocFilesRoot={handleOpenAdHocFilesRoot}
-            adHocFilesRoot={adHocFilesRoot}
-            isPanelActive={effectiveActive}
-            isComposerReadOnly={isComposerReadOnly}
-          />
-        )
+        <GroupChatMembersSidebar
+          activeChannel={activeChannel}
+          members={members}
+          unassignedTasks={unassignedTasks}
+          nodes={effectiveMemberNodes}
+          agentAvatarIndex={agentAvatarIndex}
+          isLoading={isLoadingMembers}
+          onStartDm={startDmChannel}
+          onOpenTerminal={handleOpenMemberTerminal}
+          onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
+          onFocusTask={handleFocusTask}
+          onCollapse={handleCollapseMembersSidebar}
+          activeTab={rightSidebarTab}
+          onActiveTabChange={handleRightTabChange}
+          selectedFilesRootPath={selectedFilesRootPath}
+          onSelectedFilesRootPathChange={handleSelectedFilesRootPathChange}
+          onInsertFileReference={isComposerReadOnly ? undefined : composer.insertTextIntoComposer}
+          onOpenTaskFile={workspaceActions.openTaskFile}
+          onOpenProjectFilesRoot={handleOpenProjectFilesRoot}
+          onOpenAdHocFilesRoot={handleOpenAdHocFilesRoot}
+          adHocFilesRoot={adHocFilesRoot}
+          isPanelActive={effectiveActive}
+          isComposerReadOnly={isComposerReadOnly}
+        />
       )}
 
       {composer.previewPendingImage && (

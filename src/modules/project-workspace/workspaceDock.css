@@ -3,37 +3,37 @@
 .workspace-dockview,
 .workspace-dockview .dockview-theme-dracula,
 .workspace-dockview .dockview-theme-light {
-  --dv-tabs-and-actions-container-height: 40px;
+  --dv-tabs-and-actions-container-height: 36px;
   --dv-tabs-and-actions-container-font-size: 12px;
-  --dv-group-view-background-color: hsl(var(--background));
-  --dv-tabs-and-actions-container-background-color: hsl(var(--card));
-  --dv-activegroup-visiblepanel-tab-background-color: hsl(var(--background));
+  --dv-group-view-background-color: var(--surface-chat, hsl(var(--background)));
+  --dv-tabs-and-actions-container-background-color: var(--surface-chat, hsl(var(--background)));
+  --dv-activegroup-visiblepanel-tab-background-color: transparent;
   --dv-activegroup-hiddenpanel-tab-background-color: transparent;
-  --dv-inactivegroup-visiblepanel-tab-background-color: hsl(var(--background));
+  --dv-inactivegroup-visiblepanel-tab-background-color: transparent;
   --dv-inactivegroup-hiddenpanel-tab-background-color: transparent;
   --dv-activegroup-visiblepanel-tab-color: hsl(var(--foreground));
-  --dv-activegroup-hiddenpanel-tab-color: hsl(var(--muted-foreground));
-  --dv-inactivegroup-visiblepanel-tab-color: hsl(var(--foreground) / 0.85);
-  --dv-inactivegroup-hiddenpanel-tab-color: hsl(var(--muted-foreground));
-  --dv-tab-divider-color: hsl(var(--border) / 0.5);
-  --dv-separator-border: hsl(var(--border) / 0.7);
-  --dv-sash-color: hsl(var(--border) / 0.8);
-  --dv-active-sash-color: hsl(var(--primary));
-  --dv-paneview-header-border-color: hsl(var(--border) / 0.7);
-  --dv-tabs-container-scrollbar-color: hsl(var(--border));
-  --dv-drag-over-background-color: hsl(var(--primary) / 0.15);
-  --dv-drag-over-border-color: hsl(var(--primary) / 0.5);
-  --dv-floating-box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  --dv-activegroup-hiddenpanel-tab-color: hsl(var(--muted-foreground) / 0.8);
+  --dv-inactivegroup-visiblepanel-tab-color: hsl(var(--foreground) / 0.8);
+  --dv-inactivegroup-hiddenpanel-tab-color: hsl(var(--muted-foreground) / 0.75);
+  --dv-tab-divider-color: transparent;
+  --dv-separator-border: var(--surface-hairline, hsl(var(--border) / 0.45));
+  --dv-sash-color: var(--surface-hairline, hsl(var(--border) / 0.55));
+  --dv-active-sash-color: hsl(var(--primary) / 0.7);
+  --dv-paneview-header-border-color: var(--surface-hairline, hsl(var(--border) / 0.45));
+  --dv-tabs-container-scrollbar-color: hsl(var(--border) / 0.6);
+  --dv-drag-over-background-color: hsl(var(--primary) / 0.12);
+  --dv-drag-over-border-color: hsl(var(--primary) / 0.4);
+  --dv-floating-box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
 }
 
 .workspace-dockview .dv-tabs-and-actions-container {
-  border-bottom: 1px solid hsl(var(--border) / 0.7);
+  border-bottom: 1px solid var(--surface-hairline, hsl(var(--border) / 0.4));
   box-shadow: none;
 }
 
 .workspace-dockview .dv-tab {
   position: relative;
-  min-width: 112px;
+  min-width: 104px;
   max-width: 240px;
   padding-inline: 12px;
   box-shadow: none;
@@ -43,23 +43,23 @@
 
 .workspace-dockview .dv-tab:hover:not(.dv-active-tab) {
   color: hsl(var(--foreground));
-  background-color: hsl(var(--accent) / 0.5);
+  background-color: var(--surface-hover, hsl(var(--accent) / 0.45));
 }
 
 .workspace-dockview .dv-tab.dv-active-tab {
-  box-shadow: inset 0 1px 0 0 hsl(var(--foreground) / 0.06);
+  box-shadow: none;
 }
 
 .workspace-dockview .dv-tab.dv-active-tab::after {
   content: '';
   position: absolute;
-  left: 2px;
-  right: 2px;
+  left: 12px;
+  right: 12px;
   bottom: 0;
-  height: 2px;
-  border-radius: 0;
-  background-color: hsl(var(--primary));
-  box-shadow: 0 -1px 0 0 hsl(var(--primary) / 0.25);
+  height: 1.5px;
+  border-radius: 9999px;
+  background-color: hsl(var(--primary) / 0.7);
+  box-shadow: none;
 }
 
 .workspace-dockview .dv-default-tab-content {
@@ -69,19 +69,5 @@
 }
 
 .workspace-dockview .dv-content-container {
-  overflow: hidden;
-}
-
-/* Mobile single-view mode: hide the secondary Dockview tab bar so top chrome stays single-row. */
-.workspace-dockview-mobile,
-.workspace-dockview-mobile .dockview-theme-dracula,
-.workspace-dockview-mobile .dockview-theme-light {
-  --dv-tabs-and-actions-container-height: 0px;
-}
-
-.workspace-dockview-mobile .dv-tabs-and-actions-container {
-  display: none;
-  height: 0;
-  border-bottom: 0;
   overflow: hidden;
 }

@@ -154,12 +154,6 @@ describe('v3.0.2 Track 3B (B40-F1/F2/F3): image upload cap, outer paste fallback
         secondaryAgent: null,
         focusAgent: dmChannel.participants[1]!,
       },
-      members: [],
-      agentAvatarIndex: EMPTY_AGENT_AVATAR_INDEX,
-      busyChannelByMember: new Map<string, string>(),
-      busyStatus: null,
-      isProjectGroup: false,
-      isMainGroup: false,
       isTransparentAgentDm: false,
       errorBannerMessage: null,
       activeDraft: EMPTY_CHANNEL_DRAFT,
@@ -187,7 +181,6 @@ describe('v3.0.2 Track 3B (B40-F1/F2/F3): image upload cap, outer paste fallback
       onFileInputChange: vi.fn(),
       onPreviewPendingImage: vi.fn(),
       onRemovePendingImage: vi.fn(),
-      onTriggerAtMention: vi.fn(),
       onSend: vi.fn(),
     };
 

@@ -76,20 +76,46 @@ export default defineConfig(({ mode }) => {
       chunkSizeWarningLimit: 1000,
       rollupOptions: {
         input: fileURLToPath(new URL('./index.html', import.meta.url)),
+        treeshake: {
+          // Keep CSS assets (including `?inline`/`?url` queries) and i18n init side effects;
+          // other `src/modules/**` TypeScript modules are kept side-effect-free so mobile bundles
+          // cleanly tree-shake desktop-only workspace dependencies.
+          moduleSideEffects(id) {
+            const normalized = id.replace(/\\/g, '/')
+            if (
+              normalized.includes('/node_modules/')
+              || /\.css(?:$|\?)/.test(normalized)
+              || normalized.includes('/src/modules/i18n/')
+            ) {
+              return true
+            }
+            if (normalized.includes('/src/modules/') && /\.[cm]?tsx?$/.test(normalized)) {
+              return false
+            }
+            return true
+          }
+        },
         output: {
-          manualChunks: {
-            'vendor-react': ['react', 'react-dom', 'react-router-dom'],
-            'vendor-codemirror': [
-              '@uiw/react-codemirror',
-              '@codemirror/lang-css',
-              '@codemirror/lang-html',
-              '@codemirror/lang-javascript',
-              '@codemirror/lang-json',
-              '@codemirror/lang-markdown',
-              '@codemirror/lang-python',
-              '@codemirror/theme-one-dark'
-            ],
-            'vendor-xterm': ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-clipboard', '@xterm/addon-webgl']
+          manualChunks(id) {
+            const normalized = id.replace(/\\/g, '/')
+            if (
+              normalized.includes('/node_modules/react/')
+              || normalized.includes('/node_modules/react-dom/')
+              || normalized.includes('/node_modules/react-router/')
+              || normalized.includes('/node_modules/react-router-dom/')
+              || normalized.includes('/node_modules/scheduler/')
+            ) {
+              return 'vendor-react'
+            }
+            if (
+              normalized.includes('/node_modules/@uiw/react-codemirror/')
+              || normalized.includes('/node_modules/@codemirror/')
+            ) {
+              return 'vendor-codemirror'
+            }
+            if (normalized.includes('/node_modules/@xterm/')) {
+              return 'vendor-xterm'
+            }
           }
         }
       }

@@ -992,3 +992,22 @@ export type QuotaResponse = {
   queriedAt: string;
   cached: boolean;
 };
+
+// --- Mobile IM PWA (FRIDAY v3.4.0) ---
+
+/** Target descriptor passed when opening a read-only attachment/chat file preview on mobile. */
+export type MobileFilePreviewTarget = {
+  filePath: string;
+  nodeId: string;
+  title: string;
+  channelId: string;
+};
+
+/** Single-column drill-down route stack entries for FRIDAY v3.4.0 mobile IM web/PWA. */
+export type MobileRouteView =
+  | { kind: 'list' }
+  | { kind: 'chat'; channelId: string; highlightMsgUid?: string }
+  | { kind: 'info'; channelId: string }
+  | { kind: 'search'; channelId?: string }
+  | { kind: 'file-preview'; filePath: string; nodeId: string; title: string; channelId: string }
+  | { kind: 'observer-list' };

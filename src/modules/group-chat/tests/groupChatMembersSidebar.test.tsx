@@ -284,14 +284,17 @@ test('GroupChatMembersSidebar supports left-edge drag resize, clamping, localSto
   assert.equal(handle.getAttribute('aria-orientation'), 'vertical');
   assert.equal(handle.getAttribute('aria-valuenow'), String(DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH));
 
-  // Drag left by 100px -> widens from 228px to 328px and persists on pointerup/mouseup.
+  // Drag left by 100px -> widens from 260px to 360px and persists on pointerup/mouseup.
   fireEvent(handle, new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 400 }));
   fireEvent(window, new MouseEvent('pointermove', { bubbles: true, clientX: 300 }));
-  assert.equal(aside.style.width, '328px');
+  assert.equal(aside.style.width, `${DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH + 100}px`);
   fireEvent(window, new MouseEvent('pointerup', { bubbles: true, clientX: 300 }));
-  assert.equal(window.localStorage.getItem(CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY), '328');
+  assert.equal(
+    window.localStorage.getItem(CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY),
+    String(DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH + 100),
+  );
 
-  // Remount restores persisted width (328px) from localStorage.
+  // Remount restores persisted width (360px) from localStorage.
   firstRender.unmount();
   const secondRender = render(
     <GroupChatMembersSidebar
@@ -306,7 +309,7 @@ test('GroupChatMembersSidebar supports left-edge drag resize, clamping, localSto
   );
   const restoredAside = screen.getByTestId('group-chat-members-sidebar');
   const restoredHandle = screen.getByTestId('group-chat-members-resize-handle');
-  assert.equal(restoredAside.style.width, '328px');
+  assert.equal(restoredAside.style.width, `${DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH + 100}px`);
 
   // Clamps to MAX (420) when dragged far left, and MIN (180) when dragged far right.
   fireEvent(restoredHandle, new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 500 }));
@@ -470,7 +473,7 @@ test('Archived project group keeps readonly badge in header without online-count
     />,
   );
 
-  assert.equal(screen.getByTestId('project-group-members-heading').textContent, '历史成员 (2)');
+  assert.equal(screen.getByTestId('project-group-members-heading').textContent, '历史成员 2');
   assert.equal(screen.getByTestId('project-group-members-readonly-badge').textContent, '只读');
   assert.equal(screen.queryByTestId('chat-members-online-count'), null);
 });

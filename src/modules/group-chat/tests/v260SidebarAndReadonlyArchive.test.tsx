@@ -169,22 +169,17 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
     />,
   );
 
-  // 1. Local node has ONLY a project group -> NO redundant `私聊` section!
-  const localGroup = screen.getByTestId('chat-node-group-local');
-  assert.ok(within(localGroup).getByTestId('chat-node-projects-section-local'));
-  assert.equal(within(localGroup).queryByTestId('chat-node-dms-section-local'), null);
-
-  // 2. Win node shows project group above `私聊` section; empty unread DM (`固拉多`) is hidden while inactive,
+  // 1. Flat list displays local & remote active channels without redundant node group headings; empty unread DM (`固拉多`) is hidden while inactive,
   //    while non-empty DM (`Win 算法 2 号`) renders with authoritative latest name (stripping stale `我 ↔ 老算法名字`).
-  const winGroup = screen.getByTestId('chat-node-group-node-win');
-  assert.ok(within(winGroup).getByTestId('chat-node-projects-section-node-win'));
-  assert.ok(within(winGroup).getByTestId('chat-node-dms-heading-node-win').textContent?.includes('私聊'));
-  assert.equal(within(winGroup).queryByTestId(`chat-channel-item-${emptyWinDm.id}`), null);
-  const algoRow = within(winGroup).getByTestId(`chat-channel-item-${activeWinDm.id}`);
+  const flatList = screen.getByTestId('chat-flat-channel-list');
+  assert.ok(within(flatList).getByTestId(`chat-channel-item-${localProjectOnly.id}`));
+  assert.ok(within(flatList).getByTestId(`chat-channel-item-${winProject.id}`));
+  assert.equal(within(flatList).queryByTestId(`chat-channel-item-${emptyWinDm.id}`), null);
+  const algoRow = within(flatList).getByTestId(`chat-channel-item-${activeWinDm.id}`);
   assert.ok(algoRow.textContent?.includes('Win 算法 2 号'));
   assert.equal(algoRow.textContent?.includes('我 ↔'), false);
 
-  // 3. Opening the empty DM temporarily shows it inside `私聊` with latest authoritative name `固拉多`.
+  // 3. Opening the empty DM temporarily shows it in the flat list with latest authoritative name `固拉多`.
   rerender(
     <GroupChatChannelSidebar
       channels={channels}
@@ -198,9 +193,7 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
       onStartDm={async () => null}
     />,
   );
-  const tempGroudonRow = within(screen.getByTestId('chat-node-group-node-win')).getByTestId(
-    `chat-channel-item-${emptyWinDm.id}`,
-  );
+  const tempGroudonRow = screen.getByTestId(`chat-channel-item-${emptyWinDm.id}`);
   assert.ok(tempGroudonRow.textContent?.includes('固拉多'));
   assert.equal(tempGroudonRow.textContent?.includes('星期五 · high'), false);
 
@@ -320,7 +313,7 @@ test('GroupChatMembersSidebar displays historical participants in read-only mode
   const sidebar = screen.getByTestId('group-chat-members-sidebar');
   assert.equal(sidebar.getAttribute('data-members-scope'), 'project');
   assert.equal(sidebar.getAttribute('data-members-readonly'), 'true');
-  assert.equal(within(sidebar).getByTestId('project-group-members-heading').textContent, '历史成员 (2)');
+  assert.equal(within(sidebar).getByTestId('project-group-members-heading').textContent, '历史成员 2');
   assert.equal(within(sidebar).getByTestId('project-group-members-readonly-badge').textContent, '只读');
 
   // Both active coordinator AND archived historical engineer are visible!

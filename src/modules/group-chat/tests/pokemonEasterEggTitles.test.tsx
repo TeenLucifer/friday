@@ -372,18 +372,18 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   // Zero legacy "群主" labels anywhere!
   assert.equal(screen.queryByText('群主'), null);
 
-  // Message cards: Win Friday (#483 -> 时间神), Linux Friday (#1 -> none), Snorlax (#143 -> 躺平之王), Squirtle (#7 -> none), Boss (#25 -> 皮神).
+  // Message cards (v3.4.0 minimal stream): preserve exact Pokémon avatar IDs while decluttering easter-egg pills from message bubbles.
   const winCard = screen.getByTestId('group-message-u-901');
   assert.equal(winCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '483');
-  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-u-901').textContent, '时间神');
+  assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-901')), false);
 
   const linuxCard = screen.getByTestId('group-message-u-902');
   assert.equal(linuxCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '1');
   assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-902')), false);
 
-  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-u-903').textContent, '躺平之王');
+  assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-903')), false);
   assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-904')), false);
-  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-u-905').textContent, '皮神');
+  assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-905')), false);
 
   // Members sidebar: #483 -> 时间神, #1 -> no badge, #143 -> 躺平之王, #7 -> no badge.
   const winMemberRow = screen.getByTestId('chat-member-row-node-win-_friday-win-sess');

@@ -6,10 +6,8 @@ import {
   type IDockviewPanelHeaderProps,
 } from 'dockview-react';
 
-import { GroupChatToggleButton } from '@/modules/group-chat';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
-import MobileMenuButton from '@/modules/project-workspace/MobileMenuButton';
 import {
   buildDockTabContextMenuItems,
   DockActionsProvider,
@@ -72,7 +70,6 @@ function WorkspaceMain({
   selectedProject,
   selectedSession,
   isMobile,
-  onMenuClick,
   onShowSettings,
   newSessionTrigger,
   sessionSelectTrigger = 0,
@@ -144,42 +141,10 @@ function WorkspaceMain({
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-background">
-      {isMobile && (
-        <div
-          data-testid="mobile-workspace-topbar"
-          className="flex h-10 shrink-0 items-center justify-between border-b border-border bg-card px-2"
-        >
-          <MobileMenuButton onMenuClick={onMenuClick} />
-          <span className="truncate px-2 text-xs font-medium text-foreground">
-            {selectedProject?.displayName ?? '工作台'}
-          </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              data-testid="mobile-topbar-workbench"
-              aria-label="打开工作台"
-              className="rounded-md border border-border px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent"
-              onClick={openKanban}
-            >
-              工作台
-            </button>
-            <button
-              type="button"
-              data-testid="mobile-topbar-terminal"
-              className="rounded-md border border-border px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent"
-              onClick={() => openNewTerminal({ direction: 'within', isPlainShell: true })}
-            >
-              + 终端
-            </button>
-            <GroupChatToggleButton compact onOpen={openGroupChat} />
-          </div>
-        </div>
-      )}
-
       <div
         data-testid="workspace-dockview-container"
         data-mobile={isMobile ? 'true' : 'false'}
-        className={`workspace-dockview min-h-0 flex-1 overflow-hidden${isMobile ? ' workspace-dockview-mobile' : ''}`}
+        className="workspace-dockview min-h-0 flex-1 overflow-hidden"
       >
         <DockActionsProvider value={dockActions}>
           <DockviewReact

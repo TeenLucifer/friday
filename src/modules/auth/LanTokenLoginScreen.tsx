@@ -1,17 +1,27 @@
 import { Eye, EyeOff, KeyRound } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 
 import { useAuth } from '@/modules/auth/context/AuthContext';
 import { CLOUDCLI_WORDMARK_FONT_FAMILY } from '@/shared/constants';
+import { useDeviceSettings } from '@/shared/hooks/useDeviceSettings';
 
 /** Minimalist LAN authentication screen shown when /api/auth/status requires a node token. */
 export default function LanTokenLoginScreen() {
   const { loginWithNodeToken, retry } = useAuth();
+  const { isMobile } = useDeviceSettings({ trackPWA: false });
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const [nodeToken, setNodeToken] = useState('');
   const [showToken, setShowToken] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Focus automatically on desktop only; avoid popping the soft keyboard on mobile before the user reads instructions.
+  useEffect(() => {
+    if (!isMobile) {
+      inputRef.current?.focus();
+    }
+  }, [isMobile]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -33,7 +43,13 @@ export default function LanTokenLoginScreen() {
   };
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background p-4 text-foreground">
+    <div
+      className="relative flex min-h-[100dvh] items-center justify-center overflow-hidden bg-background px-4 text-foreground"
+      style={{
+        paddingTop: 'max(16px, env(safe-area-inset-top))',
+        paddingBottom: 'max(16px, env(safe-area-inset-bottom))',
+      }}
+    >
       <div aria-hidden className="pointer-events-none absolute inset-0">
         <div className="absolute -top-40 left-1/2 h-[36rem] w-[36rem] -translate-x-1/2 rounded-full bg-primary/10 blur-3xl" />
       </div>
@@ -70,6 +86,7 @@ export default function LanTokenLoginScreen() {
             </label>
             <div className="relative">
               <input
+                ref={inputRef}
                 id="friday-lan-node-token"
                 data-testid="lan-token-input"
                 type={showToken ? 'text' : 'password'}
@@ -81,9 +98,8 @@ export default function LanTokenLoginScreen() {
                 placeholder="粘贴 ~/.friday/node-token 内容"
                 autoComplete="off"
                 spellCheck={false}
-                autoFocus
                 disabled={isSubmitting}
-                className="w-full rounded-lg border border-input bg-background px-3 py-2.5 pr-10 font-mono text-sm text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 disabled:opacity-60"
+                className="w-full rounded-lg border border-input bg-background px-3 py-2.5 pr-10 font-mono text-base sm:text-sm text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 disabled:opacity-60"
               />
               <button
                 type="button"

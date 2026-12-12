@@ -35,12 +35,18 @@ type SidebarHeaderProps = {
   drawerNodeBadge?: string;
   /** Controls whether the compact inline search magnifier button renders inside the drawer header. */
   showSearchToggleButton?: boolean;
+  /** When true (desktop Chat mode), renders a permanent rounded search capsule below the header without stealing focus on mount. */
+  alwaysShowSearchCapsule?: boolean;
+  /** Optional subtle keyboard shortcut hint displayed inside the empty search capsule (e.g. "⌘K"). */
+  searchShortcutHint?: string;
+  /** When true, omits the bottom hairline on the top bar so the title flows cleanly into the search capsule. */
+  hideTopBarBorder?: boolean;
   /** Set true when an outer desktop shell (ProjectSidebarRegion) owns the global "/" shortcut so collapsed state can auto-expand. */
   disableGlobalSearchShortcut?: boolean;
   t: TFunction;
 };
 
-/** Rendered by SidebarContent at the top of the panel: 40px header (aligned with Dockview), optional mode switcher, and on-demand search. */
+/** Rendered by SidebarContent at the top of the panel: minimalist header, optional mode switcher, and capsule/on-demand search. */
 export default function SidebarHeader({
   isPWA,
   isMobile,
@@ -57,42 +63,60 @@ export default function SidebarHeader({
   drawerTitle,
   drawerNodeBadge,
   showSearchToggleButton = true,
+  alwaysShowSearchCapsule = false,
+  searchShortcutHint,
+  hideTopBarBorder = false,
   disableGlobalSearchShortcut = false,
   t,
 }: SidebarHeaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const hasActiveSearchQuery = searchFilter.trim().length > 0;
-  const isSearchVisible = showSearch && (searchExpanded || (onSearchExpandedChange === undefined && hasActiveSearchQuery));
+  const isSearchVisible =
+    showSearch
+    && (alwaysShowSearchCapsule
+      || searchExpanded
+      || (onSearchExpandedChange === undefined && hasActiveSearchQuery));
 
   useEffect(() => {
     if (!isSearchVisible) return;
+    if (alwaysShowSearchCapsule && !searchExpanded) return;
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-  }, [isSearchVisible]);
+  }, [alwaysShowSearchCapsule, isSearchVisible, searchExpanded]);
 
-  // Global "/" shortcut opens sidebar search when focus is not in an editable field or terminal.
+  // Global "/" shortcut focuses sidebar search cleanly without hijacking terminal, dialogs, or form inputs.
+  // Cmd/Ctrl+K is intentionally reserved exclusively for global CommandPalette (v3.4.0 D-P0-1).
   useEffect(() => {
-    if (!showSearch || !onSearchExpandedChange || disableGlobalSearchShortcut) return undefined;
+    if (!showSearch || disableGlobalSearchShortcut || (!onSearchExpandedChange && !alwaysShowSearchCapsule)) {
+      return undefined;
+    }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
-      if (
+      const insideXterm = Boolean(typeof target?.closest === 'function' && target.closest('.xterm'));
+      const insideDialog = Boolean(typeof target?.closest === 'function' && target.closest('[role="dialog"]'));
+      const isEditable = Boolean(
         target
         && (target.tagName === 'INPUT'
           || target.tagName === 'TEXTAREA'
           || target.tagName === 'SELECT'
-          || target.isContentEditable
-          || Boolean(typeof target.closest === 'function' && target.closest('.xterm')))
-      ) {
+          || target.isContentEditable),
+      );
+      if (isEditable || insideXterm || insideDialog) {
         return;
       }
       event.preventDefault();
-      onSearchExpandedChange(true);
+      if (alwaysShowSearchCapsule) {
+        inputRef.current?.focus();
+      } else {
+        onSearchExpandedChange?.(true);
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [disableGlobalSearchShortcut, onSearchExpandedChange, showSearch]);
+  }, [alwaysShowSearchCapsule, disableGlobalSearchShortcut, onSearchExpandedChange, showSearch]);
 
   const handleToggleSearch = () => {
     if (!onSearchExpandedChange) return;
@@ -103,18 +127,20 @@ export default function SidebarHeader({
     <div className="flex-shrink-0">
       <div
         data-testid="sidebar-brand-bar"
-        className="flex h-10 items-center justify-between gap-2 border-b border-border/70 px-3"
+        className={`flex h-11 items-center justify-between gap-2 px-3 ${
+          hideTopBarBorder ? '' : 'border-b border-[var(--surface-hairline)]'
+        }`}
         style={isPWA && isMobile ? { paddingTop: '16px', height: '56px' } : undefined}
       >
         {drawerTitle ? (
           <div data-testid="sidebar-drawer-title" className="flex min-w-0 items-center gap-1.5">
-            <h1 className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+            <h1 className="truncate text-[14px] font-semibold tracking-tight text-foreground">
               {drawerTitle}
             </h1>
             {drawerNodeBadge && (
               <span
                 data-testid="sidebar-drawer-node-badge"
-                className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1 py-0.5 text-[9px] leading-none text-muted-foreground"
+                className="font-pixel shrink-0 rounded-[2px] bg-muted/60 px-1 py-0.5 text-[9px] leading-none text-muted-foreground"
               >
                 {drawerNodeBadge}
               </span>
@@ -126,7 +152,7 @@ export default function SidebarHeader({
           </h1>
         )}
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           {headerRightSlot}
           {showSearch && showSearchToggleButton && onSearchExpandedChange && (
             <button
@@ -137,10 +163,10 @@ export default function SidebarHeader({
               title="搜索 (/)"
               onMouseDown={(event) => event.preventDefault()}
               onClick={handleToggleSearch}
-              className={`relative flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+              className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
                 isSearchVisible || hasActiveSearchQuery
                   ? 'bg-primary/15 text-primary'
-                  : 'text-muted-foreground hover:bg-accent/80 hover:text-foreground'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
             >
               <PixelSearchIcon className="h-3.5 w-3.5" />
@@ -148,7 +174,7 @@ export default function SidebarHeader({
                 <span
                   data-testid="sidebar-search-active-dot"
                   aria-hidden="true"
-                  className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[1px] bg-primary"
+                  className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary"
                 />
               )}
             </button>
@@ -160,7 +186,7 @@ export default function SidebarHeader({
               aria-label="收起侧边栏"
               title="收起列表"
               onClick={onCollapseSidebar}
-              className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <PixelChevronsLeftIcon className="h-3.5 w-3.5" />
             </button>
@@ -169,7 +195,7 @@ export default function SidebarHeader({
       </div>
 
       {(modeSwitcher || isSearchVisible) && (
-        <div className="px-2.5 pb-1.5 pt-2.5">
+        <div className={hideTopBarBorder ? 'px-2.5 pb-2 pt-0.5' : 'px-2.5 pb-1.5 pt-2'}>
           {modeSwitcher && <div>{modeSwitcher}</div>}
 
           {isSearchVisible && (
@@ -186,18 +212,23 @@ export default function SidebarHeader({
                   onKeyDown={(event) => {
                     if (event.key === 'Escape') {
                       event.preventDefault();
+                      if (alwaysShowSearchCapsule && searchFilter.trim()) {
+                        onClearSearchFilter();
+                      }
                       onSearchExpandedChange?.(false);
                       inputRef.current?.blur();
                     }
                   }}
                   onBlur={() => {
-                    if (!searchFilter.trim()) {
+                    if (alwaysShowSearchCapsule || !searchFilter.trim()) {
                       onSearchExpandedChange?.(false);
                     }
                   }}
-                  className="nav-search-input h-7 rounded-lg border-0 pl-8 pr-7 text-xs transition-all duration-200 placeholder:text-muted-foreground/50 focus-visible:ring-0 focus-visible:ring-offset-0"
+                  className={`h-8 rounded-lg border-0 bg-[var(--surface-bubble)] pl-8 text-xs text-foreground shadow-none transition-colors placeholder:text-muted-foreground/55 focus-visible:ring-1 focus-visible:ring-primary/30 focus-visible:ring-offset-0 ${
+                    searchFilter ? 'pr-7' : searchShortcutHint ? 'pr-11' : 'pr-3'
+                  }`}
                 />
-                {searchFilter && (
+                {searchFilter ? (
                   <button
                     type="button"
                     onMouseDown={(event) => event.preventDefault()}
@@ -206,11 +237,19 @@ export default function SidebarHeader({
                       inputRef.current?.focus();
                     }}
                     aria-label={t('tooltips.clearSearch')}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-0.5 hover:bg-accent"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-0.5 hover:bg-[var(--surface-hover)]"
                   >
                     <PixelCloseIcon className="h-3 w-3 text-muted-foreground" />
                   </button>
-                )}
+                ) : searchShortcutHint ? (
+                  <kbd
+                    data-testid="sidebar-search-shortcut-hint"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded px-1 py-0.5 font-sans text-[10px] font-medium text-muted-foreground/50"
+                  >
+                    {searchShortcutHint}
+                  </kbd>
+                ) : null}
               </div>
             </div>
           )}

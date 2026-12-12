@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 import { EMPTY_AGENT_AVATAR_INDEX } from '@/modules/group-chat/agentAvatarIndex';
 import { GroupChannelAvatar, ProjectAvatar } from '@/modules/group-chat/GroupChatAvatar';
 import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
-import { GroupChatComposerNameplate } from '@/modules/group-chat/GroupChatComposer';
 import { GroupChatHeader } from '@/modules/group-chat/GroupChatHeader';
 import { GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
 import { GroupChatMentionMenu, type MentionCandidate } from '@/modules/group-chat/GroupChatMentionMenu';
@@ -137,9 +136,9 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     );
 
     const getOrder = () => {
-      const macGroup = screen.getByTestId('chat-node-group-peer-mac');
-      return within(macGroup)
-        .getAllByTestId(/^chat-channel-item-/)
+      const flatList = screen.getByTestId('chat-flat-channel-list');
+      return within(flatList)
+        .getAllByTestId(/^chat-channel-item-project:/)
         .map((el) => el.getAttribute('data-testid'));
     };
 
@@ -458,49 +457,6 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     const menuWithPlate = screen.getByTestId('group-chat-mention-menu');
     assert.equal(menuWithPlate.getAttribute('data-nameplate-clearance'), 'true');
     assert.ok(menuWithPlate.className.includes('bottom-[calc(100%+1.75rem)]'));
-
-    const mainChannel: GroupChannelSummary = {
-      id: 'group',
-      kind: 'group',
-      title: '总工作群',
-      participants: [],
-      createdAt: '',
-      updatedAt: '',
-      lastMessageSortKey: null,
-      lastMessagePreview: null,
-      lastMessageAt: null,
-      lastSenderName: null,
-      unreadCount: 0,
-    };
-
-    // Idle main group hides redundant static nameplate.
-    rerender(<GroupChatComposerNameplate channel={mainChannel} members={[]} />);
-    assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
-
-    // Busy main group shows Master Ball + live typing status.
-    rerender(
-      <GroupChatComposerNameplate
-        channel={mainChannel}
-        members={[]}
-        busyStatus={{
-          items: [
-            {
-              key: 'peer-mac:task-management:sess-3',
-              taskId: 'task-management',
-              nodeId: 'peer-mac',
-              sessionId: 'sess-3',
-              avatarPokemonId: 1,
-              isOwner: false,
-              displayName: '工程 3 号',
-            },
-          ],
-          label: '工程 3 号 正在处理中…',
-        }}
-      />,
-    );
-    const busyPlate = screen.getByTestId('chat-composer-nameplate');
-    assert.ok(busyPlate.querySelector('[data-project-avatar="ball:master"]'));
-    assert.ok(busyPlate.textContent?.includes('工程 3 号 正在处理中…'));
   });
 
   test('5. GroupChatHeader folds DM workspace items into "…" menu and GroupChatMessageCard uses mobile full-width responsive layout', () => {
@@ -613,14 +569,12 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     );
 
     const card = screen.getByTestId('group-message-msg-mobile-1');
-    assert.equal(card.getAttribute('data-mobile-fullwidth'), 'true');
-    assert.ok(card.className.includes('flex-col'));
-    assert.ok(card.className.includes('sm:flex-row'));
-    const mobileAvatar = screen.getByTestId('group-message-mobile-avatar-msg-mobile-1');
-    assert.ok(mobileAvatar.className.includes('sm:hidden'));
-    assert.ok(mobileAvatar.textContent?.includes('Lv.18'));
+    assert.equal(card.getAttribute('data-bubble-align'), 'left');
+    // v3.4.0 desktop minimal bubble omits Lv.xx badge from message stream (shown in right members sidebar instead).
+    assert.equal(Boolean(within(card).queryByTestId('message-sender-level')), false);
+    assert.ok(within(card).getByText('工程 3 号'));
 
-    // User-authored message reuses PokeBallAvatar (same `/avatars/user-pikachu.jpg` source) on both desktop and mobile.
+    // User-authored message renders pure right-aligned solid blue bubble without user avatar or name clutter.
     const userMsg: GroupMessage = {
       ...msg,
       msgUid: 'msg-mobile-user-1',
@@ -636,14 +590,10 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
       />,
     );
     const userCard = screen.getByTestId('group-message-msg-mobile-user-1');
-    const userAvatars = Array.from(userCard.querySelectorAll('[data-avatar-kind="user-pikachu"]'));
-    assert.equal(userAvatars.length, 2);
-    assert.ok(userAvatars[0]?.className.includes('h-8 w-8'));
-    assert.ok(userAvatars[0]?.className.includes('hidden'));
-    assert.ok(userAvatars[1]?.className.includes('h-5 w-5'));
-    assert.ok(userAvatars[1]?.className.includes('sm:hidden'));
-    assert.equal(userAvatars[1]?.querySelector('img')?.getAttribute('src'), '/avatars/user-pikachu.jpg');
+    assert.equal(userCard.getAttribute('data-bubble-align'), 'right');
+    assert.equal(userCard.querySelectorAll('[data-avatar-kind="user-pikachu"]').length, 0);
     assert.equal(userCard.innerHTML.includes('/avatars/pokemon/25.png'), false);
+    assert.ok(screen.getByTestId('group-message-bubble-msg-mobile-user-1').className.includes('bg-[#2563EB]'));
 
     // CSS rule protects inline code from aggressive char-by-char mid-word breaks.
     const css = fs.readFileSync(

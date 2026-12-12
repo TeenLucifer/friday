@@ -1,0 +1,1041 @@
+import assert from 'node:assert/strict';
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import { afterEach, beforeEach, describe, test, vi } from 'vitest';
+
+import {
+  EMPTY_AGENT_AVATAR_INDEX,
+  GROUP_MAIN_CHANNEL_ID,
+  type GroupChatContextValue,
+  type SelectedComposerMention,
+} from '@/modules/group-chat';
+import type * as GroupChatModule from '@/modules/group-chat';
+import { MobileChatInfoView } from '@/modules/mobile-chat/MobileChatInfoView';
+import { MobileChatSearchView } from '@/modules/mobile-chat/MobileChatSearchView';
+import {
+  encodeStructuredMentionsInText,
+  MobileComposer,
+  pruneStaleMentions,
+} from '@/modules/mobile-chat/MobileComposer';
+import { MobileConversationView } from '@/modules/mobile-chat/MobileConversationView';
+import {
+  clearMobileFilePreviewProjectCache,
+  MobileFilePreviewView,
+} from '@/modules/mobile-chat/MobileFilePreviewView';
+import {
+  MobileMessageBubble,
+  shouldMergeConsecutiveMessages,
+  shouldShowTimestampDivider,
+} from '@/modules/mobile-chat/MobileMessageBubble';
+import type * as ApiModule from '@/shared/api';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
+import type {
+  GroupChannelSummary,
+  GroupMemberNodeStatus,
+  GroupMemberRecord,
+  GroupMessage,
+} from '@/shared/types';
+
+const mockGroupChatState = vi.hoisted(() => ({
+  value: null as GroupChatContextValue | null,
+}));
+
+const mockApi = vi.hoisted(() => ({
+  projects: vi.fn(),
+  readFile: vi.fn(),
+  assets: {
+    uploadImages: vi.fn(),
+    image: vi.fn(),
+  },
+  groupChat: {
+    searchMessages: vi.fn(),
+    artifactImage: vi.fn(),
+  },
+}));
+
+vi.mock('@/modules/group-chat', async (importOriginal) => {
+  const actual = await importOriginal<typeof GroupChatModule>();
+  return {
+    ...actual,
+    useGroupChat: () => {
+      if (!mockGroupChatState.value) {
+        throw new Error('mockGroupChatState.value not initialized');
+      }
+      return mockGroupChatState.value;
+    },
+    useGroupChatDraftsOptional: () => null,
+  };
+});
+
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof ApiModule>();
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      projects: (...args: unknown[]) => mockApi.projects(...args),
+      readFile: (...args: unknown[]) => mockApi.readFile(...args),
+      assets: {
+        ...actual.api.assets,
+        uploadImages: (...args: unknown[]) => mockApi.assets.uploadImages(...args),
+        image: (...args: unknown[]) => mockApi.assets.image(...args),
+      },
+      groupChat: {
+        ...actual.api.groupChat,
+        searchMessages: (...args: unknown[]) => mockApi.groupChat.searchMessages(...args),
+        artifactImage: (...args: unknown[]) => mockApi.groupChat.artifactImage(...args),
+      },
+    },
+  };
+});
+
+function makeProjectChannel(overrides: Partial<GroupChannelSummary> = {}): GroupChannelSummary {
+  return {
+    id: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectId: 'task-management',
+    projectNodeId: 'local',
+    participants: [
+      {
+        key: 'agent:local:friday-high',
+        kind: 'owner',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        agentId: 'friday-high',
+        sessionId: 'sess-arceus',
+        sessionLabel: '阿尔宙斯',
+        label: '阿尔宙斯',
+        avatarPokemonId: 493,
+      },
+      {
+        key: 'agent:local:eng-3',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        agentId: 'eng-3',
+        sessionId: 'sess-eng3',
+        sessionLabel: '工程 3 号',
+        label: '工程 3 号',
+        avatarPokemonId: 132,
+      },
+    ],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-12T10:00:00.000Z',
+    lastMessageSortKey: '0000000000010:0000:msg-1',
+    lastMessagePreview: '你好',
+    lastMessageAt: '2026-12-12T10:00:00.000Z',
+    lastSenderName: '阿尔宙斯',
+    unreadCount: 0,
+    ...overrides,
+  };
+}
+
+function makeSampleMembers(): GroupMemberRecord[] {
+  return [
+    {
+      memberId: 'agent:local:friday-high',
+      role: 'owner',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      agentId: 'friday-high',
+      sessionId: 'sess-arceus',
+      sessionLabel: '阿尔宙斯',
+      provider: 'agy',
+      alive: true,
+      busy: true,
+      state: 'running',
+      lastMessageAt: '2026-12-12T10:00:00.000Z',
+      messageCount: 10,
+      mentionHandle: '@阿尔宙斯',
+      avatarPokemonId: 493,
+    },
+    {
+      memberId: 'agent:local:eng-3',
+      role: 'member',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      taskStatus: 'in_progress',
+      repos: ['friday'],
+      agentId: 'eng-3',
+      sessionId: 'sess-eng3',
+      sessionLabel: '工程 3 号',
+      provider: 'agy',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: '2026-12-12T09:50:00.000Z',
+      messageCount: 5,
+      mentionHandle: '@工程 3 号',
+      avatarPokemonId: 132,
+    },
+  ];
+}
+
+const SAMPLE_NODES: GroupMemberNodeStatus[] = [
+  { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true, platform: 'darwin' },
+];
+
+function makeMessage(overrides: Partial<GroupMessage> = {}): GroupMessage {
+  return {
+    msgUid: 'msg-1',
+    channelId: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    sortKey: '0000000000001:0000:msg-1',
+    senderType: 'owner',
+    senderName: '阿尔宙斯',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    agentId: 'friday-high',
+    sessionId: 'sess-arceus',
+    provider: 'agy',
+    kind: 'chat',
+    content: '第一条测试消息',
+    background: null,
+    conclusion: null,
+    mentions: [],
+    artifacts: [],
+    attachments: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-12T10:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeMockGroupChatContext(
+  overrides: Partial<GroupChatContextValue> = {},
+): GroupChatContextValue {
+  const channel = makeProjectChannel();
+  const messages = [
+    makeMessage({ msgUid: 'msg-1', content: '大家好，开始 v3.4.0 开发' }),
+    makeMessage({
+      msgUid: 'msg-2',
+      senderType: 'user',
+      senderName: '黄皮耗子',
+      taskId: null,
+      agentId: null,
+      sessionId: null,
+      content: '收到，准备就绪',
+      createdAt: '2026-12-12T10:01:00.000Z',
+    }),
+  ];
+
+  return {
+    isOpen: true,
+    channels: [channel],
+    activeChannelId: channel.id,
+    activeChannel: channel,
+    messagesByChannel: { [channel.id]: messages },
+    messages,
+    hasMore: false,
+    isLoading: false,
+    isLoadingChannels: false,
+    isLoadingMembers: false,
+    isLoadingOlder: false,
+    isSending: false,
+    error: null,
+    unreadCount: 0,
+    totalUnreadCount: 0,
+    connectionStatus: 'connected',
+    notifications: [],
+    members: makeSampleMembers(),
+    unassignedTasks: [],
+    memberNodes: SAMPLE_NODES,
+    agentAvatarIndex: EMPTY_AGENT_AVATAR_INDEX,
+    blobSyncVersion: 0,
+    sendNotice: null,
+    clearSendNotice: vi.fn(),
+    selectChannel: vi.fn(),
+    setChannelHidden: vi.fn(async () => undefined),
+    startDmChannel: vi.fn(async () => ({
+      ...channel,
+      id: 'dm:user:global__agent:local:friday-high',
+      kind: 'dm' as const,
+      title: '阿尔宙斯',
+    })),
+    openGroupChat: vi.fn(),
+    setPanelActive: vi.fn(),
+    registerOpenGroupChatPanel: vi.fn(() => () => undefined),
+    refreshChannels: vi.fn(async () => undefined),
+    refreshMembers: vi.fn(async () => undefined),
+    refreshAgentAvatars: vi.fn(async () => undefined),
+    refreshMessages: vi.fn(async () => undefined),
+    loadOlderMessages: vi.fn(async () => undefined),
+    sendMessage: vi.fn(async () => makeMessage({ msgUid: 'msg-sent', senderType: 'user' })),
+    markRead: vi.fn(async () => undefined),
+    resumeAutoWakeup: vi.fn(async () => null),
+    dismissNotification: vi.fn(),
+    historyBrowse: null,
+    jumpToMessageAround: vi.fn(async (_cid: string, _uid: string) => true),
+    loadHistoryBrowseBefore: vi.fn(async () => undefined),
+    loadHistoryBrowseAfter: vi.fn(async () => undefined),
+    exitHistoryBrowse: vi.fn(),
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+  clearMobileFilePreviewProjectCache();
+  vi.clearAllMocks();
+  mockGroupChatState.value = makeMockGroupChatContext();
+  mockApi.groupChat.searchMessages.mockResolvedValue({
+    ok: true,
+    json: async () => ({ ok: true, items: [], total: 0, hasMore: false }),
+  });
+  mockApi.projects.mockResolvedValue({
+    ok: true,
+    json: async () => [{ name: 'workbench', path: '/Users/wangjintao/workbench' }],
+  });
+  mockApi.readFile.mockResolvedValue({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      content: '# Spec\n\n[External](https://example.com)\n\n| ColA | ColB |\n| --- | --- |\n| 1 | 2 |',
+    }),
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe('MobileMessageBubble', () => {
+  test('renders group sender name without role/level pills, hides name in DM, and merges within 3 min', () => {
+    const msgA = makeMessage({ msgUid: 'm-a', createdAt: '2026-12-12T10:00:00.000Z' });
+    const msgB = makeMessage({ msgUid: 'm-b', createdAt: '2026-12-12T10:02:30.000Z' });
+    const msgC = makeMessage({ msgUid: 'm-c', createdAt: '2026-12-12T10:08:00.000Z' });
+
+    assert.equal(shouldMergeConsecutiveMessages(msgA, msgB), true);
+    assert.equal(shouldMergeConsecutiveMessages(msgA, msgC), false);
+    assert.equal(shouldShowTimestampDivider(msgA.createdAt, msgB.createdAt), false);
+    assert.equal(shouldShowTimestampDivider(msgA.createdAt, msgC.createdAt), true);
+
+    const { rerender } = render(
+      <MobileMessageBubble
+        message={msgA}
+        channelId={msgA.channelId}
+        isGroupChannel={true}
+        grouped={false}
+      />,
+    );
+    assert.equal(screen.getByTestId('mobile-message-sender-m-a').textContent, '阿尔宙斯');
+    assert.equal(screen.queryByText(/Lv\./i), null);
+    assert.equal(screen.queryByText(/MAC|WIN/i), null);
+
+    // DM channel must NOT show sender name above bubble
+    rerender(
+      <MobileMessageBubble
+        message={msgA}
+        channelId="dm:user:global__agent:local:friday-high"
+        isGroupChannel={false}
+        grouped={false}
+      />,
+    );
+    assert.equal(screen.queryByTestId('mobile-message-sender-m-a'), null);
+
+    // Self bubble has solid blue bg, zero avatar, zero sender name
+    const selfMsg = makeMessage({ msgUid: 'm-self', senderType: 'user', senderName: '黄皮耗子' });
+    rerender(
+      <MobileMessageBubble
+        message={selfMsg}
+        channelId={msgA.channelId}
+        isGroupChannel={true}
+        grouped={false}
+      />,
+    );
+    assert.equal(screen.queryByTestId('mobile-message-avatar-m-self'), null);
+    assert.equal(screen.queryByTestId('mobile-message-sender-m-self'), null);
+    assert.ok(screen.getByTestId('mobile-message-bubble-m-self').className.includes('bg-[#2563EB]'));
+  });
+
+  test('M-P1-4 & M-P0-1: long-press pill uses w-max whitespace-nowrap, cancels on >10px drag, suppresses trailing click, and resolves agentId on @TA', () => {
+    vi.useFakeTimers();
+    const onOpenActionBar = vi.fn();
+    const onCopy = vi.fn();
+    const onQuote = vi.fn();
+    const onMention = vi.fn();
+    const onOpenFile = vi.fn();
+
+    // Message with missing taskId/sessionId but valid agentId must still produce canonical `agent:...` mention ID
+    const msg = makeMessage({
+      msgUid: 'm-lp',
+      senderType: 'member',
+      senderName: '工程 3 号',
+      taskId: null,
+      sessionId: null,
+      agentId: 'eng-3',
+      content: 'OK',
+      artifacts: ['/Users/wangjintao/workbench/tasks/task-management/SPEC.md'],
+    });
+    const { rerender } = render(
+      <MobileMessageBubble
+        message={msg}
+        channelId={msg.channelId}
+        isGroupChannel={true}
+        actionBarOpen={false}
+        onOpenActionBar={onOpenActionBar}
+        onCopyMessage={onCopy}
+        onQuoteMessage={onQuote}
+        onMentionSender={onMention}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    const bubble = screen.getByTestId('mobile-message-bubble-m-lp');
+
+    // Moving >10px before 400ms cancels long-press (protects scrolling)
+    fireEvent.touchStart(bubble, { touches: [{ clientX: 50, clientY: 100 }] });
+    fireEvent.touchMove(bubble, { touches: [{ clientX: 50, clientY: 120 }] });
+    act(() => {
+      vi.advanceTimersByTime(450);
+    });
+    assert.equal(onOpenActionBar.mock.calls.length, 0);
+
+    // Steady hold for 400ms opens floating pill bar AND suppresses trailing click on file card
+    fireEvent.touchStart(bubble, { touches: [{ clientX: 50, clientY: 100 }] });
+    act(() => {
+      vi.advanceTimersByTime(410);
+    });
+    assert.equal(onOpenActionBar.mock.calls.length, 1);
+    assert.equal(onOpenActionBar.mock.calls[0][0], 'm-lp');
+
+    fireEvent.click(screen.getByTestId('mobile-bubble-file-m-lp'));
+    assert.equal(onOpenFile.mock.calls.length, 0);
+
+    // Render with actionBarOpen=true and verify w-max whitespace-nowrap + canonical agentId
+    rerender(
+      <MobileMessageBubble
+        message={msg}
+        channelId={msg.channelId}
+        isGroupChannel={true}
+        actionBarOpen={true}
+        onOpenActionBar={onOpenActionBar}
+        onCopyMessage={onCopy}
+        onQuoteMessage={onQuote}
+        onMentionSender={onMention}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const pill = screen.getByTestId('mobile-bubble-actions-m-lp');
+    assert.ok(pill.className.includes('w-max'));
+    assert.ok(pill.className.includes('whitespace-nowrap'));
+
+    fireEvent.click(screen.getByTestId('mobile-bubble-action-copy-m-lp'));
+    assert.equal(onCopy.mock.calls[0][0], 'OK');
+
+    fireEvent.click(screen.getByTestId('mobile-bubble-action-quote-m-lp'));
+    assert.equal(onQuote.mock.calls[0][0].msgUid, 'm-lp');
+
+    fireEvent.click(screen.getByTestId('mobile-bubble-action-mention-m-lp'));
+    assert.equal(onMention.mock.calls[0][0].id, 'agent:local:eng-3');
+
+    // Self bubble action bar omits @TA
+    const selfMsg = makeMessage({ msgUid: 'm-self-lp', senderType: 'user', content: '我的消息' });
+    rerender(
+      <MobileMessageBubble
+        message={selfMsg}
+        channelId={msg.channelId}
+        isGroupChannel={true}
+        actionBarOpen={true}
+      />,
+    );
+    assert.ok(screen.getByTestId('mobile-bubble-action-copy-m-self-lp'));
+    assert.ok(screen.getByTestId('mobile-bubble-action-quote-m-self-lp'));
+    assert.equal(screen.queryByTestId('mobile-bubble-action-mention-m-self-lp'), null);
+  });
+
+  test('M-R2-P1-2 & M-R2-P1-3: toolbar clicks work immediately (<600ms) after text long-press, and malformed empty mention targets hide @TA', () => {
+    vi.useFakeTimers();
+    const onCopy = vi.fn();
+
+    function BubbleToolbarHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MobileMessageBubble
+          message={makeMessage({ msgUid: 'm-text-lp', content: '纯文本长按复制' })}
+          channelId="project:a1d4a500-7b2e-4c91-8a11-000000000003"
+          isGroupChannel={true}
+          actionBarOpen={open}
+          onOpenActionBar={() => setOpen(true)}
+          onCloseActionBar={() => setOpen(false)}
+          onCopyMessage={onCopy}
+        />
+      );
+    }
+
+    const { rerender } = render(<BubbleToolbarHarness />);
+    const bubble = screen.getByTestId('mobile-message-bubble-m-text-lp');
+
+    // Trigger 400ms long-press (arms 600ms click suppression on bubble body)
+    fireEvent.touchStart(bubble, { touches: [{ clientX: 40, clientY: 100 }] });
+    act(() => {
+      vi.advanceTimersByTime(410);
+    });
+
+    // Clicking toolbar action within 100ms (inside the 600ms window!) must NOT be swallowed
+    fireEvent.click(screen.getByTestId('mobile-bubble-action-copy-m-text-lp'));
+    assert.equal(onCopy.mock.calls.length, 1);
+    assert.equal(onCopy.mock.calls[0][0], '纯文本长按复制');
+
+    // Malformed sender lacking agentId/taskId/sessionId must hide @TA instead of emitting `task:<nodeId>:`
+    const orphanMsg = makeMessage({
+      msgUid: 'm-orphan',
+      senderType: 'member',
+      senderName: '无身份消息',
+      agentId: null,
+      taskId: null,
+      sessionId: null,
+    });
+    rerender(
+      <MobileMessageBubble
+        message={orphanMsg}
+        channelId={orphanMsg.channelId}
+        isGroupChannel={true}
+        actionBarOpen={true}
+      />,
+    );
+    assert.ok(screen.getByTestId('mobile-bubble-action-copy-m-orphan'));
+    assert.equal(screen.queryByTestId('mobile-bubble-action-mention-m-orphan'), null);
+  });
+
+  test('wraps wide markdown tables in overflow-x-auto and opens artifact files via onOpenFile', () => {
+    const onOpenFile = vi.fn();
+    const msg = makeMessage({
+      msgUid: 'm-table',
+      content: '| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |',
+      artifacts: ['/Users/wangjintao/workbench/tasks/task-management/SPEC.md'],
+    });
+
+    render(
+      <MobileMessageBubble
+        message={msg}
+        channelId={msg.channelId}
+        isGroupChannel={true}
+        onOpenFile={onOpenFile}
+      />,
+    );
+
+    const tableWrap = screen.getByTestId('group-chat-markdown-table-wrap');
+    assert.ok(tableWrap.className.includes('overflow-x-auto'));
+
+    fireEvent.click(screen.getByTestId('mobile-bubble-file-m-table'));
+    assert.equal(onOpenFile.mock.calls.length, 1);
+    assert.equal(onOpenFile.mock.calls[0][0].title, 'SPEC.md');
+  });
+});
+
+describe('MobileComposer', () => {
+  test('M-P0-1: encodes Chinese colon & zero-space CJK mentions, preserves cross-node same-name agents in order, and prunes deleted mentions', () => {
+    const macFriday: SelectedComposerMention = {
+      id: 'agent:node-mac:friday',
+      displayName: '星期五',
+      nodeTag: 'MAC',
+      nodeId: 'node-mac',
+      taskId: '_friday',
+      isOwner: true,
+    };
+    const winFriday: SelectedComposerMention = {
+      id: 'agent:node-win:friday',
+      displayName: '星期五',
+      nodeTag: 'WIN',
+      nodeId: 'node-win',
+      taskId: '_friday',
+      isOwner: true,
+    };
+    const arceus: SelectedComposerMention = {
+      id: 'agent:local:friday-high',
+      displayName: '阿尔宙斯',
+      nodeTag: null,
+      nodeId: 'local',
+      taskId: '_friday',
+      isOwner: true,
+    };
+
+    // Full-width colon `：` and zero-space CJK follow-up must encode & wake
+    const cnColon = encodeStructuredMentionsInText('@阿尔宙斯：请看下 @阿尔宙斯帮我复核', [arceus]);
+    assert.deepEqual(cnColon.mentionIds, ['agent:local:friday-high']);
+    assert.equal(
+      cnColon.content,
+      '@{agent:local:friday-high}：请看下 @{agent:local:friday-high}帮我复核',
+    );
+
+    // Cross-node same-name agents map sequentially without `/g` swallowing second node
+    const dualNode = encodeStructuredMentionsInText(
+      '@星期五：先查 Mac @星期五帮看 Win',
+      [macFriday, winFriday],
+    );
+    assert.deepEqual(dualNode.mentionIds, ['agent:node-mac:friday', 'agent:node-win:friday']);
+    assert.equal(
+      dualNode.content,
+      '@{agent:node-mac:friday}：先查 Mac @{agent:node-win:friday}帮看 Win',
+    );
+
+    // Deleting first `@星期五` from text prunes stale entry
+    const prunedAll = pruneStaleMentions('清空了', [macFriday]);
+    assert.deepEqual(prunedAll, []);
+    const prunedOne = pruneStaleMentions('@星期五帮看', [macFriday, winFriday]);
+    assert.equal(prunedOne.length, 1);
+
+    // M-R2-P1-3: malformed mention ID (`task:local:`) is rejected and never pushed into `mentionIds`
+    const malformed: SelectedComposerMention = {
+      id: 'task:local:',
+      displayName: '幽灵成员',
+      nodeTag: null,
+      nodeId: 'local',
+      taskId: '',
+    };
+    const safeEncoded = encodeStructuredMentionsInText('@幽灵成员 你好', [malformed]);
+    assert.deepEqual(safeEncoded.mentionIds, []);
+    assert.equal(safeEncoded.content, '@幽灵成员 你好');
+  });
+
+  test('M-P1-7: enforces >=16px font size, Enter=newline, synchronous iOS focus on @ pick, and structured @ mention send', async () => {
+    const channel = makeProjectChannel();
+    const members = makeSampleMembers();
+    const onSend = vi.fn(
+      async (_payload: { content: string; mentions: string[]; artifacts?: string[] }) => true,
+    );
+
+    function ComposerHarness() {
+      const [draftText, setDraftText] = useState('');
+      const [draftMentions, setDraftMentions] = useState<SelectedComposerMention[]>([]);
+      return (
+        <MobileComposer
+          channel={channel}
+          isGroupChannel={true}
+          members={members}
+          unassignedTasks={[]}
+          memberNodes={SAMPLE_NODES}
+          isSending={false}
+          draftText={draftText}
+          draftMentions={draftMentions}
+          pendingImages={[]}
+          replyQuote={null}
+          onDraftTextChange={setDraftText}
+          onDraftMentionsChange={setDraftMentions}
+          onPendingImagesChange={() => undefined}
+          onClearReplyQuote={() => undefined}
+          onSend={onSend}
+        />
+      );
+    }
+
+    render(<ComposerHarness />);
+    const input = screen.getByTestId('mobile-composer-input') as HTMLTextAreaElement;
+    const focusSpy = vi.spyOn(input, 'focus');
+
+    // >= 16px font size prevents iOS Safari zoom
+    assert.ok(input.className.includes('text-[16px]'));
+    // Send button hidden when empty
+    assert.equal(screen.queryByTestId('mobile-composer-send-btn'), null);
+
+    // Typing `@` opens floating mention picker
+    fireEvent.change(input, { target: { value: '@', selectionStart: 1 } });
+    const picker = screen.getByTestId('mobile-mention-picker');
+    const option = within(picker).getByText('阿尔宙斯');
+    fireEvent.click(option);
+
+    // Synchronous `.focus()` was invoked inside the click handler stack (no rAF delay)
+    assert.ok(focusSpy.mock.calls.length >= 1);
+
+    // User backspaces trailing space and types Chinese directly (`@阿尔宙斯：你好`)
+    fireEvent.change(input, { target: { value: '@阿尔宙斯：你好', selectionStart: 8 } });
+
+    // Press Enter inside textarea -> MUST NOT submit (Enter = newline on mobile)
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+    assert.equal(onSend.mock.calls.length, 0);
+
+    // Send button is visible; clicking sends structured mention ID
+    fireEvent.click(screen.getByTestId('mobile-composer-send-btn'));
+
+    await waitFor(() => {
+      assert.equal(onSend.mock.calls.length, 1);
+    });
+    const payload = onSend.mock.calls[0][0];
+    assert.ok(payload.mentions.length >= 1);
+    assert.ok(payload.mentions[0].startsWith('agent:'));
+    assert.equal(payload.content, `@{${payload.mentions[0]}}：你好`);
+  });
+
+  test('shows read-only bar for archived/oversight channels instead of input', () => {
+    render(
+      <MobileComposer
+        channel={makeProjectChannel()}
+        isGroupChannel={true}
+        members={[]}
+        unassignedTasks={[]}
+        memberNodes={SAMPLE_NODES}
+        isSending={false}
+        readOnlyReason="oversight"
+        draftText=""
+        draftMentions={[]}
+        pendingImages={[]}
+        replyQuote={null}
+        onDraftTextChange={() => undefined}
+        onDraftMentionsChange={() => undefined}
+        onPendingImagesChange={() => undefined}
+        onClearReplyQuote={() => undefined}
+        onSend={async () => true}
+      />,
+    );
+    assert.ok(screen.getByTestId('mobile-composer-readonly').textContent?.includes('旁观'));
+    assert.equal(screen.queryByTestId('mobile-composer-input'), null);
+  });
+});
+
+describe('MobileConversationView', () => {
+  test('M-P1-5 & M-P1-6 & M-P1-2: topbar busy subtitle, group avatar tap pushes DM with toAgentId, overlay dismisses pill bar, and unmount exits history browse', async () => {
+    const channel = makeProjectChannel();
+    const jumpToMessageAround = vi.fn(async (_cid: string, _uid: string) => true);
+    const exitHistoryBrowse = vi.fn();
+    const startDmChannel = vi.fn(async () => ({
+      ...channel,
+      id: 'dm:user:global__agent:local:friday-high',
+      kind: 'dm' as const,
+      title: '阿尔宙斯',
+    }));
+    const onBack = vi.fn();
+    const onOpenInfo = vi.fn();
+    const onStartDmChannel = vi.fn();
+    let registeredDismiss: (() => void) | null = null;
+    const registerOverlayDismiss = vi.fn((fn: (() => void) | null) => {
+      registeredDismiss = fn;
+    });
+
+    mockGroupChatState.value = makeMockGroupChatContext({
+      jumpToMessageAround,
+      exitHistoryBrowse,
+      startDmChannel,
+      historyBrowse: {
+        channelId: channel.id,
+        anchorMsgUid: 'msg-1',
+        messages: [makeMessage({ msgUid: 'msg-1', content: '历史命中消息' })],
+        hasMoreBefore: false,
+        hasMoreAfter: true,
+        isLoadingBefore: false,
+        isLoadingAfter: false,
+      },
+    });
+
+    const { unmount } = render(
+      <MobileConversationView
+        channelId={channel.id}
+        highlightMsgUid="msg-1"
+        onBack={onBack}
+        onOpenInfo={onOpenInfo}
+        onOpenFile={vi.fn()}
+        onStartDmChannel={onStartDmChannel}
+        registerOverlayDismiss={registerOverlayDismiss}
+      />,
+    );
+
+    assert.ok(screen.getByTestId('mobile-conversation-busy-subtitle').textContent?.includes('阿尔宙斯 正在输入'));
+    await waitFor(() => {
+      assert.equal(jumpToMessageAround.mock.calls.length, 1);
+      assert.equal(jumpToMessageAround.mock.calls[0][1], 'msg-1');
+    });
+
+    // Group avatar tap starts DM with toAgentId and forwards new DM channelId to shell
+    fireEvent.click(screen.getByTestId('mobile-message-avatar-msg-1'));
+    await waitFor(() => {
+      assert.equal(startDmChannel.mock.calls.length, 1);
+      assert.equal(onStartDmChannel.mock.calls.length, 1);
+      assert.equal(onStartDmChannel.mock.calls[0][0], 'dm:user:global__agent:local:friday-high');
+    });
+    const dmArgs = (startDmChannel.mock.calls[0] as unknown as [{ toAgentId?: string }])[0];
+    assert.equal(dmArgs.toAgentId, 'friday-high');
+
+    // Opening long-press pill registers overlay dismiss callback, invoking it closes the pill
+    fireEvent.contextMenu(screen.getByTestId('mobile-message-bubble-msg-1'));
+    assert.ok(screen.getByTestId('mobile-bubble-actions-msg-1'));
+    assert.equal(typeof registeredDismiss, 'function');
+    act(() => {
+      registeredDismiss?.();
+    });
+    assert.equal(screen.queryByTestId('mobile-bubble-actions-msg-1'), null);
+
+    // History browse banner & return-to-latest
+    assert.ok(screen.getByTestId('mobile-history-browse-banner'));
+    fireEvent.click(screen.getByTestId('mobile-jump-to-latest'));
+    assert.equal(exitHistoryBrowse.mock.calls.length, 1);
+
+    fireEvent.click(screen.getByTestId('mobile-conversation-info-btn'));
+    assert.equal(onOpenInfo.mock.calls[0][0], channel.id);
+
+    fireEvent.click(screen.getByTestId('mobile-conversation-back'));
+    assert.equal(onBack.mock.calls.length, 1);
+
+    // Unmounting while historyBrowse is still active cleans it up (M-P1-6)
+    unmount();
+    assert.ok(exitHistoryBrowse.mock.calls.length >= 2);
+  });
+});
+
+describe('MobileChatInfoView', () => {
+  test('M-P1-8: renders deduplicated 5-column Pokemon avatar grid, starts DM on group avatar tap, avoids duplicate push on DM info, and opens search & files', async () => {
+    const mainGroup = makeProjectChannel({
+      id: GROUP_MAIN_CHANNEL_ID,
+      title: '全员群',
+      participants: [
+        {
+          key: 'session:local:_friday:sess-arceus',
+          kind: 'owner',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-arceus',
+          sessionLabel: '阿尔宙斯',
+          label: '阿尔宙斯',
+        },
+      ],
+    });
+    mockGroupChatState.value = makeMockGroupChatContext({
+      channels: [mainGroup],
+      activeChannelId: mainGroup.id,
+      activeChannel: mainGroup,
+    });
+
+    const onOpenSearch = vi.fn();
+    const onOpenFile = vi.fn();
+    const onStartDmChannel = vi.fn();
+    const onBack = vi.fn();
+
+    mockApi.groupChat.searchMessages.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        ok: true,
+        items: [
+          makeMessage({
+            msgUid: 'msg-file-1',
+            channelId: mainGroup.id,
+            artifacts: ['/Users/wangjintao/workbench/tasks/task-management/V340_MOBILE_CHAT_SPEC.md'],
+          }),
+        ],
+        total: 1,
+        hasMore: false,
+      }),
+    });
+
+    const { rerender } = render(
+      <MobileChatInfoView
+        channelId={mainGroup.id}
+        onBack={onBack}
+        onOpenSearch={onOpenSearch}
+        onOpenFile={onOpenFile}
+        onStartDmChannel={onStartDmChannel}
+      />,
+    );
+
+    // Same agent (`sess-arceus`) in both participants and members must be deduplicated -> 2 unique members, not 3!
+    assert.equal(screen.getByTestId('mobile-chat-info-title').textContent, '聊天信息 (2)');
+    assert.ok(screen.getByTestId('mobile-chat-info-member-grid').className.includes('grid-cols-5'));
+
+    // Click member avatar -> starts 1v1 DM
+    fireEvent.click(screen.getByTestId('mobile-info-member-eng-3'));
+    await waitFor(() => {
+      assert.equal(onStartDmChannel.mock.calls.length, 1);
+      assert.equal(onStartDmChannel.mock.calls[0][0], 'dm:user:global__agent:local:friday-high');
+    });
+
+    // Click 查找聊天记录
+    fireEvent.click(screen.getByTestId('mobile-info-search-row'));
+    assert.equal(onOpenSearch.mock.calls[0][0], mainGroup.id);
+
+    // Wait for file count and expand 聊天文件
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-info-files-row').textContent?.includes('(1)'));
+    });
+    fireEvent.click(screen.getByTestId('mobile-info-files-row'));
+    fireEvent.click(screen.getByTestId('mobile-info-file-item'));
+    assert.equal(onOpenFile.mock.calls.length, 1);
+    assert.equal(onOpenFile.mock.calls[0][0].title, 'V340_MOBILE_CHAT_SPEC.md');
+
+    // In 1v1 DM info view, tapping partner avatar returns to active DM instead of pushing duplicate chat frame
+    const dmChannel = makeProjectChannel({
+      id: 'dm:user:global__agent:local:friday-high',
+      kind: 'dm',
+      title: '阿尔宙斯',
+      participants: [makeProjectChannel().participants[0]],
+    });
+    mockGroupChatState.value = makeMockGroupChatContext({
+      channels: [dmChannel],
+      activeChannelId: dmChannel.id,
+      activeChannel: dmChannel,
+    });
+    rerender(
+      <MobileChatInfoView
+        channelId={dmChannel.id}
+        onBack={onBack}
+        onOpenSearch={onOpenSearch}
+        onOpenFile={onOpenFile}
+        onStartDmChannel={onStartDmChannel}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('mobile-info-member-friday-high'));
+    assert.equal(onBack.mock.calls.length, 1);
+    assert.equal(onStartDmChannel.mock.calls.length, 1);
+  });
+});
+
+describe('MobileChatSearchView', () => {
+  test('M-P1-8: debounces search queries, deduplicates paginated hits with AbortSignal, highlights matches, and calls onSelectHit', async () => {
+    const channel = makeProjectChannel();
+    const onSelectHit = vi.fn();
+
+    mockApi.groupChat.searchMessages
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          items: [
+            makeMessage({
+              msgUid: 'msg-hit-42',
+              channelId: channel.id,
+              content: '请确认移动端 v3.4.0 验收结果',
+            }),
+          ],
+          total: 2,
+          hasMore: true,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          items: [
+            // Duplicate msgUid shifted by new incoming message + 1 fresh item
+            makeMessage({
+              msgUid: 'msg-hit-42',
+              channelId: channel.id,
+              content: '请确认移动端 v3.4.0 验收结果',
+            }),
+            makeMessage({
+              msgUid: 'msg-hit-43',
+              channelId: channel.id,
+              content: '第二页 v3.4.0 记录',
+            }),
+          ],
+          total: 2,
+          hasMore: false,
+        }),
+      });
+
+    render(
+      <MobileChatSearchView
+        channelId={channel.id}
+        onBack={vi.fn()}
+        onSelectHit={onSelectHit}
+      />,
+    );
+
+    const input = screen.getByTestId('mobile-chat-search-input');
+    assert.ok(input.className.includes('text-[16px]'));
+    fireEvent.change(input, { target: { value: 'v3.4.0' } });
+
+    await waitFor(
+      () => {
+        assert.ok(screen.getByTestId('mobile-search-hit-msg-hit-42'));
+      },
+      { timeout: 1500 },
+    );
+
+    assert.equal(screen.getByTestId('chat-search-highlight').textContent, 'v3.4.0');
+
+    // Load more passes AbortSignal and deduplicates msg-hit-42
+    fireEvent.click(screen.getByTestId('mobile-search-load-more'));
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-search-hit-msg-hit-43'));
+    });
+    assert.equal(screen.getAllByTestId('mobile-search-hit-msg-hit-42').length, 1);
+    const secondCallOpts = mockApi.groupChat.searchMessages.mock.calls[1]?.[1] as {
+      signal?: AbortSignal;
+    };
+    assert.ok(secondCallOpts?.signal instanceof AbortSignal);
+
+    fireEvent.click(screen.getByTestId('mobile-search-hit-msg-hit-42'));
+    assert.equal(onSelectHit.mock.calls.length, 1);
+    assert.equal(onSelectHit.mock.calls[0][0], channel.id);
+    assert.equal(onSelectHit.mock.calls[0][1], 'msg-hit-42');
+  });
+});
+
+describe('MobileFilePreviewView', () => {
+  test('M-P1-8: enforces / prefix boundary, external links target=_blank, specific error on missing workspace, and handles 404', async () => {
+    mockApi.projects.mockResolvedValueOnce({
+      ok: true,
+      json: async () => [
+        { name: 'app', path: '/a/app' },
+        { name: 'app-v2', path: '/a/app-v2' },
+      ],
+    });
+
+    const { rerender } = render(
+      <MobileFilePreviewView
+        filePath="/a/app-v2/SPEC.md"
+        nodeId="local"
+        title="SPEC.md"
+        onBack={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-file-preview-markdown'));
+    });
+    // Must match `/a/app-v2` (not falsely prefix-match `/a/app`)
+    assert.equal(mockApi.readFile.mock.calls[0][0], 'app-v2');
+    assert.ok(screen.getByTestId('group-chat-markdown-table-wrap').className.includes('overflow-x-auto'));
+
+    // External Markdown link opens in new tab so PWA is never hijacked
+    const link = screen.getByRole('link', { name: 'External' });
+    assert.equal(link.getAttribute('target'), '_blank');
+    assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
+
+    // 404 error
+    mockApi.readFile.mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: 'File not found' }),
+    });
+    rerender(
+      <MobileFilePreviewView
+        filePath="/a/app-v2/MISSING.txt"
+        nodeId="local"
+        title="MISSING.txt"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-file-preview-error').textContent?.includes('文件不存在'));
+    });
+
+    // Failed project discovery shows specific workspace error instead of fake 404
+    clearMobileFilePreviewProjectCache();
+    mockApi.projects.mockResolvedValueOnce({ ok: false, json: async () => null });
+    rerender(
+      <MobileFilePreviewView
+        filePath="/a/app-v2/OTHER.txt"
+        nodeId="local"
+        title="OTHER.txt"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-file-preview-error').textContent?.includes('工作区'));
+    });
+  });
+});

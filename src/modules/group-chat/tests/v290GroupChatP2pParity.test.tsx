@@ -109,7 +109,7 @@ test('GroupChatMembersSidebar disables terminal open on offline remote project m
   assert.equal(onOpenTerminal.mock.calls.length, 1);
 });
 
-test('GroupChatMessageCard renders symmetric Mac / Win / Linux fallback platform labels when node platform metadata is absent', () => {
+test('GroupChatMessageCard keeps bubble headers minimal (clean sender names without noisy machine/node badges)', () => {
   const index = buildAgentAvatarIndex([
     { id: 'agent-linux', nodeId: 'node-linux', name: '骑拉帝纳', role: '总控', avatarPokemonId: 487 },
     { id: 'agent-mac', nodeId: 'node-mac-remote', name: '阿尔宙斯', role: '总控', avatarPokemonId: 493 },
@@ -160,7 +160,10 @@ test('GroupChatMessageCard renders symmetric Mac / Win / Linux fallback platform
     </div>,
   );
 
-  assert.ok(screen.getByText(/·\s*Linux/));
-  assert.ok(screen.getByText(/·\s*Mac/));
-  assert.ok(screen.getByText(/·\s*Win/));
+  assert.ok(screen.getByText('骑拉帝纳'));
+  assert.ok(screen.getByText('阿尔宙斯'));
+  assert.ok(screen.getByText('固拉多'));
+  assert.equal(screen.queryByText(/·\s*Linux/), null);
+  assert.equal(screen.queryByText(/·\s*Mac/), null);
+  assert.equal(screen.queryByText(/·\s*Win/), null);
 });

@@ -963,7 +963,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
 
     // 4. Archived project group: 打开项目详情, 取消归档 (React confirm modal, zero window.confirm), 从列表隐藏.
-    fireEvent.click(screen.getByTestId('chat-node-archived-toggle-local'));
+    fireEvent.click(screen.getByTestId('chat-archived-toggle'));
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-project:proj-archived'), { clientX: 50, clientY: 260 });
     const archivedMenu = screen.getByTestId('chat-channel-context-menu');
     assert.deepEqual(

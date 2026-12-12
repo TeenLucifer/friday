@@ -3,6 +3,7 @@ export {
   EMPTY_AGENT_AVATAR_INDEX,
   hydrateChannelWithAgentAvatarIndex,
   hydrateMembersWithAgentAvatarIndex,
+  isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   normalizeAvatarNodeId,
@@ -30,6 +31,7 @@ export {
   type TaskSessionGroup,
 } from '@/modules/group-chat/taskMemberAggregation';
 export {
+  GROUP_MAIN_CHANNEL_ID,
   GroupChatProvider,
   useGroupChat,
   useGroupChatDrafts,
@@ -51,12 +53,15 @@ export type {
 export {
   formatOwnerDisplayName,
   getMemberBusyKey,
+  isAgentToAgentDmChannel,
+  isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
   resolveParticipantStatus,
   resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
+  stripMarkdownForPreview,
   type ChannelDisplayInfo,
   type ParticipantLiveStatus,
   type ProjectChannelTarget,
@@ -112,12 +117,9 @@ export type {
 } from '@/modules/group-chat/GroupChatAvatar';
 export { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
 export type { PokemonAvatarPickerModalProps } from '@/modules/group-chat/PokemonAvatarPickerModal';
-export {
-  GroupChatComposerCornerBrackets,
-  GroupChatComposerNameplate,
-  type ComposerBusyActor,
-  type ComposerBusyStatus,
-  type GroupChatComposerNameplateProps,
+export type {
+  ComposerBusyActor,
+  ComposerBusyStatus,
 } from '@/modules/group-chat/GroupChatComposer';
 export {
   HIDDEN_CHANNELS_STORAGE_KEY,
@@ -155,11 +157,14 @@ export { GroupChatPanel, GroupChatSidebar } from '@/modules/group-chat/GroupChat
 export type { GroupChatPanelProps } from '@/modules/group-chat/GroupChatSidebar';
 export {
   ALL_MENTION_ID,
+  buildOfflineRemoteNodeIdSet,
   doesStructuredMentionMatchMember,
   formatStructuredMentionPreview,
   formatStructuredMentionToken,
   hasStructuredMentionPlaceholder,
+  isRemoteNodeOffline,
   isStructuredMentionId,
+  mergeChatNodeStatuses,
   parseStructuredMentionId,
   resolveNodeMachineBadge,
   resolvePreferredStructuredMentionId,

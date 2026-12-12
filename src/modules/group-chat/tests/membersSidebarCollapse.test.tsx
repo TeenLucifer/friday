@@ -157,39 +157,38 @@ afterEach(() => {
   window.localStorage.removeItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY);
 });
 
-test('GroupChatPanel shows strictly one pixel chevron toggle at a time (>> in members sidebar when expanded, << in header when collapsed) and persists in localStorage', () => {
+test('GroupChatPanel toggles right members sidebar via header icon & sidebar close button and persists in localStorage', () => {
   const { unmount } = render(<GroupChatPanel isActive />);
 
-  // 1. Expanded by default on group channels: ONLY the members-sidebar `>>` collapse button exists (no duplicate header button).
+  // 1. Expanded by default on group channels: header members toggle is active (`aria-pressed="true"`) and sidebar has close button.
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
   const collapseBtn = screen.getByTestId('group-chat-members-sidebar-collapse');
   assert.equal(collapseBtn.getAttribute('title'), '收起群成员');
-  assert.ok(collapseBtn.querySelector('[data-pixel-icon="chevrons-right"]'));
-  assert.equal(screen.queryByTestId('group-chat-toggle-members-sidebar'), null);
+  const headerToggle = screen.getByTestId('group-chat-toggle-members-sidebar');
+  assert.equal(headerToggle.getAttribute('aria-pressed'), 'true');
 
-  // 2. Clicking `>>` collapses right members sidebar, persists to localStorage, and reveals ONLY the header `<<` expand button.
+  // 2. Clicking close button collapses right members sidebar, persists to localStorage, and sets header toggle inactive.
   fireEvent.click(collapseBtn);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
-  const expandBtn = screen.getByTestId('group-chat-toggle-members-sidebar');
-  assert.equal(expandBtn.getAttribute('title'), '展开群成员');
-  assert.ok(expandBtn.querySelector('[data-pixel-icon="chevrons-left"]'));
+  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('title'), '展开群成员');
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), 'true');
 
-  // 3. Clicking `<<` expands right members sidebar, clears persisted flag, and hides the header expand button again.
-  fireEvent.click(expandBtn);
+  // 3. Clicking header toggle expands right members sidebar and clears persisted flag.
+  fireEvent.click(screen.getByTestId('group-chat-toggle-members-sidebar'));
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
   assert.ok(screen.getByTestId('group-chat-members-sidebar-collapse'));
-  assert.equal(screen.queryByTestId('group-chat-toggle-members-sidebar'), null);
+  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('aria-pressed'), 'true');
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), null);
 
-  // 4. Remounting with persisted collapsed flag starts collapsed with ONLY header `<<` expand button.
+  // 4. Remounting with persisted collapsed flag starts collapsed.
   fireEvent.click(screen.getByTestId('group-chat-members-sidebar-collapse'));
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), 'true');
   unmount();
   render(<GroupChatPanel isActive />);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
-  assert.ok(screen.getByTestId('group-chat-toggle-members-sidebar'));
+  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('aria-pressed'), 'false');
 });
 
 test('GroupChatPanel hides members sidebar and toggle buttons on DM channels', () => {

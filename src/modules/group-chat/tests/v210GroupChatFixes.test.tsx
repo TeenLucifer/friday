@@ -406,10 +406,9 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
 
     const sendBtn = screen.getByRole('button', { name: '发送消息' }) as HTMLButtonElement;
     const uploadBtn = screen.getByRole('button', { name: '上传图片' }) as HTMLButtonElement;
-    const mentionBtn = screen.getByRole('button', { name: '插入 @' }) as HTMLButtonElement;
     assert.equal(sendBtn.disabled, true);
     assert.equal(uploadBtn.disabled, true);
-    assert.equal(mentionBtn.disabled, true);
+    assert.equal(screen.queryByRole('button', { name: '插入 @' }), null);
 
     fireEvent.click(sendBtn);
     assert.equal(mocks.sendMessage.mock.calls.length, 0);
@@ -481,7 +480,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     });
   });
 
-  test('B16: 390px narrow viewport auto-collapses members sidebar and opens it as an overlay drawer on toggle', async () => {
+  test('B16: narrow desktop viewport auto-collapses members sidebar and toggles inline without legacy mobile overlay drawer', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
 
     render(
@@ -491,20 +490,14 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     );
 
     await screen.findByTestId('group-chat-panel');
-    // Members sidebar is auto-collapsed at 390px so composer & message list have full width.
+    // Members sidebar is auto-collapsed at narrow widths and never mounts legacy mobile overlay drawers.
     assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
     assert.equal(screen.queryByTestId('mobile-chat-members-drawer'), null);
 
-    // Expanding opens the overlay drawer instead of squeezing the chat pane.
+    // Expanding toggles the inline members sidebar cleanly without nested fixed mobile drawer wrappers.
     fireEvent.click(screen.getByTestId('group-chat-toggle-members-sidebar'));
-    const overlayDrawer = await screen.findByTestId('mobile-chat-members-drawer');
-    assert.ok(within(overlayDrawer).getByTestId('group-chat-members-sidebar'));
-
-    // Clicking backdrop closes the overlay cleanly.
-    fireEvent.click(screen.getByTestId('mobile-chat-members-backdrop'));
-    await waitFor(() => {
-      assert.equal(screen.queryByTestId('mobile-chat-members-drawer'), null);
-    });
+    await screen.findByTestId('group-chat-members-sidebar');
+    assert.equal(screen.queryByTestId('mobile-chat-members-drawer'), null);
   });
 
   test('B18: WS reconnect bridges 24-message offline gap via beforeId backfill without missing middle IDs or false history-end', async () => {
@@ -760,10 +753,10 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
     assert.equal(Boolean(screen.queryByTestId('group-chat-typing-indicator')), false);
 
-    // 2. Switching to E2E Project A shows the real worker name (never bare project ID `e2e-project-a`).
+    // 2. Switching to E2E Project A shows the real worker name in the header typing subtitle (never bare project ID `e2e-project-a`).
     fireEvent.click(screen.getByTestId('goto-project-a'));
     const indicator = await screen.findByTestId('group-chat-typing-indicator');
-    assert.ok(indicator.textContent?.includes('E2E Worker c 正在处理中…'));
+    assert.ok(indicator.textContent?.includes('E2E Worker c 正在输入…'));
     assert.equal(indicator.textContent?.includes('e2e-project-a'), false);
   });
 
@@ -791,15 +784,6 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     assert.ok(scrollEl.className.includes('[scrollbar-gutter:stable]'));
     assert.ok(scrollEl.className.includes('overflow-y-auto'));
     assert.ok(scrollEl.className.includes('overflow-x-hidden'));
-
-    // Toggling a node group collapse/expand preserves the exact scroll container classes without layout instability.
-    const winToggle = screen.getByTestId('chat-node-toggle-node-win');
-    assert.equal(winToggle.getAttribute('aria-expanded'), 'true');
-    fireEvent.click(winToggle);
-    assert.equal(winToggle.getAttribute('aria-expanded'), 'false');
-    assert.ok(scrollEl.className.includes('[scrollbar-gutter:stable]'));
-    fireEvent.click(winToggle);
-    assert.equal(winToggle.getAttribute('aria-expanded'), 'true');
-    assert.ok(scrollEl.className.includes('[scrollbar-gutter:stable]'));
+    assert.ok(screen.getByTestId('chat-flat-channel-list'));
   });
 });

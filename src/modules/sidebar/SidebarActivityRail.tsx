@@ -98,17 +98,17 @@ function RailIconButton({
       {...(isToggle ? { 'aria-pressed': active } : {})}
       title={title ?? label}
       onClick={onClick}
-      className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
+      className={`relative flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
         active
-          ? 'bg-accent/70 text-foreground'
-          : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+          ? 'bg-[var(--surface-active)] text-foreground'
+          : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
       }`}
     >
       {active && activeBarTestId && (
         <span
           aria-hidden="true"
           data-testid={activeBarTestId}
-          className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
+          className="absolute inset-y-2 -left-1 w-0.5 rounded-full bg-primary"
         />
       )}
       {children}
@@ -214,12 +214,12 @@ function SidebarActivityRail({
     <nav
       data-testid="sidebar-activity-rail"
       aria-label="主导航栏"
-      className="relative z-20 flex h-full w-11 shrink-0 select-none flex-col items-center border-r border-border/50 bg-background/95"
+      className="relative z-20 flex h-full w-11 shrink-0 select-none flex-col items-center border-r border-[var(--surface-hairline)] bg-[var(--surface-rail)]"
     >
       {/* Top 40px unified FRIDAY Poké Ball brand mark + Node Switcher flush with drawer header and Dockview tab bar */}
       <SidebarNodeSwitcherMenu variant="rail-brand" />
 
-      <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
+      <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />
 
       {/* Upper main navigation icons */}
       <div className="flex w-full flex-1 flex-col items-center gap-1 py-2">
@@ -286,7 +286,7 @@ function SidebarActivityRail({
       </div>
 
       {/* Lower utility dock: collapsed drawer expand + theme toggle + settings */}
-      <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
+      <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />
       <div className="flex w-full shrink-0 flex-col items-center gap-1 py-2">
         {!sidebarVisible && (
           <button
@@ -295,7 +295,7 @@ function SidebarActivityRail({
             aria-label="展开侧边栏"
             title={`展开侧边栏 (${EXPAND_SIDEBAR_SHORTCUT_HINT})`}
             onClick={onToggleSidebar}
-            className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelChevronsRightIcon className="h-4 w-4" />
           </button>
@@ -307,7 +307,7 @@ function SidebarActivityRail({
           aria-label={isDarkMode ? '切换浅色模式' : '切换深色模式'}
           title={isDarkMode ? '切换浅色模式' : '切换深色模式'}
           onClick={() => onToggleTheme?.()}
-          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+          className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
         >
           {isDarkMode ? <PixelSunIcon className="h-4 w-4" /> : <PixelMoonIcon className="h-4 w-4" />}
         </button>
@@ -318,7 +318,7 @@ function SidebarActivityRail({
           aria-label="打开设置"
           title="设置"
           onClick={() => onOpenSettings?.()}
-          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+          className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
         >
           <PixelSettingsIcon className="h-4 w-4" />
         </button>

@@ -33,7 +33,6 @@ import {
   getPokemonEnglishName,
   GroupChannelAvatar,
   GroupChatChannelSidebar,
-  GroupChatComposerNameplate,
   GroupChatMembersSidebar,
   GroupChatMessageCard,
   GroupChatPanel,
@@ -1265,26 +1264,18 @@ test('renders wide-screen chatroom layout: full-width message canvas with left a
   assert.ok(ownerCard.className.includes('justify-start'));
   assert.equal(userCard.getAttribute('data-bubble-align'), 'right');
   assert.ok(userCard.className.includes('justify-end'));
-  const userAvatar = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
-  assert.ok(userAvatar);
-  const userImg = userAvatar.querySelector('img');
-  assert.ok(userImg);
-  assert.equal(userImg.getAttribute('src'), '/avatars/user-pikachu.jpg');
-  assert.ok(userImg.className.includes('object-cover'));
+  // v3.4.0 desktop minimal IM: user's own right-aligned bubble omits avatar & name clutter, using solid blue fill.
+  assert.equal(userCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
+  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('bg-[#2563EB]'));
   assert.equal(systemCard.getAttribute('data-bubble-align'), 'center');
   assert.ok(systemCard.className.includes('justify-center'));
 });
 
-test('standalone GroupChatPanel omits desktop nested left channel sidebar and opens mobile drawer on tap', async () => {
+test('standalone GroupChatPanel omits desktop nested left channel sidebar and legacy mobile channel drawer', async () => {
   renderWorkspaceGroupChat({ initialTabOpen: true });
   assert.ok(await screen.findByTestId('group-chat-panel'));
   assert.equal(Boolean(screen.queryByTestId('group-chat-channel-sidebar')), false);
-
-  const mobileToggle = screen.getByTestId('mobile-chat-channels-toggle');
-  assert.ok(mobileToggle.className.includes('md:hidden'));
-  fireEvent.click(mobileToggle);
-  assert.ok(screen.getByTestId('mobile-chat-channels-drawer'));
-  assert.ok(screen.getByTestId('group-chat-channel-sidebar'));
+  assert.equal(Boolean(screen.queryByTestId('mobile-chat-channels-drawer')), false);
 });
 
 test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hides members in DM, and supports + DM creation', async () => {
@@ -1331,7 +1322,8 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
   await waitFor(() => {
     assert.ok(screen.getByTestId('chat-active-channel-title').textContent?.includes('Windows训练'));
   });
-  assert.ok(screen.getByText('员工协作旁观 · 只读模式'));
+  // D-P1-2: busy oversight DM surfaces live typing indicator in header while keeping read-only oversight banner below.
+  assert.ok(screen.getByTestId('group-chat-typing-indicator').textContent?.includes('正在'));
   assert.equal(Boolean(screen.queryByTestId('group-chat-members-sidebar')), false);
   assert.ok(await screen.findByText('训练精度已达 98%，随时可以切测。'));
 
@@ -1723,16 +1715,16 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
-  // 1. Message bubble avatar is 32px (h-8 w-8) frameless sprite (no ring-1 / circular backdrop); grouped spacer aligns at h-8 w-8.
+  // 1. Message bubble avatar is 36px (h-9 w-9) frameless sprite; grouped spacer aligns at h-9 w-9.
   const firstCard = await screen.findByTestId('group-message-uid-701');
   const secondCard = screen.getByTestId('group-message-uid-702');
   const bubbleAvatar = firstCard.querySelector('[data-avatar-kind="pokemon"]');
-  assert.ok(bubbleAvatar?.className.includes('h-8 w-8'));
+  assert.ok(bubbleAvatar?.className.includes('h-9 w-9'));
   assert.equal(bubbleAvatar?.className.includes('ring-1'), false);
   assert.equal(bubbleAvatar?.className.includes('rounded-full'), false);
   const bubbleSprite = bubbleAvatar?.querySelector('img');
   assert.ok(bubbleSprite?.className.includes('object-contain'));
-  assert.ok(secondCard.querySelector('span[aria-hidden="true"].h-8.w-8'));
+  assert.ok(secondCard.querySelector('span[aria-hidden="true"].h-9.w-9'));
 
   // 2. Duplicate @mention footer pills are NOT rendered beneath the bubble (body text & artifact pills remain).
   assert.equal(firstCard.querySelector('footer'), null);
@@ -1740,7 +1732,7 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   assert.ok(within(firstCard).getByRole('button', { name: 'GroupChatAvatar.tsx' }));
 
   // 3. Left channel list places Friday ↔ Agent oversight DM inside collapsible "员工协作（旁观）" with 36px (h-9 w-9) dual stacked frameless avatars (Arceus + Agent);
-  //    compact right members bar uses 20px (h-5 w-5) single-line rows in w-[228px].
+  //    right members bar uses 36px (h-9 w-9) avatars in w-[260px].
   fireEvent.click(await screen.findByTestId('chat-oversight-toggle'));
   const dmRow = await screen.findByTestId('chat-channel-item-dm:task:local:_friday__task:node-win:win-train');
   const dmDualAvatar = dmRow.querySelector('[data-avatar-kind="dual-pokemon"]');
@@ -1752,21 +1744,19 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   assert.equal(dmSprites[0]?.getAttribute('data-pokemon-id'), String(FRIDAY_POKEMON.id));
 
   const membersSidebar = screen.getByTestId('group-chat-members-sidebar');
-  assert.equal(membersSidebar.style.width, '228px');
+  assert.equal(membersSidebar.style.width, '260px');
   assert.ok(screen.getByTestId('group-chat-members-resize-handle'));
   const memberRow = await screen.findByTestId('chat-member-row-node-win-win-train-sess-win');
   const memberAvatar = memberRow.querySelector('[data-avatar-kind="pokemon"]');
-  assert.ok(memberAvatar?.className.includes('h-5 w-5'));
-  // Compact single-line row omits second-line provider/status text (keeps full info in hover title).
+  assert.ok(memberAvatar?.className.includes('h-9 w-9'));
   assert.equal(memberRow.textContent?.includes('CODEX'), false);
   assert.ok(memberRow.getAttribute('title')?.includes('CODEX'));
   assert.equal(screen.getByTestId('chat-members-node-platform-node-win').textContent, 'WIN');
   assert.equal(screen.getByTestId('chat-members-node-platform-local').textContent, 'MAC');
 
-  // 4. Composer surface is taller/more spacious (min-h-[88px] max-h-[220px]), and @ mention popup avatar is 24px (h-6 w-6).
+  // 4. Composer keeps Tiptap editor mounted and @ mention popup avatar is 24px (h-6 w-6).
   const textarea = screen.getByLabelText('发送工作群消息');
-  assert.ok(textarea.className.includes('min-h-[88px]'));
-  assert.ok(textarea.className.includes('max-h-[220px]'));
+  assert.ok(textarea);
 
   setComposerText(textarea, '@');
   const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
@@ -2656,25 +2646,21 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
   await screen.findByTestId('chat-channel-item-group');
-  // Main Work Group defaults to 36px IM member mosaic in left channel sidebar (xl: h-9 w-9) and chat header (sm: h-[26px] w-[26px]),
-  // while active busy group composers display the Master Ball (`ball:master`) + typing status bar.
+  // Main Work Group defaults to 36px IM member mosaic in left channel sidebar (xl: h-9 w-9) and chat header (sm: h-[26px] w-[26px]).
   const groupMosaics = document.querySelectorAll('[data-avatar-kind="group-mosaic"]');
   assert.ok(groupMosaics.length >= 2);
   assert.ok(groupMosaics[0].className.includes('h-9 w-9'));
   assert.ok(groupMosaics[1].className.includes('h-[26px] w-[26px]'));
-  const nameplate = screen.getByTestId('chat-composer-nameplate');
-  const nameplateBadge = nameplate.querySelector('[data-project-avatar="ball:master"]');
-  assert.ok(nameplateBadge);
-  assert.ok(nameplateBadge.className.includes('h-6 w-6'));
-  assert.equal(nameplate.getAttribute('data-nameplate-mode'), 'group');
-  assert.ok(within(nameplate).getByTestId('group-chat-typing-indicator'));
-  assert.equal(document.querySelectorAll('[data-composer-corner]').length, 4);
-  assert.ok(screen.getByRole('button', { name: '发送消息' }).className.includes('friday-pixel-btn'));
+  // v3.4.0 minimal desktop: perched composer nameplate & corner brackets are removed; typing indicator lives in header.
+  assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
+  assert.equal(document.querySelectorAll('[data-composer-corner]').length, 0);
+  assert.ok(screen.getByTestId('group-chat-typing-indicator'));
+  assert.ok(screen.getByRole('button', { name: '发送消息' }).className.includes('rounded-full'));
 
-  // Main message list canvas carries subtle dot-matrix texture and empty state renders PixelDinoMark silhouette.
+  // Main message list uses clean flat canvas (zero pixel dot-matrix noise) and empty state renders PixelDinoMark silhouette.
   await screen.findByText('工作群暂无消息');
   const messageList = screen.getByTestId('group-chat-message-list');
-  assert.ok(messageList.className.includes('friday-pixel-grid'));
+  assert.equal(messageList.className.includes('friday-pixel-grid'), false);
   assert.ok(messageList.querySelector('[data-testid="pixel-dino-mark"]'));
 });
 
@@ -2802,25 +2788,21 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
   assert.ok(twoAgentRow.textContent?.includes('主线 ↔ 训练'));
   assert.ok(twoAgentRow.textContent?.includes('旁观'));
 
-  // 3. In main group, live typing/busy status is fused into the single-row perched composer nameplate (no duplicate standalone bar).
-  const groupNameplate = screen.getByTestId('chat-composer-nameplate');
+  // 3. In main group, live typing/busy status is surfaced cleanly in the top header subtitle (zero perched composer nameplate).
+  assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
   const groupTyping = await screen.findByTestId('group-chat-typing-indicator');
-  assert.ok(groupNameplate.contains(groupTyping));
   assert.equal(screen.getAllByTestId('group-chat-typing-indicator').length, 1);
-  assert.ok(groupTyping.textContent?.includes('星期五-high 正在处理中…'));
+  assert.ok(groupTyping.textContent?.includes('星期五-high 正在输入…'));
 
-  // 4. Switching into 1-on-1 DM with busy peer fuses "对方正在处理中…" right next to ARCEUS #0493 with a single 28px hopping sprite.
+  // 4. Switching into 1-on-1 DM with busy peer surfaces "对方正在输入…" in the header subtitle.
   fireEvent.click(userDmRow);
   await waitFor(() => {
     assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '星期五 · high');
   });
-  const dmNameplate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
   const dmTyping = await screen.findByTestId('group-chat-typing-indicator');
-  assert.ok(dmNameplate.contains(dmTyping));
   assert.equal(screen.getAllByTestId('group-chat-typing-indicator').length, 1);
-  assert.ok(dmTyping.textContent?.includes('对方正在处理中…'));
-  assert.equal(within(dmNameplate).getAllByTestId('chat-composer-nameplate-sprite').length, 1);
-  assert.ok(within(dmNameplate).getByTestId('chat-composer-nameplate-sprite').className.includes('h-7 w-7'));
+  assert.ok(dmTyping.textContent?.includes('对方正在输入…'));
 });
 
 test('keeps unified Arceus (#493) avatar across all _friday sessions while preserving session-level names, frameless Pikachu avatar, and DM -> CLI terminal jump', async () => {
@@ -2969,23 +2951,18 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   fireEvent.click(dmListRow);
 
   const ownerCard = await screen.findByTestId('group-message-uid-901');
-  // Bubble resolves `星期五 · high` from live members even when raw senderName was bare `星期五`, and uses f-high's exact Pokémon!
-  assert.ok(within(ownerCard).getByText('星期五 · high'));
+  // In 1v1 DM, bubble hides redundant per-message sender name while preserving f-high's exact Pokémon avatar and terminal label!
   assert.equal(
     ownerCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'),
     String(fridayHighPokemon.id),
   );
 
-  // Boss Pikachu avatar is frameless (rounded-md, 32px h-8 w-8, no ring/amber bg/rounded-full).
+  // User's own message renders pure right-aligned solid blue bubble without user avatar clutter.
   const userCard = screen.getByTestId('group-message-uid-902');
-  const bossAvatar = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
-  assert.ok(bossAvatar?.className.includes('h-8 w-8'));
-  assert.ok(bossAvatar?.className.includes('rounded-md'));
-  assert.equal(bossAvatar?.className.includes('rounded-full'), false);
-  assert.equal(bossAvatar?.className.includes('ring-1'), false);
-  assert.equal(bossAvatar?.className.includes('bg-amber'), false);
+  assert.equal(userCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
+  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('bg-[#2563EB]'));
 
-  // Clicking bubble avatar or sender name in DM opens that exact Agent CLI terminal instead of starting a DM!
+  // Clicking bubble avatar in DM opens that exact Agent CLI terminal instead of starting a DM!
   assert.equal(Boolean(within(ownerCard).queryByTestId('group-message-avatar-dm-uid-901')), false);
   fireEvent.click(within(ownerCard).getByTestId('group-message-avatar-terminal-uid-901'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
@@ -2996,7 +2973,8 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
     'local',
   ]);
 
-  // Clicking the restrained `>_ 终端` button in DM header also opens that exact Agent CLI terminal!
+  // Clicking "打开终端" inside the DM header `⋯` menu also opens that exact Agent CLI terminal!
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   fireEvent.click(screen.getByTestId('chat-header-open-terminal'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 2);
   assert.equal(mockOpenTaskSession.mock.calls[1]?.[0]?.id, 'f-high');
@@ -3093,7 +3071,7 @@ test('supports pinning & unpinning DM channels from sidebar hover and DM header 
   fireEvent.click(screen.getByTestId('chat-channel-pin-dm:older'));
   assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:older', 'chat-channel-item-dm:newest']);
   assert.ok(screen.getByTestId('chat-channel-pinned-indicator-dm:older'));
-  assert.ok(screen.getByTestId('chat-channel-item-dm:older').className.includes('bg-card/50'));
+  assert.equal(screen.getByTestId('chat-channel-item-dm:older').getAttribute('data-pinned'), 'true');
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
   assert.deepEqual(
     JSON.parse(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY) || '[]'),
@@ -3107,13 +3085,13 @@ test('supports pinning & unpinning DM channels from sidebar hover and DM header 
   assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:older', 'chat-channel-item-dm:newest']);
   assert.ok(screen.getByTestId('chat-channel-pinned-indicator-dm:older'));
 
-  // 4. Open pinned DM and unpin via the DM header button -> restores original lastMessageAt descending order.
+  // 4. Open pinned DM and unpin via the DM header `⋯` menu -> restores original lastMessageAt descending order.
   fireEvent.click(screen.getByTestId('chat-channel-item-dm:older'));
+  fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
   const headerPinBtn = await screen.findByTestId('chat-header-pin-button');
   assert.equal(headerPinBtn.getAttribute('aria-pressed'), 'true');
   fireEvent.click(headerPinBtn);
 
-  assert.equal(headerPinBtn.getAttribute('aria-pressed'), 'false');
   assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:newest', 'chat-channel-item-dm:older']);
   assert.equal(Boolean(screen.queryByTestId('chat-channel-pinned-indicator-dm:older')), false);
   assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
@@ -3619,7 +3597,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
   assert.equal(Boolean(dualMixedSprites[1]?.querySelector('[data-avatar-status-badge]')), false);
 });
 
-test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, GroupChatComposerNameplate (group / project-group / single / dual + busy hop), and 16x16 PixelIcons work cleanly', () => {
+test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, and 16x16 PixelIcons work cleanly', () => {
   // 1. Official Simplified Chinese (1..1025) & English Pokédex mappings + PokemonAvatarSpec names.
   assert.equal(POKEMON_CHINESE_NAMES.length, 1025);
   for (let id = 1; id <= 1025; id += 1) {
@@ -3645,226 +3623,7 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
   assert.equal(agentSpec.name, getPokemonChineseName(agentSpec.id));
   assert.equal(agentSpec.englishName, getPokemonEnglishName(agentSpec.id));
 
-  const members: GroupMemberRecord[] = [
-    {
-      memberId: 'local:_friday:sess-f',
-      nodeId: 'local',
-      nodeName: 'MacBook',
-      taskId: '_friday',
-      taskTitle: '星期五',
-      taskStatus: 'in_progress',
-      repos: [],
-      sessionId: 'sess-f',
-      provider: 'agy',
-      sessionLabel: 'high',
-      role: 'owner',
-      mentionHandle: '星期五',
-      alive: true,
-      busy: true,
-      state: 'running',
-      lastMessageAt: null,
-      messageCount: 1,
-    },
-    {
-      memberId: 'local:task-management:sess-en-check',
-      nodeId: 'local',
-      nodeName: 'MacBook',
-      taskId: 'task-management',
-      taskTitle: 'Agent 任务管理系统',
-      taskStatus: 'in_progress',
-      repos: [],
-      sessionId: 'sess-en-check',
-      provider: 'agy',
-      sessionLabel: 'Dev',
-      role: 'member',
-      mentionHandle: 'Agent 任务管理系统',
-      alive: false,
-      busy: false,
-      state: 'exited',
-      lastMessageAt: null,
-      messageCount: 1,
-    },
-  ];
-
-  // 2. Single DM nameplate (User ↔ busy Friday): perched Arceus + 阿尔宙斯 #0493 + .font-pixel-zh + busy hop class.
-  const singleFridayChannel: GroupChannelSummary = {
-    id: 'dm:user-friday',
-    kind: 'dm',
-    title: '我 ↔ 星期五 · high',
-    participants: [
-      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
-      {
-        key: 'session:local:_friday:sess-f',
-        kind: 'owner',
-        nodeId: 'local',
-        taskId: '_friday',
-        taskTitle: '星期五',
-        sessionId: 'sess-f',
-        sessionLabel: 'high',
-        label: '星期五 · high',
-      },
-    ],
-    createdAt: '',
-    updatedAt: '',
-    lastMessageSortKey: null,
-    lastMessagePreview: null,
-    lastMessageAt: null,
-    lastSenderName: null,
-    unreadCount: 0,
-  };
-  const { rerender } = render(<GroupChatComposerNameplate channel={singleFridayChannel} members={members} />);
-  const singlePlate = screen.getByTestId('chat-composer-nameplate');
-  assert.equal(singlePlate.getAttribute('data-nameplate-mode'), 'single');
-  assert.ok(singlePlate.textContent?.includes('阿尔宙斯'));
-  assert.ok(singlePlate.textContent?.includes('#0493'));
-  assert.ok(singlePlate.querySelector('.font-pixel-zh')?.textContent?.includes('阿尔宙斯'));
-  const perchedArceus = screen.getByTestId('chat-composer-nameplate-sprite') as HTMLImageElement;
-  assert.equal(perchedArceus.getAttribute('data-pokemon-id'), '493');
-  assert.equal(perchedArceus.getAttribute('data-perch-busy'), 'true');
-  assert.ok(perchedArceus.className.includes('h-7 w-7'));
-  assert.ok(perchedArceus.className.includes('friday-pixel-perch-busy'));
-  assert.equal(perchedArceus.style.imageRendering, 'pixelated');
-  assert.ok(within(singlePlate).getByTestId('group-chat-typing-indicator').textContent?.includes('对方正在处理中…'));
-  assert.ok(singlePlate.innerHTML.includes('text-[14px]'));
-  assert.ok(singlePlate.innerHTML.includes('text-[11px]'));
-
-  // 3. Dual DM nameplate (busy Friday ↔ offline Agent): twin sprites + 阿尔宙斯 ↔ <AGENT_ZH_NAME>.
-  const dualChannel: GroupChannelSummary = {
-    id: 'dm:friday-agent',
-    kind: 'dm',
-    title: '星期五 ↔ Dev',
-    participants: [
-      {
-        key: 'session:local:_friday:sess-f',
-        kind: 'owner',
-        nodeId: 'local',
-        taskId: '_friday',
-        taskTitle: '星期五',
-        sessionId: 'sess-f',
-        sessionLabel: 'high',
-        label: '星期五 · high',
-      },
-      {
-        key: 'session:local:task-management:sess-en-check',
-        kind: 'session',
-        nodeId: 'local',
-        taskId: 'task-management',
-        taskTitle: 'Agent 任务管理系统',
-        sessionId: 'sess-en-check',
-        sessionLabel: 'Dev',
-        label: 'Dev',
-      },
-    ],
-    createdAt: '',
-    updatedAt: '',
-    lastMessageSortKey: null,
-    lastMessagePreview: null,
-    lastMessageAt: null,
-    lastSenderName: null,
-    unreadCount: 0,
-  };
-  rerender(<GroupChatComposerNameplate channel={dualChannel} members={members} />);
-  const dualPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.equal(dualPlate.getAttribute('data-nameplate-mode'), 'dual');
-  assert.ok(dualPlate.textContent?.includes('阿尔宙斯'));
-  assert.ok(dualPlate.textContent?.includes('↔'));
-  assert.ok(dualPlate.textContent?.includes(agentSpec.name));
-  assert.equal(dualPlate.querySelectorAll('.font-pixel-zh').length, 2);
-  const dualSprites = screen.getAllByTestId('chat-composer-nameplate-sprite');
-  assert.equal(dualSprites.length, 2);
-  assert.equal(dualSprites[0]?.getAttribute('data-perch-busy'), 'true');
-  assert.ok(dualSprites[1]?.className.includes('grayscale'));
-
-  // 3b. Idle main group hides redundant static nameplate; busy main group renders Master Ball + live typing status.
-  rerender(<GroupChatComposerNameplate channel={SAMPLE_CHANNELS[0]} members={[]} />);
-  assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
-
-  const sampleBusyStatus = {
-    items: [
-      {
-        key: 'local:t1:s1',
-        taskId: 't1',
-        nodeId: 'local',
-        sessionId: 's1',
-        avatarPokemonId: 1,
-        isOwner: false,
-        displayName: '工程 3 号',
-      },
-    ],
-    label: '工程 3 号 正在处理中…',
-  };
-  rerender(
-    <GroupChatComposerNameplate channel={SAMPLE_CHANNELS[0]} members={[]} busyStatus={sampleBusyStatus} />,
-  );
-  const mainGroupPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.equal(mainGroupPlate.getAttribute('data-nameplate-mode'), 'group');
-  assert.ok(mainGroupPlate.textContent?.includes('工程 3 号 正在处理中…'));
-  assert.equal(mainGroupPlate.querySelector('.font-pixel-zh'), null);
-  assert.ok(mainGroupPlate.querySelector('[data-project-avatar="ball:master"]'));
-
-  // 3c. Project group nameplate stays hidden when idle, and shows deterministic Kanto Gym Badge + live status when busy.
-  const projectGroupChannel: GroupChannelSummary = {
-    id: 'project:local:proj-alpha',
-    kind: 'group',
-    title: 'FRIDAY 2.0 升级 · 项目群',
-    participants: [],
-    createdAt: '',
-    updatedAt: '',
-    lastMessageSortKey: null,
-    lastMessagePreview: null,
-    lastMessageAt: null,
-    lastSenderName: null,
-    unreadCount: 0,
-  };
-  rerender(<GroupChatComposerNameplate channel={projectGroupChannel} members={members} />);
-  assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
-
-  rerender(
-    <GroupChatComposerNameplate
-      channel={projectGroupChannel}
-      members={members}
-      busyStatus={sampleBusyStatus}
-    />,
-  );
-  const projectPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.equal(projectPlate.getAttribute('data-nameplate-mode'), 'group');
-  assert.equal(projectPlate.querySelector('.font-pixel-zh'), null);
-  assert.equal(projectPlate.querySelector('[data-avatar-kind="user-pikachu"]'), null);
-  const expectedAlphaBadge = parseProjectAvatar(null, projectGroupChannel.id);
-  assert.equal(expectedAlphaBadge.kind, 'badge');
-  const projectBadge = projectPlate.querySelector(`[data-project-avatar="${expectedAlphaBadge.value}"]`);
-  assert.ok(projectBadge);
-  assert.equal(
-    projectBadge?.querySelector('img')?.getAttribute('src'),
-    `/avatars/badges/${expectedAlphaBadge.badgeKey}.png`,
-  );
-
-  // 3d. Project group with custom ball ('ball:ultra') renders Ultra Ball emblem when busy.
-  const ultraProjectChannel = { ...projectGroupChannel, avatar: 'ball:ultra' } as GroupChannelSummary;
-  rerender(
-    <GroupChatComposerNameplate
-      channel={ultraProjectChannel}
-      members={members}
-      busyStatus={sampleBusyStatus}
-    />,
-  );
-  const ultraPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.ok(ultraPlate.querySelector('[data-project-avatar="ball:ultra"]'));
-
-  // 3e. Project group with custom Pokémon ('pokemon:6') renders perched Charizard sprite when busy.
-  const charizardProjectChannel = { ...projectGroupChannel, avatar: 'pokemon:6' } as GroupChannelSummary;
-  rerender(
-    <GroupChatComposerNameplate
-      channel={charizardProjectChannel}
-      members={members}
-      busyStatus={sampleBusyStatus}
-    />,
-  );
-  const charizardPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.equal(charizardPlate.querySelector('.font-pixel-zh'), null);
-  assert.ok(charizardPlate.querySelector('[data-project-avatar="pokemon:6"][data-pokemon-id="6"]'));
-
-  // 4. All 15 slender 16x16 crispEdges pixel icons render cleanly.
+  // 2. All 15 slender 16x16 crispEdges pixel icons render cleanly.
   const { container: iconsContainer } = render(
     <div>
       <PixelChatIcon />
@@ -4718,17 +4477,16 @@ test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section 
     />,
   );
 
-  // Project group and DM are mixed inside their owning machine node group (`local`), with IM mosaic avatar on the project group.
-  // Sidebar title strips the redundant `· 项目群` suffix while preserving the full title tooltip.
-  const localGroup = screen.getByTestId('chat-node-group-local');
-  const projRow = within(localGroup).getByTestId('chat-channel-item-project:local:proj-alpha');
+  // Flat channel list shows project group & DM without node group headers, with IM mosaic avatar on the project group.
+  const flatList = screen.getByTestId('chat-flat-channel-list');
+  const projRow = within(flatList).getByTestId('chat-channel-item-project:local:proj-alpha');
   assert.ok(projRow.textContent?.includes('FRIDAY 2.0 升级'));
   assert.equal(projRow.textContent?.includes('· 项目群'), false);
   assert.equal(projRow.querySelector('[title="FRIDAY 2.0 升级 · 项目群"]') !== null, true);
   assert.ok(projRow.textContent?.includes('2 位项目成员'));
   assert.ok(projRow.querySelector('[data-avatar-kind="group-mosaic"]'));
   assert.equal(projRow.querySelector('[data-avatar-kind="user-pikachu"]'), null);
-  assert.ok(within(localGroup).getByTestId('chat-channel-item-dm:task:local:_friday__user:global'));
+  assert.ok(within(flatList).getByTestId('chat-channel-item-dm:task:local:_friday__user:global'));
 });
 
 test('project group scopes right member sidebar & @ mention candidates to channel participants, renders compact system join/leave notices, and live-updates on WS channel frames', async () => {
@@ -4848,7 +4606,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   const membersAside = await screen.findByTestId('group-chat-members-sidebar');
   await waitFor(() => {
     assert.equal(membersAside.getAttribute('data-members-scope'), 'project');
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (2)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 2');
   });
 
   // Only the 2 project participants appear in the right sidebar; unrelated global Win member is excluded.
@@ -4905,7 +4663,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   });
 
   await waitFor(() => {
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (3)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 3');
     assert.ok(within(membersAside).getByTestId('chat-member-row-node-win-win-train-sess-win-9'));
     assert.ok(screen.getByText(/3 位项目成员/));
   });
@@ -5482,7 +5240,6 @@ test('custom agent avatarPokemonId takes priority over deterministic hash across
       <div data-testid="custom-channel-avatar">
         <GroupChannelAvatar channel={customDmChannel} members={[customMember]} />
       </div>
-      <GroupChatComposerNameplate channel={customDmChannel} members={[customMember]} />
       <GroupChatMembersSidebar
         activeChannel={SAMPLE_CHANNELS[0]}
         members={[customMember]}
@@ -5508,13 +5265,7 @@ test('custom agent avatarPokemonId takes priority over deterministic hash across
     '149',
   );
 
-  // 2. Composer nameplate displays 快龙 #0149.
-  const nameplate = screen.getByTestId('chat-composer-nameplate');
-  assert.ok(nameplate.querySelector('.font-pixel-zh')?.textContent?.includes('快龙'));
-  assert.ok(nameplate.textContent?.includes('#0149'));
-  assert.ok(nameplate.querySelector('[data-pokemon-id="149"]'));
-
-  // 3. Members sidebar row uses #149.
+  // 2. Members sidebar row uses #149.
   const memberCard = screen.getByTestId('group-chat-members-sidebar');
   assert.ok(memberCard.querySelector('[data-pokemon-id="149"]'));
 
@@ -5672,18 +5423,10 @@ test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from 
   );
 
   await waitFor(() => {
-    const nameplate = screen.getByTestId('chat-composer-nameplate');
-    assert.ok(nameplate.querySelector('[data-pokemon-id="626"]'));
-    assert.ok(nameplate.textContent?.includes('爆炸头水牛'));
-    assert.ok(nameplate.textContent?.includes('#0626'));
+    const messageCard = screen.getByTestId('group-message-uid-win-601');
+    assert.ok(messageCard.querySelector('[data-pokemon-id="626"]'));
+    assert.ok(container.querySelector('header [data-pokemon-id="626"]'));
   });
-
-  const messageCard = await screen.findByTestId('group-message-uid-win-601');
-  assert.ok(messageCard.querySelector('[data-pokemon-id="626"]'));
-
-  // Header channel avatar also uses #626 rather than hash fallback.
-  const header = container.querySelector('header');
-  assert.ok(header?.querySelector('[data-pokemon-id="626"]'));
 
   // Simulate changing remote agent avatar to #150 (超梦) and broadcasting `workbench:agents-changed`.
   currentRemoteAvatarId = 150;
@@ -5692,9 +5435,6 @@ test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from 
   });
 
   await waitFor(() => {
-    const nameplate = screen.getByTestId('chat-composer-nameplate');
-    assert.ok(nameplate.querySelector('[data-pokemon-id="150"]'));
-    assert.ok(nameplate.textContent?.includes('超梦'));
     assert.ok(screen.getByTestId('group-message-uid-win-601').querySelector('[data-pokemon-id="150"]'));
     assert.ok(container.querySelector('header [data-pokemon-id="150"]'));
   });
@@ -5913,7 +5653,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
 
   const membersAside = await screen.findByTestId('group-chat-members-sidebar');
   await waitFor(() => {
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (3)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 3');
     assert.ok(within(membersAside).getByText('YOLO 车道线训练'));
   });
 
@@ -6150,13 +5890,13 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
     </GroupChatProvider>,
   );
 
-  // 1. 1v1 DM sidebar title shows ONLY the latest person name (no old project prefix "ADAS 开发 ·") and synced lastSenderName preview.
+  // 1. 1v1 DM sidebar title shows ONLY the latest person name (no old project prefix "ADAS 开发 ·") and clean message preview.
   await waitFor(() => {
     const singleRow = screen.getByTestId(`chat-channel-item-${singleDmId}`);
     assert.ok(singleRow.textContent?.includes('mac 端 adas 算法'));
     assert.equal(singleRow.textContent?.includes('ADAS 开发'), false);
     assert.equal(singleRow.textContent?.includes('旧算法名'), false);
-    assert.ok(singleRow.textContent?.includes('mac 端 adas 算法: 历史旧消息内容'));
+    assert.ok(singleRow.textContent?.includes('历史旧消息内容'));
   });
 
   // 2. Dual DM sidebar title + active header show "mac 端 adas 算法 ↔ Win 算法 1 号" and synced preview prefix.
@@ -6176,7 +5916,6 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
   const winMsg = await screen.findByTestId('group-message-msg-rename-win');
   assert.ok(winMsg.textContent?.includes('Win 算法 1 号'));
   assert.equal(winMsg.textContent?.includes('yolo-lane-train-3d7db6'), false);
-  assert.ok(winMsg.textContent?.includes('Win'));
 
   // 4. Renaming again in /api/agents and dispatching `workbench:agents-changed` updates everything live with zero DB backfill.
   localAlgoName = 'ADAS 首席算法';
@@ -6187,7 +5926,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
   await waitFor(() => {
     const singleRow = screen.getByTestId(`chat-channel-item-${singleDmId}`);
     assert.ok(singleRow.textContent?.includes('ADAS 首席算法'));
-    assert.ok(singleRow.textContent?.includes('ADAS 首席算法: 历史旧消息内容'));
+    assert.ok(singleRow.textContent?.includes('历史旧消息内容'));
     assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'ADAS 首席算法 ↔ Win 算法 1 号');
     assert.ok(screen.getByTestId('group-message-msg-rename-local').textContent?.includes('ADAS 首席算法'));
   });
@@ -6316,7 +6055,7 @@ test('composer busyStatus prefers authoritative latest agent name from /api/agen
 
   await waitFor(() => {
     const typing = screen.getByTestId('group-chat-typing-indicator');
-    assert.ok(typing.textContent?.includes('mac 端 adas 算法 正在处理中…'));
+    assert.ok(typing.textContent?.includes('mac 端 adas 算法 正在输入…'));
     assert.equal(typing.textContent?.includes('ADAS Implementation And Context Overview'), false);
     assert.equal(typing.textContent?.includes('ADAS 开发-'), false);
   });
@@ -6423,12 +6162,12 @@ test('closing DMs and project groups hides them with localStorage persistence, u
     />,
   );
 
-  // Main group has NO close button; non-main project group & DMs have close buttons inside the local node group.
+  // Main group has NO close button; non-main project group & DMs have close buttons inside the flat channel list.
   assert.equal(Boolean(screen.queryByTestId('chat-channel-close-group')), false);
   assert.ok(screen.getByTestId(`chat-channel-close-${projChannelId}`));
   assert.ok(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
-  const localNodeGroup = screen.getByTestId('chat-node-group-local');
-  assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 3);
+  const flatChannelList = screen.getByTestId('chat-flat-channel-list');
+  assert.equal(within(flatChannelList).getAllByTestId(/^chat-channel-item-/).length, 4);
 
   // 1. Pin active DM `dm:alpha`, then close it -> hides from list, unpins, persists lastMessageId=10, switches back to 'group'.
   fireEvent.click(screen.getByTestId(`chat-channel-pin-${dmAlphaId}`));
@@ -6436,7 +6175,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
 
   fireEvent.click(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${dmAlphaId}`)), false);
-  assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
+  assert.equal(within(flatChannelList).getAllByTestId(/^chat-channel-item-/).length, 3);
   assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
   assert.equal(selectedCalls[selectedCalls.length - 1], 'group');
 
@@ -6458,7 +6197,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   assert.equal(selectedCalls[selectedCalls.length - 1], projChannelId);
   fireEvent.change(searchInput, { target: { value: '' } });
   assert.ok(screen.getByTestId(`chat-channel-item-${projChannelId}`));
-  assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
+  assert.equal(within(screen.getByTestId('chat-flat-channel-list')).getAllByTestId(/^chat-channel-item-/).length, 3);
 
   // 4. Hidden `dm:alpha` receives a newer message (lastMessageSortKey: '0000000000011:0000:msg-11' > 10) -> automatically resurfaces & clears storage!
   rerender(
@@ -6474,7 +6213,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   );
   await waitFor(() => {
     assert.ok(screen.getByTestId(`chat-channel-item-${dmAlphaId}`));
-    assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 3);
+    assert.equal(within(screen.getByTestId('chat-flat-channel-list')).getAllByTestId(/^chat-channel-item-/).length, 4);
     assert.equal(window.localStorage.getItem(HIDDEN_CHANNELS_STORAGE_KEY), null);
   });
 
@@ -7021,17 +6760,19 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   fireEvent.click(within(winActions).getByRole('menuitem', { name: 'memory' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/memory.md', 'node-win']);
 
-  // 3. Orphan DM without workspaceDir gracefully hides personal actions without crashing.
+  // 3. Orphan DM without workspaceDir gracefully hides personal actions inside `⋯` menu without crashing.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${orphanDmId}`));
-  assert.equal(Boolean(screen.queryByTestId('chat-header-more-menu-trigger')), false);
   assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
 
-  // 4. Project Group header mounts TaskContextQuickActions in `mode="project"`:
-  //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, and HIDES redundant `README` (moved into right Files tab) + `AGENTS.md` / `memory` / `任务目录`!
+  // 4. Project Group opens right Files tab via borderless `📁` icon, where TaskContextQuickActions (`mode="project"`)
+  //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, and HIDES redundant `README` / `AGENTS.md` / `memory` / `任务目录`!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${projectGroupId}`));
-  const projectActions = await screen.findByTestId('task-context-quick-actions');
   assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
+  fireEvent.click(screen.getByTestId('chat-header-files-button'));
+  const membersAside = await screen.findByTestId('group-chat-members-sidebar');
+  assert.equal(membersAside.getAttribute('data-active-tab'), 'files');
+  const projectActions = within(membersAside).getByTestId('task-context-quick-actions');
   assert.ok(within(projectActions).getByRole('button', { name: /claudecodeui/ }));
   assert.ok(within(projectActions).getByRole('button', { name: '关联目录' }));
   assert.ok(within(projectActions).getByRole('button', { name: '项目目录' }));
@@ -7042,10 +6783,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
 
   const toggleCallsBeforeProjectDir = mockToggleRepoDrawer.mock.calls.length;
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
-  // v3.1.0 Track 3B: project group topbar `项目目录` opens right-hand Files tab instead of floating left drawer.
   assert.equal(mockToggleRepoDrawer.mock.calls.length, toggleCallsBeforeProjectDir);
-  const membersAside = screen.getByTestId('group-chat-members-sidebar');
-  assert.equal(membersAside.getAttribute('data-active-tab'), 'files');
   assert.equal(
     within(membersAside).getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
     '/workbench/tasks/friday-group-chat',
@@ -7276,6 +7014,7 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
     'local',
   ]);
 
+  fireEvent.click(screen.getByTestId('chat-header-files-button'));
   const projectActions = await screen.findByTestId('task-context-quick-actions');
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
   assert.equal(
@@ -7499,9 +7238,10 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
   assert.ok(headerTitle.textContent?.includes('星期五 · high'));
   assert.equal(document.body.textContent?.includes('星期五 · 星期五'), false);
 
-  // 2. Two-agent DM (Friday ↔ 工程 2 号) sits inside collapsible "员工协作（旁观）": opening owner terminal passes single-layer `星期五 · high`.
+  // 2. Two-agent DM (Friday ↔ 工程 2 号) sits inside collapsible "员工协作（旁观）": opening owner terminal from `⋯` menu passes single-layer `星期五 · high`.
   fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   fireEvent.click(screen.getByTestId(`chat-channel-item-${twoAgentDmId}`));
+  fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
   const ownerTermBtn = await screen.findByTestId('chat-header-open-terminal-_friday-friday-1');
   assert.equal(ownerTermBtn.getAttribute('aria-label'), '打开 星期五 · high 终端 CLI');
   fireEvent.click(ownerTermBtn);
@@ -7580,8 +7320,8 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
 
   const macRow = screen.getByTestId('chat-member-row-local-task-management-sess-mac');
   const winRow = screen.getByTestId('chat-member-row-node-63b0110dc139-task-management-sess-win');
-  assert.ok(within(macRow).getByText('Mac'));
-  assert.ok(within(winRow).getByText('Win'));
+  assert.ok(macRow.textContent?.includes('Mac'));
+  assert.ok(winRow.textContent?.includes('Win'));
 
   // 2. Rendered from Windows host: local Win member shows `Win`, remote Mac member shows concise `Mac` (NOT `测试用户的Mac…`).
   const winViewProjectChannel: GroupChannelSummary = {
@@ -7626,8 +7366,8 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
 
   const winLocalRow = screen.getByTestId('chat-member-row-local-task-management-sess-win-local');
   const macRemoteRow = screen.getByTestId('chat-member-row-node-mac-air-task-management-sess-mac-remote');
-  assert.ok(within(winLocalRow).getByText('Win'));
-  assert.ok(within(macRemoteRow).getByText('Mac'));
+  assert.ok(winLocalRow.textContent?.includes('Win'));
+  assert.ok(macRemoteRow.textContent?.includes('Mac'));
   assert.equal(macRemoteRow.textContent?.includes('测试用户的Mac'), false);
 });
 
@@ -8142,13 +7882,14 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
     expectedLegacyBadge,
   );
 
-  // Clicking quick actions resolves the project via projectNodeId/projectId metadata and opens right-hand Files tab.
-  const projectActions = await screen.findByTestId('task-context-quick-actions');
+  // Clicking topbar `📁` icon opens right-hand Files tab and hosts TaskContextQuickActions cleanly.
+  fireEvent.click(screen.getByTestId('chat-header-files-button'));
+  const rightAside = await screen.findByTestId('group-chat-members-sidebar');
+  assert.equal(rightAside.getAttribute('data-active-tab'), 'files');
+  const projectActions = within(rightAside).getByTestId('task-context-quick-actions');
   const toggleCallsBefore = mockToggleRepoDrawer.mock.calls.length;
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
   assert.equal(mockToggleRepoDrawer.mock.calls.length, toggleCallsBefore);
-  const rightAside = screen.getByTestId('group-chat-members-sidebar');
-  assert.equal(rightAside.getAttribute('data-active-tab'), 'files');
   assert.equal(
     within(rightAside).getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
     '/workbench/tasks/friday-group-chat',
@@ -8325,17 +8066,17 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
   assert.ok(dmRow.textContent?.includes('黄皮耗子'));
   assert.equal(dmRow.textContent?.includes('工程 2 号: 单聊里也叫黄皮耗子'), false);
 
-  // Switch to project group and confirm both live & stale cached user bubbles render `黄皮耗子`.
+  // Switch to project group and confirm both live & stale cached user bubbles render cleanly without redundant user name clutter.
   fireEvent.click(projectRow);
   await waitFor(() => {
     const panel = screen.getByTestId('group-chat-panel');
     assert.ok(panel.textContent?.includes('把我的ID改成黄皮耗子'));
-    assert.ok(panel.textContent?.includes('黄皮耗子'));
+    assert.ok(panel.textContent?.includes('历史缓存旧消息'));
   });
   const cachedBubble = screen.getByTestId('group-message-uid-1459');
   const liveBubble = screen.getByTestId('group-message-uid-1460');
-  assert.ok(cachedBubble.textContent?.includes('黄皮耗子'));
-  assert.ok(liveBubble.textContent?.includes('黄皮耗子'));
+  assert.equal(cachedBubble.getAttribute('data-bubble-align'), 'right');
+  assert.equal(liveBubble.getAttribute('data-bubble-align'), 'right');
 
   // Switch to DM and confirm sidebar preview STILL preserves `黄皮耗子` once messages are loaded too!
   fireEvent.click(dmRow);
@@ -8750,18 +8491,22 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
   const row = await screen.findByTestId(`chat-channel-item-${projectChannelId}`);
   fireEvent.click(row);
 
+  // v3.4.0 desktop minimal: Lv.xx badges are removed from message bubbles and elegantly displayed in the right members sidebar (gold at Lv.100).
   const ownerCard = await screen.findByTestId('group-message-uid-1602');
-  await waitFor(() => {
-    const lvBadge = within(ownerCard).getByTestId('message-sender-level');
-    assert.equal(lvBadge.textContent, 'Lv.14');
-    assert.equal(lvBadge.getAttribute('data-max-level'), 'false');
-  });
-
+  assert.equal(Boolean(within(ownerCard).queryByTestId('message-sender-level')), false);
   const maxLevelCard = screen.getByTestId('group-message-uid-1603');
-  const maxLvBadge = within(maxLevelCard).getByTestId('message-sender-level');
-  assert.equal(maxLvBadge.textContent, 'Lv.100');
-  assert.equal(maxLvBadge.getAttribute('data-max-level'), 'true');
-  assert.ok(maxLvBadge.className.includes('text-amber-500'));
+  assert.equal(Boolean(within(maxLevelCard).queryByTestId('message-sender-level')), false);
+
+  const membersAside = await screen.findByTestId('group-chat-members-sidebar');
+  await waitFor(() => {
+    const ownerLv = within(membersAside).getByTestId('member-level-badge-local-_friday-sess-friday-high');
+    assert.equal(ownerLv.textContent, 'Lv.14');
+    assert.equal(ownerLv.getAttribute('data-max-level'), 'false');
+    const maxLv = within(membersAside).getByTestId('member-level-badge-local-task-management-sess-eng1');
+    assert.equal(maxLv.textContent, 'Lv.100');
+    assert.equal(maxLv.getAttribute('data-max-level'), 'true');
+    assert.ok(maxLv.className.includes('text-amber-500'));
+  });
 
   // User and system messages must NOT display message-sender-level.
   const userCard = screen.getByTestId('group-message-uid-1601');
@@ -8858,25 +8603,22 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
-  // 1. Both in_progress and done project groups stay active in the local machine group without archived badge.
-  const activeNodeSection = await screen.findByTestId('chat-node-group-local');
-  assert.ok(within(activeNodeSection).getByTestId(`chat-channel-item-${activeProjectId}`));
-  assert.ok(within(activeNodeSection).getByTestId(`chat-channel-item-${doneProjectId}`));
-  assert.equal(Boolean(within(activeNodeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
+  // 1. Both in_progress and done project groups stay active in the flat channel list without archived badge.
+  const flatList = await screen.findByTestId('chat-flat-channel-list');
+  assert.ok(within(flatList).getByTestId(`chat-channel-item-${activeProjectId}`));
+  assert.ok(within(flatList).getByTestId(`chat-channel-item-${doneProjectId}`));
+  assert.equal(Boolean(within(flatList).queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`)), false);
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`)), false);
 
-  // 2. Archived project group is tucked inside its owning node's nested `已归档 (1)`, collapsed by default (no global bottom block).
-  assert.equal(Boolean(screen.queryByTestId('chat-archived-groups-section')), false);
-  const archivedToggle = within(activeNodeSection).getByTestId('chat-node-archived-toggle-local');
+  // 2. Archived project group is tucked inside collapsed `chat-archived-section`.
+  const archivedToggle = screen.getByTestId('chat-archived-toggle');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
-  // 3. Searching a keyword matching the archived channel auto-expands its owning node's `已归档 (1)` with `已结项` badge & dimmed avatar.
+  // 3. Searching a keyword matching the archived channel reveals it with `已结项` badge & dimmed avatar.
   const searchInput = screen.getByLabelText('搜索会话');
   fireEvent.change(searchInput, { target: { value: '美西独享代理' } });
-  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'true');
   const archivedRowFromSearch = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
   assert.equal(archivedRowFromSearch.getAttribute('data-archived'), 'true');
   assert.equal(within(archivedRowFromSearch).getByTestId(`chat-channel-archived-badge-${archivedProjectId}`).textContent, '已结项');
@@ -8884,12 +8626,12 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
 
   // Clearing search restores collapsed state since it was not manually expanded or selected yet.
   fireEvent.change(searchInput, { target: { value: '' } });
-  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'false');
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
-  // 4. Clicking `已归档 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
-  fireEvent.click(screen.getByTestId('chat-node-archived-toggle-local'));
-  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'true');
+  // 4. Clicking `已归档` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
+  fireEvent.click(screen.getByTestId('chat-archived-toggle'));
+  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'true');
   const archivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
   fireEvent.click(archivedRow);
 
@@ -8905,7 +8647,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
   });
 
   // 5. Auto-expand verification: when activeChannelId points to an archived project group while collapsed,
-  //    `已归档项目群` automatically expands so the selected channel stays highlighted and visible.
+  //    archived section automatically expands so the selected channel stays highlighted and visible.
   cleanup();
   const { rerender } = render(
     <GroupChatChannelSidebar
@@ -8918,7 +8660,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'false');
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
   rerender(
@@ -8932,7 +8674,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'true');
   const highlightedArchivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
   assert.equal(highlightedArchivedRow.getAttribute('data-active'), 'true');
 });
@@ -9226,8 +8968,8 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
   assert.ok(screen.getByTestId(`chat-channel-item-${activeDmId}`));
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedDmId}`)), false);
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${dualArchivedDmId}`)), false);
-  const localChatGroup = screen.getByTestId('chat-node-group-local');
-  assert.equal(within(localChatGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
+  const flatChatList = screen.getByTestId('chat-flat-channel-list');
+  assert.equal(within(flatChatList).getAllByTestId(/^chat-channel-item-/).length, 3);
   assert.ok(screen.getByTestId(`chat-channel-item-${projectChannelId}`).textContent?.includes('2 位项目成员'));
 
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
@@ -9249,7 +8991,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
       onFocusTask={vi.fn()}
     />,
   );
-  assert.ok(screen.getByTestId('project-group-members-heading').textContent?.includes('成员 (2)'));
+  assert.ok(screen.getByTestId('project-group-members-heading').textContent?.includes('成员 2'));
   assert.ok(screen.getByText('在职工程师'));
   assert.equal(Boolean(screen.queryByText('已归档前员工')), false);
 
@@ -9372,24 +9114,14 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
     />,
   );
 
-  const localToggle = screen.getByTestId('chat-node-toggle-local');
-  assert.equal(localToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
-  assert.ok(screen.getByTestId('chat-channel-item-dm:local:task-a:sess-a'));
-  assert.equal(Boolean(screen.queryByTestId('chat-node-unread-local')), false);
+  const flatListEl = screen.getByTestId('chat-flat-channel-list');
+  assert.equal(screen.queryAllByTestId(/^chat-node-toggle-/).length, 0);
+  assert.ok(within(flatListEl).getByTestId('chat-channel-item-project:alpha-1'));
+  assert.ok(within(flatListEl).getByTestId('chat-channel-item-dm:local:task-a:sess-a'));
+  assert.equal(screen.getByTestId('chat-channel-unread-project:alpha-1').textContent, '4');
+  assert.equal(screen.getByTestId('chat-channel-unread-dm:local:task-a:sess-a').textContent, '3');
 
-  // Collapse local machine group -> hides mixed channels, surfaces aggregated unread badge (4 + 3 = 7), persists to localStorage.
-  fireEvent.click(localToggle);
-  assert.equal(localToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:alpha-1')), false);
-  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a')), false);
-  assert.equal(screen.getByTestId('chat-node-unread-local').textContent, '7');
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday.v3.chat.sidebarNodeExpanded') ?? '{}'),
-    { local: false },
-  );
-
-  // Active search query auto-expands collapsed node group to reveal matching results.
+  // Active search query filters flat channel list cleanly.
   rerender(
     <GroupChatChannelSidebar
       channels={[mainChannel, projectGroup, dmChannel]}
@@ -9402,22 +9134,8 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-node-toggle-local').getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
+  assert.equal(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a'), null);
 
-  // Remounting without search restores persisted collapsed state from localStorage.
   unmount();
-  render(
-    <GroupChatChannelSidebar
-      channels={[mainChannel, projectGroup, dmChannel]}
-      activeChannelId="group"
-      members={[]}
-      unassignedTasks={[]}
-      onlineMemberCount={1}
-      onSelectChannel={vi.fn()}
-      onStartDm={vi.fn(async () => null)}
-    />,
-  );
-  assert.equal(screen.getByTestId('chat-node-toggle-local').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.getByTestId('chat-node-unread-local').textContent, '7');
 });

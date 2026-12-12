@@ -1,11 +1,12 @@
 {
   "name": "FRIDAY",
   "short_name": "FRIDAY",
-  "description": "FRIDAY 2.0 Multi-Agent Workbench",
+  "description": "FRIDAY Multi-Agent Chat",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#21222c",
-  "theme_color": "#21222c",
+  "orientation": "portrait",
+  "background_color": "#0D0F14",
+  "theme_color": "#0D0F14",
   "scope": "/",
   "icons": [
     {
