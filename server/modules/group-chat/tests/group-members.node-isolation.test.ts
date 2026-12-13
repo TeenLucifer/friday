@@ -35,7 +35,7 @@ describe('v3.5.2 Track A: group-members local nodeId scoping', () => {
         id: 'friday-high',
         nodeId: localNodeId,
         name: '阿尔宙斯',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
         sessionId: 'sess-local-coord',
       });
@@ -43,7 +43,7 @@ describe('v3.5.2 Track A: group-members local nodeId scoping', () => {
         id: 'eng-local',
         nodeId: localNodeId,
         name: '本机工程 1 号',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-local-eng',
       });
@@ -51,7 +51,7 @@ describe('v3.5.2 Track A: group-members local nodeId scoping', () => {
         id: 'eng-local-archived',
         nodeId: localNodeId,
         name: '本机退役员工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-local-archived',
       });
@@ -62,7 +62,7 @@ describe('v3.5.2 Track A: group-members local nodeId scoping', () => {
         id: 'eng-win-foreign',
         nodeId: foreignNodeId,
         name: 'Win 远端员工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'codex',
         sessionId: 'sess-win-foreign',
       });
@@ -70,7 +70,7 @@ describe('v3.5.2 Track A: group-members local nodeId scoping', () => {
         id: 'eng-dirty-ghost',
         nodeId: dirtyNodeId,
         name: '脏节点幽灵员工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'claude',
         sessionId: 'sess-dirty-ghost',
       });

@@ -2,8 +2,9 @@ import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Copy, Download, Trash2 } from 'lucide-react';
 
+import { useNodeFileTreeWatch } from '@/modules/file-tree';
 import { FileReadOnlyViewer } from '@/modules/code-editor/FileReadOnlyViewer';
-import type { EditorSyncState, FileReadOnlyDiffInfo } from '@/modules/code-editor/types';
+import type { FileReadOnlyDiffInfo } from '@/modules/code-editor/types';
 import {
   clearLegacyEditorDrafts,
   scanLegacyEditorDrafts,
@@ -70,7 +71,7 @@ function parseDiffParam(params: URLSearchParams): FileReadOnlyDiffInfo | undefin
 }
 
 /**
- * Standalone `/editor` route view (v3.5.0 read-only migration).
+ * Standalone `/editor` route used by the app for desktop files and explicit diffs.
  * Supports both legacy query params (`path`, `projectPath`, `projectId`, `line`) and new query params
  * (`file`, `nodeId`, `line`, `diff`), and offers a safe one-time recovery banner for pre-v3.5.0
  * localStorage drafts (copy verifies clipboard success, export never deletes drafts, clear requires confirmation).
@@ -92,18 +93,18 @@ export function StandaloneFileViewer() {
   const [draftFeedback, setDraftFeedback] = useState<DraftFeedbackState>({ kind: 'idle', message: '' });
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
-  const initialSyncState = useMemo<EditorSyncState | undefined>(() => {
-    if (targetLine === null) return undefined;
-    return {
-      editor: null,
-      status: 'idle',
-      followEnabled: true,
-      modified: false,
-      activeLine: targetLine,
-      activeFilePath: filePath,
-      fileRev: null,
-    };
-  }, [filePath, targetLine]);
+  // A buffer change inside Neovim updates the breadcrumb without remounting the route.
+  const [buffer, setBuffer] = useState<{ query: string; path: string } | null>(null);
+  const query = params.toString();
+  const displayedPath = buffer?.query === query ? buffer.path : filePath;
+
+  // Standalone routes have no sidebar subscription to deliver external changes.
+  const [reloadToken, setReloadToken] = useState(0);
+  useNodeFileTreeWatch({
+    nodeId,
+    files: displayedPath && !diffInfo ? [displayedPath] : [],
+    onChange: () => setReloadToken((previous) => previous + 1),
+  });
 
   const handleCopyDrafts = async () => {
     const combined = legacyDrafts
@@ -162,7 +163,7 @@ export function StandaloneFileViewer() {
     );
   }
 
-  const fileName = filePath.replace(/\\/g, '/').split('/').pop() || filePath;
+  const fileName = displayedPath.replace(/\\/g, '/').split('/').pop() || filePath;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--surface-chat)]">
@@ -174,7 +175,7 @@ export function StandaloneFileViewer() {
         >
           <div className="flex min-w-0 flex-col gap-0.5">
             <span>
-              检测到 {legacyDrafts.length} 份旧版网页编辑器残留草稿（已切换为只读预览 + 终端编辑），可先复制或导出保存。
+              检测到 {legacyDrafts.length} 份旧版网页编辑器残留草稿，可先复制或导出保存。
             </span>
             {draftFeedback.message && (
               <span
@@ -249,7 +250,7 @@ export function StandaloneFileViewer() {
           isStandalone
           file={{
             name: fileName,
-            path: filePath,
+            path: displayedPath,
             projectName,
             nodeId,
             nodeName,
@@ -257,7 +258,10 @@ export function StandaloneFileViewer() {
           }}
           nodeId={nodeId}
           nodeName={nodeName}
-          syncState={initialSyncState}
+          primaryEditor
+          reloadToken={reloadToken}
+          targetLine={buffer?.query === query ? undefined : targetLine ?? undefined}
+          onEditorFileChanged={(path) => setBuffer({ query, path })}
           onBack={() => window.close()}
         />
       </div>

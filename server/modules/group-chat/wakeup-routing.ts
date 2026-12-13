@@ -41,7 +41,7 @@ export type DmWakeTarget = {
 
 export type WakeupRoutingAgentRecord = Pick<
   NonNullable<ReturnType<WorkbenchAgentsRepository['getAgent']>>,
-  'id' | 'name' | 'role' | 'sessionId'
+  'id' | 'name' | 'isCoordinator' | 'sessionId'
 > & {
   status?: string;
 };
@@ -195,7 +195,7 @@ function findAuthoritativeLocalAgent(
     if (byTaskId) return byTaskId;
   }
   if (isOwnerParticipant(participant)) {
-    const coords = localAgents.filter((ag) => isCoordinatorAgentId(ag.id, { role: ag.role }));
+    const coords = localAgents.filter((ag) => isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator }));
     return coords.find((ag) => ag.id === OWNER_TASK_ID || ag.id.endsWith('-high'))
       ?? coords[0]
       ?? null;
@@ -214,7 +214,7 @@ function participantToWakeTarget(
   const keyAgentId = parseCanonicalAgentKey(participant.key)?.agentId;
   const resolvedAgentId = authoritativeAgent?.id || participant.agentId?.trim() || keyAgentId || undefined;
   const isOwner = participant.kind === 'owner'
-    || (authoritativeAgent ? isCoordinatorAgentId(authoritativeAgent.id, { role: authoritativeAgent.role }) : false)
+    || (authoritativeAgent ? isCoordinatorAgentId(authoritativeAgent.id, { isCoordinator: authoritativeAgent.isCoordinator }) : false)
     || (resolvedAgentId ? isCoordinatorAgentId(resolvedAgentId) : false);
   const taskId = isOwner
     ? OWNER_TASK_ID
@@ -347,7 +347,7 @@ export function resolveProjectGroupWakeTargets(
           const ag = options.localAgents?.find((a) => a.id === parsed.agentId);
           if (ag) {
             pushTarget({
-              taskId: isCoordinatorAgentId(ag.id, { role: ag.role }) ? OWNER_TASK_ID : ag.id,
+              taskId: isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator }) ? OWNER_TASK_ID : ag.id,
               agentId: ag.id,
               ...(ag.sessionId ? { sessionId: ag.sessionId } : {}),
             });
@@ -389,7 +389,34 @@ export function resolveProjectGroupWakeTargets(
   return results;
 }
 
-/** Resolves local non-coordinator members explicitly `@`-mentioned by the human user in Main Group. */
+function isMainGroupSelfMention(
+  message: GroupMessageRecord,
+  selfPeerId: string,
+  candidate: { agentId?: string; taskId?: string; sessionId?: string },
+): boolean {
+  if (message.senderType === 'user' || message.senderType === 'system') return false;
+  if (message.nodeId !== selfPeerId) return false;
+  const msgAgentId = message.agentId?.trim() || '';
+  const msgTaskId = message.taskId?.trim() || '';
+  const msgSessionId = message.sessionId?.trim().toLowerCase() || '';
+  if (candidate.agentId) {
+    if (msgAgentId && msgAgentId === candidate.agentId) return true;
+    if (!msgAgentId && msgTaskId && msgTaskId === candidate.agentId) return true;
+  }
+  if (candidate.sessionId && msgSessionId && candidate.sessionId.trim().toLowerCase() === msgSessionId) {
+    return true;
+  }
+  if (!candidate.agentId && !candidate.sessionId && candidate.taskId && msgTaskId && msgTaskId === candidate.taskId) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves local non-coordinator members explicitly `@`-mentioned via structured IDs in Main Group
+ * by ANY non-system sender (human user, coordinator, or another member), excluding self, `all`,
+ * plain-text mentions, and archived local agents.
+ */
 export function resolveMainGroupUserMentionTargets(
   message: GroupMessageRecord,
   options: {
@@ -398,10 +425,20 @@ export function resolveMainGroupUserMentionTargets(
   },
 ): DmWakeTarget[] {
   if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return [];
-  if (message.senderType !== 'user') return [];
+  if (message.senderType === 'system' || message.kind === 'system_fallback') return [];
   const selfPeerId = options.selfPeerId.trim();
   const results: DmWakeTarget[] = [];
   const seen = new Set<string>();
+  const seenSessionIds = new Set<string>();
+
+  const pushUnique = (target: DmWakeTarget) => {
+    const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
+    const normSession = target.sessionId?.trim().toLowerCase() || '';
+    if (seen.has(key) || (normSession && seenSessionIds.has(normSession))) return;
+    seen.add(key);
+    if (normSession) seenSessionIds.add(normSession);
+    results.push(target);
+  };
 
   for (const raw of message.mentions ?? []) {
     const parsed = parseStructuredMention(raw);
@@ -409,31 +446,58 @@ export function resolveMainGroupUserMentionTargets(
     if (!isMainGroupNodeOwnedLocally(parsed.nodeId, selfPeerId)) continue;
     if (parsed.kind === 'agent') {
       const ag = options.localAgents?.find((a) => a.id === parsed.agentId);
-      if (isCoordinatorAgentId(parsed.agentId, { role: ag?.role })) continue;
-      const target: DmWakeTarget = {
+      if (ag?.status === 'archived') continue;
+      if (isCoordinatorAgentId(parsed.agentId, { isCoordinator: ag?.isCoordinator })) continue;
+      const resolvedSessionId = ag?.sessionId?.trim() || undefined;
+      if (isMainGroupSelfMention(message, selfPeerId, {
+        agentId: parsed.agentId,
+        taskId: parsed.agentId,
+        sessionId: resolvedSessionId,
+      })) {
+        continue;
+      }
+      pushUnique({
         taskId: parsed.agentId,
         agentId: parsed.agentId,
-        ...(ag?.sessionId ? { sessionId: ag.sessionId } : {}),
-      };
-      const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push(target);
-      }
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      });
     } else if (parsed.kind === 'session') {
       if (parsed.taskId === OWNER_TASK_ID) continue;
-      const key = buildWakeTargetKey(parsed.taskId, parsed.sessionId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push({ taskId: parsed.taskId, sessionId: parsed.sessionId });
+      const ag = options.localAgents?.find(
+        (a) => a.sessionId?.trim().toLowerCase() === parsed.sessionId.toLowerCase(),
+      );
+      if (ag?.status === 'archived') continue;
+      if (ag && isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator })) continue;
+      if (isMainGroupSelfMention(message, selfPeerId, {
+        agentId: ag?.id,
+        taskId: parsed.taskId,
+        sessionId: parsed.sessionId,
+      })) {
+        continue;
       }
+      pushUnique({
+        taskId: ag?.id || parsed.taskId,
+        sessionId: parsed.sessionId,
+        ...(ag?.id ? { agentId: ag.id } : {}),
+      });
     } else if (parsed.kind === 'task') {
       if (parsed.taskId === OWNER_TASK_ID) continue;
-      const key = buildWakeTargetKey(parsed.taskId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push({ taskId: parsed.taskId });
+      const ag = options.localAgents?.find((a) => a.id === parsed.taskId);
+      if (ag?.status === 'archived') continue;
+      if (ag && isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator })) continue;
+      const resolvedSessionId = ag?.sessionId?.trim() || undefined;
+      if (isMainGroupSelfMention(message, selfPeerId, {
+        agentId: ag?.id,
+        taskId: parsed.taskId,
+        sessionId: resolvedSessionId,
+      })) {
+        continue;
       }
+      pushUnique({
+        taskId: parsed.taskId,
+        ...(ag?.id ? { agentId: ag.id } : {}),
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      });
     }
   }
   return results;
@@ -449,16 +513,17 @@ export function resolveMainGroupOwnerMentionTargets(
 ): DmWakeTarget[] {
   if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return [];
   const selfPeerId = options.selfPeerId.trim();
-  if (message.nodeId === selfPeerId && message.senderType === 'owner') return [];
 
   const results: DmWakeTarget[] = [];
   const seen = new Set<string>();
+  const seenSessionIds = new Set<string>();
   const pushTarget = (target: DmWakeTarget) => {
     const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
-    if (!seen.has(key)) {
-      seen.add(key);
-      results.push(target);
-    }
+    const normSession = target.sessionId?.trim().toLowerCase() || '';
+    if (seen.has(key) || (normSession && seenSessionIds.has(normSession))) return;
+    seen.add(key);
+    if (normSession) seenSessionIds.add(normSession);
+    results.push(target);
   };
 
   for (const raw of message.mentions ?? []) {
@@ -467,15 +532,41 @@ export function resolveMainGroupOwnerMentionTargets(
     if (!isMainGroupNodeOwnedLocally(parsed.nodeId, selfPeerId)) continue;
     if (parsed.kind === 'agent') {
       const ag = options.localAgents?.find((a) => a.id === parsed.agentId);
-      if (!isCoordinatorAgentId(parsed.agentId, { role: ag?.role })) continue;
+      if (ag?.status === 'archived') continue;
+      if (!isCoordinatorAgentId(parsed.agentId, { isCoordinator: ag?.isCoordinator })) continue;
+      const resolvedSessionId = ag?.sessionId?.trim() || undefined;
+      if (isMainGroupSelfMention(message, selfPeerId, {
+        agentId: parsed.agentId,
+        taskId: OWNER_TASK_ID,
+        sessionId: resolvedSessionId,
+      })) {
+        continue;
+      }
       pushTarget({
         taskId: OWNER_TASK_ID,
         agentId: parsed.agentId,
-        ...(ag?.sessionId ? { sessionId: ag.sessionId } : {}),
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
       });
     } else if (parsed.kind === 'session' && parsed.taskId === OWNER_TASK_ID) {
-      pushTarget({ taskId: OWNER_TASK_ID, sessionId: parsed.sessionId });
+      const ag = options.localAgents?.find(
+        (a) => a.sessionId?.trim().toLowerCase() === parsed.sessionId.toLowerCase(),
+      );
+      if (ag?.status === 'archived') continue;
+      if (ag && !isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator })) continue;
+      if (isMainGroupSelfMention(message, selfPeerId, {
+        agentId: ag?.id,
+        taskId: OWNER_TASK_ID,
+        sessionId: parsed.sessionId,
+      })) {
+        continue;
+      }
+      pushTarget({
+        taskId: OWNER_TASK_ID,
+        sessionId: parsed.sessionId,
+        ...(ag?.id ? { agentId: ag.id } : {}),
+      });
     } else if (parsed.kind === 'task' && parsed.taskId === OWNER_TASK_ID) {
+      if (message.nodeId === selfPeerId && message.senderType === 'owner') continue;
       pushTarget({ taskId: OWNER_TASK_ID });
     }
   }

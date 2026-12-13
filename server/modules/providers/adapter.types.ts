@@ -75,7 +75,7 @@ export type ProviderMcpInjectionPlan = {
 
 export type ProviderLaunchContext = {
   agentId: string;
-  agentRole: string;
+  isCoordinator: boolean;
   actorToken: string;
   dispatchToken: string;
   serverPort: number;

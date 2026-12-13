@@ -13,6 +13,12 @@ import type { Terminal } from '@xterm/xterm';
 
 import { ConfirmDialog } from '@/shared/ui';
 import { sendSocketMessage } from '@/modules/shell/utils/socket';
+import {
+  hasUnsafePasteControlChars,
+  isMultilinePasteText,
+  sanitizeTerminalPasteText,
+  shouldConfirmTerminalPaste,
+} from '@/modules/shell/utils/terminalPasteGuard';
 
 type PasteRequest = {
   request: number;
@@ -80,7 +86,11 @@ export default function TerminalShortcutsPanel({
     pasteSequence.current += 1;
     setPendingPaste(null);
     // xterm handles bracketed paste, line endings and the existing onData transport.
-    if (write) item.terminal.paste(item.text);
+    // Strip unsafe control characters on the write path so confirmed pastes can never close the bracket early.
+    if (write) {
+      const safeText = sanitizeTerminalPasteText(item.text);
+      if (safeText) item.terminal.paste(safeText);
+    }
   }
 
   function send(sequence: string) {
@@ -100,17 +110,20 @@ export default function TerminalShortcutsPanel({
       if (!text) return;
       const item = { request, socket, terminal, text };
       if (!canPaste(item)) return;
-      // Even one trailing Enter can execute the previous line.
-      if (/[\r\n]/.test(text)) setPendingPaste(item);
+      // Bypass confirmation only for safe multiline text when xterm bracketedPasteMode is active.
+      if (shouldConfirmTerminalPaste(terminal, text)) setPendingPaste(item);
       else settlePaste(item, true);
     } catch {
       // Clipboard unavailable or permission denied. No input should be sent.
     }
   }
 
-  // Bound the rendered preview while preserving the original clipboard payload.
-  const preview = pendingPaste?.text.slice(0, 500).split(/\r\n|[\r\n]/, 8).join('\n') ?? '';
-  const truncated = pendingPaste && (pendingPaste.text.length > 500 || pendingPaste.text.replace(/\r\n?/g, '\n') !== preview);
+  // Bound the rendered preview while stripping unsafe control characters to match what confirm actually writes.
+  const sanitizedPendingText = pendingPaste ? sanitizeTerminalPasteText(pendingPaste.text) : '';
+  const preview = sanitizedPendingText.slice(0, 500).split(/\r\n|[\r\n]/, 8).join('\n');
+  const truncated = Boolean(
+    pendingPaste && (sanitizedPendingText.length > 500 || sanitizedPendingText.replace(/\r\n?/g, '\n') !== preview),
+  );
   const common = {
     type: 'button' as const,
     disabled: !isConnected,
@@ -124,10 +137,15 @@ export default function TerminalShortcutsPanel({
         <ConfirmDialog
           open
           testId="touch-paste-confirm"
-          title="确认粘贴多行内容"
+          title={!isMultilinePasteText(pendingPaste.text) && hasUnsafePasteControlChars(pendingPaste.text) ? '确认粘贴包含控制字符的内容' : '确认粘贴多行内容'}
           description={
             <>
-              换行可能执行命令。{truncated ? '仅预览部分内容，确认后粘贴全文。' : ''}
+              {hasUnsafePasteControlChars(pendingPaste.text)
+                ? sanitizedPendingText
+                  ? '检测到危险控制字符，确认粘贴将自动去除控制字符后再写入（防止提前结束整段粘贴保护）。'
+                  : '剪贴板仅包含危险控制字符，去除后无可粘贴文本，确认后不会写入终端。'
+                : '换行可能执行命令。'}
+              {truncated ? '仅预览部分内容，确认后粘贴全文。' : ''}
               <pre className="mt-2 max-h-[35dvh] overflow-auto whitespace-pre-wrap break-all bg-muted p-3 font-mono text-xs text-foreground">
                 {preview}{truncated ? '…' : ''}
               </pre>

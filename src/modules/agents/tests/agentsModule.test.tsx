@@ -185,9 +185,6 @@ vi.mock('@/modules/agents/AgentTemplatesModal', () => ({
     return (
       <div
         data-testid="mock-agent-templates-modal"
-        data-initial-tab={String(props.initialTab ?? '')}
-        data-initial-role={String(props.initialRoleName ?? '')}
-        data-initial-creating-role={String(Boolean(props.initialCreatingRole))}
       />
     );
   },
@@ -328,45 +325,8 @@ const {
 const SAMPLE_TEMPLATES_RESPONSE = {
   globalTemplate: {
     id: 'global',
-    kind: 'global' as const,
-    roleName: '__global__',
     content: '## 通用团队规范\n严格区分讨论与执行，不擅自 commit。',
-    sortOrder: 0,
   },
-  roleTemplates: [
-    {
-      id: 'tpl-ctrl',
-      kind: 'role' as const,
-      roleName: '总控',
-      content: '## 总控职能规范\n负责跨机并行调度与项目统筹。',
-      sortOrder: 1,
-      agentCount: 1,
-    },
-    {
-      id: 'tpl-eng',
-      kind: 'role' as const,
-      roleName: '工程全栈',
-      content: '## 工程全栈职能规范\n遵循 React + TypeScript + Node 工程规范。',
-      sortOrder: 2,
-      agentCount: 1,
-    },
-    {
-      id: 'tpl-algo',
-      kind: 'role' as const,
-      roleName: '算法全栈',
-      content: '## 算法全栈职能规范\n复现指标前先记录基线与实验配置。',
-      sortOrder: 3,
-      agentCount: 1,
-    },
-    {
-      id: 'tpl-qa',
-      kind: 'role' as const,
-      roleName: '项目验收',
-      content: '## 项目验收职能规范\n按验收标准完成端到端回归测试。',
-      sortOrder: 4,
-      agentCount: 0,
-    },
-  ],
 };
 
 const SAMPLE_AGENTS: AgentRecord[] = [
@@ -375,7 +335,7 @@ const SAMPLE_AGENTS: AgentRecord[] = [
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '星期五',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: 'sess-friday',
     avatarPokemonId: 493,
@@ -403,7 +363,7 @@ const SAMPLE_AGENTS: AgentRecord[] = [
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '前端同学',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-fe',
     avatarPokemonId: 658,
@@ -431,7 +391,7 @@ const SAMPLE_AGENTS: AgentRecord[] = [
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '训练专家',
-    role: '算法全栈',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: null,
     avatarPokemonId: 149,
@@ -513,7 +473,7 @@ test('AgentsProvider tolerates 404 gracefully before backend restarts without th
   });
 });
 
-test('SidebarAgentsPanel groups agents by machine department then fixed roles, omits inline role rename, overlays live busy status, and wires quick actions', async () => {
+test('SidebarAgentsPanel groups employees by node and identifies the coordinator', async () => {
   mockBusySessionIds = new Set(['sess-fe']);
   mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
 
@@ -532,15 +492,8 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
     ['agents-dept-local', 'agents-dept-node-win'],
   );
 
-  // Inside local department, roles appear in canonical order: 总控 -> 工程全栈.
-  const localRoles = within(screen.getByTestId('agents-dept-local')).getAllByTestId(/^agents-role-group-/);
-  assert.deepEqual(
-    localRoles.map((el) => el.getAttribute('data-role-name')),
-    ['总控', '工程全栈'],
-  );
-  // Inline role rename buttons must NOT exist on fixed role headers.
-  assert.equal(screen.queryByTestId('agents-role-rename-工程全栈'), null);
-  assert.equal(screen.queryByTestId('agents-role-rename-总控'), null);
+  assert.equal(screen.queryByTestId(/^agents-role-group-/), null);
+  assert.ok(within(screen.getByTestId('agents-dept-local')).getByText('总控'));
 
   // Live status overlay: sess-fe is in busySessionIds -> busy! _friday -> idle; agent-gpu -> offline.
   assert.equal(screen.getByTestId('agent-row-agent-fe').getAttribute('data-agent-status'), 'busy');
@@ -613,13 +566,13 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
   assert.equal(mockOpenTaskFile.mock.calls[1]?.[1], 'node-win');
 });
 
-test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈, previews AGENTS.md, and submits extraInstructions', async () => {
+test('AgentCreateModal previews shared guidelines and submits personal instructions without a role', async () => {
   mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
   const createdAgent: AgentRecord = {
     id: 'agent-qa',
     nodeId: 'node-win',
     name: '验收同学',
-    role: '项目验收',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: null,
     avatarPokemonId: 133,
@@ -640,19 +593,17 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
     </AgentsProvider>,
   );
 
-  // Wait for DB templates to hydrate: defaults to 工程全栈 and removes redundant template badge & custom role input toggle.
+  // Only the common template is used.
   fireEvent.click(screen.getByTestId('agent-create-preview-toggle'));
   await waitFor(() => {
     const preview = screen.getByTestId('agent-create-preview-content');
     assert.ok(preview.textContent?.includes('通用团队规范'));
-    assert.ok(preview.textContent?.includes('工程全栈职能规范'));
+    assert.ok(!preview.textContent?.includes('职能'));
   });
   assert.equal(screen.queryByTestId('agent-create-role-template-badge'), null);
   assert.equal(screen.queryByTestId('agent-create-toggle-custom-role'), null);
   assert.equal(screen.queryByTestId('agent-create-role-input'), null);
-  const roleSelect = screen.getByTestId('agent-create-role-select');
-  assert.equal(roleSelect.getAttribute('role'), 'combobox');
-  assert.equal(roleSelect.getAttribute('data-value'), '工程全栈');
+  assert.equal(screen.queryByTestId('agent-create-role-select'), null);
 
   // Submit button is disabled until a starter partner Pokémon is hand-picked (no random blind box).
   const submitBtn = screen.getByTestId('agent-create-submit') as HTMLButtonElement;
@@ -679,17 +630,15 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
   assert.ok(screen.getByTestId('agent-create-error').textContent?.includes('姓名'));
   assert.equal(mockAgentsCreate.mock.calls.length, 0);
 
-  // Select DB role 项目验收 via FridaySelect, Codex provider, personal extraInstructions (host node inherited from defaultNodeId="node-win").
+  // Select provider and write personal instructions.
   fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '验收同学' } });
-  fireEvent.click(roleSelect);
-  fireEvent.click(screen.getByTestId('agent-create-role-select-option-项目验收'));
   fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
   assert.equal(screen.queryByTestId('agent-create-node-select'), null);
   assert.equal(screen.getByTestId('agent-create-host-node-badge').textContent, 'Win工作机');
   assert.equal(screen.queryByTestId('agent-create-agents-md-input'), null);
   fireEvent.click(screen.getByTestId('agent-create-advanced-toggle'));
   fireEvent.change(screen.getByTestId('agent-create-agents-md-input'), { target: { value: '负责回归测试' } });
-  assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('项目验收职能规范'));
+  assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('负责回归测试'));
   assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('负责回归测试'));
 
   await act(async () => {
@@ -701,7 +650,6 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
   });
   assert.deepEqual(mockAgentsCreate.mock.calls[0]?.[0], {
     name: '验收同学',
-    role: '项目验收',
     provider: 'codex',
     avatarPokemonId: 7,
     initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'local', memberRole: 'member' }],
@@ -809,7 +757,7 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
     ...SAMPLE_AGENTS[2]!,
     id: 'agent-old',
     name: '历史顾问',
-    role: '调研文档',
+    isCoordinator: false,
     status: 'archived',
   };
   let currentAgents: AgentRecord[] = [...SAMPLE_AGENTS, archivedInitial];
@@ -850,7 +798,7 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
   fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
   const modal = screen.getByTestId('agent-edit-modal');
   fireEvent.change(within(modal).getByTestId('agent-edit-name-input'), { target: { value: '资深前端' } });
-  fireEvent.change(within(modal).getByTestId('agent-edit-role-input'), { target: { value: '体验架构' } });
+  assert.equal(within(modal).queryByTestId('agent-edit-role-input'), null);
   assert.equal(within(modal).queryByTestId('agent-edit-archive-toggle'), null);
   fireEvent.click(within(modal).getByTestId('agent-edit-advanced-toggle'));
   fireEvent.click(within(modal).getByTestId('agent-edit-archive-toggle'));
@@ -867,7 +815,6 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
   assert.equal(lastUpdateCall?.[0], 'agent-fe');
   assert.deepEqual(lastUpdateCall?.[1], {
     name: '资深前端',
-    role: '体验架构',
     status: 'archived',
   });
 });
@@ -1127,7 +1074,7 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
       ...SAMPLE_AGENTS[2]!,
       id: 'agent-retired',
       name: '已归档老兵',
-      role: '工程全栈',
+      isCoordinator: false,
       status: 'archived',
     },
   ];
@@ -1181,9 +1128,7 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   // Top-bar "模板" button opens AgentTemplatesModal on global tab; duplicate "+ 职能" button is omitted.
   assert.equal(screen.queryByTestId('team-board-create-role-btn'), null);
   fireEvent.click(screen.getByTestId('team-board-templates-button'));
-  const globalTplModal = screen.getByTestId('mock-agent-templates-modal');
-  assert.equal(globalTplModal.getAttribute('data-initial-tab'), 'global');
-  assert.equal(globalTplModal.getAttribute('data-initial-creating-role'), 'false');
+  assert.ok(screen.getByTestId('mock-agent-templates-modal'));
 
   // Top-bar "+ 人员" button opens AgentCreateModal with existing roles available.
   fireEvent.click(screen.getByTestId('team-board-create-button'));
@@ -1294,7 +1239,6 @@ test('AgentEditModal keeps partner Pokémon read-only (lifetime binding) and nev
   assert.equal(lastUpdateCall?.[0], 'agent-fe');
   assert.deepEqual(lastUpdateCall?.[1], {
     name: '前端同学',
-    role: '工程全栈',
     status: 'active',
   });
 });
@@ -1406,7 +1350,7 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: 'Win 验收 2 号',
-    role: '项目验收',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'ee190bd5-3322-4a3a-bf0c-4189f12df6ae',
     avatarPokemonId: 7,
@@ -1460,7 +1404,7 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase();
     if (url === '/api/agents/templates') {
-      return makeJsonResponse({ globalTemplate: null, roleTemplates: [] });
+      return makeJsonResponse({ globalTemplate: null });
     }
     if (url === '/api/nodes/node-win/proxy/api/agents/win-qa-2' && method === 'PATCH') {
       return makeJsonResponse({
@@ -1522,7 +1466,7 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
 
   await act(async () => {
     createdAgent = await ctxHolder.current!.createAgent(
-      { name: 'Win 工程 3 号', role: '工程全栈', provider: 'agy' },
+      { name: 'Win 工程 3 号', provider: 'agy' },
       'node-win',
     );
   });
@@ -1563,7 +1507,7 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
   mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: [] }));
   mockAuthenticatedFetch.mockImplementation(async (url: string) => {
     if (url === '/api/agents/templates') {
-      return makeJsonResponse({ globalTemplate: null, roleTemplates: [] });
+      return makeJsonResponse({ globalTemplate: null });
     }
     return makeJsonResponse({});
   });
@@ -1584,7 +1528,7 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
               id: body.agentId,
               nodeId: body.agentNodeId ?? 'node-win',
               name: body.agentId,
-              role: '项目验收',
+              isCoordinator: false,
               provider: 'agy',
               sessionId: 'sess-1',
               avatarPokemonId: 7,
@@ -1612,7 +1556,7 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
             id: 'win-qa-2',
             nodeId: 'node-win',
             name: 'Win 验收 2 号',
-            role: '项目验收',
+            isCoordinator: false,
             provider: 'agy',
             sessionId: 'sess-win',
             avatarPokemonId: 7,
@@ -1633,7 +1577,7 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
             id: 'mac-eng-1',
             nodeId: 'local',
             name: '工程 1 号',
-            role: '工程全栈',
+            isCoordinator: false,
             provider: 'agy',
             sessionId: 'sess-mac',
             avatarPokemonId: 7,
@@ -1757,7 +1701,7 @@ test('SidebarAgentsPanel and TeamBoard route remote coordinator agents (role=总
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '星期五 · Win',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: null,
     avatarPokemonId: 493,
@@ -1957,7 +1901,7 @@ test('Unpicked coordinator (avatarPokemonId=null) can pick first Pokemon in Agen
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '星期五 · Win',
-    role: '总控',
+    isCoordinator: true,
     avatarPokemonId: null,
     sessionId: null,
   };
@@ -1996,7 +1940,7 @@ test('Unpicked coordinator (avatarPokemonId=null) can pick first Pokemon in Agen
         ...unpickedCoordinator,
         id: 'friday-linux',
         name: String(payload.name ?? '星期五 · Linux'),
-        role: String(payload.role ?? '总控'),
+        isCoordinator: false,
         avatarPokemonId: Number(payload.avatarPokemonId ?? 7),
       },
     }),
@@ -2009,10 +1953,7 @@ test('Unpicked coordinator (avatarPokemonId=null) can pick first Pokemon in Agen
   );
 
   await screen.findByTestId('agent-create-modal');
-  // Select 总控 role.
-  const roleSelectTrigger = screen.getByTestId('agent-create-role-select');
-  fireEvent.click(roleSelectTrigger);
-  fireEvent.click(await screen.findByRole('option', { name: '总控' }));
+  assert.equal(screen.queryByTestId('agent-create-role-select'), null);
 
   // Open avatar picker and choose Squirtle (#7) instead of locked #493.
   fireEvent.click(screen.getByTestId('agent-create-pick-starter'));
@@ -2026,7 +1967,7 @@ test('Unpicked coordinator (avatarPokemonId=null) can pick first Pokemon in Agen
     assert.equal(mockAgentsCreate.mock.calls.length, 1);
   });
   const createPayload = mockAgentsCreate.mock.calls[0]?.[0] as Record<string, unknown>;
-  assert.equal(createPayload.role, '总控');
+  assert.equal('role' in createPayload || 'isCoordinator' in createPayload, false);
   assert.equal(createPayload.avatarPokemonId, 7);
 });
 
@@ -2198,7 +2139,6 @@ test('AgentEditModal displays read-only 6-engine badge and never bypasses switch
     'agent-xiaoxin-1',
     {
       name: '小新全栈',
-      role: '工程全栈',
       status: 'active',
     },
     'node-win',
@@ -2251,7 +2191,7 @@ test('SidebarAgentsPanel supports embedded flow mode and shows 空闲 badge only
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '星期五 · Win',
-    role: '总控',
+    isCoordinator: true,
     projects: [],
   };
   const archivedProjOnlyEngineer: AgentRecord = {
@@ -2303,7 +2243,7 @@ test('TeamBoard supports embedded workbench mode (external search & node filters
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '星期五 · Win',
-    role: '总控',
+    isCoordinator: true,
     projects: [],
   };
   const archivedAgent: AgentRecord = {
@@ -2721,7 +2661,7 @@ test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar
       ...SAMPLE_AGENTS[0]!,
       id: 'agent-deoxys',
       name: '普通别名',
-      role: '项目验收',
+      isCoordinator: false,
       avatarPokemonId: 386,
       alive: true,
       busy: true,
@@ -2740,7 +2680,7 @@ test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar
       ...SAMPLE_AGENTS[0]!,
       id: 'agent-arceus-name-mismatch',
       name: '阿尔宙斯',
-      role: '总控',
+      isCoordinator: true,
       avatarPokemonId: 1, // Bulbasaur has no Easter-egg title -> MUST NOT match by name!
       alive: true,
       busy: false,
@@ -2785,22 +2725,18 @@ test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar
     'agent-deoxys',
   );
 
-  // v3.4.4 Track 3 (028 handoff/people.png): TeamBoard strictly keeps role-grouped 3-column grid,
+  // Keep a single three-column grid per node.
   // direct card-to-profile click, original segmented PixelExpBar, and NO permanent left Hero Card or
   // extra view-mode switcher; only adds top-left straddling Pokéball + 4-state full-color dormant sprite.
   assert.equal(screen.queryByTestId('team-hero-card'), null);
   assert.equal(screen.queryByTestId('team-view-mode-select'), null);
   assert.equal(screen.queryByTestId('team-project-party-select'), null);
 
-  const leadSection = screen.getByTestId('team-role-section-总控');
-  const leadGrid = leadSection.querySelector('.lg\\:grid-cols-3');
-  assert.ok(leadGrid, 'TeamBoard role section 总控 must retain 3-column card grid');
-  assert.ok(within(leadGrid as HTMLElement).getByTestId('team-agent-card-agent-arceus-name-mismatch'));
-
-  const qaSection = screen.getByTestId('team-role-section-项目验收');
-  const qaGrid = qaSection.querySelector('.lg\\:grid-cols-3');
-  assert.ok(qaGrid, 'TeamBoard role section 项目验收 must retain 3-column card grid');
-  assert.ok(within(qaGrid as HTMLElement).getByTestId('team-agent-card-agent-deoxys'));
+  assert.equal(screen.queryByTestId(/^team-role-section-/), null);
+  const grid = screen.getByTestId('team-agent-card-agent-arceus-name-mismatch').closest('.lg\\:grid-cols-3');
+  assert.ok(grid);
+  assert.ok(within(grid as HTMLElement).getByText('总控'));
+  assert.ok(within(grid as HTMLElement).getByTestId('team-agent-card-agent-deoxys'));
 
   const deoxysCard = screen.getByTestId('team-agent-card-agent-deoxys');
   assert.ok(deoxysCard.className.includes('overflow-visible'));
@@ -2820,14 +2756,14 @@ test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar
   );
 });
 
-test('v3.4.5 #2 AgentEditModal: decluttered single-field role combobox, compact partner strip, no duplicate engine card, GBA cut buttons, and cancel does not write', async () => {
+test('AgentEditModal has no role input and keeps partner selection and compact footer', async () => {
   const onClose = vi.fn();
   const onUpdated = vi.fn();
   const editAgent: AgentRecord = {
     ...SAMPLE_AGENTS[0]!,
     id: 'agent-giratina',
     name: '骑拉帝纳',
-    role: '总控',
+    isCoordinator: true,
     avatarPokemonId: 487,
     status: 'active',
   };
@@ -2837,7 +2773,6 @@ test('v3.4.5 #2 AgentEditModal: decluttered single-field role combobox, compact 
       <AgentEditModal
         open
         agent={editAgent}
-        existingRoles={['总控', '项目验收', '工程全栈']}
         onClose={onClose}
         onUpdated={onUpdated}
         onRequestSwitchProvider={vi.fn()}
@@ -2850,31 +2785,7 @@ test('v3.4.5 #2 AgentEditModal: decluttered single-field role combobox, compact 
   assert.equal(within(modal).queryByTestId('agent-edit-provider-readonly'), null);
   assert.equal(within(modal).queryByTestId('agent-edit-switch-provider-link'), null);
 
-  // 2. Role candidates are collapsed by default (no duplicate permanent chip row beneath input).
-  assert.equal(within(modal).queryByTestId('agent-edit-role-suggestions'), null);
-  assert.equal(within(modal).queryByTestId('agent-edit-role-chip-总控'), null);
-
-  // 3. Focusing role input expands combobox choices; Escape closes dropdown first without closing modal;
-  // clicking the still-focused input re-expands candidates cleanly (`aria-expanded`: true -> false -> true).
-  const roleInput = within(modal).getByTestId('agent-edit-role-input') as HTMLInputElement;
-  fireEvent.focus(roleInput);
-  assert.equal(roleInput.getAttribute('aria-expanded'), 'true');
-  assert.ok(within(modal).getByTestId('agent-edit-role-suggestions'));
-  fireEvent.keyDown(window, { key: 'Escape' });
-  assert.equal(roleInput.getAttribute('aria-expanded'), 'false');
-  assert.equal(within(modal).queryByTestId('agent-edit-role-suggestions'), null);
-  assert.equal(onClose.mock.calls.length, 0);
-  fireEvent.click(roleInput);
-  assert.equal(roleInput.getAttribute('aria-expanded'), 'true');
-  assert.ok(within(modal).getByTestId('agent-edit-role-suggestions'));
-
-  // 4. Selecting an existing role fills the input and collapses dropdown; typing a custom role also works.
-  fireEvent.click(within(modal).getByTestId('agent-edit-role-chip-项目验收'));
-  assert.equal(roleInput.value, '项目验收');
-  assert.equal(within(modal).queryByTestId('agent-edit-role-suggestions'), null);
-  fireEvent.change(roleInput, { target: { value: '架构治理' } });
-  assert.equal(roleInput.value, '架构治理');
-
+  assert.equal(within(modal).queryByTestId('agent-edit-role-input'), null);
   // 5. All footer buttons use GBA cut styling with zero legacy rounded-lg / rounded-xl / rounded-md classes.
   const cancelBtn = within(modal).getByTestId('agent-edit-cancel');
   const submitBtn = within(modal).getByTestId('agent-edit-submit');

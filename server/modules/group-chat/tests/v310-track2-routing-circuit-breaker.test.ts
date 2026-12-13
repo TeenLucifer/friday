@@ -539,7 +539,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     assert.deepEqual(
       resolveDmWakeTargets(msgFromA, channel, {
         selfPeerId: peerA,
-        localAgents: [{ id: 'eng-a', name: 'Eng A', role: 'general', sessionId: 'sess-a-live' }],
+        localAgents: [{ id: 'eng-a', name: 'Eng A', isCoordinator: false, sessionId: 'sess-a-live' }],
       }),
       [],
     );
@@ -548,7 +548,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     assert.deepEqual(
       resolveDmWakeTargets(msgFromA, channel, {
         selfPeerId: peerB,
-        localAgents: [{ id: 'eng-b', name: 'Eng B', role: 'general', sessionId: 'sess-b-live' }],
+        localAgents: [{ id: 'eng-b', name: 'Eng B', isCoordinator: false, sessionId: 'sess-b-live' }],
       }),
       [{ taskId: 'eng-b', agentId: 'eng-b', sessionId: 'sess-b-live' }],
     );
@@ -557,7 +557,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     assert.deepEqual(
       resolveDmWakeTargets(msgFromA, { ...channel, participants: [] }, {
         selfPeerId: peerB,
-        localAgents: [{ id: 'eng-b', name: 'Eng B', role: 'general', sessionId: 'sess-b-live' }],
+        localAgents: [{ id: 'eng-b', name: 'Eng B', isCoordinator: false, sessionId: 'sess-b-live' }],
       }),
       [{ taskId: 'eng-b', agentId: 'eng-b', sessionId: 'sess-b-live' }],
     );
@@ -566,7 +566,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     assert.deepEqual(
       resolveDmWakeTargets(msgFromA, channel, {
         selfPeerId: peerB,
-        localAgents: [{ id: 'eng-b', name: 'Eng B', role: 'general', sessionId: 'sess-b-live', status: 'archived' }],
+        localAgents: [{ id: 'eng-b', name: 'Eng B', isCoordinator: false, sessionId: 'sess-b-live', status: 'archived' }],
       }),
       [],
     );
@@ -575,7 +575,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     assert.deepEqual(
       resolveDmWakeTargets(msgFromA, channel, {
         selfPeerId: peerC,
-        localAgents: [{ id: 'eng-c', name: 'Eng C', role: 'general', sessionId: 'sess-c-live' }],
+        localAgents: [{ id: 'eng-c', name: 'Eng C', isCoordinator: false, sessionId: 'sess-c-live' }],
       }),
       [],
     );
@@ -596,7 +596,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     store.agentsRepository.createAgent({
       id: 'friday-high',
       name: '阿尔宙斯',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       sessionId: 'sess-coord',
       nodeId: peerId,
@@ -604,7 +604,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     store.agentsRepository.createAgent({
       id: 'eng-a',
       name: '工程 A',
-      role: 'general',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'sess-a',
       nodeId: peerId,
@@ -612,7 +612,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     store.agentsRepository.createAgent({
       id: 'eng-b',
       name: '工程 B',
-      role: 'general',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'sess-b',
       nodeId: peerId,
@@ -730,10 +730,10 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     const storeA = createPeerStore(peerA);
     const storeB = createPeerStore(peerB);
 
-    storeA.agentsRepository.createAgent({ id: 'eng-a', name: '工程 A', role: 'general', provider: 'agy', sessionId: 'sess-a', nodeId: peerA });
-    storeA.agentsRepository.createAgent({ id: 'coord-a', name: 'A总控', role: '总控', provider: 'agy', sessionId: 'sess-ca', nodeId: peerA });
-    storeB.agentsRepository.createAgent({ id: 'eng-b', name: '工程 B', role: 'general', provider: 'agy', sessionId: 'sess-b', nodeId: peerB });
-    storeB.agentsRepository.createAgent({ id: 'coord-b', name: 'B总控', role: '总控', provider: 'agy', sessionId: 'sess-cb', nodeId: peerB });
+    storeA.agentsRepository.createAgent({ id: 'eng-a', name: '工程 A', isCoordinator: false, provider: 'agy', sessionId: 'sess-a', nodeId: peerA });
+    storeA.agentsRepository.createAgent({ id: 'coord-a', name: 'A总控', isCoordinator: true, provider: 'agy', sessionId: 'sess-ca', nodeId: peerA });
+    storeB.agentsRepository.createAgent({ id: 'eng-b', name: '工程 B', isCoordinator: false, provider: 'agy', sessionId: 'sess-b', nodeId: peerB });
+    storeB.agentsRepository.createAgent({ id: 'coord-b', name: 'B总控', isCoordinator: true, provider: 'agy', sessionId: 'sess-cb', nodeId: peerB });
 
     const nodesA = createTempNodesService(peerA);
     let syncMgrA: ReturnType<typeof createGroupChatSyncManager> | null = null;
@@ -1042,10 +1042,10 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
       getNodeId: () => peerId,
     });
 
-    store.agentsRepository.createAgent({ id: 'friday-high', name: '阿尔宙斯', role: '总控', provider: 'agy', sessionId: 'sess-coord', nodeId: peerId });
-    store.agentsRepository.createAgent({ id: 'eng-a', name: '工程 A', role: 'general', provider: 'agy', sessionId: 'sess-a', nodeId: peerId });
-    store.agentsRepository.createAgent({ id: 'eng-b', name: '工程 B', role: 'general', provider: 'agy', sessionId: 'sess-b', nodeId: peerId });
-    store.agentsRepository.createAgent({ id: 'eng-arch', name: '退役员工', role: 'general', provider: 'agy', sessionId: 'sess-arch', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'friday-high', name: '阿尔宙斯', isCoordinator: true, provider: 'agy', sessionId: 'sess-coord', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'eng-a', name: '工程 A', isCoordinator: false, provider: 'agy', sessionId: 'sess-a', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'eng-b', name: '工程 B', isCoordinator: false, provider: 'agy', sessionId: 'sess-b', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'eng-arch', name: '退役员工', isCoordinator: false, provider: 'agy', sessionId: 'sess-arch', nodeId: peerId });
     store.agentsRepository.updateAgent('eng-arch', { status: 'archived' });
 
     const keyA = buildCanonicalAgentKey(peerId, 'eng-a');

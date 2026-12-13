@@ -6,6 +6,7 @@ import path from 'node:path';
 import type pty from 'node-pty';
 import { WebSocket, type RawData } from 'ws';
 
+import type { WorkbenchAgentsRepository } from '@/modules/database/index.js';
 import {
   buildProviderModelLaunchArgs,
   normalizeSupportedAgentProvider,
@@ -92,7 +93,7 @@ export type ShellWebSocketDependencies = {
   }) => {
     id: string;
     nodeId?: string | null;
-    role?: string | null;
+    isCoordinator?: boolean;
     provider?: string | null;
     model?: string | null;
     reasoningEffort?: string | null;
@@ -108,12 +109,14 @@ export type ShellWebSocketDependencies = {
     sessionId?: string | null;
     workspaceDir?: string | null;
     launchCwd?: string | null;
-    role?: string | null;
+    isCoordinator?: boolean;
     model?: string | null;
     reasoningEffort?: string | null;
   } | null;
   /** Optional pending-handoff repository override for `/shell` interactive handoff tests. */
   handoffAgentsRepository?: {
+    getHandoffSource?: WorkbenchAgentsRepository['getHandoffSource'];
+    setPendingHandoff?: WorkbenchAgentsRepository['setPendingHandoff'];
     getPendingHandoff: (agentId: string) => {
       pendingHandoffPath: string | null;
       pendingHandoffAttempts: number;
@@ -121,10 +124,12 @@ export type ShellWebSocketDependencies = {
     consumePendingHandoff: (
       agentId: string,
       maxAttempts?: number,
+      expectedPath?: string,
     ) => { consumed: boolean; handoffPath: string | null; attempts: number };
     clearPendingHandoff: (agentId: string) => boolean;
     getAgent: (agentId: string) => {
       id: string;
+      provider?: string;
       name?: string | null;
       workspaceDir?: string | null;
     } | null;

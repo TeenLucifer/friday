@@ -457,7 +457,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       return true;
     }
     const name = asNonEmptyString(p.name, agentId);
-    const role = asNonEmptyString(p.role, 'general');
+    const isCoordinator = p.isCoordinator === true;
     const avatarPokemonId = asNullableInt(p.avatarPokemonId);
     const level = Math.max(1, asInt(p.level, 1));
     const exp = Math.max(0, asInt(p.exp, 0));
@@ -468,12 +468,12 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const provider = asNonEmptyString(p.provider, 'agy');
     db.prepare(
       `INSERT INTO replicated_agents (
-         owner_peer_id, agent_id, name, role, avatar_pokemon_id, level, exp, total_tokens,
+         owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
          everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(owner_peer_id, agent_id) DO UPDATE SET
          name = excluded.name,
-         role = excluded.role,
+         is_coordinator = excluded.is_coordinator,
          avatar_pokemon_id = excluded.avatar_pokemon_id,
          level = excluded.level,
          exp = excluded.exp,
@@ -489,7 +489,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       ownerPeerId,
       agentId,
       name,
-      role,
+      isCoordinator ? 1 : 0,
       avatarPokemonId,
       level,
       exp,
@@ -1431,7 +1431,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = db
       .prepare(
-        `SELECT owner_peer_id, agent_id, name, role, avatar_pokemon_id, level, exp, total_tokens,
+        `SELECT owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
                 everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
          FROM replicated_agents
          ${whereSql}
@@ -1441,7 +1441,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         owner_peer_id: string;
         agent_id: string;
         name: string;
-        role: string;
+        is_coordinator: number;
         avatar_pokemon_id: number | null;
         level: number;
         exp: number;
@@ -1458,7 +1458,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       ownerPeerId: row.owner_peer_id,
       agentId: row.agent_id,
       name: row.name,
-      role: row.role,
+      isCoordinator: row.is_coordinator === 1,
       avatarPokemonId: row.avatar_pokemon_id,
       level: row.level,
       exp: row.exp,
@@ -1477,7 +1477,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const db = resolveDb();
     const row = db
       .prepare(
-        `SELECT owner_peer_id, agent_id, name, role, avatar_pokemon_id, level, exp, total_tokens,
+        `SELECT owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
                 everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
          FROM replicated_agents
          WHERE owner_peer_id = ? AND agent_id = ?`,
@@ -1486,7 +1486,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         owner_peer_id: string;
         agent_id: string;
         name: string;
-        role: string;
+        is_coordinator: number;
         avatar_pokemon_id: number | null;
         level: number;
         exp: number;
@@ -1504,7 +1504,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       ownerPeerId: row.owner_peer_id,
       agentId: row.agent_id,
       name: row.name,
-      role: row.role,
+      isCoordinator: row.is_coordinator === 1,
       avatarPokemonId: row.avatar_pokemon_id,
       level: row.level,
       exp: row.exp,

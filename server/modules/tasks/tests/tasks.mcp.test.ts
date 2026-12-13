@@ -51,7 +51,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
     agentsRepository.createAgent({
       id: 'agent-be',
       name: '后端工程师',
-      role: '后端',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'sess-be-mcp',
       avatarPokemonId: 258,
@@ -65,11 +65,11 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
 
     const dispatchToken = getOrCreateLocalDispatchToken();
     const coordinatorActorToken = mintMcpActorToken(
-      { peerId: 'node-test-tasks', agentId: '_friday', role: '总控' },
+      { peerId: 'node-test-tasks', agentId: '_friday', isCoordinator: true },
       dispatchToken,
     );
     const workerActorToken = mintMcpActorToken(
-      { peerId: 'node-test-tasks', agentId: 'worker-alpha', role: '后端' },
+      { peerId: 'node-test-tasks', agentId: 'worker-alpha', isCoordinator: false },
       dispatchToken,
     );
     const mcpCall = async (body: Record<string, unknown>, actorToken = coordinatorActorToken) => {
@@ -338,7 +338,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
         method: 'tools/call',
         params: {
           name: 'list_agents',
-          arguments: { role: '后端' },
+          arguments: { query: 'agent-be' },
         },
       });
       const agentsList = JSON.parse(agentsResp.result.content[0].text);

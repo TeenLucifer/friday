@@ -59,7 +59,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'local',
     nodeName: 'Node B',
     name: '妙蛙种子 B',
-    role: '开发',
+    isCoordinator: false,
     provider: 'claude',
     status: 'active',
     sessionId: 'sess-b',
@@ -80,7 +80,7 @@ describe('v2.10.0 B04 AgentsContext & AgentDetailDrawer live sync via friday:age
   beforeEach(() => {
     mocks.listAgents.mockReset();
     mocks.listTemplates.mockReset().mockResolvedValue(
-      makeJsonResponse({ globalTemplate: null, roleTemplates: [] }),
+      makeJsonResponse({ globalTemplate: null }),
     );
     mocks.getAgentProfile.mockReset();
   });
@@ -97,7 +97,7 @@ describe('v2.10.0 B04 AgentsContext & AgentDetailDrawer live sync via friday:age
       status: 'archived',
       alive: false,
     });
-    const coordinator = makeAgent({ id: '_friday', name: '星期五', role: '总控', avatarPokemonId: 493 });
+    const coordinator = makeAgent({ id: '_friday', name: '星期五', isCoordinator: true, avatarPokemonId: 493 });
 
     let currentRoster: AgentRecord[] = [coordinator, initialAgent];
     mocks.listAgents.mockImplementation(async () => makeJsonResponse({ agents: currentRoster }));

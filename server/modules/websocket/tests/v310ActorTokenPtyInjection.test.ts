@@ -25,7 +25,7 @@ describe('FRIDAY v3.1.0 Track 1 — Managed PTY FRIDAY_ACTOR_TOKEN & Claude --mc
     try {
       const dispatchToken = getOrCreateLocalDispatchToken();
       const aliceToken = mintMcpActorToken(
-        { peerId: 'node-test-pty', agentId: 'alice', role: '工程全栈' },
+        { peerId: 'node-test-pty', agentId: 'alice', isCoordinator: false },
         dispatchToken,
       );
 
@@ -188,7 +188,7 @@ describe('FRIDAY v3.1.0 Track 1 — Managed PTY FRIDAY_ACTOR_TOKEN & Claude --mc
         spawnPty: fakePtyFactory as any,
         resolveAgentForShell: ({ projectPath }) =>
           path.resolve(projectPath) === path.resolve(tmpDir)
-            ? { id: 'browser-fresh-agent', nodeId: 'node-test-pty', role: '工程全栈' }
+            ? { id: 'browser-fresh-agent', nodeId: 'node-test-pty', isCoordinator: false }
             : null,
       });
 

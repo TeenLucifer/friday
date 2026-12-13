@@ -35,7 +35,12 @@ export type FileReadOnlyViewerProps = {
   reloadToken?: number;
   onLoaded?: (info: { filePath: string; fileRev: string | null; lineCount: number }) => void;
   syncState?: EditorSyncState;
-  onToggleFollow?: () => void;
+  /** Desktop Files and standalone routes opt in. Chat previews remain read-only. */
+  primaryEditor?: boolean;
+  isActive?: boolean;
+  targetLine?: number;
+  requestId?: number;
+  onEditorFileChanged?: (path: string, nodeId: string, line: number) => void;
   onOpenInTerminal?: (target: {
     filePath: string;
     line: number;

@@ -1,6 +1,7 @@
 import fsSync from 'node:fs';
 import path from 'node:path';
 
+import { parseCanonicalAgentKey } from '@shared/sync-contract.js';
 import {
   sessionsDb,
   workbenchAgentsDb,
@@ -33,12 +34,15 @@ import {
   buildMainGroupUserMentionPrompt,
   buildOwnerWakeupPrompt,
   buildProjectGroupWakeupPrompt,
+  buildProjectOffboardingPrompt,
   buildProjectOnboardingPrompt,
   formatWakeupMessageTime,
   MAX_WAKEUP_BATCH_BODY_CHARS,
   MAX_WAKEUP_MESSAGE_BODY_CHARS,
   parseWakeupMessageTimestampMs,
   summarizeRecentOutput,
+  type ProjectOffboardingWakeupInput,
+  type ProjectOffboardingWakeupResult,
   type ProjectOnboardingWakeupInput,
   type ProjectOnboardingWakeupResult,
 } from '@/modules/group-chat/wakeup-prompts.js';
@@ -46,6 +50,7 @@ import {
   buildWakeTargetKey,
   getReaderIdForTarget,
   isAgentToAgentDm,
+  isOwnerParticipant,
   isSameParticipantNode,
   isTargetStillInProjectChannel,
   parseWakeTargetKey,
@@ -76,6 +81,7 @@ import {
   type NudgeManagedPtyEnterResult,
 } from '@/modules/websocket/index.js';
 import type {
+  GroupChannelParticipant,
   GroupChannelRecord,
   GroupMessageRecord,
 } from '@/shared/types.js';
@@ -85,6 +91,7 @@ export {
   buildMainGroupUserMentionPrompt,
   buildOwnerWakeupPrompt,
   buildProjectGroupWakeupPrompt,
+  buildProjectOffboardingPrompt,
   buildProjectOnboardingPrompt,
   DEFAULT_MAX_AGENT_DM_HOPS,
   formatWakeupMessageTime,
@@ -100,6 +107,8 @@ export {
 };
 export type {
   DmWakeTarget,
+  ProjectOffboardingWakeupInput,
+  ProjectOffboardingWakeupResult,
   ProjectOnboardingWakeupInput,
   ProjectOnboardingWakeupResult,
 };
@@ -188,6 +197,10 @@ export type GroupChatCoordinatorDependencies = {
   maxAgentDmHops?: number;
   agentDmHopWindowMs?: number;
   onboardingDedupeWindowMs?: number;
+  /** Optional cross-node targeted onboarding dispatcher (typically wired to `syncManager.dispatchRemoteProjectOnboarding`). */
+  dispatchRemoteProjectOnboarding?: (targetPeerId: string, input: ProjectOnboardingWakeupInput) => boolean;
+  /** Optional cross-node silent offboarding dispatcher (typically wired to `syncManager.dispatchRemoteProjectOffboarding`). */
+  dispatchRemoteProjectOffboarding?: (targetPeerId: string, input: ProjectOffboardingWakeupInput) => boolean;
   /** Bounded max wait before building wakeup prompt when remote image blobs are still syncing. */
   blobWaitMaxMs?: number;
   /** Short poll interval while waiting for pending image blobs to become ready. */
@@ -397,10 +410,136 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
   const getSelfPeerId = (): string => groupChatService.getNodeId();
 
+  type ActiveProjectMemberLike = {
+    agentId: string;
+    agentNodeId?: string | null;
+    memberRole?: string | null;
+    agent?: {
+      sessionId?: string | null;
+      isCoordinator?: boolean | null;
+    } | null;
+  };
+
+  const resolveProjectOwnerNodeName = (
+    ownerNodeId: string | null | undefined,
+    channel: GroupChannelRecord | null,
+    messages: ReadonlyArray<GroupMessageRecord>,
+  ): string | null => {
+    const cleanOwnerId = ownerNodeId?.trim() || '';
+    if (!cleanOwnerId) return null;
+    const serviceWithNodeName = groupChatService as GroupChatService & {
+      resolveNodeName?: (peerId: string) => string;
+    };
+    if (typeof serviceWithNodeName.resolveNodeName === 'function') {
+      const fromService = serviceWithNodeName.resolveNodeName(cleanOwnerId)?.trim() || '';
+      if (fromService && fromService !== cleanOwnerId) return fromService;
+    }
+    const fromReplicated = syncService?.repository.getReplicatedNode?.(cleanOwnerId)?.displayName?.trim() || '';
+    if (fromReplicated) return fromReplicated;
+    const fromParticipant = channel?.participants.find(
+      (p) => p.nodeId === cleanOwnerId && p.nodeName?.trim(),
+    )?.nodeName?.trim() || '';
+    if (fromParticipant) return fromParticipant;
+    const fromMessage = messages.find(
+      (m) => m.nodeId === cleanOwnerId && m.nodeName?.trim(),
+    )?.nodeName?.trim() || '';
+    if (fromMessage) return fromMessage;
+    return cleanOwnerId;
+  };
+
+  const findMatchingActiveTaskMember = (
+    members: ReadonlyArray<ActiveProjectMemberLike> | null | undefined,
+    criteria: {
+      selfPeerId: string;
+      recipientAgentId?: string;
+      pinnedSessionId?: string;
+      taskId: string;
+    },
+  ): ActiveProjectMemberLike | null => {
+    if (!members || members.length === 0) return null;
+    const localMembers = members.filter((member) => {
+      const nodeId = member.agentNodeId?.trim();
+      return !nodeId || nodeId === criteria.selfPeerId;
+    });
+    if (localMembers.length === 0) return null;
+    if (criteria.recipientAgentId) {
+      const byAgent = localMembers.find((member) => member.agentId === criteria.recipientAgentId);
+      if (byAgent) return byAgent;
+    }
+    if (criteria.pinnedSessionId) {
+      const pinnedLower = criteria.pinnedSessionId.toLowerCase();
+      const bySession = localMembers.find(
+        (member) => member.agent?.sessionId?.trim().toLowerCase() === pinnedLower,
+      );
+      if (bySession) return bySession;
+    }
+    if (criteria.taskId === OWNER_TASK_ID) {
+      const byCoord = localMembers.find((member) =>
+        isCoordinatorAgentId(member.agentId, { isCoordinator: member.agent?.isCoordinator }),
+      );
+      if (byCoord) return byCoord;
+    }
+    return localMembers.find((member) => member.agentId === criteria.taskId) ?? null;
+  };
+
+  const findMatchingLocalChannelParticipant = (
+    participants: ReadonlyArray<GroupChannelParticipant> | null | undefined,
+    criteria: {
+      selfPeerId: string;
+      recipientAgentId?: string;
+      pinnedSessionId?: string;
+      taskId: string;
+    },
+  ): GroupChannelParticipant | null => {
+    if (!participants || participants.length === 0) return null;
+    const localParticipants = participants.filter(
+      (p) => p.kind !== 'user' && p.nodeId === criteria.selfPeerId,
+    );
+    if (localParticipants.length === 0) return null;
+    if (criteria.recipientAgentId) {
+      const byAgent = localParticipants.find((p) => {
+        const pAgentId = p.agentId?.trim() || parseCanonicalAgentKey(p.key)?.agentId || '';
+        return pAgentId === criteria.recipientAgentId;
+      });
+      if (byAgent) return byAgent;
+    }
+    if (criteria.pinnedSessionId) {
+      const pinnedLower = criteria.pinnedSessionId.toLowerCase();
+      const bySession = localParticipants.find(
+        (p) => p.sessionId?.trim().toLowerCase() === pinnedLower,
+      );
+      if (bySession) return bySession;
+    }
+    if (criteria.taskId === OWNER_TASK_ID) {
+      const byOwner = localParticipants.find((p) => isOwnerParticipant(p));
+      if (byOwner) return byOwner;
+    }
+    return localParticipants.find((p) => p.taskId === criteria.taskId) ?? null;
+  };
+
+  const resolveRecipientProjectMemberRole = (options: {
+    activeMembers?: ReadonlyArray<ActiveProjectMemberLike> | null;
+    channel?: GroupChannelRecord | null;
+    selfPeerId: string;
+    recipientAgentId?: string;
+    pinnedSessionId?: string;
+    taskId: string;
+  }): string => {
+    const fromMembers = findMatchingActiveTaskMember(options.activeMembers, options);
+    if (fromMembers?.memberRole?.trim()) {
+      return fromMembers.memberRole.trim();
+    }
+    const fromChannel = findMatchingLocalChannelParticipant(options.channel?.participants, options);
+    if (fromChannel?.memberRole?.trim()) {
+      return fromChannel.memberRole.trim();
+    }
+    return 'member';
+  };
+
   const resolveLocalCoordinatorMentionId = (): string => {
     const selfPeerId = getSelfPeerId();
     const localCoords = safeListLocalAgents().filter((a) =>
-      isCoordinatorAgentId(a.id, { role: a.role }),
+      isCoordinatorAgentId(a.id, { isCoordinator: a.isCoordinator }),
     );
     const preferred = localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high')) ?? localCoords[0];
     if (preferred?.id) {
@@ -467,6 +606,16 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const recentOnboardingDispatches = new Map<string, number>();
   // Queued onboarding wakeups deferred while a local agent's bound PTY is mid-turn.
   const pendingOnboardings = new Map<string, ProjectOnboardingWakeupInput>();
+  const onboardingInFlightKeys = new Set<string>();
+  const recentOffboardingDispatches = new Map<string, number>();
+  const seenOffboardingEventIds = new Set<string>();
+  // Queued silent offboarding wakeups deferred while a local agent's existing PTY is mid-turn.
+  const pendingOffboardings = new Map<string, ProjectOffboardingWakeupInput>();
+  const offboardingInFlightKeys = new Set<string>();
+  let remoteOnboardingDispatcher: ((targetPeerId: string, input: ProjectOnboardingWakeupInput) => boolean) | null =
+    dependencies.dispatchRemoteProjectOnboarding ?? null;
+  let remoteOffboardingDispatcher: ((targetPeerId: string, input: ProjectOffboardingWakeupInput) => boolean) | null =
+    dependencies.dispatchRemoteProjectOffboarding ?? null;
   let isStopped = false;
   let pollInFlight = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -687,7 +836,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       }
       if (taskId === OWNER_TASK_ID) {
         const localCoords = allLocalAgents.filter(
-          (agent) => agent.status !== 'archived' && isCoordinatorAgentId(agent.id, { role: agent.role }),
+          (agent) => agent.status !== 'archived' && isCoordinatorAgentId(agent.id, { isCoordinator: agent.isCoordinator }),
         );
         return localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
           ?? localCoords[0]
@@ -787,6 +936,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       let selectedProjectHasEarlierHistory = false;
       let selectedDmSkippedEarlierCount = 0;
       let selectedDmHasEarlierHistory = false;
+      const activeProjectMembersByChannel = new Map<string, ActiveProjectMemberLike[]>();
+      const recipientAgentId = cleanAgentId || agentRecord?.id || undefined;
       for (const ch of candidateChannels) {
         const isMainGroupNonOwner = ch === MAIN_GROUP_CHANNEL_ID && taskId !== OWNER_TASK_ID;
         const isMainGroupPinnedOwner =
@@ -804,14 +955,21 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             const loaded: GroupMessageRecord[] = [];
             for (const msgUid of [...mentionUids]) {
               const found = groupChatService.repository.getMessageByUid(msgUid);
-              if (found && found.channelId === MAIN_GROUP_CHANNEL_ID && found.senderType === 'user') {
+              if (
+                found
+                && found.channelId === MAIN_GROUP_CHANNEL_ID
+                && found.senderType !== 'system'
+                && found.kind !== 'system_fallback'
+              ) {
                 loaded.push(found);
               } else {
                 mentionUids.delete(msgUid);
               }
             }
             if (mentionUids.size === 0) pendingMainGroupMentionUids.delete(wakeKey);
-            list = loaded.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+            list = filterOutSelfMessages(
+              loaded.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0)),
+            );
           }
         } else if (isMainGroupPinnedOwner) {
           // Prefer exact triggering main-group mention UIDs (user/member/peer-Friday/system_fallback)
@@ -839,8 +997,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 found
                 && found.senderType === 'owner'
                 && found.nodeId === selfPeerId
-                && (!cleanPinnedSession
-                  || found.sessionId?.toLowerCase() === cleanPinnedSession.toLowerCase()),
+                && (
+                  (cleanAgentId && found.agentId ? found.agentId === cleanAgentId : false)
+                  || (cleanPinnedSession && found.sessionId
+                    ? found.sessionId.toLowerCase() === cleanPinnedSession.toLowerCase()
+                    : !cleanPinnedSession && !cleanAgentId)
+                ),
               );
               if (found && found.channelId === MAIN_GROUP_CHANNEL_ID && !isSelfOwnerMessage) {
                 mergedByUid.set(found.msgUid, found);
@@ -880,9 +1042,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             if (projectRef && projectRef.projectNodeId === selfPeerId && typeof tasksService.listTaskMembers === 'function') {
               try {
                 const activeMembers = await tasksService.listTaskMembers(projectRef.projectId, { includeUnbound: false });
+                activeProjectMembersByChannel.set(ch, activeMembers);
                 const stillActiveMember = activeMembers.some((member) => {
-                  if (cleanAgentId) {
-                    return member.agentId === cleanAgentId;
+                  const memberNodeId = member.agentNodeId?.trim();
+                  if (memberNodeId && memberNodeId !== selfPeerId) {
+                    return false;
+                  }
+                  if (recipientAgentId) {
+                    return member.agentId === recipientAgentId;
                   }
                   const memberSession = member.agent?.sessionId?.trim().toLowerCase() || '';
                   if (cleanPinnedSession && memberSession) {
@@ -890,7 +1057,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                   }
                   if (taskId === OWNER_TASK_ID) {
                     return isCoordinatorAgentId(member.agentId, {
-                      role: member.agent?.role,
+                      isCoordinator: member.agent?.isCoordinator,
                     });
                   }
                   return member.agentId === taskId || (!cleanPinnedSession && !memberSession);
@@ -1106,15 +1273,34 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const projectChannelTitle = isProjectGroupChannel
         ? (latestProjectChannelRecord?.title || selectedChannelId)
         : '';
+      const selectedProjectRef = isProjectGroupChannel
+        ? resolveProjectChannelRef(latestProjectChannelRecord ?? { id: selectedChannelId })
+        : null;
+      const isCrossNodeProject = Boolean(selectedProjectRef && selectedProjectRef.projectNodeId !== selfPeerId);
       let projectContextTask: WorkbenchTaskRecord | null = null;
-      if (isProjectGroupChannel) {
-        const projectRef = resolveProjectChannelRef(latestProjectChannelRecord ?? { id: selectedChannelId });
-        if (projectRef && projectRef.projectId !== taskId && projectRef.projectNodeId === selfPeerId) {
-          projectContextTask = await tasksService.readTask(projectRef.projectId).catch(() => null);
-        }
-        if (!projectContextTask) {
+      if (isProjectGroupChannel && !isCrossNodeProject) {
+        if (selectedProjectRef) {
+          projectContextTask =
+            task && task.id === selectedProjectRef.projectId
+              ? task
+              : await tasksService.readTask(selectedProjectRef.projectId).catch(() => null);
+        } else {
           projectContextTask = task;
         }
+      }
+      let activeMembersForSelectedProject = isProjectGroupChannel
+        ? activeProjectMembersByChannel.get(selectedChannelId)
+        : undefined;
+      if (
+        isProjectGroupChannel
+        && !isCrossNodeProject
+        && !activeMembersForSelectedProject
+        && selectedProjectRef
+        && typeof tasksService.listTaskMembers === 'function'
+      ) {
+        activeMembersForSelectedProject = await tasksService
+          .listTaskMembers(selectedProjectRef.projectId, { includeUnbound: false })
+          .catch(() => undefined);
       }
       // B40-B2/B3: Bounded wait (up to 6s) for pending cross-node image blobs before building
       // the wakeup prompt, then re-hydrate messages so `artifacts` carry local readable paths.
@@ -1127,6 +1313,23 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const hydratedUnread = typeof groupChatService.hydrateMessages === 'function'
         ? groupChatService.hydrateMessages(unread)
         : unread;
+      const recipientMemberRole = isProjectGroupChannel
+        ? resolveRecipientProjectMemberRole({
+            activeMembers: activeMembersForSelectedProject,
+            channel: latestProjectChannelRecord,
+            selfPeerId,
+            recipientAgentId,
+            pinnedSessionId: cleanPinnedSession,
+            taskId,
+          })
+        : 'member';
+      const projectOwnerNodeName = isProjectGroupChannel && isCrossNodeProject
+        ? resolveProjectOwnerNodeName(
+            selectedProjectRef?.projectNodeId,
+            latestProjectChannelRecord,
+            hydratedUnread,
+          )
+        : null;
       const promptNowMs = now();
       const basePrompt = !isDmChannel && !isProjectGroupChannel && taskId === OWNER_TASK_ID
         ? buildOwnerWakeupPrompt(hydratedUnread, { targetSessionId: cleanPinnedSession, nowMs: promptNowMs })
@@ -1143,8 +1346,13 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 channelTitle: projectChannelTitle,
                 targetTaskId: taskId,
                 targetSessionId: cleanPinnedSession,
-                projectDir: projectContextTask?.taskDir ?? null,
-                repos: projectContextTask?.repos ?? [],
+                memberRole: recipientMemberRole,
+                projectId: selectedProjectRef?.projectId ?? projectContextTask?.id ?? null,
+                projectDir: isCrossNodeProject ? null : (projectContextTask?.taskDir ?? null),
+                projectNodeId: selectedProjectRef?.projectNodeId ?? null,
+                projectNodeName: projectOwnerNodeName,
+                isCrossNodeProject,
+                repos: isCrossNodeProject ? [] : (projectContextTask?.repos ?? []),
                 participants: latestProjectChannelRecord?.participants ?? [],
                 messages: hydratedUnread,
                 skippedBackgroundCount: selectedProjectSkippedBackgroundCount,
@@ -1198,7 +1406,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             targetAgentId = directAgent.id;
           } else if (taskId === OWNER_TASK_ID) {
             const localCoords = safeListLocalAgents().filter((a) =>
-              isCoordinatorAgentId(a.id, { role: a.role }),
+              isCoordinatorAgentId(a.id, { isCoordinator: a.isCoordinator }),
             );
             const matchedCoord =
               localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
@@ -1444,6 +1652,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     const channel = groupChatService.repository.getChannelById(cleanChannelId);
     if (!channel) return null;
     dmHopStates.delete(cleanChannelId);
+    if (cleanChannelId === MAIN_GROUP_CHANNEL_ID) {
+      const pairPrefix = `${MAIN_GROUP_CHANNEL_ID}::pair::`;
+      for (const key of [...dmHopStates.keys()]) {
+        if (key.startsWith(pairPrefix)) {
+          dmHopStates.delete(key);
+        }
+      }
+    }
     const updated = persistChannelAutoWakePause(channel, null, null);
     return { channel: updated };
   };
@@ -1510,141 +1726,258 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     return { allowed: false };
   };
 
+  const clearOnboardingDedupeForMember = (
+    projectNodeId: string,
+    projectId: string,
+    agentNodeId: string,
+    agentId: string,
+  ): void => {
+    recentOnboardingDispatches.delete(`${projectNodeId}::${projectId}::${agentNodeId}::${agentId}`);
+  };
+
+  const clearOffboardingStateForMember = (
+    projectNodeId: string,
+    projectId: string,
+    agentNodeId: string,
+    agentId: string,
+  ): void => {
+    const prefix = `${projectNodeId}::${projectId}::${agentNodeId}::${agentId}::`;
+    for (const key of [...recentOffboardingDispatches.keys()]) {
+      if (key.startsWith(prefix)) {
+        recentOffboardingDispatches.delete(key);
+      }
+    }
+    for (const [key, queuedOffboarding] of [...pendingOffboardings.entries()]) {
+      if (
+        (queuedOffboarding.projectNodeId?.trim() || getSelfPeerId()) === projectNodeId
+        && queuedOffboarding.projectId.trim() === projectId
+        && (queuedOffboarding.agentNodeId?.trim() || getSelfPeerId()) === agentNodeId
+        && queuedOffboarding.agentId.trim() === agentId
+      ) {
+        pendingOffboardings.delete(key);
+      }
+    }
+  };
+
   const dispatchLocalProjectOnboarding = async (
     input: ProjectOnboardingWakeupInput,
   ): Promise<ProjectOnboardingWakeupResult> => {
+    const selfPeerId = getSelfPeerId();
     const cleanProjectId = input.projectId.trim();
     const cleanAgentId = input.agentId.trim();
+    const onboardingChannel = groupChatService.repository.getChannelById(input.projectChannelId);
+    const effectiveProjectNodeId = input.projectNodeId?.trim() || onboardingChannel?.projectNodeId?.trim() || selfPeerId;
+    const isCrossNodeProject = effectiveProjectNodeId !== selfPeerId;
     const agentRecord = safeGetAgent(cleanAgentId);
     const pinnedSessionId = agentRecord?.sessionId?.trim() || undefined;
-    const onboardingKey = buildWakeTargetKey(cleanProjectId, pinnedSessionId, cleanAgentId);
-    if (agentRecord?.status === 'archived') {
+    const onboardingKey = buildWakeTargetKey(
+      `${effectiveProjectNodeId}:${cleanProjectId}`,
+      pinnedSessionId,
+      cleanAgentId,
+    );
+    if (!cleanProjectId || !cleanAgentId || !agentRecord) {
+      pendingOnboardings.delete(onboardingKey);
+      return { status: 'skipped', reason: 'invalid_input' };
+    }
+    if (agentRecord.status === 'archived') {
       pendingOnboardings.delete(onboardingKey);
       return { status: 'skipped', reason: 'subtask_or_archived' };
     }
-
-    const task = await tasksService.readTask(cleanProjectId).catch(() => null);
-    if (task && (task.parentId || task.status === 'archived')) {
+    if (
+      cleanProjectId === OWNER_TASK_ID
+      || isCoordinatorAgentId(cleanAgentId, { isCoordinator: agentRecord.isCoordinator })
+    ) {
       pendingOnboardings.delete(onboardingKey);
-      return { status: 'skipped', reason: 'subtask_or_archived' };
+      return { status: 'skipped', reason: 'owner_self' };
     }
 
-    const isUnboundAgentLaunch = !pinnedSessionId;
-    const matchingSnapshots: ManagedPtyStatusSnapshot[] = [];
-    if (pinnedSessionId) {
-      const seenKeys = new Set<string>();
-      const pushMatching = (snapshots: ManagedPtyStatusSnapshot[]) => {
-        for (const snapshot of snapshots) {
-          if (snapshot.sessionId?.toLowerCase() !== pinnedSessionId.toLowerCase()) continue;
-          const k = snapshot.ptyKey || `${snapshot.taskId}:${snapshot.provider}:${snapshot.sessionId}`;
-          if (seenKeys.has(k)) continue;
-          seenKeys.add(k);
-          matchingSnapshots.push(snapshot);
-        }
-      };
-      pushMatching(listAllPtySnapshots());
-      if (task) {
-        pushMatching(listTaskPtySnapshots(cleanProjectId, task.sessions ?? []));
+    if (onboardingInFlightKeys.has(onboardingKey)) {
+      pendingOnboardings.set(onboardingKey, input);
+      return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+    }
+    onboardingInFlightKeys.add(onboardingKey);
+    try {
+      const task = isCrossNodeProject
+        ? null
+        : await tasksService.readTask(cleanProjectId).catch(() => null);
+      if (task && (task.parentId || task.status === 'archived')) {
+        pendingOnboardings.delete(onboardingKey);
+        return { status: 'skipped', reason: 'subtask_or_archived' };
       }
+
+      const latestAgentRecord = safeGetAgent(cleanAgentId);
+      if (!latestAgentRecord) {
+        pendingOnboardings.delete(onboardingKey);
+        return { status: 'skipped', reason: 'invalid_input' };
+      }
+      if (latestAgentRecord.status === 'archived') {
+        pendingOnboardings.delete(onboardingKey);
+        return { status: 'skipped', reason: 'subtask_or_archived' };
+      }
+      if (isCoordinatorAgentId(cleanAgentId, { isCoordinator: latestAgentRecord.isCoordinator })) {
+        pendingOnboardings.delete(onboardingKey);
+        return { status: 'skipped', reason: 'owner_self' };
+      }
+
+      const effectivePinnedSession = latestAgentRecord.sessionId?.trim() || undefined;
+      const isUnboundAgentLaunch = !effectivePinnedSession;
+      const matchingSnapshots: ManagedPtyStatusSnapshot[] = [];
+      if (effectivePinnedSession) {
+        const seenKeys = new Set<string>();
+        const pushMatching = (snapshots: ManagedPtyStatusSnapshot[]) => {
+          for (const snapshot of snapshots) {
+            if (snapshot.sessionId?.toLowerCase() !== effectivePinnedSession.toLowerCase()) continue;
+            const k = snapshot.ptyKey || `${snapshot.taskId}:${snapshot.provider}:${snapshot.sessionId}`;
+            if (seenKeys.has(k)) continue;
+            seenKeys.add(k);
+            matchingSnapshots.push(snapshot);
+          }
+        };
+        pushMatching(listAllPtySnapshots());
+        if (task) {
+          pushMatching(listTaskPtySnapshots(cleanProjectId, task.sessions ?? []));
+        }
+      }
+
+      const busyOrTypingSnapshot = matchingSnapshots.find(
+        (snapshot) => snapshot.alive && (snapshot.busy || snapshot.state === 'running' || snapshot.userTypingActive),
+      );
+      if (busyOrTypingSnapshot) {
+        pendingOnboardings.set(onboardingKey, input);
+        return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+      }
+
+      const idleLiveSnapshot = matchingSnapshots.find(
+        (snapshot) =>
+          snapshot.alive
+          && !snapshot.busy
+          && !snapshot.userTypingActive
+          && !snapshot.externalLockDetected
+          && isDispatchProvider(snapshot.provider),
+      );
+      const boundSession = !isUnboundAgentLaunch && task
+        ? (task.sessions ?? []).find(
+            (session) =>
+              session.id.toLowerCase() === effectivePinnedSession.toLowerCase()
+              && isDispatchProvider(session.provider),
+          )
+        : undefined;
+      const agentDefaultProvider = isDispatchProvider(latestAgentRecord.provider) ? latestAgentRecord.provider : null;
+      const dbSessionProvider = !isUnboundAgentLaunch && effectivePinnedSession
+        ? safeResolveSessionProvider(effectivePinnedSession)
+        : null;
+      const targetProvider: DispatchProvider =
+        idleLiveSnapshot && isDispatchProvider(idleLiveSnapshot.provider)
+          ? idleLiveSnapshot.provider
+          : boundSession && isDispatchProvider(boundSession.provider)
+            ? boundSession.provider
+            : agentDefaultProvider ?? dbSessionProvider ?? 'agy';
+      const targetSessionId = isUnboundAgentLaunch ? undefined : effectivePinnedSession;
+      const dispatchTaskId = idleLiveSnapshot?.taskId?.trim() || (isCrossNodeProject ? cleanAgentId : cleanProjectId);
+      let activeOnboardingMembers: ActiveProjectMemberLike[] | undefined;
+      if (!isCrossNodeProject && typeof tasksService.listTaskMembers === 'function') {
+        activeOnboardingMembers = await tasksService
+          .listTaskMembers(cleanProjectId, { includeUnbound: false })
+          .catch(() => undefined);
+      }
+      const matchedMemberFromTask = !isCrossNodeProject
+        ? findMatchingActiveTaskMember(activeOnboardingMembers, {
+            selfPeerId,
+            recipientAgentId: cleanAgentId,
+            pinnedSessionId: effectivePinnedSession,
+            taskId: cleanAgentId,
+          })
+        : null;
+      const matchedParticipantFromChannel = findMatchingLocalChannelParticipant(onboardingChannel?.participants, {
+        selfPeerId,
+        recipientAgentId: cleanAgentId,
+        pinnedSessionId: effectivePinnedSession,
+        taskId: cleanAgentId,
+      });
+      const effectiveMemberRole = isCrossNodeProject
+        ? (input.memberRole?.trim() || matchedParticipantFromChannel?.memberRole?.trim() || 'member')
+        : (
+            matchedMemberFromTask?.memberRole?.trim()
+            || input.memberRole?.trim()
+            || matchedParticipantFromChannel?.memberRole?.trim()
+            || 'member'
+          );
+      const effectiveProjectNodeName = isCrossNodeProject
+        ? (input.projectNodeName?.trim() || resolveProjectOwnerNodeName(effectiveProjectNodeId, onboardingChannel, []))
+        : null;
+      const prompt = buildProjectOnboardingPrompt({
+        ...input,
+        memberRole: effectiveMemberRole,
+        projectTitle: input.projectTitle.trim() || task?.title || cleanProjectId,
+        projectDir: isCrossNodeProject
+          ? (input.projectDir?.trim() || null)
+          : (input.projectDir?.trim() || task?.taskDir || null),
+        projectNodeId: effectiveProjectNodeId,
+        projectNodeName: effectiveProjectNodeName,
+        isCrossNodeProject,
+        repos: isCrossNodeProject
+          ? (input.repos ?? [])
+          : (input.repos && input.repos.length > 0 ? input.repos : (task?.repos ?? [])),
+      });
+      const cwd = task
+        ? resolveAgentLaunchCwd(latestAgentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
+        : (latestAgentRecord.launchCwd?.trim() || latestAgentRecord.workspaceDir?.trim() || path.resolve(workbenchRoot));
+
+      let lastPersistedSessionId: string | null = null;
+      const persistBoundSession = (boundId: string, boundProvider: DispatchProvider): void => {
+        const cleanBoundId = boundId.trim();
+        if (!cleanBoundId || lastPersistedSessionId === cleanBoundId) return;
+        lastPersistedSessionId = cleanBoundId;
+        // SSOT (`workbench_agents`): persist onboarding session directly on `workbench_agents.session_id`.
+        safeUpdateAgentSession(cleanAgentId, cleanBoundId, boundProvider);
+      };
+
+      const result = dispatchPty({
+        taskId: dispatchTaskId,
+        agentId: cleanAgentId,
+        provider: targetProvider,
+        sessionId: targetSessionId,
+        cwd,
+        prompt,
+        onSessionBound: (boundId) => {
+          persistBoundSession(boundId, targetProvider);
+        },
+      });
+
+      if (result.status === 'busy') {
+        pendingOnboardings.set(onboardingKey, input);
+        return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+      }
+
+      pendingOnboardings.delete(onboardingKey);
+      if (result.ptyKey) {
+        ptyKeyToAgentId.set(result.ptyKey, cleanAgentId);
+      }
+      const onboardingSessionChanged = Boolean(
+        result.sessionId
+        && targetSessionId
+        && result.sessionId.toLowerCase() !== targetSessionId.toLowerCase(),
+      );
+      if (result.sessionId && (isUnboundAgentLaunch || !boundSession || onboardingSessionChanged)) {
+        persistBoundSession(result.sessionId, result.provider);
+      }
+
+      const effectiveSessionId = result.sessionId || targetSessionId;
+      return {
+        status: 'dispatched',
+        dispatchStatus: result.status,
+        agentId: cleanAgentId,
+        projectId: cleanProjectId,
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+      };
+    } finally {
+      onboardingInFlightKeys.delete(onboardingKey);
     }
-
-    const busyOrTypingSnapshot = matchingSnapshots.find(
-      (snapshot) => snapshot.alive && (snapshot.busy || snapshot.state === 'running' || snapshot.userTypingActive),
-    );
-    if (busyOrTypingSnapshot) {
-      pendingOnboardings.set(onboardingKey, input);
-      return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
-    }
-
-    const idleLiveSnapshot = matchingSnapshots.find(
-      (snapshot) =>
-        snapshot.alive
-        && !snapshot.busy
-        && !snapshot.userTypingActive
-        && !snapshot.externalLockDetected
-        && isDispatchProvider(snapshot.provider),
-    );
-    const boundSession = !isUnboundAgentLaunch && task
-      ? (task.sessions ?? []).find(
-          (session) =>
-            session.id.toLowerCase() === pinnedSessionId.toLowerCase()
-            && isDispatchProvider(session.provider),
-        )
-      : undefined;
-    const agentDefaultProvider = isDispatchProvider(agentRecord?.provider) ? agentRecord.provider : null;
-    const dbSessionProvider = !isUnboundAgentLaunch && pinnedSessionId
-      ? safeResolveSessionProvider(pinnedSessionId)
-      : null;
-    const targetProvider: DispatchProvider =
-      idleLiveSnapshot && isDispatchProvider(idleLiveSnapshot.provider)
-        ? idleLiveSnapshot.provider
-        : boundSession && isDispatchProvider(boundSession.provider)
-          ? boundSession.provider
-          : agentDefaultProvider ?? dbSessionProvider ?? 'agy';
-    const targetSessionId = isUnboundAgentLaunch ? undefined : pinnedSessionId;
-    const dispatchTaskId = idleLiveSnapshot?.taskId?.trim() || cleanProjectId;
-    const prompt = buildProjectOnboardingPrompt({
-      ...input,
-      projectTitle: input.projectTitle.trim() || task?.title || cleanProjectId,
-      projectDir: input.projectDir?.trim() || task?.taskDir || null,
-      repos: input.repos && input.repos.length > 0 ? input.repos : (task?.repos ?? []),
-    });
-    const cwd = task
-      ? resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
-      : (agentRecord?.launchCwd?.trim() || agentRecord?.workspaceDir?.trim() || path.resolve(workbenchRoot));
-
-    let lastPersistedSessionId: string | null = null;
-    const persistBoundSession = (boundId: string, boundProvider: DispatchProvider): void => {
-      const cleanBoundId = boundId.trim();
-      if (!cleanBoundId || lastPersistedSessionId === cleanBoundId) return;
-      lastPersistedSessionId = cleanBoundId;
-      // SSOT (`workbench_agents`): persist onboarding session directly on `workbench_agents.session_id`.
-      safeUpdateAgentSession(cleanAgentId, cleanBoundId, boundProvider);
-    };
-
-    const result = dispatchPty({
-      taskId: dispatchTaskId,
-      agentId: cleanAgentId,
-      provider: targetProvider,
-      sessionId: targetSessionId,
-      cwd,
-      prompt,
-      onSessionBound: (boundId) => {
-        persistBoundSession(boundId, targetProvider);
-      },
-    });
-
-    if (result.status === 'busy') {
-      pendingOnboardings.set(onboardingKey, input);
-      return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
-    }
-
-    pendingOnboardings.delete(onboardingKey);
-    if (result.ptyKey) {
-      ptyKeyToAgentId.set(result.ptyKey, cleanAgentId);
-    }
-    const onboardingSessionChanged = Boolean(
-      result.sessionId
-      && targetSessionId
-      && result.sessionId.toLowerCase() !== targetSessionId.toLowerCase(),
-    );
-    if (result.sessionId && (isUnboundAgentLaunch || !boundSession || onboardingSessionChanged)) {
-      persistBoundSession(result.sessionId, result.provider);
-    }
-
-    const effectiveSessionId = result.sessionId || targetSessionId;
-    return {
-      status: 'dispatched',
-      dispatchStatus: result.status,
-      agentId: cleanAgentId,
-      projectId: cleanProjectId,
-      ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
-    };
   };
 
   /**
-   * Wakes (or launches) an agent newly bound to a project so it reads the project's docs,
-   * writes key context into its `memory.md`, and posts a brief 1-2 sentence check-in in the project group.
+   * Wakes (or launches) an agent newly bound to a project so it reads the project's `README.md`
+   * and shared `memory.md` (with PM skill guidance when applicable) and posts a brief 1-2 sentence check-in.
    */
   const wakeAgentForProjectOnboarding = async (
     input: ProjectOnboardingWakeupInput,
@@ -1653,88 +1986,109 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     const cleanProjectId = input.projectId?.trim() || '';
     const cleanAgentId = input.agentId?.trim() || '';
     const rawChannelId = input.projectChannelId?.trim() || '';
+    const channelByRawId = rawChannelId ? groupChatService.repository.getChannelById(rawChannelId) : null;
+    const onboardingProjectNodeId =
+      input.projectNodeId?.trim() || channelByRawId?.projectNodeId?.trim() || selfPeerId;
+    const isCrossNodeProject = onboardingProjectNodeId !== selfPeerId;
+    // Isolate project channel lookup strictly by `onboardingProjectNodeId` (never fall back to a
+    // local same-ID project channel when a remote frame arrives before the remote channel syncs!).
     const existingProjectChannel =
-      (rawChannelId ? groupChatService.repository.getChannelById(rawChannelId) : null)
-      ?? (cleanProjectId ? groupChatService.repository.findProjectChannel(selfPeerId, cleanProjectId) : null);
-    const cleanChannelId = existingProjectChannel?.id || rawChannelId;
+      channelByRawId
+      ?? (cleanProjectId
+        ? groupChatService.repository.findProjectChannel(onboardingProjectNodeId, cleanProjectId)
+        : null);
+    const cleanChannelId = rawChannelId || existingProjectChannel?.id || '';
     if (!cleanProjectId || !cleanAgentId || !cleanChannelId) {
       return { status: 'skipped', reason: 'invalid_input' };
     }
 
     const normalizedNodeId = input.agentNodeId?.trim() || selfPeerId;
-    const onboardingAgentRecord = normalizedNodeId === selfPeerId ? safeGetAgent(cleanAgentId) : null;
-
-    // Never self-wake THIS node's own local coordinator (`_friday` / `总控`) on onboarding.
-    // Remote peer coordinators (e.g. Windows Friday joined to a Mac project) are NOT skipped here
-    // and take the `remote_notified` path below.
-    if (
-      cleanProjectId === OWNER_TASK_ID
-      || (normalizedNodeId === selfPeerId
-        && isCoordinatorAgentId(cleanAgentId, {
-          role: onboardingAgentRecord?.role,
-        }))
-    ) {
+    if (cleanProjectId === OWNER_TASK_ID) {
       return { status: 'skipped', reason: 'owner_self' };
     }
 
-    const task = await tasksService.readTask(cleanProjectId).catch(() => null);
-    if (task && (task.parentId || task.status === 'archived')) {
-      return { status: 'skipped', reason: 'subtask_or_archived' };
+    if (normalizedNodeId === selfPeerId) {
+      const onboardingAgentRecord = safeGetAgent(cleanAgentId);
+      if (!onboardingAgentRecord) {
+        return { status: 'skipped', reason: 'invalid_input' };
+      }
+      if (onboardingAgentRecord.status === 'archived') {
+        return { status: 'skipped', reason: 'subtask_or_archived' };
+      }
+      if (isCoordinatorAgentId(cleanAgentId, { isCoordinator: onboardingAgentRecord.isCoordinator })) {
+        return { status: 'skipped', reason: 'owner_self' };
+      }
     }
 
-    const dedupeKey = `${cleanProjectId}::${normalizedNodeId}::${cleanAgentId}`;
+    const dedupeKey = `${onboardingProjectNodeId}::${cleanProjectId}::${normalizedNodeId}::${cleanAgentId}`;
     const currentTime = now();
     const lastTriggeredAt = recentOnboardingDispatches.get(dedupeKey);
     if (lastTriggeredAt !== undefined && currentTime - lastTriggeredAt < onboardingDedupeWindowMs) {
       return { status: 'skipped', reason: 'deduplicated' };
     }
-    recentOnboardingDispatches.set(dedupeKey, currentTime);
-    if (recentOnboardingDispatches.size > 500) {
-      for (const [key, ts] of recentOnboardingDispatches.entries()) {
-        if (currentTime - ts >= onboardingDedupeWindowMs) {
-          recentOnboardingDispatches.delete(key);
-        }
-      }
+
+    // NEVER read a local task when onboarding for a cross-node project (avoids leaking local
+    // same-ID project's `taskDir` / `repos` into the remote project's onboarding prompt!).
+    const task = isCrossNodeProject
+      ? null
+      : await tasksService.readTask(cleanProjectId).catch(() => null);
+    if (task && (task.parentId || task.status === 'archived')) {
+      return { status: 'skipped', reason: 'subtask_or_archived' };
     }
 
+    const recordOnboardingAccepted = (): void => {
+      recentOnboardingDispatches.set(dedupeKey, currentTime);
+      if (recentOnboardingDispatches.size > 500) {
+        for (const [key, ts] of recentOnboardingDispatches.entries()) {
+          if (currentTime - ts >= onboardingDedupeWindowMs) {
+            recentOnboardingDispatches.delete(key);
+          }
+        }
+      }
+    };
+
+    // Valid non-duplicate onboarding: clear prior offboarding time-window & queued offboarding
+    // for this `(projectNodeId, projectId, agentNodeId, agentId)` (never wipes `seenOffboardingEventIds`).
+    clearOffboardingStateForMember(onboardingProjectNodeId, cleanProjectId, normalizedNodeId, cleanAgentId);
+
+    const remoteParticipantRole =
+      !input.memberRole?.trim() && normalizedNodeId !== selfPeerId
+        ? existingProjectChannel?.participants
+            .find((p) => p.nodeId === normalizedNodeId && p.agentId?.trim() === cleanAgentId)
+            ?.memberRole?.trim()
+        : undefined;
     const normalizedInput: ProjectOnboardingWakeupInput = {
       ...input,
+      projectNodeId: onboardingProjectNodeId,
+      projectNodeName:
+        input.projectNodeName?.trim()
+        || (onboardingProjectNodeId === selfPeerId ? groupChatService.getNodeName() : null),
       projectId: cleanProjectId,
       projectTitle: input.projectTitle?.trim() || task?.title || cleanProjectId,
-      projectDir: input.projectDir?.trim() || task?.taskDir || null,
-      repos: input.repos && input.repos.length > 0 ? input.repos : (task?.repos ?? []),
+      projectDir: isCrossNodeProject
+        ? (input.projectDir?.trim() || null)
+        : (input.projectDir?.trim() || task?.taskDir || null),
+      repos: isCrossNodeProject
+        ? (input.repos ?? [])
+        : (input.repos && input.repos.length > 0 ? input.repos : (task?.repos ?? [])),
       projectChannelId: cleanChannelId,
       agentId: cleanAgentId,
       agentNodeId: normalizedNodeId,
+      ...(remoteParticipantRole ? { memberRole: remoteParticipantRole } : {}),
+      isCrossNodeProject,
     };
 
-    // Remote agent (e.g. Windows node): never launch a local PTY; notify via targeted project-group mention for `/ws/group-sync`.
+    // Remote agent (e.g. Windows/Xiaoxin node): deliver targeted onboarding over `/ws/group-sync`
+    // (never relies on a coordinator existing in the project group and never pollutes chat!).
     if (normalizedNodeId !== selfPeerId) {
-      const channel = groupChatService.repository.getChannelById(cleanChannelId);
-      const remoteParticipant = channel?.participants.find(
-        (p) => p.nodeId === normalizedNodeId && p.agentId?.trim() === cleanAgentId,
-      );
-      const mentionTargets = [buildAgentParticipantKey(normalizedNodeId, cleanAgentId)];
-      if (remoteParticipant?.sessionId?.trim() && remoteParticipant.taskId?.trim()) {
-        mentionTargets.push(
-          buildSessionParticipantKey(
-            normalizedNodeId,
-            remoteParticipant.taskId.trim(),
-            remoteParticipant.sessionId.trim(),
-          ),
-        );
+      if (onboardingProjectNodeId !== selfPeerId) {
+        return { status: 'skipped', reason: 'invalid_input' };
       }
-      const displayLabel = remoteParticipant?.label?.trim() || cleanAgentId;
-      await groupChatService.sendMessage({
-        channelId: cleanChannelId,
-        senderType: 'owner',
-        senderName: OWNER_DISPLAY_NAME,
-        taskId: OWNER_TASK_ID,
-        taskTitle: OWNER_DISPLAY_NAME,
-        mentions: mentionTargets,
-        needsUserAttention: false,
-        content: `@${displayLabel} 欢迎加入项目「${normalizedInput.projectTitle}」，请先查阅项目文档并在本群简短报到（1-2 句即可）。`,
-      });
+      const sent = remoteOnboardingDispatcher?.(normalizedNodeId, normalizedInput) ?? false;
+      if (!sent) {
+        return { status: 'skipped', reason: 'remote_unavailable' };
+      }
+      recordOnboardingAccepted();
       return {
         status: 'remote_notified',
         agentId: cleanAgentId,
@@ -1743,37 +2097,475 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       };
     }
 
-    return dispatchLocalProjectOnboarding(normalizedInput);
+    const result = await dispatchLocalProjectOnboarding(normalizedInput);
+    if (result.status === 'dispatched' || result.status === 'queued_busy') {
+      recordOnboardingAccepted();
+    }
+    return result;
   };
 
-  const flushPendingOnboardingsForSession = async (sessionId?: string | null): Promise<void> => {
-    if (pendingOnboardings.size === 0) return;
-    const cleanSessionLower = sessionId?.trim().toLowerCase() || '';
-    for (const [key, queuedInput] of [...pendingOnboardings.entries()]) {
-      if (cleanSessionLower) {
-        const parsed = parseWakeTargetKey(key);
-        const agentSessionLower = safeGetAgent(queuedInput.agentId)?.sessionId?.trim().toLowerCase() || '';
-        const matchesSession =
-          parsed.sessionId?.toLowerCase() === cleanSessionLower
-          || agentSessionLower === cleanSessionLower;
-        if (!matchesSession) continue;
+    const clearLocalPendingForRemovedProjectMember = (params: {
+      projectNodeId: string;
+      projectId: string;
+      projectChannelId: string | null;
+      agentId: string;
+      sessionId: string;
+    }): void => {
+      const selfPeerId = getSelfPeerId();
+      for (const [key, queuedOnboarding] of [...pendingOnboardings.entries()]) {
+        const queuedChannel = queuedOnboarding.projectChannelId
+          ? groupChatService.repository.getChannelById(queuedOnboarding.projectChannelId)
+          : null;
+        const queuedProjectNodeId =
+          queuedOnboarding.projectNodeId?.trim()
+          || queuedChannel?.projectNodeId?.trim()
+          || selfPeerId;
+        if (
+          queuedProjectNodeId === params.projectNodeId
+          && queuedOnboarding.projectId.trim() === params.projectId
+          && queuedOnboarding.agentId.trim() === params.agentId
+        ) {
+          pendingOnboardings.delete(key);
+        }
       }
-      await dispatchLocalProjectOnboarding(queuedInput);
-    }
-  };
+      const removedChannelId =
+        params.projectChannelId?.trim()
+        || groupChatService.repository.findProjectChannel(params.projectNodeId, params.projectId)?.id
+        || '';
+      if (removedChannelId) {
+        for (const [wakeKey, channels] of [...pendingWakeups.entries()]) {
+          const parsed = parseWakeTargetKey(wakeKey);
+          const matchesAgent =
+            parsed.agentId === params.agentId
+            || parsed.taskId === params.agentId
+            || (params.sessionId && parsed.sessionId?.toLowerCase() === params.sessionId.toLowerCase());
+          if (matchesAgent && channels.has(removedChannelId)) {
+            pendingProjectGroupTriggerUids.delete(buildProjectTriggerKey(wakeKey, removedChannelId));
+            clearChannelPending(wakeKey, removedChannelId);
+          }
+        }
+      }
+    };
+
+    const verifyLocalOffboardingTarget = (params: {
+      cleanAgentId: string;
+      cleanProjectId: string;
+      expectedSessionId: string;
+      expectedProvider: string;
+    }):
+      | { ok: true; agentRecord: CoordinatorAgentRecord; sessionId: string; provider: DispatchProvider }
+      | { ok: false; reason: 'invalid_input' | 'subtask_or_archived' | 'owner_self' | 'never_launched' | 'session_mismatch' } => {
+      const agentRecord = safeGetAgent(params.cleanAgentId);
+      if (!agentRecord) {
+        return { ok: false, reason: 'invalid_input' };
+      }
+      if (agentRecord.status === 'archived') {
+        return { ok: false, reason: 'subtask_or_archived' };
+      }
+      if (
+        params.cleanProjectId === OWNER_TASK_ID
+        || isCoordinatorAgentId(params.cleanAgentId, { isCoordinator: agentRecord.isCoordinator })
+      ) {
+        return { ok: false, reason: 'owner_self' };
+      }
+      const currentSessionId = agentRecord.sessionId?.trim() || '';
+      if (!currentSessionId || clearedInvalidSessionIds.has(currentSessionId.toLowerCase())) {
+        return { ok: false, reason: 'never_launched' };
+      }
+      if (currentSessionId.toLowerCase() !== params.expectedSessionId.toLowerCase()) {
+        return { ok: false, reason: 'session_mismatch' };
+      }
+      const currentProvider = agentRecord.provider?.trim().toLowerCase() || '';
+      if (!isDispatchProvider(currentProvider)) {
+        return { ok: false, reason: 'invalid_input' };
+      }
+      if (params.expectedProvider && currentProvider !== params.expectedProvider) {
+        return { ok: false, reason: 'session_mismatch' };
+      }
+      return {
+        ok: true,
+        agentRecord,
+        sessionId: currentSessionId,
+        provider: currentProvider,
+      };
+    };
+
+    const dispatchLocalProjectOffboarding = async (
+      input: ProjectOffboardingWakeupInput,
+    ): Promise<ProjectOffboardingWakeupResult> => {
+      const selfPeerId = getSelfPeerId();
+      const cleanProjectId = input.projectId.trim();
+      const cleanProjectNodeId = input.projectNodeId.trim() || selfPeerId;
+      const cleanAgentId = input.agentId.trim();
+      const expectedSessionId = input.sessionId?.trim() || '';
+      const expectedProvider = input.provider?.trim().toLowerCase() || '';
+      const offboardingKey = buildWakeTargetKey(
+        `${cleanProjectNodeId}:${cleanProjectId}`,
+        expectedSessionId,
+        cleanAgentId,
+      );
+
+      if (!cleanProjectId || !cleanAgentId) {
+        pendingOffboardings.delete(offboardingKey);
+        return { status: 'skipped', reason: 'invalid_input' };
+      }
+      if (!expectedSessionId) {
+        pendingOffboardings.delete(offboardingKey);
+        return { status: 'skipped', reason: 'never_launched' };
+      }
+      if (offboardingInFlightKeys.has(offboardingKey)) {
+        return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+      }
+
+      offboardingInFlightKeys.add(offboardingKey);
+      try {
+        const preCheck = verifyLocalOffboardingTarget({
+          cleanAgentId,
+          cleanProjectId,
+          expectedSessionId,
+          expectedProvider,
+        });
+        if (!preCheck.ok) {
+          pendingOffboardings.delete(offboardingKey);
+          return { status: 'skipped', reason: preCheck.reason };
+        }
+
+        // Always derive cross-node status on the receiving node (never trust wire boolean).
+        const isCrossNodeProject = cleanProjectNodeId !== selfPeerId;
+        const task = isCrossNodeProject
+          ? null
+          : await tasksService.readTask(cleanProjectId).catch(() => null);
+        if (task && (task.parentId || task.status === 'archived')) {
+          pendingOffboardings.delete(offboardingKey);
+          return { status: 'skipped', reason: 'subtask_or_archived' };
+        }
+
+        // Re-verify authoritative agent session & provider AFTER awaiting `readTask`
+        // so concurrent provider switches or archives never inject into a mismatched/new session.
+        const postCheck = verifyLocalOffboardingTarget({
+          cleanAgentId,
+          cleanProjectId,
+          expectedSessionId,
+          expectedProvider,
+        });
+        if (!postCheck.ok) {
+          pendingOffboardings.delete(offboardingKey);
+          return { status: 'skipped', reason: postCheck.reason };
+        }
+
+        const { agentRecord, sessionId: currentSessionId, provider: currentProvider } = postCheck;
+        const matchingSnapshots: ManagedPtyStatusSnapshot[] = [];
+        const seenKeys = new Set<string>();
+        const pushMatching = (snapshots: ManagedPtyStatusSnapshot[]) => {
+          for (const snapshot of snapshots) {
+            if (snapshot.sessionId?.toLowerCase() !== currentSessionId.toLowerCase()) continue;
+            const k = snapshot.ptyKey || `${snapshot.taskId}:${snapshot.provider}:${snapshot.sessionId}`;
+            if (seenKeys.has(k)) continue;
+            seenKeys.add(k);
+            matchingSnapshots.push(snapshot);
+          }
+        };
+        pushMatching(listAllPtySnapshots());
+        if (task) {
+          pushMatching(listTaskPtySnapshots(cleanProjectId, task.sessions ?? []));
+        }
+
+        const busyOrTypingSnapshot = matchingSnapshots.find(
+          (snapshot) => snapshot.alive && (snapshot.busy || snapshot.state === 'running' || snapshot.userTypingActive),
+        );
+        if (busyOrTypingSnapshot) {
+          pendingOffboardings.set(offboardingKey, input);
+          return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+        }
+
+        const idleLiveSnapshot = matchingSnapshots.find(
+          (snapshot) =>
+            snapshot.alive
+            && !snapshot.busy
+            && !snapshot.userTypingActive
+            && !snapshot.externalLockDetected
+            && isDispatchProvider(snapshot.provider)
+            && snapshot.provider.toLowerCase() === currentProvider,
+        );
+        const dispatchTaskId = idleLiveSnapshot?.taskId?.trim() || cleanAgentId;
+        const channelForMeta = input.projectChannelId
+          ? groupChatService.repository.getChannelById(input.projectChannelId)
+          : null;
+        const effectiveProjectNodeName = isCrossNodeProject
+          ? (input.projectNodeName?.trim() || resolveProjectOwnerNodeName(cleanProjectNodeId, channelForMeta, []))
+          : null;
+        const prompt = buildProjectOffboardingPrompt({
+          ...input,
+          projectNodeId: cleanProjectNodeId,
+          projectNodeName: effectiveProjectNodeName,
+          projectId: cleanProjectId,
+          projectTitle: input.projectTitle.trim() || task?.title || cleanProjectId,
+          projectDir: isCrossNodeProject
+            ? (input.projectDir?.trim() || null)
+            : (input.projectDir?.trim() || task?.taskDir || null),
+          repos: input.repos && input.repos.length > 0 ? input.repos : (isCrossNodeProject ? [] : (task?.repos ?? [])),
+          isCrossNodeProject,
+        });
+        const cwd = resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: false });
+
+        let result: DispatchManagedPtyResult;
+        try {
+          result = dispatchPty({
+            taskId: dispatchTaskId,
+            agentId: cleanAgentId,
+            provider: currentProvider,
+            sessionId: currentSessionId,
+            requireResume: true,
+            cwd,
+            prompt,
+          });
+        } catch (error) {
+          pendingOffboardings.delete(offboardingKey);
+          console.warn(
+            `[WARN] GroupChat silent offboarding strict resume failed for ${cleanAgentId} (${currentProvider}:${currentSessionId}):`,
+            error instanceof Error ? error.message : String(error),
+          );
+          return { status: 'skipped', reason: 'session_mismatch' };
+        }
+
+        if (result.status === 'busy') {
+          pendingOffboardings.set(offboardingKey, input);
+          return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+        }
+
+        pendingOffboardings.delete(offboardingKey);
+        if (result.ptyKey) {
+          ptyKeyToAgentId.set(result.ptyKey, cleanAgentId);
+        }
+        return {
+          status: 'dispatched',
+          dispatchStatus: result.status,
+          agentId: cleanAgentId,
+          projectId: cleanProjectId,
+          sessionId: currentSessionId,
+        };
+      } finally {
+        offboardingInFlightKeys.delete(offboardingKey);
+      }
+    };
+
+    /**
+     * Triggers a single silent offboarding wakeup after an active, previously launched agent is
+     * unbound from a project so it can distill unrecorded knowledge into the project's `memory.md`
+     * without posting in any chat channel.
+     */
+    const wakeAgentForProjectOffboarding = async (
+      input: ProjectOffboardingWakeupInput,
+    ): Promise<ProjectOffboardingWakeupResult> => {
+      const selfPeerId = getSelfPeerId();
+      const cleanProjectId = input.projectId?.trim() || '';
+      const cleanProjectNodeId = input.projectNodeId?.trim() || selfPeerId;
+      const cleanAgentId = input.agentId?.trim() || '';
+      const normalizedNodeId = input.agentNodeId?.trim() || selfPeerId;
+      const expectedSessionId = input.sessionId?.trim() || '';
+
+      if (!cleanProjectId || !cleanAgentId) {
+        return { status: 'skipped', reason: 'invalid_input' };
+      }
+      if (cleanProjectId === OWNER_TASK_ID) {
+        return { status: 'skipped', reason: 'owner_self' };
+      }
+
+      // Check duplicate unbind BEFORE mutating any pending onboarding queues or dedupe windows
+      // so a replayed stale `unbindEventId` can never cancel a newer queued rejoin onboarding!
+      const cleanUnbindEventId = input.unbindEventId?.trim() || '';
+      const eventDedupeKey = cleanUnbindEventId
+        ? `${cleanProjectNodeId}::${cleanProjectId}::${normalizedNodeId}::${cleanAgentId}::event:${cleanUnbindEventId}`
+        : '';
+      const windowDedupeKey = `${cleanProjectNodeId}::${cleanProjectId}::${normalizedNodeId}::${cleanAgentId}::${expectedSessionId.toLowerCase()}`;
+      const currentTime = now();
+      if (eventDedupeKey) {
+        if (seenOffboardingEventIds.has(eventDedupeKey)) {
+          return { status: 'skipped', reason: 'deduplicated' };
+        }
+      } else if (expectedSessionId) {
+        const lastTriggeredAt = recentOffboardingDispatches.get(windowDedupeKey);
+        if (lastTriggeredAt !== undefined && currentTime - lastTriggeredAt < onboardingDedupeWindowMs) {
+          return { status: 'skipped', reason: 'deduplicated' };
+        }
+      }
+
+      if (normalizedNodeId === selfPeerId) {
+        const localAgent = safeGetAgent(cleanAgentId);
+        if (localAgent && isCoordinatorAgentId(cleanAgentId, { isCoordinator: localAgent.isCoordinator })) {
+          return { status: 'skipped', reason: 'owner_self' };
+        }
+      } else if (isCoordinatorAgentId(cleanAgentId)) {
+        return { status: 'skipped', reason: 'owner_self' };
+      }
+
+      const isCrossNodeProject = cleanProjectNodeId !== selfPeerId;
+      const localProjectTask = !isCrossNodeProject
+        ? await tasksService.readTask(cleanProjectId).catch(() => null)
+        : null;
+      if (localProjectTask && (localProjectTask.parentId || localProjectTask.status === 'archived')) {
+        return { status: 'skipped', reason: 'subtask_or_archived' };
+      }
+
+      const recordOffboardingAccepted = (): void => {
+        if (eventDedupeKey) {
+          seenOffboardingEventIds.add(eventDedupeKey);
+          if (seenOffboardingEventIds.size > 500) {
+            const oldest = seenOffboardingEventIds.values().next().value;
+            if (oldest) seenOffboardingEventIds.delete(oldest);
+          }
+          return;
+        }
+        if (!expectedSessionId) return;
+        recentOffboardingDispatches.set(windowDedupeKey, currentTime);
+        if (recentOffboardingDispatches.size > 500) {
+          for (const [key, ts] of recentOffboardingDispatches.entries()) {
+            if (currentTime - ts >= onboardingDedupeWindowMs) {
+              recentOffboardingDispatches.delete(key);
+            }
+          }
+        }
+      };
+
+      // Genuine non-duplicate unbind: release this member's prior onboarding dedupe window
+      // (so a quick rejoin as PM/member is never falsely deduplicated) and ONLY on the actual
+      // receiving node clear stale local queued onboarding & project-group wakeups.
+      clearOnboardingDedupeForMember(cleanProjectNodeId, cleanProjectId, normalizedNodeId, cleanAgentId);
+      if (normalizedNodeId === selfPeerId) {
+        clearLocalPendingForRemovedProjectMember({
+          projectNodeId: cleanProjectNodeId,
+          projectId: cleanProjectId,
+          projectChannelId: input.projectChannelId?.trim() || null,
+          agentId: cleanAgentId,
+          sessionId: expectedSessionId,
+        });
+      }
+
+      if (!expectedSessionId) {
+        if (eventDedupeKey) recordOffboardingAccepted();
+        return { status: 'skipped', reason: 'never_launched' };
+      }
+
+      const normalizedInput: ProjectOffboardingWakeupInput = {
+        ...input,
+        projectNodeId: cleanProjectNodeId,
+        projectNodeName:
+          input.projectNodeName?.trim()
+          || (cleanProjectNodeId === selfPeerId ? groupChatService.getNodeName() : null),
+        projectId: cleanProjectId,
+        projectTitle: input.projectTitle?.trim() || localProjectTask?.title || cleanProjectId,
+        projectDir: input.projectDir?.trim() || localProjectTask?.taskDir || null,
+        repos: input.repos && input.repos.length > 0 ? input.repos : (localProjectTask?.repos ?? []),
+        projectChannelId: input.projectChannelId?.trim() || null,
+        agentId: cleanAgentId,
+        agentNodeId: normalizedNodeId,
+        sessionId: expectedSessionId,
+      };
+
+      if (normalizedNodeId !== selfPeerId) {
+        if (cleanProjectNodeId !== selfPeerId) {
+          return { status: 'skipped', reason: 'invalid_input' };
+        }
+        const sent = remoteOffboardingDispatcher?.(normalizedNodeId, normalizedInput) ?? false;
+        if (!sent) {
+          return { status: 'skipped', reason: 'remote_unavailable' };
+        }
+        recordOffboardingAccepted();
+        return {
+          status: 'remote_notified',
+          agentId: cleanAgentId,
+          agentNodeId: normalizedNodeId,
+          projectId: cleanProjectId,
+        };
+      }
+
+      const offboardingKey = buildWakeTargetKey(
+        `${cleanProjectNodeId}:${cleanProjectId}`,
+        expectedSessionId,
+        cleanAgentId,
+      );
+      if (pendingOffboardings.has(offboardingKey) || offboardingInFlightKeys.has(offboardingKey)) {
+        return { status: 'queued_busy', agentId: cleanAgentId, projectId: cleanProjectId };
+      }
+
+      const result = await dispatchLocalProjectOffboarding(normalizedInput);
+      if (result.status === 'dispatched' || result.status === 'queued_busy') {
+        recordOffboardingAccepted();
+      }
+      return result;
+    };
+
+    const flushPendingOffboardingsForSession = async (sessionId?: string | null): Promise<void> => {
+      if (pendingOffboardings.size === 0) return;
+      const cleanSessionLower = sessionId?.trim().toLowerCase() || '';
+      const claimed: ProjectOffboardingWakeupInput[] = [];
+      // Synchronously claim matching entries BEFORE any `await` so concurrent `turn_idle` and poll
+      // invocations cannot double-dispatch the same queued offboarding prompt.
+      for (const [key, queuedInput] of [...pendingOffboardings.entries()]) {
+        if (offboardingInFlightKeys.has(key)) continue;
+        if (cleanSessionLower) {
+          const parsed = parseWakeTargetKey(key);
+          const queuedSessionLower = queuedInput.sessionId?.trim().toLowerCase() || '';
+          const matchesSession =
+            parsed.sessionId?.toLowerCase() === cleanSessionLower
+            || queuedSessionLower === cleanSessionLower;
+          if (!matchesSession) continue;
+        }
+        pendingOffboardings.delete(key);
+        claimed.push(queuedInput);
+      }
+      for (const queuedInput of claimed) {
+        await dispatchLocalProjectOffboarding(queuedInput);
+      }
+    };
+
+    const flushPendingOnboardingsForSession = async (sessionId?: string | null): Promise<void> => {
+      if (pendingOnboardings.size === 0) return;
+      const cleanSessionLower = sessionId?.trim().toLowerCase() || '';
+      const claimed: ProjectOnboardingWakeupInput[] = [];
+      for (const [key, queuedInput] of [...pendingOnboardings.entries()]) {
+        if (onboardingInFlightKeys.has(key)) continue;
+        if (cleanSessionLower) {
+          const parsed = parseWakeTargetKey(key);
+          const agentSessionLower = safeGetAgent(queuedInput.agentId)?.sessionId?.trim().toLowerCase() || '';
+          const matchesSession =
+            parsed.sessionId?.toLowerCase() === cleanSessionLower
+            || agentSessionLower === cleanSessionLower;
+          if (!matchesSession) continue;
+        }
+        pendingOnboardings.delete(key);
+        claimed.push(queuedInput);
+      }
+      for (const queuedInput of claimed) {
+        await dispatchLocalProjectOnboarding(queuedInput);
+      }
+    };
 
   const flushMatchingWakeupsForPty = async (taskId: string | null, sessionId: string | null): Promise<void> => {
     if (sessionId) {
+      await flushPendingOffboardingsForSession(sessionId);
       await flushPendingOnboardingsForSession(sessionId);
     }
-    if (!taskId) return;
-    if (sessionId) {
+    const flushedKeys = new Set<string>();
+    if (taskId && sessionId) {
       const sessionKey = buildWakeTargetKey(taskId, sessionId);
       if (pendingWakeups.has(sessionKey)) {
+        flushedKeys.add(sessionKey);
         await flushTaskWakeup(taskId, undefined, sessionId);
       }
     }
-    if (pendingWakeups.has(taskId)) {
+    if (sessionId) {
+      const sessionLower = sessionId.trim().toLowerCase();
+      for (const key of [...pendingWakeups.keys()]) {
+        if (flushedKeys.has(key)) continue;
+        const parsed = parseWakeTargetKey(key);
+        if (parsed.sessionId?.trim().toLowerCase() === sessionLower) {
+          flushedKeys.add(key);
+          await flushTaskWakeup(parsed.taskId, undefined, parsed.sessionId, parsed.agentId);
+        }
+      }
+    }
+    if (taskId && pendingWakeups.has(taskId) && !flushedKeys.has(taskId)) {
       await flushTaskWakeup(taskId);
     }
   };
@@ -1891,6 +2683,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
       }
 
+      if (pendingOffboardings.size > 0) {
+        await flushPendingOffboardingsForSession(null);
+      }
+
       if (pendingOnboardings.size > 0) {
         await flushPendingOnboardingsForSession(null);
       }
@@ -1924,6 +2720,17 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       for (const [key, channels] of pendingWakeups.entries()) {
         if (channels.size > 0 && key.endsWith(suffix)) return true;
       }
+      const lowerSession = sessionId.toLowerCase();
+      for (const queued of pendingOffboardings.values()) {
+        if (queued.sessionId?.trim().toLowerCase() === lowerSession) return true;
+      }
+      for (const [key, queued] of pendingOnboardings.entries()) {
+        const parsed = parseWakeTargetKey(key);
+        const agentSession = safeGetAgent(queued.agentId)?.sessionId?.trim().toLowerCase() || '';
+        if (parsed.sessionId?.toLowerCase() === lowerSession || agentSession === lowerSession) {
+          return true;
+        }
+      }
     }
     return false;
   };
@@ -1944,10 +2751,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         // 1. Main group (peer-equal anti-collision routing):
         //    - Unmentioned messages wake NOBODY (prevents multi-machine Friday collisions).
         //    - Local `system_fallback` alerts wake ONLY THIS machine's coordinator.
-        //    - Human operator (`senderType === 'user'`) wakes ONLY members/coordinators explicitly listed
-        //      in `message.mentions` via structured IDs matching THIS node's permanent `selfPeerId`.
-        //    - Non-user messages wake ONLY THIS machine's coordinator when explicitly listed in `message.mentions`
-        //      via structured IDs (never waking ordinary worker agents).
+        //    - Any non-system sender (`user`, `owner`, `member`) wakes local coordinators/members explicitly
+        //      listed in `message.mentions` via structured IDs matching THIS node's permanent `selfPeerId`
+        //      (excluding self, `all`, plain-text `@name`, and archived agents), with anti-loop protection
+        //      for member-triggered main-group mentions.
         if (channelId === MAIN_GROUP_CHANNEL_ID) {
           const scheduleMainGroupTargets = (targets: DmWakeTarget[]) => {
             for (const target of targets) {
@@ -1972,7 +2779,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 scheduleMainGroupTargets(explicitOwners);
               } else {
                 const localCoords = localAgents.filter((a) =>
-                  isCoordinatorAgentId(a.id, { role: a.role }),
+                  isCoordinatorAgentId(a.id, { isCoordinator: a.isCoordinator }),
                 );
                 const preferredCoord =
                   localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
@@ -1994,25 +2801,76 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             return;
           }
 
-          if (message.senderType === 'user') {
-            const memberTargets = resolveMainGroupUserMentionTargets(message, {
-              selfPeerId,
-              localAgents,
-            });
-            const ownerTargets = resolveMainGroupOwnerMentionTargets(message, {
-              selfPeerId,
-              localAgents,
-            });
+          if (message.senderType === 'system') {
+            return;
+          }
+
+          const allLocalAgents = safeListAllLocalAgents();
+          const ownerTargets = resolveMainGroupOwnerMentionTargets(message, {
+            selfPeerId,
+            localAgents: allLocalAgents,
+          });
+          const memberTargets = resolveMainGroupUserMentionTargets(message, {
+            selfPeerId,
+            localAgents: allLocalAgents,
+          });
+
+          if (message.senderType === 'user' || message.senderType === 'owner') {
+            dmHopStates.delete(MAIN_GROUP_CHANNEL_ID);
+            const mainPairPrefix = `${MAIN_GROUP_CHANNEL_ID}::pair::`;
+            for (const key of [...dmHopStates.keys()]) {
+              if (key.startsWith(mainPairPrefix)) {
+                dmHopStates.delete(key);
+              }
+            }
             scheduleMainGroupTargets([...ownerTargets, ...memberTargets]);
             return;
           }
 
-          const ownerTargets = resolveMainGroupOwnerMentionTargets(message, {
-            selfPeerId,
-            localAgents,
-          });
+          // Member-initiated main-group mentions: always deliver explicit coordinator pings;
+          // guard member-to-member main-group mention loops PER UNORDERED PAIR so one looping pair
+          // never blocks unrelated third-party members from waking each other.
           if (ownerTargets.length > 0) {
             scheduleMainGroupTargets(ownerTargets);
+          }
+          if (memberTargets.length > 0) {
+            const currentTime = now();
+            const senderEndpoint = `${message.nodeId}:${message.agentId?.trim() || message.taskId?.trim() || message.sessionId?.trim() || message.senderName}`;
+            const allowedMemberTargets: DmWakeTarget[] = [];
+            for (const target of memberTargets) {
+              const targetEndpoint = `${selfPeerId}:${target.agentId?.trim() || target.taskId?.trim() || target.sessionId?.trim() || ''}`;
+              const [left, right] = senderEndpoint <= targetEndpoint
+                ? [senderEndpoint, targetEndpoint]
+                : [targetEndpoint, senderEndpoint];
+              const pairHopKey = `${MAIN_GROUP_CHANNEL_ID}::pair::${left}__${right}`;
+              let state = dmHopStates.get(pairHopKey);
+              if (!state || currentTime - state.windowStartAt > agentDmHopWindowMs) {
+                pruneDmHopStates(currentTime);
+                state = { hops: 0, windowStartAt: currentTime, paused: false };
+                dmHopStates.set(pairHopKey, state);
+              }
+              state.hops += 1;
+              if (state.hops > maxAgentDmHops) {
+                if (!state.paused) {
+                  state.paused = true;
+                  try {
+                    groupChatService.postSystemFallback({
+                      channelId: MAIN_GROUP_CHANNEL_ID,
+                      content: `@${OWNER_DISPLAY_NAME} 总工作群成员组合（${message.senderName || senderEndpoint} ↔ ${target.agentId || target.taskId}）在短时间内连续自动互相 @唤醒已达上限（${maxAgentDmHops} 轮），已自动暂停该组合互唤以防止死循环（不影响其他成员），请查看并决定是否介入。`,
+                      mentions: [resolveLocalCoordinatorMentionId()],
+                      needsUserAttention: false,
+                    });
+                  } catch (error: unknown) {
+                    console.warn('[WARN] GroupChat failed to post main-group loop alert:', error);
+                  }
+                }
+                continue;
+              }
+              allowedMemberTargets.push(target);
+            }
+            if (allowedMemberTargets.length > 0) {
+              scheduleMainGroupTargets(allowedMemberTargets);
+            }
           }
           return;
         }
@@ -2125,6 +2983,23 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             pausedChannelIds.delete(chId);
             dmHopStates.delete(chId);
           }
+          // When a project channel upsert brings a member back into `participants`, clear any stale
+          // offboarding dedupe window for that member so a subsequent quick removal still wakes once.
+          if (isProjectGroupChannelId(chId) && Array.isArray(payload.participants)) {
+            const projNodeId = typeof payload.projectNodeId === 'string' ? payload.projectNodeId.trim() : '';
+            const projId = typeof payload.projectId === 'string' ? payload.projectId.trim() : '';
+            if (projNodeId && projId) {
+              for (const rawPart of payload.participants) {
+                if (!rawPart || typeof rawPart !== 'object') continue;
+                const part = rawPart as { nodeId?: unknown; agentId?: unknown };
+                const partNodeId = typeof part.nodeId === 'string' ? part.nodeId.trim() : '';
+                const partAgentId = typeof part.agentId === 'string' ? part.agentId.trim() : '';
+                if (partNodeId && partAgentId) {
+                  clearOffboardingStateForMember(projNodeId, projId, partNodeId, partAgentId);
+                }
+              }
+            }
+          }
         }
       });
     }
@@ -2151,6 +3026,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     }
     wakeupDebounceTimers.clear();
     wakeupFailureBackoff.clear();
+    onboardingInFlightKeys.clear();
+    offboardingInFlightKeys.clear();
     deliveryConfirmation.clearAll();
     if (pollTimer) {
       clearInterval(pollTimer);
@@ -2173,6 +3050,17 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     flushTaskWakeup,
     resumeChannelAutoWakeup,
     wakeAgentForProjectOnboarding,
+    wakeAgentForProjectOffboarding,
+    setRemoteOnboardingDispatcher: (
+      dispatcher: ((targetPeerId: string, input: ProjectOnboardingWakeupInput) => boolean) | null,
+    ) => {
+      remoteOnboardingDispatcher = dispatcher;
+    },
+    setRemoteOffboardingDispatcher: (
+      dispatcher: ((targetPeerId: string, input: ProjectOffboardingWakeupInput) => boolean) | null,
+    ) => {
+      remoteOffboardingDispatcher = dispatcher;
+    },
     pollManagedPtysOnce,
     handleLifecycleEvent,
     isOwnerWakeupPending: () => isTaskWakeupPending(OWNER_TASK_ID),

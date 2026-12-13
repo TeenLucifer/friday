@@ -37,9 +37,9 @@ export type BuildAgentContextMenuOptions = {
   onRequestDelete: (agent: AgentRecord) => void;
 };
 
-/** Returns true when an agent is a machine coordinator (`总控` / `_friday`) which cannot be deleted. */
-export function isCoordinatorAgent(agent: Pick<AgentRecord, 'id' | 'role'>): boolean {
-  return agent.id === '_friday' || agent.role.trim() === '总控';
+/** Protect the coordinator on each node from destructive team actions. */
+export function isCoordinatorAgent(agent: Pick<AgentRecord, 'isCoordinator'>): boolean {
+  return agent.isCoordinator;
 }
 
 /**

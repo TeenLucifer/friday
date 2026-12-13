@@ -13,12 +13,27 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function setup(isConnected = true) {
+function setup(
+  isConnected = true,
+  pasteMode?: { bracketedPasteMode?: boolean; ignoreBracketedPasteMode?: boolean },
+) {
   const send = vi.fn();
   const scrollToBottom = vi.fn();
   const wsRef = { current: { send, readyState: WebSocket.OPEN } as unknown as WebSocket };
   const paste = vi.fn((data: string) => send(JSON.stringify({ type: 'input', data })));
-  const terminalRef = { current: { scrollToBottom, paste, options: { disableStdin: false } } as unknown as Terminal };
+  const terminalRef = {
+    current: {
+      scrollToBottom,
+      paste,
+      modes: { bracketedPasteMode: Boolean(pasteMode?.bracketedPasteMode) },
+      options: {
+        disableStdin: false,
+        ...(pasteMode?.ignoreBracketedPasteMode !== undefined
+          ? { ignoreBracketedPasteMode: pasteMode.ignoreBracketedPasteMode }
+          : {}),
+      },
+    } as unknown as Terminal,
+  };
   render(<TerminalShortcutsPanel wsRef={wsRef} terminalRef={terminalRef} isConnected={isConnected} />);
   return { send, wsRef, scrollToBottom, terminalRef, paste };
 }
@@ -118,4 +133,77 @@ it('limits preview length without truncating the confirmed paste', async () => {
   expect(paste).not.toHaveBeenCalled();
   fireEvent.click(screen.getByTestId('touch-paste-confirm-confirm'));
   expect(paste).toHaveBeenCalledExactlyOnceWith(text);
+});
+
+it('pastes safe multiline text once without confirmation when bracketedPasteMode is active, but still confirms unsafe control chars or ignored mode', async () => {
+  const { send, paste, terminalRef } = setup(true, { bracketedPasteMode: true });
+  const safeMultiline = '第一行\n\t第二行';
+  vi.stubGlobal('navigator', { clipboard: { readText: vi.fn(async () => safeMultiline) } });
+
+  tap('更多快捷键');
+  await act(async () => { tap('粘贴'); });
+  expect(screen.queryByTestId('touch-paste-confirm')).toBeNull();
+  expect(paste).toHaveBeenCalledExactlyOnceWith(safeMultiline);
+  expect(send).toHaveBeenCalledOnce();
+
+  // Unsafe control chars (ESC closing bracketed paste / 8-bit CSI / nested / C0 control) must require confirmation
+  // and strip unsafe control characters on confirm so bracketed paste cannot be prematurely terminated.
+  const unsafeCases: Array<[string, string]> = [
+    ['a\x1b[201~\nb', 'a\nb'],
+    ['a\x9b201~\nb', 'a\nb'],
+    ['\x1b[20\x1b[201~1~ok\x03\nnext', 'ok\nnext'],
+    ['single\x1b[201~run', 'singlerun'],
+  ];
+  for (const [unsafeText, expectedSanitized] of unsafeCases) {
+    paste.mockClear();
+    vi.stubGlobal('navigator', { clipboard: { readText: vi.fn(async () => unsafeText) } });
+    tap('更多快捷键');
+    await act(async () => { tap('粘贴'); });
+    expect(screen.getByTestId('touch-paste-confirm')).toBeTruthy();
+    expect(paste).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('touch-paste-confirm-confirm'));
+    expect(paste).toHaveBeenCalledExactlyOnceWith(expectedSanitized);
+    expect(screen.queryByTestId('touch-paste-confirm')).toBeNull();
+  }
+
+  // Control-char-only clipboard writes nothing even when confirmed
+  paste.mockClear();
+  vi.stubGlobal('navigator', { clipboard: { readText: vi.fn(async () => '\x1b[201~\x03') } });
+  tap('更多快捷键');
+  await act(async () => { tap('粘贴'); });
+  fireEvent.click(screen.getByTestId('touch-paste-confirm-confirm'));
+  expect(paste).not.toHaveBeenCalled();
+
+  // ignoreBracketedPasteMode: true still requires confirmation for normal multiline text
+  paste.mockClear();
+  terminalRef.current.options.ignoreBracketedPasteMode = true;
+  vi.stubGlobal('navigator', { clipboard: { readText: vi.fn(async () => 'line-a\nline-b') } });
+  tap('更多快捷键');
+  await act(async () => { tap('粘贴'); });
+  expect(screen.getByTestId('touch-paste-confirm')).toBeTruthy();
+  expect(paste).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByTestId('touch-paste-confirm-confirm'));
+  expect(paste).toHaveBeenCalledExactlyOnceWith('line-a\nline-b');
+});
+
+it('still blocks bracketed-paste shortcuts write when read-only or disconnected mid-read', async () => {
+  const { send, paste, terminalRef, wsRef } = setup(true, { bracketedPasteMode: true });
+  let resolveText!: (value: string) => void;
+  vi.stubGlobal('navigator', { clipboard: { readText: () => new Promise<string>((r) => { resolveText = r; }) } });
+
+  tap('更多快捷键');
+  tap('粘贴');
+  Object.defineProperty(wsRef.current, 'readyState', { value: WebSocket.CLOSED });
+  await act(async () => { resolveText('line1\nline2'); });
+  expect(paste).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+
+  // Read-only terminal also refuses paste
+  Object.defineProperty(wsRef.current, 'readyState', { value: WebSocket.OPEN });
+  terminalRef.current.options.disableStdin = true;
+  vi.stubGlobal('navigator', { clipboard: { readText: vi.fn(async () => 'line1\nline2') } });
+  tap('更多快捷键');
+  await act(async () => { tap('粘贴'); });
+  expect(paste).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
 });

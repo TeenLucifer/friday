@@ -287,17 +287,17 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
       // Seed stale 10,000-tokens/EXP rows (online & offline cached remote agents)
       db.prepare(
         `INSERT INTO replicated_agents (
-           owner_peer_id, agent_id, name, role, avatar_pokemon_id,
+           owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id,
            level, exp, total_tokens, everstone, status, rev, updated_hlc
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run('peer-remote', 'remote-squirtle', '远端杰尼龟', '工程全栈', 7, 9, 819, 9_216_000, 0, 'active', 7, 'hlc-7');
+      ).run('peer-remote', 'remote-squirtle', '远端杰尼龟', 0, 7, 9, 819, 9_216_000, 0, 'active', 7, 'hlc-7');
 
       db.prepare(
         `INSERT INTO replicated_agents (
-           owner_peer_id, agent_id, name, role, avatar_pokemon_id,
+           owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id,
            level, exp, total_tokens, everstone, status, rev, updated_hlc
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run('peer-offline', 'offline-zero', '零经验缓存', '测试', 1, 5, 125, 0, 0, 'active', 3, 'hlc-3');
+      ).run('peer-offline', 'offline-zero', '零经验缓存', 0, 1, 5, 125, 0, 0, 'active', 3, 'hlc-3');
 
       // Run migrations twice: both rows recalculate accurately and preserve rev / updated_hlc.
       runMigrations(db);

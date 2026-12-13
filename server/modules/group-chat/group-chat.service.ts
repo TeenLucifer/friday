@@ -229,7 +229,7 @@ export type EnsureProjectGroupChannelMember = {
   taskId?: string | null;
   sessionId?: string | null;
   name?: string | null;
-  role?: string | null;
+  isCoordinator?: boolean;
   avatarPokemonId?: number | null;
 };
 
@@ -350,7 +350,7 @@ type AgentDisplayMeta = {
   id: string;
   nodeId: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   sessionId: string | null;
   avatarPokemonId: number | null;
   status?: string;
@@ -570,7 +570,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           id: ag.id,
           nodeId: agNodeId,
           name: ag.name,
-          role: ag.role,
+          isCoordinator: Boolean(ag.isCoordinator),
           sessionId: ag.sessionId,
           avatarPokemonId: normalizeValidPokemonId(ag.avatarPokemonId),
           status: ag.status,
@@ -592,7 +592,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             id: rep.agentId,
             nodeId: rep.ownerPeerId,
             name: rep.name,
-            role: rep.role,
+            isCoordinator: Boolean(rep.isCoordinator),
             sessionId: rep.boundSessionId,
             avatarPokemonId: normalizeValidPokemonId(rep.avatarPokemonId),
             status: rep.status,
@@ -633,7 +633,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       let fallbackCoord: AgentDisplayMeta | null = null;
       for (const meta of lookup.values()) {
         if (meta.nodeId !== cleanPeer || meta.status === 'archived') continue;
-        if (isCoordinatorAgentId(meta.id, { role: meta.role })) {
+        if (isCoordinatorAgentId(meta.id, { isCoordinator: meta.isCoordinator })) {
           if (meta.id === OWNER_TASK_ID || meta.id.endsWith('-high')) {
             return meta;
           }
@@ -1312,7 +1312,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const peerId = parsed?.peerId || selfId;
     const agentId = parsed?.agentId || initiatorKey;
     const meta = resolveAgentMeta(lookup, peerId, agentId, null);
-    const kind: GroupChannelParticipantKind = isCoordinatorAgentId(agentId, { role: meta?.role })
+    const kind: GroupChannelParticipantKind = isCoordinatorAgentId(agentId, { isCoordinator: meta?.isCoordinator })
       ? 'owner'
       : 'task';
     return {
@@ -1395,7 +1395,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             targetAgentId = meta.id;
             break;
           }
-          if (meta.id === targetTaskId || (targetTaskId === OWNER_TASK_ID && isCoordinatorAgentId(meta.id, { role: meta.role }))) {
+          if (meta.id === targetTaskId || (targetTaskId === OWNER_TASK_ID && isCoordinatorAgentId(meta.id, { isCoordinator: meta.isCoordinator }))) {
             targetAgentId = meta.id;
             break;
           }
@@ -1422,7 +1422,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       // v3.1.0 Red Line 6: Hard-block DM creation to archived/retired local or replicated agents.
       assertTargetAgentNotArchived(meta?.status, targetLabel);
 
-      const targetKind: GroupChannelParticipantKind = isCoordinatorAgentId(targetAgentId || targetTaskId, { role: meta?.role })
+      const targetKind: GroupChannelParticipantKind = isCoordinatorAgentId(targetAgentId || targetTaskId, { isCoordinator: meta?.isCoordinator })
         ? 'owner'
         : 'task';
       targetParticipant = {
@@ -1527,7 +1527,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       const agentId = member.agentId.trim();
       if (!agentId) continue;
       const meta = resolveAgentMeta(lookup, memberNodeId, agentId, member.sessionId);
-      const isCoord = isCoordinatorAgentId(agentId, { role: member.role ?? meta?.role });
+      const isCoord = isCoordinatorAgentId(agentId, { isCoordinator: member.isCoordinator ?? meta?.isCoordinator });
       participants.push({
         key: buildAgentParticipantKey(memberNodeId, agentId),
         kind: isCoord ? 'owner' : 'task',
@@ -1759,7 +1759,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     nodeId: string;
     nodeName: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     avatarPokemonId: number | null;
   }> => {
     const lookup = buildAgentMetaIndex();
@@ -1769,7 +1769,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       nodeId: string;
       nodeName: string;
       name: string;
-      role: string;
+      isCoordinator: boolean;
       avatarPokemonId: number | null;
     }> = [];
     for (const meta of lookup.values()) {
@@ -1780,7 +1780,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         nodeId: meta.nodeId,
         nodeName: resolveNodeDisplayName(meta.nodeId),
         name: meta.name,
-        role: meta.role,
+        isCoordinator: meta.isCoordinator,
         avatarPokemonId: meta.avatarPokemonId,
       });
     }
@@ -2840,6 +2840,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     repository,
     getNodeId,
     getNodeName,
+    resolveNodeName: resolveNodeDisplayName,
     getAssetsDir: () => assetsDir,
     isSelfNodeId,
     isPeerOnline,

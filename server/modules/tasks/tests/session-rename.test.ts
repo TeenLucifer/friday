@@ -258,7 +258,7 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId resolve age
     agentsRepository.createAgent({
       id: 'agy-rename-agent',
       name: 'AGY 员工',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'shared-id',
       workspaceDir: path.join(root, 'agents', 'agy-rename-agent'),
@@ -267,7 +267,7 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId resolve age
     agentsRepository.createAgent({
       id: 'codex-rename-agent',
       name: 'Codex 员工',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'codex',
       sessionId: 'shared-id',
       workspaceDir: path.join(root, 'agents', 'codex-rename-agent'),

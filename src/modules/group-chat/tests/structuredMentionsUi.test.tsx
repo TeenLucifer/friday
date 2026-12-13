@@ -495,9 +495,9 @@ test('project group @ menu offers @所有人 (all), keeps remote Win Friday scop
 
 test('multi-machine sessionless remote Friday appears in DM picker, DM list, and DM header with MAC/WIN/LINUX badges', async () => {
   const index = buildAgentAvatarIndex([
-    { id: 'friday-mac', nodeId: 'local', nodeName: 'Dev MacBook', name: '星期五', role: '总控', sessionId: null, avatarPokemonId: 493 },
-    { id: 'friday-win', nodeId: 'node-win', nodeName: 'DESKTOP-WIN', name: '星期五', role: '总控', sessionId: null, avatarPokemonId: 493 },
-    { id: 'friday-linux', nodeId: 'node-linux', nodeName: 'gpu-linux-01', name: '星期五', role: '总控', sessionId: null, avatarPokemonId: 493 },
+    { id: 'friday-mac', nodeId: 'local', nodeName: 'Dev MacBook', name: '星期五', isCoordinator: true, sessionId: null, avatarPokemonId: 493 },
+    { id: 'friday-win', nodeId: 'node-win', nodeName: 'DESKTOP-WIN', name: '星期五', isCoordinator: true, sessionId: null, avatarPokemonId: 493 },
+    { id: 'friday-linux', nodeId: 'node-linux', nodeName: 'gpu-linux-01', name: '星期五', isCoordinator: true, sessionId: null, avatarPokemonId: 493 },
   ]);
 
   const roster = groupSessionMembersByTask([], [], index);
@@ -666,7 +666,7 @@ test('GroupChatMessageCard resolves canonical remote peerId mentions alongside l
     {
       id: 'friday-mac',
       name: '星期五 · high',
-      role: '总控',
+      isCoordinator: true,
       nodeId: 'local',
       nodeName: 'Dev MacBook',
       sessionId: 'mac-friday-sess',
@@ -675,7 +675,7 @@ test('GroupChatMessageCard resolves canonical remote peerId mentions alongside l
     {
       id: 'task-20261202022435-c61a1c',
       name: 'Win 算法 4 号',
-      role: '算法工程师',
+      isCoordinator: false,
       nodeId: 'node-win',
       nodeName: 'DESKTOP-WIN',
       avatarPokemonId: 383,

@@ -741,7 +741,7 @@ export default function KanbanBoard({
       {
         id: string;
         name: string;
-        role?: string;
+        isCoordinator: boolean;
         nodeId: string;
         nodeName?: string;
         sessionId: string | null;
@@ -755,7 +755,7 @@ export default function KanbanBoard({
       map.set(key, {
         id: agent.id,
         name: agent.name,
-        role: agent.role?.trim() || undefined,
+        isCoordinator: agent.isCoordinator,
         nodeId: agentNode,
         nodeName: agent.nodeName,
         sessionId: agent.sessionId,
@@ -770,7 +770,7 @@ export default function KanbanBoard({
         map.set(key, {
           id: member.agentId,
           name: member.agent?.name ?? member.agentId,
-          role: member.agent?.role?.trim() || undefined,
+          isCoordinator: member.agent?.isCoordinator ?? false,
           nodeId: memberNode,
           sessionId: member.agent?.sessionId ?? null,
           avatarPokemonId: member.agent?.avatarPokemonId ?? null,
@@ -799,7 +799,7 @@ export default function KanbanBoard({
           entry.nodeName,
           nodes.find((node) => node.id === entry.nodeId)?.platform,
         ),
-        badge: entry.role,
+        badge: entry.isCoordinator ? '总控' : undefined,
       })),
     ];
   }, [availableAgents, extendedTasks, nodes, selfPeerId]);

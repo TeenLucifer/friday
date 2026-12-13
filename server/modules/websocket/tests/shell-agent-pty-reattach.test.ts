@@ -8,7 +8,9 @@ import { afterEach, describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 
 import {
+  bindIndexedCodexShellSession,
   bindProviderSession,
+  spawnManagedPtyEntry,
   ptySessionsMap,
   shutdownManagedPtys,
 } from '@/modules/websocket/services/pty-pool.service.js';
@@ -79,7 +81,7 @@ type FakeAgentRecord = {
   sessionId: string | null;
   workspaceDir: string;
   launchCwd: string;
-  role: string;
+  isCoordinator: boolean;
 };
 
 afterEach(() => {
@@ -108,7 +110,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: dirA,
           launchCwd: dirA,
-          role: '项目验收',
+          isCoordinator: false,
         },
       ],
     ]);
@@ -211,12 +213,18 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: dirA,
       launchCwd: dirA,
-      role: '工程全栈',
+      isCoordinator: false,
     };
 
     let handoffAttempts = 0;
     let consumeCalls = 0;
+    const transcriptPath = path.join(dirA, 'source.jsonl');
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'USER_INPUT', content: '只在原文出现的手动补发标记' }));
     const handoffRepo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']> = {
+      getHandoffSource: () => ({
+        id: 1, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'old-agy',
+        transcriptPath, handoffPath: handoffFile, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
+      }),
       getPendingHandoff: () => ({
         pendingHandoffPath: handoffAttempts >= 1 ? null : handoffFile,
         pendingHandoffAttempts: handoffAttempts,
@@ -314,8 +322,9 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       // Wait for default readySettleMs (350ms) + submitDelayMs (150ms) to complete
       await new Promise((resolve) => setTimeout(resolve, 650));
       assert.equal(consumeCalls, 1, 'Reopen after pre-write exit must claim interactive handoff strictly once');
+      assert.ok(reopenedPty.inputs.join('').includes('只在原文出现的手动补发标记'));
       assert.equal(
-        reopenedPty.inputs.filter((chunk) => chunk.includes(handoffFile)).length,
+        reopenedPty.inputs.join('').split(handoffFile).length - 1,
         1,
         'Reopen after pre-write exit must inject handoff prompt strictly once',
       );
@@ -358,7 +367,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: dirA,
       launchCwd: dirA,
-      role: '项目验收',
+      isCoordinator: false,
     };
 
     const deps: ShellWebSocketDependencies = {
@@ -413,6 +422,8 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
 
       // Case B: Process exited AFTER persisting sessionId to DB -> stale client (sessionId=null) resumes bound session
       agent.sessionId = '01a26e88-4cf8-7cf1-b770-21cea14ece2f';
+      // Provider index may still lag behind the verified agent's native binding.
+      deps.resolveProviderSessionId = () => null;
       spawned[0].proc.emitExit(0);
       assert.equal(ptySessionsMap.size, 0);
 
@@ -487,7 +498,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: sharedDir,
           launchCwd: sharedDir,
-          role: '工程全栈',
+          isCoordinator: false,
         },
       ],
       [
@@ -501,7 +512,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: sharedDir,
           launchCwd: sharedDir,
-          role: '工程全栈',
+          isCoordinator: false,
         },
       ],
     ]);
@@ -591,7 +602,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: dirA,
           launchCwd: dirA,
-          role: '项目验收',
+          isCoordinator: false,
         },
       ],
       [
@@ -605,7 +616,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: dirA,
           launchCwd: dirA,
-          role: '工程全栈',
+          isCoordinator: false,
         },
       ],
       [
@@ -619,7 +630,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: dirA,
           launchCwd: dirA,
-          role: '工程全栈',
+          isCoordinator: false,
         },
       ],
     ]);
@@ -709,7 +720,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: dirA,
       launchCwd: dirA,
-      role: '工程全栈',
+      isCoordinator: false,
     };
 
     const deps: ShellWebSocketDependencies = {
@@ -811,7 +822,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: coordDir,
       launchCwd: coordDir,
-      role: '总控',
+      isCoordinator: true,
     };
 
     const deps: ShellWebSocketDependencies = {
@@ -898,7 +909,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: sharedDir,
           launchCwd: sharedDir,
-          role: '工程全栈',
+          isCoordinator: false,
         },
       ],
       [
@@ -912,7 +923,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           sessionId: null,
           workspaceDir: sharedDir,
           launchCwd: sharedDir,
-          role: '工程全栈',
+          isCoordinator: false,
         },
       ],
     ]);
@@ -1003,8 +1014,12 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
 
       // 5. Binding Agent A's foreground PTY invokes the chained onSessionBound callback
       const entryA = ptySessionsMap.get(frontKeyA)!;
-      bindProviderSession(entryA, '019d0000-0000-7000-8000-000000000001');
-      assert.deepEqual(boundFromDispatch, ['019d0000-0000-7000-8000-000000000001']);
+      const nativeId = '019d0000-0000-7000-8000-000000000001';
+      bindProviderSession(entryA, nativeId);
+      assert.deepEqual(boundFromDispatch, [], 'shared directory alone cannot attribute the native ID');
+      spawned[0].emitData('\x1b]0;' + nativeId + '\x07');
+      bindProviderSession(entryA, nativeId);
+      assert.deepEqual(boundFromDispatch, [nativeId]);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -1026,7 +1041,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: dirA,
       launchCwd: dirA,
-      role: '工程全栈',
+      isCoordinator: false,
     };
 
     const deps: ShellWebSocketDependencies = {
@@ -1116,7 +1131,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: dirA,
       launchCwd: dirA,
-      role: '工程全栈',
+      isCoordinator: false,
     };
 
     const deps: ShellWebSocketDependencies = {
@@ -1254,6 +1269,8 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       agent.sessionId = null;
       const handoffPath = path.join(dirA, 'handoff-queue-agy.md');
       fs.writeFileSync(handoffPath, '# Queue Handoff\n', 'utf8');
+      const queuedSource = path.join(dirA, 'queue-source.jsonl');
+      fs.writeFileSync(queuedSource, JSON.stringify({ type: 'USER_INPUT', content: '排队交接原文' }));
       let handoffClaimed = 0;
       const coldRes = dispatchManagedPtySession(
         {
@@ -1262,13 +1279,21 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           provider: 'codex',
           cwd: dirA,
           prompt: 'cold-queued-prompt',
-          consumePendingHandoff: () => {
-            handoffClaimed += 1;
-            return { consumed: true, handoffPath, attempts: handoffClaimed };
-          },
           timing: { readySettleMs: 30, idleSettleMs: 30, maxWaitMs: 60, submitDelayMs: 10 },
         },
-        deps,
+        {
+          ...deps,
+          handoffAgentsRepository: {
+            getAgent: () => agent,
+            getPendingHandoff: () => ({ pendingHandoffPath: handoffPath, pendingHandoffAttempts: handoffClaimed }),
+            getHandoffSource: () => ({
+              id: 2, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'queued',
+              transcriptPath: queuedSource, handoffPath, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
+            }),
+            clearPendingHandoff: () => true,
+            consumePendingHandoff: () => ({ consumed: true, handoffPath, attempts: ++handoffClaimed }),
+          },
+        },
       );
       assert.equal(coldRes.status, 'created');
       const coldPty = spawned[1];
@@ -1309,7 +1334,8 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       assert.equal(coldEntry.pendingInjection, false);
       const deliveredCount = coldPty.inputs.filter((chunk) => chunk.includes('cold-queued-prompt')).length;
       assert.equal(deliveredCount, 1, 'Deferred handoff prompt must be submitted exactly once after recovery');
-      assert.ok(coldPty.inputs.some((chunk) => chunk.includes(handoffPath)));
+      assert.ok(coldPty.inputs.join('').includes(handoffPath));
+      assert.ok(coldPty.inputs.join('').includes('排队交接原文'));
       assert.ok(coldPty.inputs.includes('\r'));
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1335,7 +1361,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: boundSid,
       workspaceDir: agentDir,
       launchCwd: agentDir,
-      role: '工程全栈',
+      isCoordinator: false,
     };
 
     const deps: ShellWebSocketDependencies = {
@@ -1486,14 +1512,20 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       sessionId: null,
       workspaceDir: dirA,
       launchCwd: dirA,
-      role: '工程全栈',
+      isCoordinator: false,
     };
 
     // Simulate agents.service silent-wake pre-consumption (attempts=1) + onInjectionAborted rollback (attempts=0)
     let pendingPath: string | null = null;
     let pendingAttempts = 1;
     let reopenConsumeCalls = 0;
+    const transcriptPath = path.join(dirA, 'source.jsonl');
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'USER_INPUT', content: '只在原文出现的手动补发标记' }));
     const handoffRepo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']> = {
+      getHandoffSource: () => ({
+        id: 1, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'old-agy',
+        transcriptPath, handoffPath: handoffFile, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
+      }),
       getPendingHandoff: () => ({
         pendingHandoffPath: pendingAttempts >= 1 ? null : pendingPath,
         pendingHandoffAttempts: pendingAttempts,
@@ -1578,13 +1610,142 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       await new Promise((resolve) => setTimeout(resolve, 650));
       assert.equal(reopenConsumeCalls, 1);
       assert.equal(pendingAttempts, 1);
+      assert.ok(reopenedPty.inputs.join('').includes('只在原文出现的手动补发标记'));
       assert.equal(
-        reopenedPty.inputs.filter((chunk) => chunk.includes(handoffFile)).length,
+        reopenedPty.inputs.join('').split(handoffFile).length - 1,
         1,
         'Reopen after silent-wake pre-write exit must deliver handoff strictly once',
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('fresh managed Codex first binding', () => {
+  function fixture() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-fresh-codex-'));
+    const dir = path.join(root, '.codex', 'sessions');
+    fs.mkdirSync(dir, { recursive: true });
+    const old = '019d1111-1111-7111-8111-111111111111';
+    const fresh = '019d2222-2222-7222-8222-222222222222';
+    const publish = (id: string, timestamp = Date.now()) => {
+      fs.writeFileSync(path.join(dir, 'rollout-' + id + '.jsonl'), JSON.stringify({
+        type: 'session_meta', payload: { cwd: root, id, timestamp: new Date(timestamp).toISOString() },
+      }) + '\n');
+    };
+    const start = (agentId: string, cwd = root, resumeSessionId = '') => {
+      const proc = createFakePty();
+      const ws = createFakeSocket();
+      const bound: string[] = [];
+      const { sessionEntry } = spawnManagedPtyEntry({
+        agentId, taskId: agentId, ptyKey: agentId, provider: 'codex',
+        ws: ws as unknown as WebSocket, isLoginCommand: false, colorScheme: null,
+        sessionId: resumeSessionId || null, resumeSessionId,
+        resolvedProjectPath: cwd, displayProjectPath: cwd,
+        message: { type: 'init', provider: 'codex', hasSession: !!resumeSessionId, sessionId: resumeSessionId },
+        onSessionBound: (id) => bound.push(id),
+        dependencies: {
+          resolveProviderSessionId: (id) => id,
+          resolveCodexCommandLine: () => ['codex'],
+          resolveCodexSessionIdPrefix: () => old,
+          sessionDiscoveryHomeDir: root, sessionDiscoveryEnv: {}, sessionDiscoveryPollIntervalMs: 50,
+          spawnPty: () => proc as never,
+        },
+      });
+      return {
+        title: (id: string) => proc.emitData('\x1b]0;' + id + '\x07'),
+        exit: () => proc.emitExit(0),
+        check(id: string | null) {
+          assert.equal(sessionEntry.providerSessionId, id);
+          assert.equal(sessionEntry.sessionId, id);
+          assert.deepEqual(bound, id && !resumeSessionId ? [id] : []);
+          assert.deepEqual(ws.parsedFrames().filter((f) => f.type === 'session').map((f) => f.sessionId), bound);
+        },
+      };
+    };
+    return { root, start, publish, old, fresh };
+  }
+
+  const poll = () => new Promise((resolve) => setTimeout(resolve, 135));
+
+  it('ignores a 1.2s-old rollout even with a new mtime, then binds once without a title', async (t) => {
+    const { root, start, publish, old, fresh } = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = start('a');
+    publish(old, Date.now() - 1200);
+    await poll();
+    a.check(null);
+    publish(fresh);
+    await poll();
+    a.title(old);
+    a.check(fresh);
+  });
+
+  it('treats full titles and short-title indexes as hints and requires unique fresh metadata', async (t) => {
+    const { root, start, publish, old, fresh } = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = start('a');
+    a.title(old);
+    a.title(old.slice(0, 29) + '...');
+    bindIndexedCodexShellSession(old);
+    await poll();
+    a.check(null);
+    a.title(fresh.slice(0, 29) + '...');
+    const ts = Date.now();
+    publish(fresh, ts);
+    publish(fresh.slice(0, -1) + '3', ts);
+    await poll();
+    a.check(null);
+    a.title(fresh);
+    await poll();
+    a.check(fresh);
+  });
+
+  it('never assigns the later peer’s sole rollout to the first unbound PTY', async (t) => {
+    const { root, start, publish, old, fresh } = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = start('a');
+    const b = start('b');
+    publish(fresh);
+    await poll();
+    a.check(null);
+    b.check(null);
+    b.title(fresh);
+    await poll();
+    b.check(fresh);
+    a.check(null);
+    publish(old);
+    a.title(old);
+    await poll();
+    a.check(old);
+    b.check(fresh);
+  });
+
+  it('remembers concurrent launches through directory aliases after the peer exits', async (t) => {
+    const { root, start, publish, old, fresh } = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const alias = path.join(root, 'alias');
+    fs.symlinkSync(root, alias, 'junction');
+    const a = start('a');
+    const b = start('b', alias);
+    publish(old);
+    b.exit();
+    await poll();
+    a.check(null);
+    a.title(fresh.slice(0, 29) + '...');
+    publish(fresh);
+    await poll();
+    a.check(fresh);
+  });
+
+  it('keeps the explicitly resumed ID despite new rollouts and late titles', async (t) => {
+    const { root, start, publish, old, fresh } = fixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = start('a', root, old);
+    publish(fresh);
+    a.title(fresh);
+    await poll();
+    a.check(old);
   });
 });

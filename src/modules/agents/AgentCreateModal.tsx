@@ -9,13 +9,11 @@ import {
   normalizeProviderProbeList,
   type AgentProviderProbeWithModels,
   type AgentRecord,
+  type AgentTemplateRecord,
   type ProjectMemberRole,
   type SupportedAgentProvider,
 } from '@/modules/agents/types';
-import {
-  fetchAgentTemplates,
-  type AgentTemplateRecord,
-} from '@/modules/agents/utils/agentTemplatesApi';
+import { fetchAgentTemplates } from '@/modules/agents/utils/agentTemplatesApi';
 import {
   getPokemonAvatarById,
   PokemonAvatar,
@@ -47,14 +45,10 @@ export type AgentCreateModalProps = {
   /** Optional default project pre-selected when opened from a project's "+ 成员" popover. */
   defaultProjectId?: string | null;
   defaultProjectNodeId?: string | null;
-  /** Optional default role pre-selected when opened from a TeamBoard role group "+". */
-  defaultRole?: string | null;
   /** Optional default machine node (department) pre-selected when opened from a TeamBoard department. */
   defaultNodeId?: string | null;
   onCreated?: (agent: AgentRecord) => void;
 };
-
-const FALLBACK_DB_ROLES = ['工程全栈', '算法全栈', '项目验收', '总控'] as const;
 
 const PROVIDER_OPTIONS = MANAGED_AGENT_PROVIDER_ORDER.map((id) => ({
   id,
@@ -70,15 +64,12 @@ type SelectedProjectEntry = {
 
 function buildAgentsMdPreview(options: {
   name: string;
-  role: string;
   globalContent: string;
-  roleContent: string;
   extraInstructions: string;
 }): string {
   const parts: string[] = [];
   const displayName = options.name.trim() || '新成员';
-  const displayRole = options.role.trim() || '工程全栈';
-  parts.push(`# ${displayName}（${displayRole}）`);
+  parts.push(`# ${displayName}`);
 
   if (options.globalContent.trim()) {
     parts.push(options.globalContent.trim());
@@ -86,26 +77,19 @@ function buildAgentsMdPreview(options: {
     parts.push('<!-- 将自动注入数据库中的通用团队规范模板 -->');
   }
 
-  if (options.roleContent.trim()) {
-    parts.push(options.roleContent.trim());
-  } else {
-    parts.push(`<!-- 职能「${displayRole}」暂无专属模板，可在「模板配置」中补充 -->`);
-  }
-
   if (options.extraInstructions.trim()) {
-    parts.push(`## 个人补充说明\n\n${options.extraInstructions.trim()}`);
+    parts.push(`## 补充说明\n\n${options.extraInstructions.trim()}`);
   }
 
   return parts.join('\n\n---\n\n');
 }
 
-/** FRIDAY 2.0 modal for hiring/creating a persistent team Agent from database-backed role templates with mandatory starter Pokémon selection and live AGENTS.md preview. */
+/** Team board and sidebar form for a new employee with a live template preview. */
 export default function AgentCreateModal({
   open,
   onClose,
   defaultProjectId = null,
   defaultProjectNodeId = null,
-  defaultRole = null,
   defaultNodeId = null,
   onCreated,
 }: AgentCreateModalProps) {
@@ -142,11 +126,6 @@ export default function AgentCreateModal({
   const [name, setName] = useState('');
   const [avatarPokemonId, setAvatarPokemonId] = useState<number | null>(null);
   const [starterPickerOpen, setStarterPickerOpen] = useState(false);
-  const [role, setRole] = useState<string>(() => {
-    const explicit = defaultRole?.trim();
-    if (explicit) return explicit;
-    return '工程全栈';
-  });
   const [provider, setProvider] = useState<SupportedAgentProvider>('agy');
   const providerRef = useRef<SupportedAgentProvider>(provider);
   providerRef.current = provider;
@@ -158,7 +137,6 @@ export default function AgentCreateModal({
   const [remoteTemplatesState, setRemoteTemplatesState] = useState<{
     nodeId: string;
     globalTemplate: AgentTemplateRecord | null;
-    roleTemplates: AgentTemplateRecord[];
   } | null>(null);
   const providerProbeSeqRef = useRef(0);
   const templatesProbeSeqRef = useRef(0);
@@ -204,17 +182,6 @@ export default function AgentCreateModal({
     return matched?.displayName?.trim() || (isLocalNode(effectiveHostNodeId, selfPeerId) ? '本机' : effectiveHostNodeId);
   }, [effectiveHostNodeId, nodes, selfPeerId]);
 
-  const roleTemplates = useMemo(() => {
-    if (
-      isRemoteNode(effectiveHostNodeId, selfPeerId)
-      && remoteTemplatesState !== null
-      && remoteTemplatesState.nodeId === effectiveHostNodeId
-    ) {
-      return remoteTemplatesState.roleTemplates;
-    }
-    return agentsCtx?.roleTemplates ?? [];
-  }, [agentsCtx?.roleTemplates, effectiveHostNodeId, remoteTemplatesState, selfPeerId]);
-
   const globalTemplate = useMemo(() => {
     if (
       isRemoteNode(effectiveHostNodeId, selfPeerId)
@@ -223,44 +190,8 @@ export default function AgentCreateModal({
     ) {
       return remoteTemplatesState.globalTemplate;
     }
-    return agentsCtx?.globalTemplate ?? null;
+    return isRemoteNode(effectiveHostNodeId, selfPeerId) ? null : agentsCtx?.globalTemplate ?? null;
   }, [agentsCtx?.globalTemplate, effectiveHostNodeId, remoteTemplatesState, selfPeerId]);
-
-  const availableRoleOptions = useMemo(() => {
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    const add = (value?: string | null) => {
-      const trimmed = value?.trim();
-      if (!trimmed || seen.has(trimmed)) return;
-      seen.add(trimmed);
-      ordered.push(trimmed);
-    };
-
-    if (roleTemplates.length > 0) {
-      for (const tpl of roleTemplates) {
-        add(tpl.roleName);
-      }
-    } else {
-      for (const fallback of FALLBACK_DB_ROLES) {
-        add(fallback);
-      }
-    }
-    add(defaultRole);
-    return ordered;
-  }, [defaultRole, roleTemplates]);
-
-  const effectiveRole = availableRoleOptions.includes(role) ? role : (availableRoleOptions[0] || '工程全栈');
-
-  const roleSelectOptions = useMemo<readonly FridaySelectOption[]>(
-    () => availableRoleOptions.map((optionRole) => ({ value: optionRole, label: optionRole })),
-    [availableRoleOptions],
-  );
-
-  const matchedRoleTemplate = useMemo(() => {
-    const trimmed = effectiveRole.trim();
-    if (!trimmed) return null;
-    return roleTemplates.find((tpl) => tpl.roleName.trim() === trimmed) ?? null;
-  }, [effectiveRole, roleTemplates]);
 
   const selectedStarterSpec = useMemo(
     () => getPokemonAvatarById(avatarPokemonId),
@@ -271,12 +202,10 @@ export default function AgentCreateModal({
     () =>
       buildAgentsMdPreview({
         name,
-        role: effectiveRole,
         globalContent: globalTemplate?.content ?? '',
-        roleContent: matchedRoleTemplate?.content ?? '',
         extraInstructions,
       }),
-    [effectiveRole, extraInstructions, globalTemplate?.content, matchedRoleTemplate?.content, name],
+    [extraInstructions, globalTemplate?.content, name],
   );
 
   useEffect(() => {
@@ -335,7 +264,7 @@ export default function AgentCreateModal({
     };
   }, [effectiveHostNodeId, isHostNodeOffline, open, selfPeerId]);
 
-  // Fetch templates for the selected remote host node so role options & AGENTS.md preview match that node.
+  // Preview the template from the selected employee’s own node.
   useEffect(() => {
     if (!open || isHostNodeOffline) return;
     const targetNode = normalizePeerId(effectiveHostNodeId, selfPeerId);
@@ -346,18 +275,13 @@ export default function AgentCreateModal({
     void fetchAgentTemplates(targetNode)
       .then((data) => {
         if (cancelled || templatesProbeSeqRef.current !== seq) return;
-        const sortedRoles = [...data.roleTemplates].sort((a, b) => {
-          if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-          return a.roleName.localeCompare(b.roleName, 'zh-CN');
-        });
         setRemoteTemplatesState({
           nodeId: targetNode,
           globalTemplate: data.globalTemplate ?? null,
-          roleTemplates: sortedRoles,
         });
       })
       .catch(() => {
-        // Degrade gracefully to local context templates if remote node templates are unreachable.
+        // The server still assembles the employee document when preview data is unavailable.
       });
 
     return () => {
@@ -531,7 +455,6 @@ export default function AgentCreateModal({
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmedName = name.trim();
-    const trimmedRole = effectiveRole.trim() || '工程全栈';
     if (avatarPokemonId === null) {
       setErrorMessage('请先选择初始伙伴精灵');
       return;
@@ -563,7 +486,6 @@ export default function AgentCreateModal({
       const created = await agentsCtx.createAgent(
         {
           name: trimmedName,
-          role: trimmedRole,
           provider,
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
@@ -708,24 +630,6 @@ export default function AgentCreateModal({
                 onChange={(event) => setName(event.target.value)}
                 placeholder="输入姓名"
                 className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
-              />
-            </div>
-
-            {/* Role: select strictly from database-backed roles */}
-            <div className="space-y-1.5">
-              <label htmlFor="agent-create-role" className="block text-xs font-medium text-foreground">
-                职能
-              </label>
-
-              <FridaySelect
-                id="agent-create-role"
-                ariaLabel="选择职能"
-                data-testid="agent-create-role-select"
-                size="md"
-                value={effectiveRole}
-                options={roleSelectOptions}
-                onChange={setRole}
-                className="w-full"
               />
             </div>
 

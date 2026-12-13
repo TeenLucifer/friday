@@ -323,7 +323,7 @@ describe('v3.3.0 Group Chat History Search & aroundMsgUid Context Window', () =>
 
       // R2-P1-5: FRIDAY_ACTOR_TOKEN on /api/* is blocked at auth middleware with 403 ACTOR_TOKEN_SCOPE_FORBIDDEN
       const eng3ActorToken = mintMcpActorToken(
-        { peerId: 'node-mac', agentId: 'eng-3', role: '工程全栈' },
+        { peerId: 'node-mac', agentId: 'eng-3', isCoordinator: false },
         dispatchToken,
       );
       const actorOnApiRes = await fetch(

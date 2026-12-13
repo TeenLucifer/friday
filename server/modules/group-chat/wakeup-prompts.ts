@@ -16,6 +16,9 @@ export type ProjectOnboardingWakeupInput = {
   projectId: string;
   projectTitle: string;
   projectDir?: string | null;
+  projectNodeId?: string | null;
+  projectNodeName?: string | null;
+  isCrossNodeProject?: boolean;
   repos?: string[];
   projectChannelId: string;
   agentId: string;
@@ -26,7 +29,7 @@ export type ProjectOnboardingWakeupInput = {
 export type ProjectOnboardingWakeupResult =
   | {
     status: 'skipped';
-    reason: 'owner_self' | 'subtask_or_archived' | 'deduplicated' | 'invalid_input';
+    reason: 'owner_self' | 'subtask_or_archived' | 'deduplicated' | 'invalid_input' | 'remote_unavailable';
   }
   | { status: 'queued_busy'; agentId: string; projectId: string }
   | {
@@ -35,6 +38,46 @@ export type ProjectOnboardingWakeupResult =
     agentId: string;
     projectId: string;
     sessionId?: string;
+  }
+  | { status: 'remote_notified'; agentId: string; agentNodeId: string; projectId: string };
+
+export type ProjectOffboardingWakeupInput = {
+  projectNodeId: string;
+  projectNodeName?: string | null;
+  projectId: string;
+  projectTitle: string;
+  projectDir?: string | null;
+  repos?: string[];
+  projectChannelId?: string | null;
+  agentId: string;
+  agentNodeId?: string;
+  agentName?: string;
+  memberRole?: string;
+  provider?: string;
+  sessionId?: string;
+  unbindEventId?: string | null;
+  isCrossNodeProject?: boolean;
+};
+
+export type ProjectOffboardingWakeupResult =
+  | {
+    status: 'skipped';
+    reason:
+      | 'owner_self'
+      | 'subtask_or_archived'
+      | 'never_launched'
+      | 'session_mismatch'
+      | 'deduplicated'
+      | 'invalid_input'
+      | 'remote_unavailable';
+  }
+  | { status: 'queued_busy'; agentId: string; projectId: string }
+  | {
+    status: 'dispatched';
+    dispatchStatus: 'reused' | 'created';
+    agentId: string;
+    projectId: string;
+    sessionId: string;
   }
   | { status: 'remote_notified'; agentId: string; agentNodeId: string; projectId: string };
 
@@ -286,13 +329,38 @@ export function buildDmWakeupPrompt(options: {
   return `${header}${historyHintLine}\n${lines.join('\n')}`;
 }
 
+function joinProjectMemoryPath(projectDir: string): string {
+  const trimmed = projectDir.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
+  return `${trimmed}${sep}memory.md`;
+}
+
+function formatProjectOwnerNodeLabel(
+  projectNodeId?: string | null,
+  projectNodeName?: string | null,
+): string {
+  const cleanId = projectNodeId?.trim() || '';
+  const cleanName = projectNodeName?.trim() || '';
+  if (cleanName && cleanId && cleanName !== cleanId) {
+    return `${cleanName} (${cleanId})`;
+  }
+  return cleanName || cleanId;
+}
+
 /** Formats a wakeup prompt for a project member receiving targeted triggering message(s) in a project-scoped group chat (`project:<uuid>`). */
 export function buildProjectGroupWakeupPrompt(options: {
   channelId: string;
   channelTitle: string;
   targetTaskId: string;
   targetSessionId?: string;
+  /** Recipient's project-scoped role (e.g. `'pm'`, `'member'`, `'dev'`, `'qa'`); `'pm'` injects PM guidance. */
+  memberRole?: string | null;
+  projectId?: string | null;
   projectDir?: string | null;
+  projectNodeId?: string | null;
+  projectNodeName?: string | null;
+  isCrossNodeProject?: boolean;
   repos?: string[];
   participants?: ReadonlyArray<GroupChannelParticipant>;
   messages: GroupMessageRecord[];
@@ -307,7 +375,12 @@ export function buildProjectGroupWakeupPrompt(options: {
     channelTitle,
     targetTaskId,
     targetSessionId,
+    memberRole,
+    projectId,
     projectDir,
+    projectNodeId,
+    projectNodeName,
+    isCrossNodeProject = false,
     repos,
     participants,
     messages,
@@ -321,13 +394,33 @@ export function buildProjectGroupWakeupPrompt(options: {
     ? USER_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
   const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const isProjectPm = memberRole?.trim().toLowerCase() === 'pm';
+  const roleIdentityPart = isProjectPm
+    ? '本项目身份：PM（遵循 friday-pm skill 推进）'
+    : '本项目身份：成员（按当前任务加载对应岗位 skill）';
+  const cleanProjectId = projectId?.trim() || '';
   const cleanProjectDir = projectDir?.trim() || '';
   const cleanRepos = (repos ?? []).map((item) => item.trim()).filter(Boolean);
+  const ownerNodeLabel = formatProjectOwnerNodeLabel(projectNodeId, projectNodeName);
+  const effectiveDirDisplay = cleanProjectDir || (isCrossNodeProject && cleanProjectId ? `tasks/${cleanProjectId}` : '');
   const contextParts = [
-    cleanProjectDir ? `项目目录：\`${cleanProjectDir}\`` : null,
+    roleIdentityPart,
+    isCrossNodeProject && ownerNodeLabel ? `项目所属节点：${ownerNodeLabel}` : null,
+    effectiveDirDisplay ? `项目目录：\`${effectiveDirDisplay}\`` : null,
     cleanRepos.length > 0 ? `关联仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}` : null,
   ].filter(Boolean);
-  const contextLine = contextParts.length > 0 ? `\n${contextParts.join(' · ')}` : '';
+  const contextLine = `\n${contextParts.join(' · ')}`;
+  const memoryPath = cleanProjectDir
+    ? joinProjectMemoryPath(cleanProjectDir)
+    : cleanProjectId
+      ? `tasks/${cleanProjectId}/memory.md`
+      : '';
+  const crossNodeMemoryPrefix = isCrossNodeProject
+    ? (ownerNodeLabel ? `位于项目所属节点 ${ownerNodeLabel}，` : '位于项目所属远端节点，')
+    : '';
+  const memoryLine = memoryPath
+    ? `\n项目经验文档：\`${memoryPath}\`（${crossNodeMemoryPrefix}开干前先读；有环境约定、红线或踩坑经验，按文档头规则直接补充更新）`
+    : `\n项目经验文档：项目目录下的 \`memory.md\`（${crossNodeMemoryPrefix}开干前先读；有环境约定、红线或踩坑经验，按文档头规则直接补充更新）`;
   const memberHintEntries: string[] = [];
   if (Array.isArray(participants) && participants.length > 0) {
     for (const participant of participants) {
@@ -370,10 +463,10 @@ export function buildProjectGroupWakeupPrompt(options: {
     const timePrefix = timeTag ? `${timeTag} ` : '';
     return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
   });
-  return `${header}${contextLine}${participantsLine}${historyHintLine}\n${lines.join('\n')}`;
+  return `${header}${contextLine}${memoryLine}${participantsLine}${historyHintLine}\n${lines.join('\n')}`;
 }
 
-/** Formats a wakeup prompt when the human operator (`user`) explicitly `@`mentions a member in the Main Group. */
+/** Formats a wakeup prompt when any non-system sender (user, coordinator, or member) explicitly `@`-mentions a member in the Main Group. */
 export function buildMainGroupUserMentionPrompt(options: {
   targetTaskId: string;
   targetSessionId?: string;
@@ -383,41 +476,124 @@ export function buildMainGroupUserMentionPrompt(options: {
   const { targetTaskId, targetSessionId, messages } = options;
   const nowMs = options.nowMs ?? Date.now();
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
-  const header = `[总工作群 · 用户 @了你 · 共 ${messages.length} 条] 用户在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}若需私下跟进也可直接发单聊）：`;
+  const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
+  const uniqueSenderLabels: string[] = [];
+  for (const msg of messages) {
+    const shortLabel = msg.senderType === 'user'
+      ? resolveUserSenderLabel(msg)
+      : msg.senderType === 'owner'
+        ? (msg.senderName?.trim() || OWNER_DISPLAY_NAME)
+        : (msg.senderName?.trim() || msg.taskTitle?.trim() || msg.taskId?.trim() || msg.agentId?.trim() || '群成员');
+    if (shortLabel && !uniqueSenderLabels.includes(shortLabel)) {
+      uniqueSenderLabels.push(shortLabel);
+    }
+  }
+  const senderSummary = uniqueSenderLabels.join('、') || '群成员';
+  const replyPolicy = hasUserMessage
+    ? `${USER_MUST_REPLY_NOTICE}；若需私下跟进也可直接发单聊`
+    : '若需私下跟进也可直接发单聊；如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
+  const header = `[总工作群 · ${senderSummary} @了你 · 共 ${messages.length} 条] ${senderSummary}在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
-    const senderLabel = msg.senderType === 'user'
+    const origin = msg.senderType === 'user'
       ? resolveUserSenderLabel(msg)
-      : (msg.senderName?.trim() || '用户');
+      : msg.senderType === 'owner'
+        ? [msg.nodeName || msg.nodeId, msg.senderName?.trim() || OWNER_DISPLAY_NAME].filter(Boolean).join(' · ')
+        : [msg.nodeName || msg.nodeId, msg.senderName || msg.taskTitle || msg.taskId || msg.agentId]
+          .filter(Boolean)
+          .join(' · ') || '群成员';
     const body = bodies[idx];
     const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
     const timeTag = formatWakeupMessageTime(msg.createdAt, nowMs);
     const timePrefix = timeTag ? `${timeTag} ` : '';
-    return `- ${timePrefix}[${senderLabel}]${attentionFlag} ${body}`;
+    return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
   });
   return `${header}\n${lines.join('\n')}`;
 }
 
 /** Builds the concise onboarding prompt delivered when an agent is newly bound to a project. */
 export function buildProjectOnboardingPrompt(input: ProjectOnboardingWakeupInput): string {
-  const roleLabel = input.memberRole?.trim().toLowerCase() === 'pm' ? '项目 PM' : '项目成员';
-  const cleanTitle = input.projectTitle.trim() || input.projectId;
+  const isPm = input.memberRole?.trim().toLowerCase() === 'pm';
+  const roleLabel = isPm ? '项目 PM' : '项目成员';
+  const cleanProjectId = input.projectId.trim();
+  const cleanTitle = input.projectTitle.trim() || cleanProjectId;
   const cleanDir = input.projectDir?.trim() || '';
   const cleanRepos = (input.repos ?? []).map((item) => item.trim()).filter(Boolean);
+  const isCrossNode = Boolean(input.isCrossNodeProject);
+  const ownerNodeLabel = formatProjectOwnerNodeLabel(input.projectNodeId, input.projectNodeName);
+  const memoryPath = cleanDir
+    ? joinProjectMemoryPath(cleanDir)
+    : cleanProjectId
+      ? `tasks/${cleanProjectId}/memory.md`
+      : '';
+  const crossNodePrefix = isCrossNode
+    ? (ownerNodeLabel ? `位于项目所属节点 ${ownerNodeLabel}，` : '位于项目所属远端节点，')
+    : '';
   const lines = [
-    `[项目入组通知 · ${cleanTitle}] 你已被绑定加入项目「${cleanTitle}」（项目 ID：${input.projectId}，角色：${roleLabel}，项目专属群：${input.projectChannelId}）。`,
+    `[项目入组通知 · ${cleanTitle}] 你已被绑定加入项目「${cleanTitle}」（项目 ID：${cleanProjectId}，角色：${roleLabel}，项目专属群：${input.projectChannelId}）。`,
+    isPm
+      ? '- 本项目身份：PM（请先加载并遵循 friday-pm skill 推进项目统筹、评审与验收）。'
+      : '- 本项目身份：成员（按当前任务加载对应岗位 skill）。',
   ];
   if (cleanDir) {
-    lines.push(`- 项目文档目录：\`${cleanDir}\`（请重点阅读其中的 \`README.md\`、\`SUMMARY.md\`、\`AGENTS.md\` 等文档）。`);
+    lines.push(
+      `- 项目文档目录：\`${cleanDir}\`（${crossNodePrefix}请重点阅读其中的 \`README.md\` 与项目经验文档 \`${memoryPath}\`）。`,
+    );
+  } else if (memoryPath) {
+    lines.push(
+      `- 项目经验文档：\`${memoryPath}\`（${crossNodePrefix}请重点阅读项目的 \`README.md\` 与该 \`memory.md\`）。`,
+    );
   }
   if (cleanRepos.length > 0) {
     lines.push(`- 关联代码仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}。`);
   }
+  const step1 = isPm
+    ? '1. 立即加载并遵循 `friday-pm` skill，重点通读项目 `README.md` 与项目经验文档 `memory.md`，了解项目背景、目标、约束与当前进展；'
+    : '1. 立即重点通读项目 `README.md` 与项目经验文档 `memory.md`，了解项目背景、目标、约束与当前进展；';
+  const step2 = memoryPath
+    ? `2. 后续遇到项目级环境约定、架构/产品红线或真实踩坑经验，按文档头规则直接补充维护进该项目经验文档 \`${memoryPath}\`；`
+    : '2. 后续遇到项目级环境约定、架构/产品红线或真实踩坑经验，按文档头规则直接补充维护进该项目经验文档 `memory.md`；';
   lines.push(
     '请按以下 3 步完成入组准备：',
-    '1. 立即通读项目文档，了解项目背景、目标、约束与当前进展；',
-    '2. 将关键上下文摘要沉淀写入你自己的 `memory.md`；',
-    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${input.projectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要在 \`mentions\` 传入 \`${USER_GLOBAL_ID}\`，不要设置 \`needsUserAttention\`）。`,
+    step1,
+    step2,
+    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${cleanProjectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要在 \`mentions\` 传入 \`${USER_GLOBAL_ID}\`，不要设置 \`needsUserAttention\`）。`,
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Builds the silent offboarding prompt delivered when an active, previously launched agent
+ * is removed from a project so it can distill unrecorded project knowledge into `memory.md`
+ * without posting to any chat channel.
+ */
+export function buildProjectOffboardingPrompt(input: ProjectOffboardingWakeupInput): string {
+  const cleanProjectId = input.projectId.trim();
+  const cleanTitle = input.projectTitle.trim() || cleanProjectId;
+  const cleanDir = input.projectDir?.trim() || '';
+  const cleanRepos = (input.repos ?? []).map((item) => item.trim()).filter(Boolean);
+  const isCrossNode = Boolean(input.isCrossNodeProject);
+  const ownerNodeLabel = formatProjectOwnerNodeLabel(input.projectNodeId, input.projectNodeName);
+  const memoryPath = cleanDir
+    ? joinProjectMemoryPath(cleanDir)
+    : cleanProjectId
+      ? `tasks/${cleanProjectId}/memory.md`
+      : 'memory.md';
+  const memoryLocationHint = isCrossNode
+    ? `（位于项目所属节点 ${ownerNodeLabel || '远端节点'}，请确认指向该所属节点项目经验文档）`
+    : '';
+  const lines = [
+    `[项目离组沉淀 · ${cleanTitle}] 你已被移出项目「${cleanTitle}」（项目 ID：${cleanProjectId}）。本次为静默离组沉淀通知。`,
+    `- 项目经验文档：\`${memoryPath}\`${memoryLocationHint}。`,
+  ];
+  if (cleanRepos.length > 0) {
+    lines.push(`- 关联代码仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}。`);
+  }
+  lines.push(
+    '请按以下要求静默完成离组沉淀：',
+    `1. 回顾你参与该项目期间尚未留档的环境约定、架构/产品红线、真实踩坑避坑经验或未完交接项；`,
+    `2. 若有新增有价值内容，按文档头规则直接补充写入项目经验文档 \`${memoryPath}\`；若无新增内容，直接跳过并结束本轮即可；`,
+    '3. 严禁在项目群、总工作群、单聊或任何聊天频道调用 `send_group_message` 发送消息（你已离开该项目，无需报备或道别，且不可向已退项目群发消息）。',
   );
   return lines.join('\n');
 }

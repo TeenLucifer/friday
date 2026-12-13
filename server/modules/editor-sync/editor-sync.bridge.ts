@@ -27,6 +27,11 @@ const PREVIEW_JUMP_ECHO_WINDOW_MS = 350;
 const NVIM_SYNC_LUA_HOOK = `
 local ch = ...
 local group = vim.api.nvim_create_augroup('FridayEditorSync', { clear = true })
+-- Keep the exact viewport and column when a tree click returns to a hidden buffer.
+vim.api.nvim_create_autocmd('BufLeave', {
+  group = group,
+  callback = function() vim.b.friday_view = vim.fn.winsaveview() end,
+})
 local function emit(ev)
   pcall(function()
     local buf = vim.api.nvim_get_current_buf()
@@ -69,21 +74,41 @@ local norm_target = vim.fs and vim.fs.normalize and vim.fs.normalize(target_path
 local real_cur = (uv and uv.fs_realpath and current ~= '' and uv.fs_realpath(current)) or norm_cur
 local real_target = (uv and uv.fs_realpath and uv.fs_realpath(target_path)) or norm_target
 if real_cur ~= real_target then
-  local buf = vim.fn.bufnr(target_path)
-  if buf == -1 and real_target ~= target_path then
-    buf = vim.fn.bufnr(real_target)
-  end
-  if buf == -1 then
-    buf = vim.fn.bufadd(target_path)
-  end
+  -- bufadd reuses an existing buffer by literal name. bufnr(string) accepts patterns.
+  local buf = vim.fn.bufadd(target_path)
   vim.fn.bufload(buf)
+  vim.bo[buf].buflisted = true
   vim.api.nvim_set_current_buf(buf)
+  if target_line == 0 and vim.b.friday_view then
+    vim.fn.winrestview(vim.b.friday_view)
+  end
 end
+if target_line == 0 then return vim.api.nvim_win_get_cursor(0)[1] end
 local total = math.max(1, vim.api.nvim_buf_line_count(0))
 local clamped = math.max(1, math.min(target_line, total))
 vim.api.nvim_win_set_cursor(0, { clamped, 0 })
 pcall(vim.cmd, 'normal! zz')
 return clamped
+`;
+
+// Check identity and modified state together inside Neovim. A queued watcher
+// notification must never switch buffers, discard edits or restore a stale view.
+const NVIM_REFRESH_LUA = `
+local target = ...
+local buf = vim.api.nvim_get_current_buf()
+local uv = vim.uv or vim.loop
+local current = vim.api.nvim_buf_get_name(buf)
+local real = uv.fs_realpath(target)
+if not real or real ~= uv.fs_realpath(current) or vim.bo[buf].buftype ~= '' or vim.bo[buf].modified then
+  return false
+end
+local view = vim.fn.winsaveview()
+local autoread = vim.bo[buf].autoread
+vim.bo[buf].autoread = true
+local ok = pcall(vim.cmd, 'silent checktime ' .. buf)
+if vim.api.nvim_buf_is_valid(buf) then vim.bo[buf].autoread = autoread end
+if vim.api.nvim_get_current_buf() == buf then vim.fn.winrestview(view) end
+return ok
 `;
 
 export type EditorSyncSubscriber = (message: EditorSyncServerMessage) => void;
@@ -230,7 +255,8 @@ export class EditorSyncBridge {
       return { ok: false, code: 'EDITOR_NOT_CONNECTED', message: 'Neovim RPC 尚未就绪' };
     }
 
-    const targetLine = Math.max(1, Math.trunc(Number(input.line) || 1));
+    // Zero means "open without moving the cursor". Explicit line references remain 1-based.
+    const targetLine = input.line === 0 ? 0 : Math.max(1, Math.trunc(Number(input.line) || 1));
     const targetPath = validation.resolvedPath;
     session.lastPreviewJump = {
       filePath: targetPath,
@@ -249,6 +275,9 @@ export class EditorSyncBridge {
         line: clampedLine,
         at: Date.now(),
       };
+      // Drain BufEnter notifications before acknowledging this navigation. A late
+      // notification for a previous file must never supersede a newer tree click.
+      await session.eventQueue;
       return { ok: true, filePath: targetPath, line: clampedLine };
     } catch (err) {
       return {
@@ -257,6 +286,16 @@ export class EditorSyncBridge {
         message: err instanceof Error ? err.message : 'Failed to jump in Neovim',
       };
     }
+  }
+
+  /** The editor WebSocket forwards file-tree refreshes without moving the cursor. */
+  async refresh(syncSessionId: string, filePath: string): Promise<boolean> {
+    const session = this.activeSessions.get(syncSessionId);
+    if (!session?.client || session.state !== 'connected') return false;
+    const result = await validateEditorSyncPath(filePath, this.pathPolicy);
+    if (!result.valid || session.disposed || !session.client || session.client.isClosed) return false;
+    const refreshed = await session.client.request('nvim_exec_lua', [NVIM_REFRESH_LUA, [result.resolvedPath]]);
+    return refreshed === true;
   }
 
   disposeAll(): void {

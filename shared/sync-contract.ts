@@ -394,7 +394,7 @@ export type ReplicatedAgentRecord = {
   ownerPeerId: string;
   agentId: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   avatarPokemonId: number | null;
   level: number;
   exp: number;

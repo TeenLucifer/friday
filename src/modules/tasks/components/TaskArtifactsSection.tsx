@@ -11,16 +11,9 @@ import {
   resolveRepoPath,
   type ExtendedWorkbenchTask,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { isCoordinatorTaskId, normalizePathKey } from '@/shared/nodeRouting';
+import { normalizePathKey } from '@/shared/nodeRouting';
 import type { WorkbenchRepoInfo } from '@/shared/types';
 import { PixelFolderIcon } from '@/shared/ui';
-
-function getDocSortRank(fileName: string): number {
-  const lower = fileName.toLowerCase();
-  if (lower === 'readme.md') return 0;
-  if (lower === 'summary.md') return 1;
-  return 2;
-}
 
 function getArtifactName(artifact: { path: string; label?: string }): string {
   const label = artifact.label?.trim();
@@ -30,6 +23,7 @@ function getArtifactName(artifact: { path: string; label?: string }): string {
 
 export type TaskArtifactsSectionProps = {
   task: ExtendedWorkbenchTask;
+  rootDocFiles: ExtendedWorkbenchTask['files'];
   taskNodeId: string;
   isTopLevelProject: boolean;
   availableRepos: WorkbenchRepoInfo[];
@@ -49,6 +43,7 @@ export type TaskArtifactsSectionProps = {
 /** Linked code repositories, standard project docs, and artifact chips inside TaskDetailDrawer. */
 export function TaskArtifactsSection({
   task,
+  rootDocFiles,
   taskNodeId,
   isTopLevelProject,
   availableRepos,
@@ -64,30 +59,6 @@ export function TaskArtifactsSection({
   onToggleRepoByName,
   onToggleRepoDrawer,
 }: TaskArtifactsSectionProps) {
-  const rootDocFiles = useMemo(() => {
-    const isCoordinator = isCoordinatorTaskId(task.id);
-    const seenPaths = new Set<string>();
-    const filtered = (task.files ?? []).filter((file) => {
-      const normalizedRel = (file.relativePath || file.name || '')
-        .replace(/\\/g, '/')
-        .replace(/^\/+/, '');
-      if (!normalizedRel || normalizedRel.includes('/')) return false;
-      const lowerName = (file.name || normalizedRel).toLowerCase();
-      if (lowerName === 'task.yaml') return false;
-      if (!isCoordinator && lowerName === 'agents.md') return false;
-      const pathKey = normalizePathKey(file.path);
-      if (!pathKey || seenPaths.has(pathKey)) return false;
-      seenPaths.add(pathKey);
-      return true;
-    });
-
-    return filtered.sort((a, b) => {
-      const rankDiff = getDocSortRank(a.name) - getDocSortRank(b.name);
-      if (rankDiff !== 0) return rankDiff;
-      return a.name.localeCompare(b.name, 'zh-CN');
-    });
-  }, [task.files, task.id]);
-
   const dedupedArtifacts = useMemo(() => {
     const rootDocPathKeys = new Set(rootDocFiles.map((file) => normalizePathKey(file.path)));
     return (task.artifacts ?? []).filter(
@@ -182,7 +153,8 @@ export function TaskArtifactsSection({
             key={file.path}
             type="button"
             data-testid={`drawer-task-file-${file.name}`}
-            title={file.relativePath || file.name}
+            disabled={readOnly}
+            title={readOnly ? '节点离线，暂不支持打开远端文件' : file.relativePath || file.name}
             onClick={() => workspaceActions.openTaskFile(file.path, taskNodeId)}
             className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
           >
@@ -192,6 +164,7 @@ export function TaskArtifactsSection({
         ))}
         <button
           type="button"
+          disabled={readOnly || !task.taskDir}
           title={task.taskDir}
           onClick={() => onToggleRepoDrawer({ name: `tasks/${task.id}`, path: task.taskDir })}
           className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"

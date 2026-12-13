@@ -5,8 +5,8 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { computeHeroSpriteLayout } from '@/modules/agents/components/AgentHeroCard';
-import type { AgentRecord } from '@/modules/agents/types';
-import type { AgentFullProfileRecord, AgentTemplateRecord } from '@/modules/agents/utils/agentTemplatesApi';
+import type { AgentRecord, AgentTemplateRecord } from '@/modules/agents/types';
+import type { AgentFullProfileRecord } from '@/modules/agents/utils/agentTemplatesApi';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 const mockAuthenticatedFetch = vi.fn();
@@ -118,7 +118,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '小火龙前端',
-    role: '前端',
+    isCoordinator: false,
     provider: 'claude',
     sessionId: 'sess-fe-1',
     avatarPokemonId: 4,
@@ -145,39 +145,9 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
 
 const SAMPLE_GLOBAL_TEMPLATE: AgentTemplateRecord = {
   id: 'global',
-  kind: 'global',
-  roleName: '',
   content: '# 全局规范\n遵守代码边界，严禁私自提交。',
-  sortOrder: 0,
   updatedAt: '2026-12-05T00:00:00.000Z',
 };
-
-const SAMPLE_ROLE_TEMPLATES: AgentTemplateRecord[] = [
-  {
-    id: 'role-fe',
-    kind: 'role',
-    roleName: '前端',
-    content: '# 前端模板\n熟悉 React + Tailwind + Vitest。',
-    sortOrder: 1,
-    updatedAt: '2026-12-05T00:00:00.000Z',
-  },
-  {
-    id: 'role-be',
-    kind: 'role',
-    roleName: '后端',
-    content: '# 后端模板\n熟悉 Node + SQLite + Express。',
-    sortOrder: 2,
-    updatedAt: '2026-12-05T00:00:00.000Z',
-  },
-  {
-    id: 'role-custom',
-    kind: 'role',
-    roleName: '算法工程',
-    content: '# 算法工程\n负责评测与数据流水线。',
-    sortOrder: 6,
-    updatedAt: '2026-12-05T00:00:00.000Z',
-  },
-];
 
 beforeEach(() => {
   setCurrentSelfPeerId('local');
@@ -190,10 +160,10 @@ beforeEach(() => {
     { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
   ];
   mockAgentsList = [
-    makeAgent({ id: 'agent-fe-1', role: '前端', status: 'active' }),
-    makeAgent({ id: 'agent-fe-2', name: '杰尼龟前端', role: '前端', status: 'active' }),
-    makeAgent({ id: 'agent-fe-arch', name: '离职前端', role: '前端', status: 'archived' }),
-    makeAgent({ id: 'agent-be-1', name: '妙蛙种子后端', role: '后端', status: 'active' }),
+    makeAgent({ id: 'agent-fe-1', isCoordinator: false, status: 'active' }),
+    makeAgent({ id: 'agent-fe-2', name: '杰尼龟前端', isCoordinator: false, status: 'active' }),
+    makeAgent({ id: 'agent-fe-arch', name: '离职前端', isCoordinator: false, status: 'archived' }),
+    makeAgent({ id: 'agent-be-1', name: '妙蛙种子后端', isCoordinator: false, status: 'active' }),
   ];
   mockAuthenticatedFetch.mockReset();
 });
@@ -265,7 +235,7 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
     }
     if (url === '/api/agents/agent-fe-1/files/AGENTS.md' && method === 'GET') {
       return jsonResponse({
-        content: '# 小火龙前端 AGENTS.md\n专注交互细节。',
+        content: '# 小火龙前端 AGENTS.md\n## 补充说明\n\n专注交互细节。',
         path: '/Users/dev/workbench/agents/agent-fe-1/AGENTS.md',
       });
     }
@@ -306,7 +276,7 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
     />,
   );
 
-  // Header metadata: name, live status (busy via busySessionIds), role, MAC, provider.
+  // Header metadata: name, live status (busy via busySessionIds), MAC, provider.
   const drawerBackdrop = screen.getByTestId('agent-detail-drawer-backdrop');
   // v3.5.0: Top-level overlay portals to document.body so parent animation containing blocks cannot trap `position: fixed`.
   assert.equal(drawerBackdrop.parentElement, document.body);
@@ -319,7 +289,8 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   const drawer = screen.getByTestId('agent-detail-drawer');
   assert.ok(within(drawer).getByText('小火龙前端'));
   assert.equal(screen.getByTestId('agent-drawer-live-status').textContent, '工作中');
-  assert.equal(screen.getByTestId('agent-drawer-role-badge').textContent, '前端');
+  assert.equal(screen.queryByTestId('agent-drawer-role-badge'), null);
+  await waitFor(() => assert.equal(screen.getByTestId('agent-drawer-responsibility-body').textContent, '专注交互细节。'));
   assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'MAC');
   assert.equal(screen.getByTestId('agent-drawer-provider-badge').textContent, 'claude');
 
@@ -395,7 +366,7 @@ test('AgentDetailDrawer proxies remote WIN node requests via /api/nodes/:nodeId/
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '皮卡丘推理',
-    role: '算法',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: null,
     alive: false,
@@ -431,10 +402,9 @@ test('AgentDetailDrawer proxies remote WIN node requests via /api/nodes/:nodeId/
   assert.equal(screen.queryByTestId('agent-drawer-doc-textarea'), null);
 });
 
-test('AgentTemplatesModal supports global template editing, read-only role body editing, new role creation, and deletion with change event broadcast', async () => {
+test('AgentTemplatesModal saves only the common employee template and broadcasts one change', async () => {
   const templatesState = {
     global: { ...SAMPLE_GLOBAL_TEMPLATE },
-    roles: SAMPLE_ROLE_TEMPLATES.map((item) => ({ ...item })),
   };
 
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -442,55 +412,12 @@ test('AgentTemplatesModal supports global template editing, read-only role body 
     if (url === '/api/agents/templates' && method === 'GET') {
       return jsonResponse({
         globalTemplate: templatesState.global,
-        roleTemplates: templatesState.roles,
       });
     }
     if (url === '/api/agents/templates/global' && method === 'PUT') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { content: string };
       templatesState.global = { ...templatesState.global, content: body.content };
       return jsonResponse({ template: templatesState.global });
-    }
-    if (url === '/api/agents/templates/roles' && method === 'POST') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        roleName: string;
-        content: string;
-        sortOrder?: number;
-      };
-      const created: AgentTemplateRecord = {
-        id: `role-${body.roleName}`,
-        kind: 'role',
-        roleName: body.roleName,
-        content: body.content,
-        sortOrder: body.sortOrder ?? 10,
-        updatedAt: '2026-12-05T12:00:00.000Z',
-      };
-      templatesState.roles.push(created);
-      return jsonResponse({ template: created }, 201);
-    }
-    if (url.startsWith('/api/agents/templates/roles/') && method === 'PUT') {
-      const oldName = decodeURIComponent(url.replace('/api/agents/templates/roles/', ''));
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        newRoleName?: string;
-        content?: string;
-      };
-      const existing = templatesState.roles.find((item) => item.roleName === oldName);
-      const updated: AgentTemplateRecord = {
-        id: existing?.id ?? `role-${oldName}`,
-        kind: 'role',
-        roleName: body.newRoleName ?? oldName,
-        content: body.content ?? existing?.content ?? '',
-        sortOrder: existing?.sortOrder ?? 1,
-        updatedAt: '2026-12-05T12:05:00.000Z',
-      };
-      templatesState.roles = templatesState.roles.map((item) =>
-        item.roleName === oldName ? updated : item,
-      );
-      return jsonResponse({ template: updated });
-    }
-    if (url.startsWith('/api/agents/templates/roles/') && method === 'DELETE') {
-      const targetName = decodeURIComponent(url.replace('/api/agents/templates/roles/', ''));
-      templatesState.roles = templatesState.roles.filter((item) => item.roleName !== targetName);
-      return jsonResponse({ ok: true });
     }
     return jsonResponse({});
   });
@@ -505,7 +432,6 @@ test('AgentTemplatesModal supports global template editing, read-only role body 
       <AgentTemplatesModal
         open
         onClose={onClose}
-        initialTab="global"
         onTemplatesChanged={onTemplatesChanged}
       />,
     );
@@ -534,154 +460,18 @@ test('AgentTemplatesModal supports global template editing, read-only role body 
       assert.equal(eventListener.mock.calls.length, 1);
     });
 
-    // 2. Switch to "职能模板" tab: verify default 3 core roles + custom/mocked roles + active headcount (archived excluded).
-    fireEvent.click(screen.getByTestId('agent-templates-tab-roles'));
-    for (const defaultRole of ['前端', '后端', '工程全栈', '算法全栈', '项目验收', '算法工程']) {
-      assert.ok(screen.getByTestId(`agent-templates-role-item-${defaultRole}`));
-    }
-    assert.equal(screen.getByTestId('agent-templates-role-count-前端').textContent, '2人');
-    assert.equal(screen.getByTestId('agent-templates-role-count-后端').textContent, '1人');
-
-    // 3. Editing existing role "前端": duplicate right-side role-name gray bar is removed, no rename input or sync checkbox, only Markdown body can be saved.
-    assert.equal(screen.queryByTestId('agent-templates-role-name-readonly'), null);
-    assert.equal(screen.queryByTestId('agent-templates-role-name-input'), null);
-    assert.equal(screen.queryByTestId('agent-templates-sync-agents-checkbox'), null);
-
-    fireEvent.change(screen.getByTestId('agent-templates-role-content-textarea'), {
-      target: { value: '# 前端模板升级\n覆盖 Web 与桌面端自测规范。' },
-    });
-    fireEvent.click(screen.getByTestId('agent-templates-save-role'));
-
-    await waitFor(() => {
-      const putRoleCall = mockAuthenticatedFetch.mock.calls.find(
-        ([url, init]) =>
-          url === `/api/agents/templates/roles/${encodeURIComponent('前端')}`
-          && (init as RequestInit)?.method === 'PUT',
-      );
-      assert.ok(putRoleCall);
-      const body = JSON.parse(String((putRoleCall[1] as RequestInit).body));
-      assert.equal(body.newRoleName, undefined);
-      assert.equal(body.syncExistingAgents, undefined);
-      assert.equal(body.content, '# 前端模板升级\n覆盖 Web 与桌面端自测规范。');
-      assert.equal(onTemplatesChanged.mock.calls.length, 2);
-      assert.equal(eventListener.mock.calls.length, 2);
-    });
-
-    // 4. Create a new role template via "+ 新建职能".
-    fireEvent.click(screen.getByTestId('agent-templates-add-role'));
-    fireEvent.change(screen.getByTestId('agent-templates-role-name-input'), {
-      target: { value: '安全审计' },
-    });
-    fireEvent.change(screen.getByTestId('agent-templates-role-content-textarea'), {
-      target: { value: '# 安全审计\n负责权限边界检查。' },
-    });
-    fireEvent.click(screen.getByTestId('agent-templates-save-role'));
-
-    await waitFor(() => {
-      const postRoleCall = mockAuthenticatedFetch.mock.calls.find(
-        ([url, init]) => url === '/api/agents/templates/roles' && (init as RequestInit)?.method === 'POST',
-      );
-      assert.ok(postRoleCall);
-      const body = JSON.parse(String((postRoleCall[1] as RequestInit).body));
-      assert.equal(body.roleName, '安全审计');
-      assert.equal(body.content, '# 安全审计\n负责权限边界检查。');
-      assert.equal(onTemplatesChanged.mock.calls.length, 3);
-      assert.equal(eventListener.mock.calls.length, 3);
-    });
-
-    // 5. Delete custom role template with 2-step confirmation.
-    fireEvent.click(screen.getByTestId('agent-templates-role-item-算法工程'));
-    fireEvent.click(screen.getByTestId('agent-templates-delete-role'));
-    assert.ok(screen.getByTestId('agent-templates-delete-confirm'));
-    fireEvent.click(screen.getByTestId('agent-templates-delete-confirm-btn'));
-
-    await waitFor(() => {
-      const delCall = mockAuthenticatedFetch.mock.calls.find(
-        ([url, init]) =>
-          url === `/api/agents/templates/roles/${encodeURIComponent('算法工程')}`
-          && (init as RequestInit)?.method === 'DELETE',
-      );
-      assert.ok(delCall);
-      assert.equal(onTemplatesChanged.mock.calls.length, 4);
-      assert.equal(eventListener.mock.calls.length, 4);
-    });
+    assert.equal(screen.queryByTestId('agent-templates-tab-roles'), null);
   } finally {
     window.removeEventListener(AGENT_TEMPLATES_CHANGED_EVENT, eventListener);
   }
 });
 
-test('AgentTemplatesModal with initialCreatingRole=true opens directly on roles tab in create-role mode and auto-focuses the new role input', async () => {
-  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
-    const method = (init?.method ?? 'GET').toUpperCase();
-    if (url === '/api/agents/templates' && method === 'GET') {
-      return jsonResponse({
-        globalTemplate: SAMPLE_GLOBAL_TEMPLATE,
-        roleTemplates: SAMPLE_ROLE_TEMPLATES,
-      });
-    }
-    if (url === '/api/agents/templates/roles' && method === 'POST') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { roleName: string; content: string };
-      return jsonResponse(
-        {
-          template: {
-            id: `role-${body.roleName}`,
-            kind: 'role',
-            roleName: body.roleName,
-            content: body.content,
-            sortOrder: 4,
-            updatedAt: '2026-12-05T15:45:00.000Z',
-          },
-        },
-        201,
-      );
-    }
-    return jsonResponse({});
-  });
-
-  const onTemplatesChanged = vi.fn();
-  const eventListener = vi.fn();
-  window.addEventListener(AGENT_TEMPLATES_CHANGED_EVENT, eventListener);
-
-  try {
-    render(
-      <AgentTemplatesModal
-        open
-        onClose={vi.fn()}
-        initialTab="global"
-        initialCreatingRole
-        onTemplatesChanged={onTemplatesChanged}
-      />,
-    );
-
-    const roleNameInput = await screen.findByTestId('agent-templates-role-name-input');
-    assert.equal(screen.getByTestId('agent-templates-tab-roles').getAttribute('aria-selected'), 'true');
-    assert.equal(document.activeElement, roleNameInput);
-    assert.equal(screen.queryByTestId('agent-templates-role-name-readonly'), null);
-    assert.equal(screen.getByTestId('agent-templates-save-role').textContent, '创建');
-
-    fireEvent.change(roleNameInput, { target: { value: '数据工程' } });
-    fireEvent.change(screen.getByTestId('agent-templates-role-content-textarea'), {
-      target: { value: '# 数据工程\n负责离线与实时数仓。' },
-    });
-    fireEvent.click(screen.getByTestId('agent-templates-save-role'));
-
-    await waitFor(() => {
-      const postCall = mockAuthenticatedFetch.mock.calls.find(
-        ([url, init]) => url === '/api/agents/templates/roles' && (init as RequestInit)?.method === 'POST',
-      );
-      assert.ok(postCall);
-      assert.deepEqual(JSON.parse(String((postCall[1] as RequestInit).body)), {
-        roleName: '数据工程',
-        content: '# 数据工程\n负责离线与实时数仓。',
-        sortOrder: 4,
-      });
-      assert.equal(onTemplatesChanged.mock.calls.length, 1);
-      assert.equal(eventListener.mock.calls.length, 1);
-      assert.ok(screen.getByTestId('agent-templates-role-item-数据工程'));
-    });
-  } finally {
-    window.removeEventListener(AGENT_TEMPLATES_CHANGED_EVENT, eventListener);
-  }
+test('template load failure cannot overwrite another node with blank content', async () => {
+  mockAuthenticatedFetch.mockResolvedValue(jsonResponse({ error: 'offline' }, 503));
+  render(<AgentTemplatesModal open onClose={vi.fn()} />);
+  await screen.findByRole('alert');
+  assert.equal(screen.queryByTestId('agent-templates-save-global'), null);
+  assert.equal(document.querySelector('[data-testid="agent-templates-sync-nodes"]:enabled'), null);
 });
 
 test('AgentDetailDrawer renders lifetime-bound partner avatar as read-only without manual avatar picker', async () => {
@@ -738,28 +528,15 @@ test('AgentTemplatesModal supports cross-node switching and one-click sync to ot
     if (url === '/api/agents/templates' && method === 'GET') {
       return jsonResponse({
         globalTemplate: SAMPLE_GLOBAL_TEMPLATE,
-        roleTemplates: SAMPLE_ROLE_TEMPLATES.slice(0, 2), // 前端 + 后端
       });
     }
     if (url === '/api/nodes/node-win/proxy/api/agents/templates' && method === 'GET') {
       return jsonResponse({
         globalTemplate: { ...SAMPLE_GLOBAL_TEMPLATE, content: '# Win 旧全局规范' },
-        roleTemplates: [SAMPLE_ROLE_TEMPLATES[0]!], // Win only has 前端, missing 后端
       });
     }
     if (url === '/api/nodes/node-win/proxy/api/agents/templates/global' && method === 'PUT') {
       return jsonResponse({ template: { ...SAMPLE_GLOBAL_TEMPLATE, content: parsedBody?.content ?? '' } });
-    }
-    if (url.startsWith('/api/nodes/node-win/proxy/api/agents/templates/roles') && (method === 'PUT' || method === 'POST')) {
-      return jsonResponse({
-        template: {
-          id: 'win-role',
-          kind: 'role',
-          roleName: parsedBody?.roleName ?? '前端',
-          content: parsedBody?.content ?? '',
-          sortOrder: parsedBody?.sortOrder ?? 1,
-        },
-      });
     }
     return jsonResponse({});
   });
@@ -772,7 +549,7 @@ test('AgentTemplatesModal supports cross-node switching and one-click sync to ot
   assert.ok(screen.getByTestId('agent-templates-node-switcher'));
   assert.equal(screen.getByTestId('agent-templates-node-tab-local').getAttribute('aria-pressed'), 'true');
 
-  // 1. Click「同步到其他在线节点」-> writes global (PUT), updates existing 前端 (PUT), creates missing 后端 (POST) on Win!
+  // Sync only the common template.
   fireEvent.click(screen.getByTestId('agent-templates-sync-nodes'));
   await waitFor(() => {
     const feedback = screen.getByTestId('agent-templates-sync-feedback');
@@ -782,8 +559,6 @@ test('AgentTemplatesModal supports cross-node switching and one-click sync to ot
     syncedCalls.map((c) => [c.method, c.url]),
     [
       ['PUT', '/api/nodes/node-win/proxy/api/agents/templates/global'],
-      ['PUT', `/api/nodes/node-win/proxy/api/agents/templates/roles/${encodeURIComponent('前端')}`],
-      ['POST', '/api/nodes/node-win/proxy/api/agents/templates/roles'],
     ],
   );
 
@@ -864,7 +639,7 @@ test('normalizeRemoteAgentRecord preserves canonical peerIds and fills empty nod
         id: 'mac-eng-1',
         nodeId: 'local',
         name: '工程 1 号',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-1',
         avatarPokemonId: 7,
@@ -1014,7 +789,7 @@ test('AgentDetailDrawer supports two-step reset session confirmation and first-t
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: '星期五 · Win',
-    role: '总控',
+    isCoordinator: true,
     sessionId: 'sess-win-friday',
     avatarPokemonId: null,
   });
@@ -1154,13 +929,13 @@ test('AgentDetailDrawer displays official Pokédex genus, types, abilities, and 
   assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-flavor'), null);
 });
 
-test('AgentDetailDrawer C05-C08 + C14: renders scanline stage, Pokémon-ID Easter-egg gold title, real role responsibility or 待补充, and 2 personal doc rows', () => {
+test('AgentDetailDrawer C05-C08 + C14: renders scanline stage, Pokémon-ID Easter-egg gold title, personal notes or 待补充, and 2 personal doc rows', () => {
   const deoxysAgent: AgentRecord = {
     id: 'agent-deoxys',
     nodeId: 'local',
     nodeName: 'MacBook Air',
     name: '自定义代号',
-    role: '未配置职责职能',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: 'sess-deoxys',
     avatarPokemonId: 386,

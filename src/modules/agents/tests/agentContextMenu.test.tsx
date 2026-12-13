@@ -48,7 +48,7 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
     isLoading: false,
     error: null,
     globalTemplate: null,
-    roleTemplates: [],
+
     isLoadingTemplates: false,
     refreshTemplates: vi.fn(),
     refreshAgents: mockRefreshAgents,
@@ -103,7 +103,7 @@ vi.mock('@/modules/agents/AgentEditModal', () => ({
 const { default: SidebarAgentsPanel } = await import('@/modules/agents/SidebarAgentsPanel');
 const { default: TeamBoard } = await import('@/modules/agents/TeamBoard');
 
-function makeAgent(overrides: Partial<AgentRecord> & Pick<AgentRecord, 'id' | 'name' | 'role'>): AgentRecord {
+function makeAgent(overrides: Partial<AgentRecord> & Pick<AgentRecord, 'id' | 'name' | 'isCoordinator'>): AgentRecord {
   return {
     nodeId: 'local',
     nodeName: 'MacBook',
@@ -147,14 +147,14 @@ beforeEach(() => {
     makeAgent({
       id: 'friday-high',
       name: '阿尔宙斯',
-      role: '总控',
+      isCoordinator: true,
       avatarPokemonId: 493,
       sessionId: 'sess-arceus',
     }),
     makeAgent({
       id: 'win-eng-4',
       name: 'Win 工程 4 号',
-      role: '工程全栈',
+      isCoordinator: false,
       nodeId: 'node-win',
       nodeName: 'Win工作机',
       provider: 'codex',
@@ -166,7 +166,7 @@ beforeEach(() => {
     makeAgent({
       id: 'archived-eng',
       name: '老兵 1 号',
-      role: '工程全栈',
+      isCoordinator: false,
       nodeId: 'node-win',
       nodeName: 'Win工作机',
       status: 'archived',
@@ -177,7 +177,7 @@ beforeEach(() => {
     makeAgent({
       id: 'archived-coord',
       name: '旧总控',
-      role: '总控',
+      isCoordinator: true,
       status: 'archived',
       sessionId: null,
       alive: false,

@@ -357,7 +357,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
             if (elNorm === targetNorm) return true;
             continue;
           }
-          if (targetNorm.startsWith(`${elNorm}/`)) {
+          if (targetNorm.startsWith(elNorm === '/' ? '/' : `${elNorm}/`)) {
             if (child.collapsed) {
               await tree.expand(el);
               if (disposed) return false;

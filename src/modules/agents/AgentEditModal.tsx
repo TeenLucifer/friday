@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, RotateCcw, Trash2 } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
-  AGENT_ROLE_PRESETS,
   resolveAgentPokemonSpec,
   type AgentRecord,
   type AgentStatus,
@@ -16,8 +15,6 @@ import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 export type AgentEditModalProps = {
   open: boolean;
   agent: AgentRecord;
-  /** Existing role category names currently present in the team roster. */
-  existingRoles?: readonly string[];
   onClose: () => void;
   onUpdated?: (agent: AgentRecord) => void;
   onDeleted?: (agent: AgentRecord) => void;
@@ -25,20 +22,16 @@ export type AgentEditModalProps = {
   onRequestSwitchProvider?: (agent: AgentRecord) => void;
 };
 
-/** Lightweight GBA-aligned modal for editing an Agent's name, unified role combobox, and collapsed lifecycle actions. */
+/** Team employee editor for the name, avatar and lifecycle actions. */
 export default function AgentEditModal({
   open,
   agent,
-  existingRoles = [],
   onClose,
   onUpdated,
   onDeleted,
 }: AgentEditModalProps) {
   const agentsCtx = useAgentsOptional();
   const [name, setName] = useState(agent.name);
-  const [role, setRole] = useState(agent.role);
-  const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
-  const roleComboRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState<AgentStatus>(agent.status);
   const [lockedPokemonId, setLockedPokemonId] = useState<number | null>(agent.avatarPokemonId ?? null);
   const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
@@ -65,38 +58,6 @@ export default function AgentEditModal({
     [agent, lockedPokemonId, name],
   );
 
-  const roleChoices = useMemo(() => {
-    const seen = new Set<string>();
-    const merged: string[] = [];
-    for (const candidate of [...existingRoles, ...AGENT_ROLE_PRESETS]) {
-      const trimmed = candidate.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      merged.push(trimmed);
-    }
-    return merged;
-  }, [existingRoles]);
-
-  const filteredRoleChoices = useMemo(() => {
-    const query = role.trim().toLowerCase();
-    if (!query || roleChoices.some((choice) => choice.toLowerCase() === query)) {
-      return roleChoices;
-    }
-    const matched = roleChoices.filter((choice) => choice.toLowerCase().includes(query));
-    return matched.length > 0 ? matched : roleChoices;
-  }, [role, roleChoices]);
-
-  useEffect(() => {
-    if (!roleDropdownOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (roleComboRef.current && !roleComboRef.current.contains(event.target as Node)) {
-        setRoleDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, [roleDropdownOpen]);
-
   useEffect(() => {
     if (!open || pokemonPickerOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -114,10 +75,6 @@ export default function AgentEditModal({
       }
       event.preventDefault();
       event.stopPropagation();
-      if (roleDropdownOpen) {
-        setRoleDropdownOpen(false);
-        return;
-      }
       onClose();
     };
     window.addEventListener('keydown', handleKeyDown, true);
@@ -128,7 +85,6 @@ export default function AgentEditModal({
     open,
     pokemonPickerOpen,
     resettingSession,
-    roleDropdownOpen,
     savingPokemon,
     submitting,
   ]);
@@ -198,13 +154,8 @@ export default function AgentEditModal({
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmedName = name.trim();
-    const trimmedRole = role.trim();
     if (!trimmedName) {
       setErrorMessage('请填写人员姓名');
-      return;
-    }
-    if (!trimmedRole) {
-      setErrorMessage('请填写所属类别');
       return;
     }
     if (!agentsCtx) {
@@ -217,11 +168,9 @@ export default function AgentEditModal({
     try {
       const patch: {
         name: string;
-        role: string;
         status: AgentStatus;
       } = {
         name: trimmedName,
-        role: trimmedRole,
         status,
       };
       const updated = await agentsCtx.updateAgent(
@@ -322,84 +271,6 @@ export default function AgentEditModal({
                 placeholder="姓名"
                 className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
               />
-            </div>
-
-            {/* Unified role combobox: type a custom role or pick an existing one on focus/click (no duplicate permanent chip row) */}
-            <div ref={roleComboRef} className="relative space-y-1.5">
-              <label htmlFor="agent-edit-role" className="block text-xs font-medium text-foreground">
-                所属类别
-              </label>
-              <div className="relative">
-                <input
-                  id="agent-edit-role"
-                  data-testid="agent-edit-role-input"
-                  role="combobox"
-                  aria-expanded={roleDropdownOpen}
-                  aria-controls="agent-edit-role-listbox"
-                  aria-autocomplete="list"
-                  type="text"
-                  value={role}
-                  onFocus={() => setRoleDropdownOpen(true)}
-                  onClick={() => setRoleDropdownOpen(true)}
-                  onChange={(event) => {
-                    setRole(event.target.value);
-                    setRoleDropdownOpen(true);
-                  }}
-                  placeholder="输入新职能或点选已有职能"
-                  className="friday-gba-input h-8 w-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-3 pr-8 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
-                />
-                <button
-                  type="button"
-                  data-testid="agent-edit-role-toggle"
-                  aria-label={roleDropdownOpen ? '收起职能候选' : '展开职能候选'}
-                  tabIndex={-1}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => setRoleDropdownOpen((prev) => !prev)}
-                  className="absolute right-1 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 transition-transform ${roleDropdownOpen ? 'rotate-180' : ''}`}
-                  />
-                </button>
-              </div>
-              {roleDropdownOpen && filteredRoleChoices.length > 0 && (
-                <div
-                  id="agent-edit-role-listbox"
-                  role="listbox"
-                  data-testid="agent-edit-role-suggestions"
-                  className="friday-gba-menu mt-1.5 max-h-36 overflow-y-auto bg-[var(--surface-card)] p-1 shadow-sm"
-                >
-                  {filteredRoleChoices.map((choice) => {
-                    const selected = role.trim() === choice;
-                    return (
-                      <button
-                        key={choice}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        data-testid={`agent-edit-role-chip-${choice}`}
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          setRole(choice);
-                          setRoleDropdownOpen(false);
-                        }}
-                        onClick={() => {
-                          setRole(choice);
-                          setRoleDropdownOpen(false);
-                        }}
-                        className={`flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs transition-colors ${
-                          selected
-                            ? 'bg-primary/15 font-medium text-primary'
-                            : 'text-foreground hover:bg-[var(--surface-hover)]'
-                        }`}
-                      >
-                        <span className="truncate">{choice}</span>
-                        {selected && <span className="shrink-0 text-[10px] text-primary">当前</span>}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
             </div>
 
             {/* Minimal single-line disclosure for low-frequency lifecycle & danger actions */}

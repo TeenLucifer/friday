@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronRight,
@@ -9,13 +9,12 @@ import {
   ExternalLink,
   FileText,
   GitCompare,
-  Link2,
-  Link2Off,
   ListTree,
   RefreshCw,
   Terminal,
 } from 'lucide-react';
 
+import { useEditorTerminalSync } from '@/modules/code-editor/hooks/useEditorTerminalSync';
 import { CodeReadOnlyBody } from '@/modules/code-editor/components/CodeReadOnlyBody';
 import { DiffReadOnlyBody } from '@/modules/code-editor/components/DiffReadOnlyBody';
 import { MarkdownReadOnlyBody } from '@/modules/code-editor/components/MarkdownReadOnlyBody';
@@ -37,6 +36,11 @@ import '@/modules/code-editor/viewer.css';
 import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
 import { getCurrentSelfPeerId, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import { ImageLightboxModal, PixelBusyMatrix } from '@/shared/ui';
+
+// Mobile and media-only views must not download xterm or start a shell.
+const EditorShell = lazy(() => import('@/modules/standalone-shell').then(({ StandaloneShell }) => ({
+  default: StandaloneShell,
+})));
 
 type ReadOnlyLoadState = {
   kind: ReadOnlyFileKind;
@@ -101,7 +105,7 @@ function normalizeGitGutterResponse(raw: unknown): GitFileGutterData | null {
 }
 
 /**
- * Pure read-only document/code/media/diff viewer (`FRIDAY v3.5.0`).
+ * Used by Files and standalone routes for the primary editor, and by mobile chat for read-only previews.
  * Supports Markdown (GFM + KaTeX + highlight.js + lazy Mermaid + outline), highlighted code,
  * read-only unified diff, image lightbox, PDF, video/audio, and Neovim/Vim terminal sync state.
  */
@@ -115,8 +119,12 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   reloadToken = 0,
   onLoaded,
   syncState,
-  onToggleFollow,
-  onOpenInTerminal,
+  primaryEditor = false,
+  isActive = true,
+  targetLine,
+  requestId,
+  onEditorFileChanged,
+  onOpenInTerminal: openFromPreview,
   isStandalone = false,
   hideHeader = false,
   wrapCodeLines = false,
@@ -151,6 +159,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   const [showOutline, setShowOutline] = useState(true);
   const [markdownSourceView, setMarkdownSourceView] = useState(false);
+  // Formatted Markdown is an explicit disk preview and never replaces the live buffer.
+  const [formatted, setFormatted] = useState(false);
   const [showGitDiff, setShowGitDiff] = useState(false);
   const [gitGutter, setGitGutter] = useState<GitGutterSnapshot>({
     path: '',
@@ -172,11 +182,12 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   }, [onLoaded]);
 
   useEffect(() => {
+    setFormatted(false);
     setMarkdownSourceView(false);
     setShowGitDiff(false);
     setImageLightboxOpen(false);
     setMoreMenuOpen(false);
-  }, [activePath, effectiveNodeId]);
+  }, [activePath, effectiveNodeId, requestId]);
 
   useEffect(() => {
     if (!moreMenuOpen) return undefined;
@@ -284,7 +295,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
           const data = await readApiJson<{ content?: string; fileRev?: string | null }>(response);
           if (requestId !== generationRef.current) return;
-          const text = typeof data?.content === 'string' ? data.content : '';
+          if (typeof data?.content !== 'string') throw new Error('无法读取文件正文');
+          const text = data.content;
           const fileRev = typeof data?.fileRev === 'string' ? data.fileRev : null;
 
           if (text.includes('\0')) {
@@ -474,15 +486,30 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     [isStaleDocument, state.content, state.kind],
   );
 
-  const syncMatchesFile = Boolean(
-    syncState
-      && (!syncState.activeFilePath || pathsMatch(syncState.activeFilePath, activePath)),
-  );
-  const syncedActiveLine =
-    syncMatchesFile && syncState && !syncState.modified ? syncState.activeLine : null;
-  const followEnabled = Boolean(syncState?.followEnabled);
-  const isModifiedWaiting = Boolean(syncMatchesFile && syncState?.modified);
-  const canOpenInTerminal = isEditableInTerminalKind(state.kind) && Boolean(onOpenInTerminal);
+  // Only a successful text read may launch a command. Unknown extensions and empty files
+  // pass the same binary check. Disk refreshes never replay a navigation request.
+  const editable = primaryEditor && !showLoading && !state.error && state.kind === initialKind
+    && (state.kind === 'code' || state.kind === 'markdown');
+  const target = useMemo(() => editable
+    ? { path: activePath, nodeId: effectiveNodeId, line: targetLine, requestId }
+    : null, [editable, activePath, effectiveNodeId, targetLine, requestId]);
+  const editor = useEditorTerminalSync(target, onEditorFileChanged, () => {
+    if (isStandalone) setManualReloadNonce((prev) => prev + 1);
+  }, reloadToken + manualReloadNonce);
+  const showEditor = editable && !editor.view?.hint && !formatted && !isShowingGitDiff;
+  const onOpenInTerminal: FileReadOnlyViewerProps['onOpenInTerminal'] = editable
+    ? ({ line }) => {
+        setShowGitDiff(false);
+        setFormatted(false);
+        editor.retry(line);
+      }
+    : openFromPreview;
+  const syncMatchesFile = Boolean(syncState && (!syncState.activeFilePath || pathsMatch(syncState.activeFilePath, activePath)));
+  const isModifiedWaiting = Boolean(editor.view?.modified || (syncMatchesFile && syncState?.modified));
+  const syncedActiveLine = isModifiedWaiting ? null
+    : editor.view?.line ?? (syncMatchesFile ? syncState?.activeLine : targetLine) ?? null;
+  const followEnabled = primaryEditor || Boolean(syncState?.followEnabled);
+  const canOpenInTerminal = !primaryEditor && isEditableInTerminalKind(state.kind) && Boolean(openFromPreview);
 
   const handleDownload = async () => {
     setMoreMenuOpen(false);
@@ -613,7 +640,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           )}
         </div>
 
-        {/* Right: Git Diff toggle + Outline toggle + Sync status / Follow cursor + Terminal Edit button + Overflow menu */}
+        {/* Disk previews, connection status and file actions */}
         <div className="flex shrink-0 items-center gap-2">
           {hasGitChanges && activeGitGutter && (
             <button
@@ -665,7 +692,23 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             </button>
           )}
 
-          {state.kind === 'markdown' && !markdownSourceView && !isShowingGitDiff && hasHeadings && (
+          {editable && editor.view?.id && state.kind === 'markdown' && !isShowingGitDiff && (
+            <button
+              type="button"
+              data-testid="file-viewer-format-toggle"
+              aria-pressed={formatted}
+              title={formatted ? '返回 Neovim' : '查看已保存的 Markdown 排版'}
+              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2 text-xs"
+              onClick={() => {
+                setMarkdownSourceView(false);
+                setFormatted((prev) => !prev);
+              }}
+            >
+              {formatted ? <Terminal className="h-3.5 w-3.5" /> : <FileText className="h-3.5 w-3.5" />}
+              {formatted ? '返回 Neovim' : '排版'}
+            </button>
+          )}
+          {!showEditor && state.kind === 'markdown' && !markdownSourceView && !isShowingGitDiff && hasHeadings && (
             <button
               type="button"
               data-testid="file-viewer-outline-toggle"
@@ -684,14 +727,28 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           )}
 
           {/* Sync status pill: modified waiting / Vim fallback / missing editor hint / connecting */}
-          {isModifiedWaiting ? (
+          {editor.view?.hint ? (
+            <button
+              type="button"
+              data-testid="file-viewer-editor-retry"
+              title={editor.view.hint}
+              onClick={() => {
+                setFormatted(false);
+                setShowGitDiff(false);
+                editor.retry(targetLine);
+              }}
+              className="inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2 text-xs text-[var(--gba-gold-text)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> 只读 · 重试 Neovim
+            </button>
+          ) : isModifiedWaiting ? (
             <span
               data-testid="file-viewer-sync-status"
               data-sync-state="modified"
-              title="终端编辑器存在未保存修改，保存（:w）或撤销（u）至已保存版本后自动恢复同步"
+              title="Neovim 有未保存修改，排版和 Git 对比显示磁盘版本"
               className="inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2 text-[11.5px] font-medium text-[var(--gba-gold-text)]"
             >
-              等待保存
+              {primaryEditor ? '未保存' : '等待保存'}
             </span>
           ) : syncState?.status === 'connecting' ? (
             <span
@@ -719,29 +776,6 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               {syncState.hint || '未检测到 Neovim / Vim'}
             </span>
           ) : null}
-
-          {/* Follow cursor toggle (when Neovim RPC is connected) */}
-          {syncState?.editor === 'nvim' && syncState.status === 'connected' && onToggleFollow && (
-            <button
-              type="button"
-              data-testid="file-viewer-follow-toggle"
-              aria-pressed={followEnabled}
-              title={followEnabled ? '已开启跟随光标，点击暂停' : '已暂停跟随光标，点击恢复'}
-              onClick={onToggleFollow}
-              className={`inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium transition-colors ${
-                followEnabled
-                  ? 'bg-primary/15 text-primary hover:bg-primary/20'
-                  : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-              }`}
-            >
-              {followEnabled ? (
-                <Link2 className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <Link2Off className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>{followEnabled ? '跟随光标' : '暂停跟随'}</span>
-            </button>
-          )}
 
           {/* Terminal Edit CTA (strictly omitted for Image / PDF / Video / Audio / Binary) */}
           {canOpenInTerminal && !(syncState?.editor === 'nvim' && syncState.status === 'connected') && (
@@ -788,7 +822,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                     <span>终端定位</span>
                   </button>
                 )}
-                {state.kind === 'markdown' && (
+                {!showEditor && state.kind === 'markdown' && (
                   <button
                     type="button"
                     data-testid="file-viewer-toggle-raw-md"
@@ -849,7 +883,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                     className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
                   >
                     <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span>新标签只读打开</span>
+                    <span>在新标签打开</span>
                   </button>
                 )}
               </div>
@@ -859,9 +893,36 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       </header>
       )}
 
-      {/* Main Scrollable Content Region */}
+      {/* Keep each PTY mounted across node switches, Markdown, Git and media previews. */}
+      {editor.panes.map((pane) => {
+        const visible = showEditor && editor.view?.id === pane.id;
+        return (
+          <div
+            key={pane.id}
+            data-testid="file-viewer-neovim"
+            data-node-id={pane.nodeId}
+            hidden={!visible}
+            className="min-h-0 flex-1 overflow-hidden"
+          >
+            <Suspense fallback={<PixelBusyMatrix />}>
+              <EditorShell
+                project={pane.project}
+                nodeId={pane.nodeId}
+                terminalId={pane.id}
+                command={pane.command}
+                isPlainShell
+                isActive={visible && isActive}
+                autoFocusOnActivate
+                showHeader={false}
+                onComplete={() => editor.exit(pane.nodeId, pane.id)}
+              />
+            </Suspense>
+          </div>
+        );
+      })}
+      {!(showEditor && editor.view?.id) && (
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {showLoading ? (
+        {showLoading || showEditor ? (
           <div
             role="status"
             data-testid="file-viewer-loading"
@@ -1039,6 +1100,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 });

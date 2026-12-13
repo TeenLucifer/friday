@@ -363,6 +363,7 @@ export function createEditorSyncService(options: EditorSyncServiceOptions = {}) 
       });
       return {
         available: true,
+        supportsJumpAck: true,
         editor: 'nvim',
         command,
         ipcAddress,
@@ -389,7 +390,7 @@ export function createEditorSyncService(options: EditorSyncServiceOptions = {}) 
         editor: 'vim',
         command,
         normalizedPath,
-        hint: '未检测到 Neovim，已自动降级为 Vim（支持首次跳行与保存刷新；安装 Neovim 可开启双向光标跟随）',
+        hint: '当前节点仅安装了 Vim，未检测到 Neovim。',
       };
     }
 

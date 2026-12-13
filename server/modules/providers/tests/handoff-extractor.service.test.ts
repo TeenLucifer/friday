@@ -213,7 +213,7 @@ describe('handoff-extractor.service (CR-5 deterministic digest & security)', () 
 
   it('redacts fmat1 actor tokens, Bearer tokens, API keys, GitHub/AWS tokens, PEM keys, and URL/env secrets', () => {
     const actorToken = mintMcpActorToken(
-      { peerId: 'node-test', agentId: 'eng-3', role: '工程全栈' },
+      { peerId: 'node-test', agentId: 'eng-3', isCoordinator: false },
       'super-secret-master-key-for-test',
     );
     const sample = [
@@ -344,7 +344,7 @@ describe('handoff-extractor.service (CR-5 deterministic digest & security)', () 
       assert.equal(digest.sourceTranscriptPath, piFile);
       assert.ok(digest.markdown.includes('测试 Pi 路径发现'));
       assert.ok(digest.markdown.includes('已找到 Pi 会话'));
-      assert.ok(digest.markdown.includes(`- Raw Transcript (read on demand only): \`${piFile}\``));
+      assert.ok(digest.markdown.includes(`- Raw Transcript (mandatory, read-only): \`${piFile}\``));
       assert.ok(digest.byteLength <= HANDOFF_MAX_BYTES);
     } finally {
       await fs.rm(fakeHome, { recursive: true, force: true });

@@ -93,7 +93,7 @@ function makeAgent(overrides: Partial<AgentRecord>): AgentRecord {
     nodeId: 'local',
     nodeName: 'MacBook Air',
     name: '阿尔宙斯',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: 'sess-local',
     avatarPokemonId: 493,
@@ -123,7 +123,7 @@ beforeEach(() => {
   });
 
   mocks.agentsListTemplates.mockImplementation(async () =>
-    jsonResponse({ globalTemplate: null, roleTemplates: [] }),
+    jsonResponse({ globalTemplate: null }),
   );
   mocks.listChannels.mockImplementation(async () =>
     jsonResponse({

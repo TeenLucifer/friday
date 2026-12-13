@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-
 import type { Database } from 'better-sqlite3';
 
 import { getConnection, getDefaultLocalPeerId } from '@/modules/database/connection.js';
@@ -8,7 +6,6 @@ import type {
   AgentAssignedTaskSummary,
   AgentProjectSummary,
   AgentStatus,
-  AgentTemplateKind,
   AgentTemplateRecord,
   AgentTemplatesPayload,
   ProjectMemberRecord,
@@ -20,9 +17,6 @@ import type {
 
 /** Canonical primary key for the single global agent prompt template in `workbench_agent_templates`. */
 export const GLOBAL_AGENT_TEMPLATE_ID = '__global__';
-
-/** Marker stored in `app_config` once initial default templates have been seeded so user deletions stay respected. */
-export const TEMPLATES_SEEDED_CONFIG_KEY = 'workbench_agent_templates_seeded_v1';
 
 /** Default global agent collaboration & kanban rules seeded into `workbench_agent_templates`. */
 export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
@@ -54,46 +48,11 @@ export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
   '     - 严禁写入任何明文 API Key / Token / 密码。',
 ].join('\n');
 
-/** Default 3 core role templates seeded once on fresh/upgraded installations. */
-export const DEFAULT_ROLE_AGENT_TEMPLATES: ReadonlyArray<{
-  roleName: string;
-  sortOrder: number;
-  content: string;
-}> = [
-  {
-    roleName: '工程全栈',
-    sortOrder: 10,
-    content: '负责前端、后端、桌面端、数据库与工程基建的端到端设计与实现；遵循模块边界，保证接口兼容与数据一致性，交付前自测类型检查、Lint 与自动化单测。',
-  },
-  {
-    roleName: '算法全栈',
-    sortOrder: 20,
-    content: '负责模型调研、数据与评测管线、训练/推理优化、部署上板及量化指标对比的端到端闭环；实验记录需包含可复现参数、同口径基准对比与结论沉淀。',
-  },
-  {
-    roleName: '项目验收',
-    sortOrder: 30,
-    content: '负责需求澄清、项目拆解与排期协同、进度与风险跟踪、核心链路回归与边界场景测试、验收把控及结项文档沉淀，确保高质量交付闭环。',
-  },
-];
-
-/** Builds a stable `workbench_agent_templates.id` for a role template (`role:<slug-or-hash>`). */
-export function buildRoleTemplateId(roleName: string): string {
-  const trimmed = roleName.trim();
-  const asciiSlug = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-  const hash = crypto.createHash('sha1').update(trimmed).digest('hex').slice(0, 10);
-  return asciiSlug ? `role:${asciiSlug}-${hash.slice(0, 6)}` : `role:${hash}`;
-}
-
 type AgentRow = {
   id: string;
   node_id: string;
   name: string;
-  role: string;
+  is_coordinator: number;
   provider: string;
   model?: string | null;
   reasoning_effort?: string | null;
@@ -172,7 +131,7 @@ type ProjectMemberRow = {
   joined_at: string;
   unbound_at: string | null;
   agent_name?: string | null;
-  agent_role?: string | null;
+  agent_is_coordinator?: number | null;
   agent_provider?: string | null;
   agent_session_id?: string | null;
   agent_avatar_pokemon_id?: number | null;
@@ -206,20 +165,16 @@ type AgentAssignedTaskRow = {
 
 type AgentTemplateRow = {
   id: string;
-  kind: AgentTemplateKind;
-  role_name: string;
   content: string;
-  sort_order: number;
   created_at: string;
   updated_at: string;
-  agent_count?: number;
 };
 
 export type CreateWorkbenchAgentDbInput = {
   id: string;
   nodeId?: string;
   name: string;
-  role?: string;
+  isCoordinator?: boolean;
   provider?: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -237,7 +192,6 @@ export type CreateWorkbenchAgentDbInput = {
 
 export type UpdateWorkbenchAgentDbPatch = {
   name?: string;
-  role?: string;
   provider?: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -262,7 +216,6 @@ export type RecordSessionTokensResult = {
 export type ListWorkbenchAgentsDbOptions = {
   nodeId?: string;
   includeArchived?: boolean;
-  role?: string;
   query?: string;
 };
 
@@ -334,7 +287,7 @@ function mapAgentRow(row: AgentRow): WorkbenchAgentDbRecord {
     id: row.id,
     nodeId: row.node_id,
     name: row.name,
-    role: row.role,
+    isCoordinator: row.is_coordinator === 1,
     provider: row.provider,
     model: normalizeOptionalText(row.model),
     reasoningEffort: normalizeOptionalText(row.reasoning_effort),
@@ -367,7 +320,7 @@ function mapProjectMemberRow(row: ProjectMemberRow): ProjectMemberRecord {
             id: row.agent_id,
             nodeId: row.agent_node_id,
             name: row.agent_name!,
-            role: row.agent_role ?? 'general',
+            isCoordinator: row.agent_is_coordinator === 1,
             provider: row.agent_provider ?? 'agy',
             sessionId: row.agent_session_id ?? null,
             avatarPokemonId: row.agent_avatar_pokemon_id ?? null,
@@ -383,11 +336,7 @@ function mapProjectMemberRow(row: ProjectMemberRow): ProjectMemberRecord {
 function mapTemplateRow(row: AgentTemplateRow): AgentTemplateRecord {
   return {
     id: row.id,
-    kind: row.kind,
-    roleName: row.role_name,
     content: row.content,
-    sortOrder: row.sort_order,
-    ...(typeof row.agent_count === 'number' ? { agentCount: row.agent_count } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -396,11 +345,9 @@ function mapTemplateRow(row: AgentTemplateRow): AgentTemplateRecord {
 /**
  * Creates a SQLite repository for `workbench_agents`, `workbench_project_members`,
  * and `workbench_agent_templates`, supporting FRIDAY 2.0 person=session records,
- * two-layer templates, and Project <-> Agent bidirectional lookups.
+ * one shared template, and Project <-> Agent bidirectional lookups.
  */
 export function createWorkbenchAgentsRepository(resolveDb: () => Database = getConnection) {
-  let memorySeeded = false;
-
   const hasTable = (db: Database, tableName: string): boolean =>
     Boolean(
       db
@@ -411,60 +358,8 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
   const ensureDefaultTemplatesSeeded = (): void => {
     const db = resolveDb();
     if (!hasTable(db, 'workbench_agent_templates')) return;
-
-    let alreadySeeded = memorySeeded;
-    if (hasTable(db, 'app_config')) {
-      const marker = db
-        .prepare('SELECT value FROM app_config WHERE key = ?')
-        .get(TEMPLATES_SEEDED_CONFIG_KEY) as { value?: string } | undefined;
-      if (marker?.value === '1') {
-        alreadySeeded = true;
-        memorySeeded = true;
-      }
-    }
-
-    const countRow = db
-      .prepare('SELECT COUNT(*) AS cnt FROM workbench_agent_templates')
-      .get() as { cnt: number };
-
-    if (alreadySeeded) {
-      const hasGlobal = db
-        .prepare('SELECT 1 AS found FROM workbench_agent_templates WHERE id = ?')
-        .get(GLOBAL_AGENT_TEMPLATE_ID) as { found: number } | undefined;
-      if (!hasGlobal) {
-        db.prepare(`
-          INSERT OR IGNORE INTO workbench_agent_templates (id, kind, role_name, content, sort_order)
-          VALUES (?, 'global', '', ?, 0)
-        `).run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
-      }
-      return;
-    }
-
-    const runTx = db.transaction(() => {
-      db.prepare(`
-        INSERT OR IGNORE INTO workbench_agent_templates (id, kind, role_name, content, sort_order)
-        VALUES (?, 'global', '', ?, 0)
-      `).run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
-
-      if (countRow.cnt === 0) {
-        const insertRole = db.prepare(`
-          INSERT OR IGNORE INTO workbench_agent_templates (id, kind, role_name, content, sort_order)
-          VALUES (?, 'role', ?, ?, ?)
-        `);
-        for (const tpl of DEFAULT_ROLE_AGENT_TEMPLATES) {
-          insertRole.run(buildRoleTemplateId(tpl.roleName), tpl.roleName, tpl.content, tpl.sortOrder);
-        }
-      }
-
-      if (hasTable(db, 'app_config')) {
-        db.prepare(`
-          INSERT INTO app_config (key, value) VALUES (?, '1')
-          ON CONFLICT(key) DO UPDATE SET value = '1'
-        `).run(TEMPLATES_SEEDED_CONFIG_KEY);
-      }
-    });
-    runTx();
-    memorySeeded = true;
+    db.prepare('INSERT OR IGNORE INTO workbench_agent_templates (id, content) VALUES (?, ?)')
+      .run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
   };
   const hasAgent = (id: string): boolean => {
     const db = resolveDb();
@@ -511,14 +406,10 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     if (!options.includeArchived) {
       clauses.push("status <> 'archived'");
     }
-    if (options.role?.trim()) {
-      clauses.push('lower(role) = ?');
-      params.push(options.role.trim().toLowerCase());
-    }
     if (options.query?.trim()) {
       const pattern = `%${options.query.trim().toLowerCase()}%`;
-      clauses.push('(lower(id) LIKE ? OR lower(name) LIKE ? OR lower(role) LIKE ?)');
-      params.push(pattern, pattern, pattern);
+      clauses.push('(lower(id) LIKE ? OR lower(name) LIKE ?)');
+      params.push(pattern, pattern);
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -541,7 +432,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
 
     db.prepare(`
       INSERT INTO workbench_agents (
-        id, node_id, name, role, provider, model, reasoning_effort, session_id,
+        id, node_id, name, is_coordinator, provider, model, reasoning_effort, session_id,
         avatar_pokemon_id, exp_tokens, session_token_snapshots_json, everstone,
         workspace_dir, launch_cwd, status, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -549,7 +440,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       input.id,
       nId,
       input.name.trim(),
-      input.role?.trim() || 'general',
+      input.isCoordinator === true ? 1 : 0,
       input.provider?.trim() || 'agy',
       normalizeOptionalText(input.model),
       normalizeOptionalText(input.reasoningEffort),
@@ -599,7 +490,6 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     db.prepare(`
       UPDATE workbench_agents
       SET name = ?,
-          role = ?,
           provider = ?,
           model = ?,
           reasoning_effort = ?,
@@ -615,7 +505,6 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       WHERE id = ?
     `).run(
       patch.name !== undefined ? patch.name.trim() : existing.name,
-      patch.role !== undefined ? (patch.role.trim() || 'general') : existing.role,
       patch.provider !== undefined ? (patch.provider.trim() || 'agy') : existing.provider,
       patch.model !== undefined ? normalizeOptionalText(patch.model) : normalizeOptionalText(existing.model),
       patch.reasoningEffort !== undefined
@@ -813,7 +702,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
         SELECT
           m.project_node_id, m.project_id, m.agent_id, m.agent_node_id,
           m.member_role, m.joined_at, m.unbound_at,
-          a.name AS agent_name, a.role AS agent_role, a.provider AS agent_provider,
+          a.name AS agent_name, a.is_coordinator AS agent_is_coordinator, a.provider AS agent_provider,
           a.session_id AS agent_session_id, a.avatar_pokemon_id AS agent_avatar_pokemon_id,
           a.workspace_dir AS agent_workspace_dir, a.launch_cwd AS agent_launch_cwd,
           a.status AS agent_status
@@ -867,7 +756,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
         SELECT
           m.project_node_id, m.project_id, m.agent_id, m.agent_node_id,
           m.member_role, m.joined_at, m.unbound_at,
-          a.name AS agent_name, a.role AS agent_role, a.provider AS agent_provider,
+          a.name AS agent_name, a.is_coordinator AS agent_is_coordinator, a.provider AS agent_provider,
           a.session_id AS agent_session_id, a.avatar_pokemon_id AS agent_avatar_pokemon_id,
           a.workspace_dir AS agent_workspace_dir, a.launch_cwd AS agent_launch_cwd,
           a.status AS agent_status
@@ -923,7 +812,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
         SELECT
           m.project_node_id, m.project_id, m.agent_id, m.agent_node_id,
           m.member_role, m.joined_at, m.unbound_at,
-          a.name AS agent_name, a.role AS agent_role, a.provider AS agent_provider,
+          a.name AS agent_name, a.is_coordinator AS agent_is_coordinator, a.provider AS agent_provider,
           a.session_id AS agent_session_id, a.avatar_pokemon_id AS agent_avatar_pokemon_id,
           a.workspace_dir AS agent_workspace_dir, a.launch_cwd AS agent_launch_cwd,
           a.status AS agent_status
@@ -1163,154 +1052,26 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     const nowIso = new Date().toISOString();
     return {
       id: GLOBAL_AGENT_TEMPLATE_ID,
-      kind: 'global',
-      roleName: '',
       content: DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT,
-      sortOrder: 0,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
   };
 
-  const getRoleTemplateByName = (roleName: string): AgentTemplateRecord | null => {
-    ensureDefaultTemplatesSeeded();
-    const db = resolveDb();
-    const trimmed = roleName.trim();
-    if (!trimmed) return null;
-    const row = db
-      .prepare(`
-        SELECT
-          t.*,
-          (
-            SELECT COUNT(*) FROM workbench_agents a
-            WHERE a.status <> 'archived' AND a.role = t.role_name
-          ) AS agent_count
-        FROM workbench_agent_templates t
-        WHERE t.kind = 'role' AND t.role_name = ?
-        LIMIT 1
-      `)
-      .get(trimmed) as AgentTemplateRow | undefined;
-    return row ? mapTemplateRow(row) : null;
-  };
-
-  const getTemplates = (): AgentTemplatesPayload => {
-    ensureDefaultTemplatesSeeded();
-    const db = resolveDb();
-    const globalTemplate = getGlobalTemplate();
-    const roleRows = db
-      .prepare(`
-        SELECT
-          t.*,
-          (
-            SELECT COUNT(*) FROM workbench_agents a
-            WHERE a.status <> 'archived' AND a.role = t.role_name
-          ) AS agent_count
-        FROM workbench_agent_templates t
-        WHERE t.kind = 'role'
-        ORDER BY t.sort_order ASC, t.role_name ASC
-      `)
-      .all() as AgentTemplateRow[];
-    return {
-      globalTemplate,
-      roleTemplates: roleRows.map(mapTemplateRow),
-    };
-  };
+  const getTemplates = (): AgentTemplatesPayload => ({ globalTemplate: getGlobalTemplate() });
 
   const updateGlobalTemplate = (content: string): AgentTemplateRecord => {
     ensureDefaultTemplatesSeeded();
     const db = resolveDb();
     const nowIso = new Date().toISOString();
     db.prepare(`
-      INSERT INTO workbench_agent_templates (id, kind, role_name, content, sort_order, created_at, updated_at)
-      VALUES (?, 'global', '', ?, 0, ?, ?)
+      INSERT INTO workbench_agent_templates (id, content, created_at, updated_at)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         content = excluded.content,
         updated_at = excluded.updated_at
     `).run(GLOBAL_AGENT_TEMPLATE_ID, content, nowIso, nowIso);
     return getGlobalTemplate();
-  };
-
-  const createRoleTemplate = (input: {
-    roleName: string;
-    content: string;
-    sortOrder?: number;
-  }): AgentTemplateRecord => {
-    ensureDefaultTemplatesSeeded();
-    const db = resolveDb();
-    const roleName = input.roleName.trim();
-    const nowIso = new Date().toISOString();
-    const sortOrder = typeof input.sortOrder === 'number' && Number.isFinite(input.sortOrder)
-      ? Math.floor(input.sortOrder)
-      : 100;
-    let id = buildRoleTemplateId(roleName);
-    const existingById = db
-      .prepare('SELECT 1 AS found FROM workbench_agent_templates WHERE id = ?')
-      .get(id) as { found: number } | undefined;
-    if (existingById) {
-      id = `${id}-${crypto.randomBytes(2).toString('hex')}`;
-    }
-
-    db.prepare(`
-      INSERT INTO workbench_agent_templates (id, kind, role_name, content, sort_order, created_at, updated_at)
-      VALUES (?, 'role', ?, ?, ?, ?, ?)
-    `).run(id, roleName, input.content, sortOrder, nowIso, nowIso);
-
-    return getRoleTemplateByName(roleName)!;
-  };
-
-  const updateRoleTemplate = (
-    roleName: string,
-    patch: {
-      newRoleName?: string;
-      content?: string;
-      sortOrder?: number;
-      syncExistingAgents?: boolean;
-    },
-  ): AgentTemplateRecord | null => {
-    ensureDefaultTemplatesSeeded();
-    const db = resolveDb();
-    const existing = db
-      .prepare("SELECT * FROM workbench_agent_templates WHERE kind = 'role' AND role_name = ? LIMIT 1")
-      .get(roleName.trim()) as AgentTemplateRow | undefined;
-    if (!existing) return null;
-
-    const nextRoleName = patch.newRoleName !== undefined ? patch.newRoleName.trim() : existing.role_name;
-    const nextContent = patch.content !== undefined ? patch.content : existing.content;
-    const nextSortOrder = typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder)
-      ? Math.floor(patch.sortOrder)
-      : existing.sort_order;
-    const nowIso = new Date().toISOString();
-
-    const runTx = db.transaction(() => {
-      db.prepare(`
-        UPDATE workbench_agent_templates
-        SET role_name = ?,
-            content = ?,
-            sort_order = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(nextRoleName, nextContent, nextSortOrder, nowIso, existing.id);
-
-      if (nextRoleName !== existing.role_name && patch.syncExistingAgents !== false) {
-        db.prepare(`
-          UPDATE workbench_agents
-          SET role = ?, updated_at = ?
-          WHERE role = ?
-        `).run(nextRoleName, nowIso, existing.role_name);
-      }
-    });
-    runTx();
-
-    return getRoleTemplateByName(nextRoleName);
-  };
-
-  const deleteRoleTemplate = (roleName: string): boolean => {
-    ensureDefaultTemplatesSeeded();
-    const db = resolveDb();
-    const info = db
-      .prepare("DELETE FROM workbench_agent_templates WHERE kind = 'role' AND role_name = ?")
-      .run(roleName.trim());
-    return info.changes > 0;
   };
 
   const hasHandoffColumns = (db: Database): boolean => {
@@ -1376,6 +1137,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
   const consumePendingHandoff = (
     agentId: string,
     maxAttempts = 1,
+    expectedPath?: string,
   ): ConsumePendingHandoffResult => {
     const cleanId = agentId.trim();
     const limit = Math.max(1, Math.floor(maxAttempts));
@@ -1396,7 +1158,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       }
       const pendingPath = row.pending_handoff_path?.trim() || null;
       const attempts = normalizeNonNegativeInt(row.pending_handoff_attempts);
-      if (!pendingPath) {
+      if (!pendingPath || (expectedPath !== undefined && expectedPath !== pendingPath)) {
         return { consumed: false, handoffPath: null, attempts };
       }
       if (attempts >= limit) {
@@ -1462,6 +1224,34 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     return mapAgentSessionHistoryRow(row);
   };
 
+  // A reset applies even when the agent has not yet bound a new native session.
+  // Use insertion order for this boundary so equal timestamps cannot resurrect old sessions.
+  const listResumeCandidates = (agentId: string, nodeId: string, provider: string): AgentSessionHistoryDbRecord[] => {
+    const db = resolveDb();
+    if (!hasTable(db, 'agent_session_history')) return [];
+    const rows = db.prepare(`
+      SELECT * FROM agent_session_history
+      WHERE agent_id = ? AND node_id = ? AND provider = ? AND switch_reason = 'engine_switch'
+        AND id > COALESCE((SELECT MAX(id) FROM agent_session_history
+          WHERE agent_id = ? AND node_id = ? AND switch_reason = 'manual_reset'), 0)
+      ORDER BY ended_at DESC, id DESC
+    `).all(agentId, nodeId, provider, agentId, nodeId) as AgentSessionHistoryRow[];
+    return rows.map(mapAgentSessionHistoryRow);
+  };
+
+  // Keep transcript locations local. A pending handoff can only refer to the last switch
+  // for the current agent on this node, never a path supplied by a client or the digest.
+  const getHandoffSource = (agentId: string, pendingPath: string): AgentSessionHistoryDbRecord | null => {
+    const row = resolveDb().prepare(`
+      SELECT h.* FROM agent_session_history h JOIN workbench_agents a
+        ON a.id = h.agent_id AND a.node_id = h.node_id
+      WHERE a.id = ? AND a.pending_handoff_path = ? AND a.status = 'active'
+      ORDER BY h.id DESC LIMIT 1
+    `).get(agentId, pendingPath) as AgentSessionHistoryRow | undefined;
+    return row?.switch_reason === 'engine_switch' && (row.handoff_path ?? row.transcript_path) === pendingPath
+      ? mapAgentSessionHistoryRow(row) : null;
+  };
+
   const listAgentSessionHistory = (options: {
     agentId: string;
     nodeId?: string;
@@ -1480,7 +1270,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
         ? db
             .prepare(
               `SELECT * FROM agent_session_history
-               WHERE agent_id = ? AND node_id = ?
+               WHERE agent_id = ? AND node_id = ? AND session_id <> ''
                ORDER BY ended_at DESC, id DESC
                LIMIT ?`,
             )
@@ -1488,7 +1278,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
         : db
             .prepare(
               `SELECT * FROM agent_session_history
-               WHERE agent_id = ?
+               WHERE agent_id = ? AND session_id <> ''
                ORDER BY ended_at DESC, id DESC
                LIMIT ?`,
             )
@@ -1512,6 +1302,28 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     clearPendingHandoff,
     insertAgentSessionHistory,
     listAgentSessionHistory,
+    // Atomically publish a switch and its local handoff only if synchronous PTY admission succeeds.
+    commitAgentSwitch: (apply: () => void) => resolveDb().transaction(apply)(),
+    // Fresh discovery must exclude all historical bindings, including pre-reset and off-page rows.
+    isKnownCodexSession: (sessionId: string, nodeId: string): boolean => {
+      const db = resolveDb();
+      const node = normalizeNodeId(nodeId);
+      return (hasTable(db, 'workbench_agents') && Boolean(db.prepare(
+        "SELECT 1 FROM workbench_agents WHERE node_id = ? AND provider = 'codex' AND session_id = ? COLLATE NOCASE LIMIT 1",
+      ).get(node, sessionId))) || (hasTable(db, 'agent_session_history') && Boolean(db.prepare(
+        "SELECT 1 FROM agent_session_history WHERE node_id = ? AND provider = 'codex' AND session_id = ? COLLATE NOCASE LIMIT 1",
+      ).get(node, sessionId)));
+    },
+    listResumeCandidates,
+    getHandoffSource,
+    // A resumed binding stays strict across restarts, including after the handoff was delivered.
+    getBoundResumeRecord: (agentId: string, provider: string) => {
+      if (!hasTable(resolveDb(), 'agent_session_history')) return null;
+      const agent = getAgent(agentId);
+      if (!agent?.sessionId || agent.provider !== provider || agent.status !== 'active') return null;
+      return listResumeCandidates(agentId, agent.nodeId, provider)
+        .find((record) => record.sessionId === agent.sessionId) ?? null;
+    },
     hasProjectMembershipRecord,
     bindProjectMember,
     unbindProjectMember,
@@ -1525,11 +1337,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     ensureDefaultTemplatesSeeded,
     getTemplates,
     getGlobalTemplate,
-    getRoleTemplateByName,
     updateGlobalTemplate,
-    createRoleTemplate,
-    updateRoleTemplate,
-    deleteRoleTemplate,
   };
 }
 

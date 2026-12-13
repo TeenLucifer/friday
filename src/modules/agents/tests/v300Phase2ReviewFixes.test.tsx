@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { useEffect } from 'react';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 
 import { AgentsProvider, useAgents } from '@/modules/agents/AgentsContext';
@@ -74,7 +74,7 @@ function makeJsonResponse(data: unknown, status = 200): Response {
 function makeAgent(overrides: Partial<AgentRecord> & Pick<AgentRecord, 'id' | 'nodeId' | 'name'>): AgentRecord {
   return {
     nodeName: overrides.nodeId,
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: null,
     avatarPokemonId: 1,
@@ -103,8 +103,8 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (agents)', () => {
     mockAgentsUpdate.mockReset();
     mockAgentsListTemplates.mockReset().mockResolvedValue(
       makeJsonResponse({
-        globalTemplate: { id: 'global', kind: 'global', roleName: '', content: '# Global', sortOrder: 0 },
-        roleTemplates: [],
+        globalTemplate: { id: 'global', content: '# Global', sortOrder: 0 },
+
       }),
     );
   });
@@ -113,23 +113,15 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (agents)', () => {
     cleanup();
   });
 
-  test('P1-5: renameRoleGroup updates only online nodes and never calls remote update or optimistically mutates offline remote agents', async () => {
+  test('no role mutation is exposed for either local or mirrored employees', async () => {
     const initialAgents: AgentRecord[] = [
-      makeAgent({ id: 'mac-1', nodeId: 'peer-mac', name: 'Mac 工程', role: '工程全栈' }),
-      makeAgent({ id: 'win-1', nodeId: 'peer-win', name: 'Win 工程', role: '工程全栈' }),
-      makeAgent({ id: 'linux-off-1', nodeId: 'peer-linux', name: 'Linux 离线工程', role: '工程全栈' }),
+      makeAgent({ id: 'mac-1', nodeId: 'peer-mac', name: 'Mac 工程', isCoordinator: false }),
+      makeAgent({ id: 'win-1', nodeId: 'peer-win', name: 'Win 工程', isCoordinator: false }),
+      makeAgent({ id: 'linux-off-1', nodeId: 'peer-linux', name: 'Linux 离线工程', isCoordinator: false }),
     ];
 
     let serverAgents = [...initialAgents];
     mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: serverAgents }));
-    mockAgentsUpdate.mockImplementation(async (agentId: string, patch: { role?: string }, nodeId?: string) => {
-      serverAgents = serverAgents.map((item) =>
-        item.id === agentId && (!nodeId || item.nodeId === nodeId)
-          ? { ...item, role: patch.role ?? item.role }
-          : item,
-      );
-      return makeJsonResponse({ ok: true });
-    });
 
     const ctxRef: { current: ReturnType<typeof useAgents> | null } = { current: null };
     function Probe() {
@@ -150,26 +142,8 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (agents)', () => {
       assert.equal(ctxRef.current?.agents.length, 3);
     });
 
-    await act(async () => {
-      await ctxRef.current!.renameRoleGroup('工程全栈', '全栈架构');
-    });
-
-    // Only peer-mac (local => undefined) and online peer-win received api.agents.update; offline peer-linux was skipped!
-    assert.equal(mockAgentsUpdate.mock.calls.length, 2);
-    assert.deepEqual(
-      mockAgentsUpdate.mock.calls.map((c) => [c[0], c[1], c[2]]),
-      [
-        ['mac-1', { role: '全栈架构' }, undefined],
-        ['win-1', { role: '全栈架构' }, 'peer-win'],
-      ],
-    );
-
-    const macAgent = ctxRef.current!.agents.find((a) => a.id === 'mac-1');
-    const winAgent = ctxRef.current!.agents.find((a) => a.id === 'win-1');
-    const linuxAgent = ctxRef.current!.agents.find((a) => a.id === 'linux-off-1');
-    assert.equal(macAgent?.role, '全栈架构');
-    assert.equal(winAgent?.role, '全栈架构');
-    assert.equal(linuxAgent?.role, '工程全栈');
+    assert.equal('renameRoleGroup' in ctxRef.current!, false);
+    assert.equal(mockAgentsUpdate.mock.calls.length, 0);
   });
 
   test('P2-2: AgentTemplatesModal renders cleanly with canonical selfPeerId without local literal key fallback', async () => {

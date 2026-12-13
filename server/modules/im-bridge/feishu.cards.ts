@@ -38,19 +38,16 @@ export type FeishuInboundMention = {
 export const MAX_FEISHU_CARD_MARKDOWN_CHARS = 3_800;
 
 /**
- * Resolves the Feishu card header color template from sender type, message kind, and agent role:
+ * Resolves the Feishu card header color template from sender type, message kind, and project membership:
  * - Error / `system_fallback` -> red
  * - Coordinator (`总控` / owner) -> blue
- * - PM (`pm` / 项目经理 / 产品经理) -> orange
- * - Engineering (`工程`) -> indigo
- * - Algorithm (`算法`) -> purple
- * - Operations / QA (`运营` / `验收`) -> turquoise
+ * - Project PM -> orange, other employees -> indigo
  * - Desktop user echo -> grey
  */
 export function resolveFeishuCardHeaderTemplate(options: {
   senderType: GroupMessageRecord['senderType'];
   kind?: GroupMessageRecord['kind'];
-  role?: string | null;
+  isCoordinator?: boolean;
   memberRole?: string | null;
 }): FeishuCardHeaderTemplate {
   if (options.kind === 'system_fallback' || options.senderType === 'system') {
@@ -59,31 +56,11 @@ export function resolveFeishuCardHeaderTemplate(options: {
   if (options.senderType === 'user') {
     return 'grey';
   }
-  if (options.senderType === 'owner') {
+  if (options.senderType === 'owner' || options.isCoordinator) {
     return 'blue';
   }
 
-  const combinedRole = `${options.role ?? ''} ${options.memberRole ?? ''}`.toLowerCase();
-  if (combinedRole.includes('总控')) {
-    return 'blue';
-  }
-  if (
-    options.memberRole?.trim().toLowerCase() === 'pm'
-    || /\bpm\b/.test(combinedRole)
-    || combinedRole.includes('产品')
-    || combinedRole.includes('项目经理')
-  ) {
-    return 'orange';
-  }
-  if (combinedRole.includes('工程') || combinedRole.includes('前端') || combinedRole.includes('后端') || combinedRole.includes('全栈开发')) {
-    return 'indigo';
-  }
-  if (combinedRole.includes('算法') || combinedRole.includes('模型') || combinedRole.includes('训练') || combinedRole.includes('ai')) {
-    return 'purple';
-  }
-  if (combinedRole.includes('运营') || combinedRole.includes('宣传') || combinedRole.includes('验收') || combinedRole.includes('测试')) {
-    return 'turquoise';
-  }
+  if (options.memberRole?.trim().toLowerCase() === 'pm') return 'orange';
   return 'indigo';
 }
 
@@ -128,15 +105,15 @@ export function splitMarkdownForFeishuCards(
 export function buildOutboundFeishuCards(options: {
   message: GroupMessageRecord;
   senderDisplayName: string;
-  roleLabel?: string | null;
+  isCoordinator?: boolean;
   memberRole?: string | null;
   nodeTag?: string | null;
 }): FeishuInteractiveCard[] {
-  const { message, senderDisplayName, roleLabel, memberRole, nodeTag } = options;
+  const { message, senderDisplayName, isCoordinator, memberRole, nodeTag } = options;
   const template = resolveFeishuCardHeaderTemplate({
     senderType: message.senderType,
     kind: message.kind,
-    role: roleLabel,
+    isCoordinator,
     memberRole,
   });
 
@@ -147,9 +124,7 @@ export function buildOutboundFeishuCards(options: {
   if (memberRole?.trim().toLowerCase() === 'pm') {
     badges.push('PM');
   }
-  if (roleLabel?.trim() && roleLabel.trim() !== 'PM') {
-    badges.push(roleLabel.trim());
-  }
+  if (isCoordinator) badges.push('总控');
   if (nodeTag?.trim()) {
     badges.push(nodeTag.trim());
   }

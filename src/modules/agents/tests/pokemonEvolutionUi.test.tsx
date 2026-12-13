@@ -68,7 +68,7 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
     isLoading: false,
     error: null,
     globalTemplate: null,
-    roleTemplates: [],
+
     isLoadingTemplates: false,
     refreshTemplates: mockRefreshTemplates,
     membersByProjectKey: {},
@@ -78,7 +78,7 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
     updateAgent: mockUpdateAgent,
     toggleEverstone: mockToggleEverstone,
     evolveAgent: mockEvolveAgent,
-    renameRoleGroup: vi.fn(),
+
     refreshProjectMembers: vi.fn(),
     addProjectMember: vi.fn(),
     removeProjectMember: vi.fn(),
@@ -111,7 +111,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '工程 1 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-1',
     avatarPokemonId: 7, // 杰尼龟 -> #8 卡咪龟 @ Lv.16
@@ -176,7 +176,7 @@ test('TeamBoard and SidebarAgentsPanel render Lv badges (including Lv.100 gold),
   const maxLevelArceus = makeAgent({
     id: '_friday',
     name: '星期五',
-    role: '总控',
+    isCoordinator: true,
     avatarPokemonId: 493,
     expTokens: 400_000_000,
     exp: 180_000,

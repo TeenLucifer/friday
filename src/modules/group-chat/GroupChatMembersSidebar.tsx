@@ -218,7 +218,6 @@ type ParticipantWithAgentMeta = GroupChannelParticipant & {
 
 type MemberRecordWithMeta = GroupMemberRecord & {
   agentId?: string | null;
-  agentRole?: string | null;
   avatarPokemonId?: number | null;
 };
 
@@ -673,8 +672,7 @@ function buildGlobalNodeGroups(
     const resolvedAgentId = agentId || authMeta?.id?.trim() || null;
     const isOwner =
       member.role === 'owner'
-      || taskId === COORDINATOR_TASK_ID
-      || member.agentRole?.trim() === '总控';
+      || taskId === COORDINATOR_TASK_ID;
     const isAlive = !nodeOffline && Boolean(member.alive);
     const isBusy = isAlive && Boolean(member.busy);
     const status: SessionMemberItem['status'] = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';
@@ -706,7 +704,6 @@ function buildGlobalNodeGroups(
       key: itemKey,
       memberId: member.memberId?.trim() || (sessionId ? `${nodeId}:${taskId}:${sessionId}` : `${nodeId}:${taskId}`),
       agentId: resolvedAgentId,
-      agentRole: member.agentRole?.trim() || null,
       nodeId,
       nodeName: resolvedNodeName,
       taskId,
@@ -1390,7 +1387,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       ? rawLevel
       : null;
     const isMaxLevel = level === 100 || Boolean(authMeta?.isMaxLevel);
-    const roleLabel = authMeta?.role?.trim() || session.agentRole?.trim() || (session.isOwner ? '总控' : null);
+    const roleLabel = authMeta?.isCoordinator || session.isOwner ? '总控' : null;
     return { level, isMaxLevel, roleLabel };
   };
 

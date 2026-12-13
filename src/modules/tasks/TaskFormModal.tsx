@@ -268,7 +268,7 @@ export default function TaskFormModal({
             resolvedNodeName,
             platformByNodeId.get(normalizedNode),
           ),
-          badge: agent.role?.trim() || (isFridayAgent(agent) ? '总控' : undefined),
+          badge: isFridayAgent(agent) ? '总控' : undefined,
         };
       }),
     ];

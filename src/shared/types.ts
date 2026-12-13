@@ -918,7 +918,7 @@ export type AgentRecord = AgentProgressionFields & {
   nodeId: string;
   nodeName?: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   provider: string;
   sessionId: string | null;
   avatarPokemonId: number | null;

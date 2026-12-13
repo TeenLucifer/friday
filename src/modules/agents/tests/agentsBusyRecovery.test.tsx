@@ -59,7 +59,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'peer-mac-local',
     nodeName: 'MacBook',
     name: '工程 2 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     status: 'active',
     sessionId: 'sess-eng-2',
@@ -93,7 +93,7 @@ describe('AgentsContext busy -> idle recovery and stale-busy self-heal', () => {
     mocks.listAgents.mockReset();
     mocks.publishAgentsSnapshot.mockReset();
     mocks.listTemplates.mockReset().mockResolvedValue(
-      makeJsonResponse({ globalTemplate: null, roleTemplates: [] }),
+      makeJsonResponse({ globalTemplate: null }),
     );
   });
 

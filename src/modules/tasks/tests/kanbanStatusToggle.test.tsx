@@ -107,7 +107,7 @@ function makeTask(
           id: string;
           nodeId: string;
           name: string;
-          role: string;
+          isCoordinator: boolean;
           provider: string;
           sessionId: string | null;
           avatarPokemonId?: number | null;
@@ -201,7 +201,7 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
           id: '_friday',
           nodeId: 'local',
           name: '星期五',
-          role: '总控',
+          isCoordinator: true,
           provider: 'agy',
           sessionId: 'sess-pm',
           avatarPokemonId: 493,
@@ -217,7 +217,7 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
           id: 'agent-fe',
           nodeId: 'local',
           name: '前端同学',
-          role: '工程全栈',
+          isCoordinator: false,
           provider: 'agy',
           sessionId: 'sess-fe',
           avatarPokemonId: 658,
@@ -346,7 +346,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
           nodeId: 'node-win',
           nodeName: 'Win工作机',
           name: '训练专家',
-          role: '算法全栈',
+          isCoordinator: false,
           provider: 'codex',
           sessionId: 'sess-win',
           avatarPokemonId: 149,
@@ -361,7 +361,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
           nodeId: 'local',
           nodeName: '测试用户的MacBook Air',
           name: '前端同学',
-          role: '工程全栈',
+          isCoordinator: false,
           provider: 'agy',
           sessionId: 'sess-fe',
           avatarPokemonId: 658,
@@ -376,7 +376,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
           nodeId: 'local',
           nodeName: '测试用户的MacBook Air',
           name: '星期五',
-          role: '总控',
+          isCoordinator: true,
           provider: 'agy',
           sessionId: 'sess-friday',
           avatarPokemonId: 493,
@@ -407,7 +407,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
   fireEvent.click(screen.getByTestId('task-form-status-select-option-in_review'));
   assert.equal(statusSelect.getAttribute('data-value'), 'in_review');
 
-  // Open PM FridaySelect: verifies MAC before WIN, canonical role order (总控 -> 工程全栈 -> 算法全栈), and right-side role badges.
+  // Group by host with the coordinator first.
   fireEvent.click(pmSelect);
   const pmMenu = screen.getByTestId('task-form-pm-select-menu');
   const pmGroups = Array.from(pmMenu.querySelectorAll('[data-select-group]')).map((el) =>
@@ -419,7 +419,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
   );
   assert.deepEqual(pmOptionValues, ['', 'local:_friday', 'local:agent-fe', 'node-win:agent-win']);
   const fePmOption = screen.getByTestId('task-form-pm-select-option-local:agent-fe');
-  assert.equal(fePmOption.querySelector('[data-option-badge]')?.textContent, '工程全栈');
+  assert.equal(fePmOption.querySelector('[data-option-badge]'), null);
   assert.equal(
     fePmOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
     '658',

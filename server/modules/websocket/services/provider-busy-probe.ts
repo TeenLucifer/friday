@@ -467,11 +467,13 @@ function startPeriodicSessionDiscoveryTracker(
         homeDir: options?.homeDir,
         env: options?.env,
         excludeSessionIds,
+        acceptFreshCodexSession: options?.acceptFreshCodexSession,
       });
       if (discovered && !stopped) {
+        onSessionId(discovered);
+        if (options?.isAlreadyBound && !options.isAlreadyBound()) return;
         bound = true;
         stop();
-        onSessionId(discovered);
       }
     } catch {
       // Best-effort polling; retry on next tick.

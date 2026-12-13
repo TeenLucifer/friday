@@ -49,12 +49,12 @@ export function usePublishedAgentsSnapshot(): readonly AgentRecord[] {
 /** Identifies coordinator (`总控` / `_friday`) entries which must never be deleted via context menus. */
 export function isCoordinatorMemberLike(target: {
   isOwner?: boolean;
-  role?: string | null;
+  isCoordinator?: boolean;
   agentId?: string | null;
   taskId?: string | null;
 }): boolean {
   if (target.isOwner) return true;
-  if (target.role?.trim() === '总控') return true;
+  if (target.isCoordinator) return true;
   if (target.taskId?.trim() === COORDINATOR_TASK_ID) return true;
   if (target.agentId?.trim() === COORDINATOR_TASK_ID) return true;
   return false;
@@ -263,9 +263,9 @@ export function findMatchingAgentRecord(
   if (isOwner) {
     const coordinator =
       agents.find(
-        (a) => normalizePeerId(a.nodeId) === normNode && a.role?.trim() === '总控' && a.status !== 'archived',
+        (a) => normalizePeerId(a.nodeId) === normNode && a.isCoordinator && a.status !== 'archived',
       )
-      ?? agents.find((a) => normalizePeerId(a.nodeId) === normNode && a.role?.trim() === '总控');
+      ?? agents.find((a) => normalizePeerId(a.nodeId) === normNode && a.isCoordinator);
     if (coordinator) return coordinator;
   }
   return null;

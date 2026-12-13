@@ -17,6 +17,8 @@ import {
   HANDOFF_START_MARKER,
   hasRawConversationRecords,
   parseProviderTranscriptTurns,
+  readHandoffSource,
+  readSessionPreview,
 } from '@/modules/agents/services/handoff-extractor.service.js';
 import { isManagedRulesMirrorContent } from '@/modules/agents/services/rules-sync.service.js';
 import {
@@ -96,7 +98,8 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
           steps.push('3:extract_handoff');
           const md = `# Session Handoff Digest (${input.fromProvider} -> ${input.targetProvider})\n\n完成旧会话工作。\n`;
           const bytes = Buffer.byteLength(md, 'utf8');
-          const tp = '/Users/secret-home/.gemini/brain/sess-agy-1/transcript.jsonl';
+          const tp = path.join(root, 'transcript.jsonl');
+          await fs.writeFile(tp, JSON.stringify({ type: 'USER_INPUT', content: '独有原文' }));
           return {
             provider: 'agy',
             sessionId: input.sessionId,
@@ -131,7 +134,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       const created = await service.createAgent({
         id: 'eng-switch',
         name: '切换测试员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-agy-1',
         skipSessionBootstrap: true,
@@ -191,7 +194,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       }
 
       // Verify session history sanitizes absolute disk paths to filenames only
-      const historyRes = service.listAgentSessionHistory(created.id);
+      const historyRes = await service.listAgentSessionHistory(created.id);
       assert.equal(historyRes.history.length, 1);
       const entry = historyRes.history[0];
       assert.equal(entry.provider, 'agy');
@@ -213,6 +216,8 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-switch-guards-'));
     const { db, agentsRepository, tasksRepository } = createTestEnvDb();
     try {
+      const busySource = path.join(root, 'busy.jsonl');
+      await fs.writeFile(busySource, JSON.stringify({ type: 'USER_INPUT', content: '执行中' }));
       let releaseFirstStop!: () => void;
       const firstStopEntered = new Promise<void>((resolve) => {
         releaseFirstStop = resolve;
@@ -263,7 +268,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
         extractHandoff: async (input) => ({
           provider: 'agy',
           sessionId: input.sessionId,
-          sourceTranscriptPath: null,
+          sourceTranscriptPath: busySource,
           turnCountIncluded: 0,
           bytes: 9,
           truncated: false,
@@ -278,7 +283,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       await service.createAgent({
         id: 'eng-busy',
         name: '忙碌测试员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-busy-1',
         skipSessionBootstrap: true,
@@ -357,6 +362,8 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-switch-silent-'));
     const { db, agentsRepository, tasksRepository } = createTestEnvDb();
     try {
+      const silentSource = path.join(root, 'silent.jsonl');
+      await fs.writeFile(silentSource, JSON.stringify({ type: 'user', message: { role: 'user', content: '原文独有标记-新建' } }));
       const dispatchedPrompts: string[] = [];
       const service = createAgentsService({
         workbenchRoot: root,
@@ -371,7 +378,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
         extractHandoff: async (input) => ({
           provider: 'claude',
           sessionId: input.sessionId,
-          sourceTranscriptPath: null,
+          sourceTranscriptPath: silentSource,
           turnCountIncluded: 1,
           bytes: 36,
           truncated: false,
@@ -396,7 +403,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       await service.createAgent({
         id: 'eng-silent',
         name: '静默员工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'claude',
         sessionId: 'sess-old-claude',
         skipSessionBootstrap: true,
@@ -412,6 +419,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       assert.equal(dispatchedPrompts.length, 1);
       assert.ok(silentResult.handoffPath);
       assert.ok(dispatchedPrompts[0].includes(HANDOFF_START_MARKER));
+      assert.ok(dispatchedPrompts[0].includes('原文独有标记-新建'));
       assert.ok(dispatchedPrompts[0].includes(HANDOFF_END_MARKER));
       assert.ok(dispatchedPrompts[0].includes(silentResult.handoffPath));
       assert.ok(dispatchedPrompts[0].includes(path.join(silentResult.agent.workspaceDir, 'AGENTS.md')));
@@ -428,7 +436,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       await service.createAgent({
         id: 'eng-silent-fresh',
         name: '全新静默员工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: null,
         skipSessionBootstrap: true,
@@ -451,11 +459,17 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       assert.equal(freshResult.agent.sessionId, 'sess-new-gemini');
 
       // Backward compatibility: `wakeForHandoff: false` still does NOT dispatch any background turn.
+      const oldClaude = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = root;
+      await fs.mkdir(path.join(root, 'projects'), { recursive: true });
+      await fs.copyFile(silentSource, path.join(root, 'projects', 'sess-new-gemini.jsonl'));
       const coldResult = await service.switchAgentProvider('eng-silent-fresh', {
         targetProvider: 'codex',
         generateHandoff: false,
         wakeForHandoff: false,
       });
+      if (oldClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = oldClaude;
       assert.equal(coldResult.wakeDispatched, false);
       assert.equal(dispatchedPrompts.length, 2);
     } finally {
@@ -469,6 +483,11 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-data-gate1-'));
     const prevDataDir = process.env.FRIDAY_DATA_DIR;
     process.env.FRIDAY_DATA_DIR = dataDir;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = dataDir;
+    const ocDir = path.join(dataDir, 'opencode', 'storage', 'message', 'sess-zero-tokens');
+    await fs.mkdir(ocDir, { recursive: true });
+    await fs.writeFile(path.join(ocDir, 'first.json'), JSON.stringify({ role: 'user', content: '工作内容' }));
     const { db, agentsRepository, tasksRepository } = createTestEnvDb();
     registerHandoffDigestExtractor(createAdapterHandoffDigestExtractor());
     try {
@@ -488,7 +507,7 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       const created = await service.createAgent({
         id: 'eng-oc-clean',
         name: 'OpenCode清理员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'opencode',
         sessionId: 'sess-zero-tokens',
         skipSessionBootstrap: true,
@@ -538,6 +557,8 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       await assert.rejects(() => fs.access(ocConfigPath2), 'P0-3: deleteAgent must sweep all provider private configs');
     } finally {
       registerHandoffDigestExtractor(null);
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
       if (prevDataDir === undefined) {
         delete process.env.FRIDAY_DATA_DIR;
       } else {
@@ -849,7 +870,7 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
       await service.createAgent({
         id: 'eng-warn',
         name: '告警测试员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-broken-schema',
         skipSessionBootstrap: true,
@@ -877,7 +898,7 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
       await service.createAgent({
         id: 'eng-ok',
         name: '成功测试员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-valid-agy',
         skipSessionBootstrap: true,
@@ -912,8 +933,8 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
     await fs.writeFile(
       validRawPath,
       [
-        JSON.stringify({ type: 'USER_INPUT', userInput: { items: [{ text: '继续修单测' }] } }),
-        JSON.stringify({ type: 'PLANNER_RESPONSE', plannerResponse: { response: '好的，准备验证。' } }),
+        JSON.stringify({ type: 'USER_INPUT', content: '继续修单测' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', response: '好的，准备验证。' }),
       ].join('\n'),
       'utf8',
     );
@@ -951,7 +972,7 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
       await service.createAgent({
         id: 'eng-busy-restore',
         name: '打字保护员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-busy-restore',
         skipSessionBootstrap: true,
@@ -974,7 +995,7 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
       await service.createAgent({
         id: 'eng-async-abort',
         name: '异步恢复员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-async-abort',
         skipSessionBootstrap: true,
@@ -1001,7 +1022,7 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
       await service.createAgent({
         id: 'eng-batch-pin',
         name: '批次隔离员',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-batch-1',
         skipSessionBootstrap: true,
@@ -1044,6 +1065,7 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
         generateHandoff: false,
         wakeForHandoff: false,
       });
+      await fs.writeFile(validRawPath, JSON.stringify({ type: 'user', message: { role: 'user', content: '新一批正文' } }));
       agentsRepository.updateAgent('eng-batch-pin', {
         sessionId: 'sess-batch-2',
         updatedAt: new Date().toISOString(),
@@ -1069,4 +1091,374 @@ describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard war
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+});
+
+describe('native session resume and mandatory outgoing transcript', () => {
+  it('round trips the exact native ID, rejects stale history, rolls back failed admission, and preserves the original body', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-native-switch-'));
+    const { db, agentsRepository, tasksRepository } = createTestEnvDb();
+    const oldAgy = process.env.ANTIGRAVITY_CLI_DIR;
+    const oldCodex = process.env.CODEX_HOME;
+    process.env.ANTIGRAVITY_CLI_DIR = root;
+    process.env.CODEX_HOME = root;
+    const agyId = 'a0a00000-0000-4000-8000-000000000001';
+    const codexId = 'c0c00000-0000-4000-8000-000000000002';
+    const agyPath = path.join(root, 'brain', agyId, '.system_generated', 'logs', 'transcript.jsonl');
+    const codexPath = path.join(root, 'sessions', 'rollout-' + codexId + '.jsonl');
+    const marker = 'BODY-ONLY-MIDDLE-98261';
+    const calls: DispatchManagedPtyInput[] = [];
+    let stops = 0;
+    let mode: 'ok' | 'wrong' | 'throw' | 'busy' = 'ok';
+    const service = createAgentsService({
+      workbenchRoot: root, nodeId: 'node-local-test', agentsRepository, tasksRepository,
+      broadcast: () => undefined, listAllPtySnapshots: () => [], switchFlushDelayMs: 0,
+      isProviderInstalled: () => true, collectSessionTokens: async () => 0,
+      stopManagedPtysForAgent: async () => { stops += 1; return { stoppedCount: 0, ptyKeys: [] }; },
+      dispatchPty: (input) => {
+        calls.push(input);
+        if (mode === 'throw') throw new Error('simulated launch failure');
+        return {
+          status: mode === 'busy' ? 'busy' : 'created', ptyKey: 'fake-pty',
+          sessionId: mode === 'wrong' ? 'different-session' : input.sessionId || null,
+          provider: input.provider, cwd: input.cwd,
+        };
+      },
+    });
+    const app = express();
+    app.use(express.json());
+    app.use('/api/agents', createAgentsRouter(service));
+    const http = await startServer(app);
+    const url = http.baseUrl + '/api/agents/eng-resume';
+    const post = (resumeHistoryId: unknown) => fetch(url + '/switch-provider', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetProvider: 'agy', resumeHistoryId, wakeForHandoff: true }),
+    });
+    try {
+      await fs.mkdir(path.dirname(agyPath), { recursive: true });
+      await fs.mkdir(path.dirname(codexPath), { recursive: true });
+      const agyRaw = JSON.stringify({ type: 'USER_INPUT', content: '原引擎话题' });
+      await fs.writeFile(agyPath, agyRaw);
+      const agent = await service.createAgent({
+        id: 'eng-resume', name: '续接员', isCoordinator: false, provider: 'agy',
+        sessionId: agyId, skipSessionBootstrap: true,
+      });
+      const id = agent.id;
+      const history = (nodeId: string, agentId: string, provider: string) => String(agentsRepository.insertAgentSessionHistory({
+        agentId, nodeId, provider, sessionId: agyId, transcriptPath: agyPath,
+        switchReason: 'engine_switch', endedAt: '2025-01-01T00:00:00Z',
+      }).id);
+      const denied = [
+        history('other-node', id, 'agy'), history(agent.nodeId, 'other-agent', 'agy'),
+        history(agent.nodeId, id, 'claude'), history(agent.nodeId, id, 'agy'), '99999',
+      ];
+      const first = await service.switchAgentProvider(id, { targetProvider: 'codex', wakeForHandoff: true });
+      const historyId = first.historyRecord!.id;
+      assert.equal(first.agent.sessionId, null);
+      assert.ok(calls[0].prompt.includes('原引擎话题'));
+      const archivedId = 'c0c00000-0000-4000-8000-0000000000ab';
+      for (const owner of [id, 'other-agent']) {
+        const old = owner === id ? archivedId : archivedId.replace('ab', 'cd');
+        agentsRepository.insertAgentSessionHistory({
+          agentId: owner, nodeId: agent.nodeId, provider: 'codex', sessionId: old,
+          switchReason: 'engine_switch', endedAt: '2025-01-01T00:00:00Z',
+        });
+        calls[0].onSessionBound?.(old.toUpperCase());
+        assert.equal(service.readAgent(id)?.sessionId, null);
+      }
+      assert.equal(agentsRepository.isKnownCodexSession(archivedId, 'other-node'), false);
+      calls[0].onSessionBound?.(codexId);
+      calls[0].onSessionBound?.('wrong-id');
+      assert.equal(service.readAgent(id)?.sessionId, codexId);
+      const list = async () => {
+        const response = await fetch(url + '/session-history');
+        assert.equal(response.status, 200);
+        const data = await response.json() as { history: { id: string; canResume: boolean }[] };
+        assert.ok(!JSON.stringify(data).includes(root));
+        return data.history.filter((item) => item.canResume).map((item) => item.id);
+      };
+      for (let i = 0; i < 22; i += 1) {
+        agentsRepository.insertAgentSessionHistory({
+          agentId: id, nodeId: agent.nodeId, provider: 'pi', sessionId: 'recent-' + i,
+          transcriptPath: null, endedAt: '2030-01-01T00:00:00Z',
+        });
+      }
+      const limited = await service.listAgentSessionHistory(id, { limit: 20 });
+      assert.equal(limited.history.length, 20);
+      assert.ok(!limited.history.some((entry) => entry.id === historyId));
+      assert.deepEqual(await list(), [historyId]);
+      for (const invalid of [null, 0, '', '   ', {}, '1.1']) assert.equal((await post(invalid)).status, 400);
+      for (const bad of denied) assert.equal((await post(bad)).status, 422);
+      await fs.writeFile(agyPath, 'corrupt');
+      assert.deepEqual(await list(), []);
+      assert.equal((await post(historyId)).status, 422);
+      assert.equal(stops, 1);
+      await fs.writeFile(agyPath, agyRaw);
+      const missing = await post(historyId);
+      assert.equal(missing.status, 422);
+      assert.equal((await missing.json() as { code: string }).code, 'AGENT_HANDOFF_SOURCE_UNREADABLE');
+      assert.equal(service.readAgent(id)?.sessionId, codexId);
+      assert.equal(calls.length, 1);
+      const records = Array.from({ length: 22 }, (_, idx) => JSON.stringify({
+        type: 'response_item', payload: {
+          type: 'message', role: idx % 2 ? 'assistant' : 'user',
+          content: [{ type: idx % 2 ? 'output_text' : 'input_text', text: idx === 4 ? marker : '中途工作 ' + idx }],
+        },
+      }));
+      records.push(JSON.stringify({ type: 'response_item', payload: { type: 'reasoning', text: 'PRIVATE-OMIT' } }));
+      const meta = (nativeId: string) => JSON.stringify({ type: 'session_meta', payload: { id: nativeId } });
+      const digestDir = path.join(agent.workspaceDir, '.friday', 'handoff');
+      const before = await fs.readdir(digestDir);
+      await fs.writeFile(codexPath, [meta('foreign-native-session'), ...records].join('\n'));
+      assert.equal((await post(historyId)).status, 422);
+      assert.deepEqual(await fs.readdir(digestDir), before, 'foreign transcript must not produce any digest');
+      assert.equal(service.readAgent(id)?.sessionId, codexId);
+      assert.equal(calls.length, 1);
+      await fs.writeFile(codexPath, [meta(codexId), ...records].join('\n'));
+      for (const failure of ['throw', 'wrong', 'busy'] as const) {
+        mode = failure;
+        assert.equal((await post(historyId)).status, 422);
+        assert.equal(service.readAgent(id)?.sessionId, codexId);
+        assert.equal(service.readAgent(id)?.provider, 'codex');
+        assert.deepEqual(await list(), [historyId]);
+        assert.deepEqual(agentsRepository.listResumeCandidates(id, agent.nodeId, 'codex')
+          .map((entry) => entry.sessionId), [archivedId], 'rollback must preserve only the pre-existing archive');
+      }
+      mode = 'ok';
+      const resumed = await post(historyId);
+      assert.equal(resumed.status, 200);
+      const result = await resumed.json() as { agent: { sessionId: string }; handoffPath: string };
+      assert.equal(result.agent.sessionId, agyId);
+      const last = calls.at(-1)!;
+      assert.equal(last.sessionId, agyId);
+      assert.equal(last.requireResume, true);
+      assert.ok(last.prompt.includes(marker));
+      assert.ok(last.prompt.includes(codexPath));
+      assert.ok(!last.prompt.includes('PRIVATE-OMIT'));
+      assert.ok(!(await fs.readFile(result.handoffPath, 'utf8')).includes(marker));
+      assert.ok(!JSON.stringify(result).includes(marker));
+      last.onSessionBound?.('spurious');
+      assert.equal(service.readAgent(id)?.sessionId, agyId);
+      const codexHistoryId = (await list())[0];
+      assert.ok(codexHistoryId);
+      await fs.writeFile(codexPath, [meta('foreign'), ...records].join('\n'));
+      assert.deepEqual(await list(), []);
+      await assert.rejects(service.switchAgentProvider(id, {
+        targetProvider: 'codex', resumeHistoryId: codexHistoryId,
+      }), { code: 'AGENT_RESUME_UNAVAILABLE' });
+      assert.equal(service.readAgent(id)?.sessionId, agyId);
+      last.onInjectionAborted?.();
+      assert.equal(agentsRepository.getPendingHandoff(id).pendingHandoffPath, result.handoffPath);
+      await service.switchAgentProvider(id, { targetProvider: 'codex', generateHandoff: false });
+      calls[0].onSessionBound?.('late-old-batch');
+      assert.equal(service.readAgent(id)?.sessionId, null);
+      assert.equal(agentsRepository.getPendingHandoff(id).pendingHandoffPath, agyPath);
+      const beforeReset = (await list())[0];
+      assert.ok(beforeReset);
+      await service.resetAgentSession(id);
+      assert.deepEqual(await list(), []);
+      assert.equal((await post(beforeReset)).status, 422);
+      assert.equal(agentsRepository.getPendingHandoff(id).pendingHandoffPath, null);
+    } finally {
+      await http.close();
+      if (oldAgy === undefined) delete process.env.ANTIGRAVITY_CLI_DIR;
+      else process.env.ANTIGRAVITY_CLI_DIR = oldAgy;
+      if (oldCodex === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = oldCodex;
+      db.close();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+it('reads the original before the digest tail, strips controls and secrets, and rejects conflicting native IDs', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-native-body-'));
+  try {
+    const file = path.join(root, 'rollout-native.jsonl');
+    const line = JSON.stringify({ type: 'response_item', payload: {
+      type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ORIGINAL-ONLY\u001b[201~ FRIDAY_ACTOR_TOKEN=abcdefghijklmnopqrstuv' }],
+    } });
+    const ignored = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', data: 'x'.repeat(65536) } });
+    await fs.writeFile(file, [JSON.stringify({ type: 'session_meta', payload: { id: 'native' } }), line,
+      ...Array<string>(130).fill(ignored)].join('\n'));
+    const text = await readHandoffSource('codex', 'native', file);
+    assert.match(text, /ORIGINAL-ONLY/);
+    assert.doesNotMatch(text, /\x1b|abcdefghijklmnopqrstuv/);
+    for (const [provider, raw] of [
+      ['claude', { sessionId: 'foreign', type: 'user', message: { role: 'user', content: 'ignored' } }],
+      ['agy', { conversation_id: 'foreign', type: 'USER_INPUT', content: 'ignored' }],
+      ['pi', { type: 'session', id: 'foreign' }],
+      ['gemini', { sessionId: 'foreign', messages: [{ type: 'user', content: 'ignored' }] }],
+      ['opencode', { sessionID: 'foreign', role: 'user', content: 'ignored' }],
+    ] as const) {
+      await fs.writeFile(file, JSON.stringify(raw));
+      await assert.rejects(readHandoffSource(provider, 'native', file), /标识不匹配/);
+    }
+    await fs.writeFile(file, JSON.stringify({ type: 'compaction', summary: 'Only a summary' }));
+    await assert.rejects(readHandoffSource('pi', 'native', file), /正文/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it('lists every distinct resumable thread for the chosen provider and restores the exact off-page choice', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-history-list-'));
+  const { db, agentsRepository, tasksRepository } = createTestEnvDb();
+  const { CODEX_HOME, ANTIGRAVITY_CLI_DIR } = process.env;
+  process.env.CODEX_HOME = process.env.ANTIGRAVITY_CLI_DIR = root;
+  const id = 'history-owner';
+  const nodeId = 'node-local-test';
+  const source = 'a0a00000-0000-4000-8000-000000000009';
+  const calls: DispatchManagedPtyInput[] = [];
+  let installed = true;
+  let stops = 0;
+  let removeOnStop: string | null = null;
+  const service = createAgentsService({
+    workbenchRoot: root, nodeId, agentsRepository, tasksRepository, switchFlushDelayMs: 0,
+    listAllPtySnapshots: () => [], broadcast: () => undefined,
+    isProviderInstalled: () => installed, collectSessionTokens: async () => 0,
+    stopManagedPtysForAgent: async () => {
+      stops++;
+      if (removeOnStop) await fs.unlink(removeOnStop);
+      return { stoppedCount: 0, ptyKeys: [] };
+    },
+    dispatchPty(input) {
+      calls.push(input);
+      return { status: 'created', ptyKey: 'fake', sessionId: input.sessionId!, provider: input.provider, cwd: input.cwd };
+    },
+  });
+  const app = express();
+  app.use(express.json());
+  app.use('/api/agents', createAgentsRouter(service));
+  const http = await startServer(app);
+  const api = http.baseUrl + '/api/agents/' + id;
+  const list = async (query = '?provider=codex') => {
+    const res = await fetch(api + '/session-history' + query);
+    assert.equal(res.status, 200);
+    const body = await res.json() as Awaited<ReturnType<typeof service.listAgentSessionHistory>>;
+    assert.equal(body.agentId, id);
+    assert.doesNotMatch(JSON.stringify(body), /INJECTED|PRIVATE|401secret|friday:handoff|REDACTED/);
+    assert.ok(!JSON.stringify(body).includes(root));
+    return body.history;
+  };
+  const post = (resumeHistoryId: string) => fetch(api + '/switch-provider', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ targetProvider: 'codex', resumeHistoryId, wakeForHandoff: true, generateHandoff: false }),
+  });
+  const sid = (i: number) => 'c0c00000-0000-4000-8000-' + String(i).padStart(12, '0');
+  const file = (i: number) => path.join(root, 'sessions', 'rollout-' + sid(i) + '.jsonl');
+  const message = (role: string, text: string) => JSON.stringify({
+    type: 'response_item', payload: { type: 'message', role, content: [{ type: 'input_text', text }] },
+  });
+  const write = (i: number, nativeId = sid(i)) => fs.writeFile(file(i), [
+    JSON.stringify({ type: 'session_meta', payload: { id: nativeId } }),
+    message('user', '# AGENTS.md instructions for /Users/PRIVATE\n<INSTRUCTIONS>\nINJECTED\n</INSTRUCTIONS>'),
+    message('user', '最早的问题'),
+    message('assistant', 'PRIVATE'),
+    message('user', '\x1b[32m整理路线 ' + i + '\x1b[0m'),
+    message('user', '<!-- friday:handoff:start -->INJECTED<!-- friday:handoff:end -->'),
+    message('user', 'api_key=401secret'),
+    message('user', '继续'),
+    message('assistant', 'PRIVATE'),
+  ].join('\n'));
+  const archive = (i: number, extra = {}) => String(agentsRepository.insertAgentSessionHistory({
+    agentId: id, nodeId, provider: 'codex', sessionId: sid(i), transcriptPath: file(i),
+    endedAt: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString(), ...extra,
+  }).id);
+  try {
+    await fs.mkdir(path.join(root, 'sessions'));
+    const logs = path.join(root, 'brain', source, '.system_generated', 'logs');
+    await fs.mkdir(logs, { recursive: true });
+    await fs.writeFile(path.join(logs, 'transcript.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: '中间进度唯一标记' }));
+    await service.createAgent({ id, name: '历史列表', provider: 'agy', sessionId: source, skipSessionBootstrap: true });
+    await service.createAgent({ id: 'other', name: '其他人', provider: 'codex', sessionId: sid(95), skipSessionBootstrap: true });
+    await write(90);
+    const denied = [archive(90)];
+    archive(91, { provider: 'agy', switchReason: 'manual_reset' });
+    for (const i of [92, 93, 94, 95, 96]) await write(i);
+    denied.push(archive(92, { agentId: 'other' }), archive(93, { nodeId: 'other-node' }),
+      archive(94, { provider: 'claude' }), archive(95), archive(96), archive(97));
+    await write(96, sid(95));
+    const ids: string[] = [];
+    for (let i = 1; i <= 23; i++) {
+      await write(i);
+      ids.push(archive(i));
+    }
+    const duplicate = archive(5, { endedAt: '2026-12-01T00:00:00Z' });
+    denied.push(ids[4]);
+    ids.splice(4, 1);
+    ids.push(duplicate);
+    const history = await list();
+    assert.deepEqual(history.map((row) => row.id), [...ids].reverse());
+    assert.equal(history[0].preview, '整理路线 5');
+    assert.ok(history.every((row) => row.provider === 'codex' && row.agentId === id && row.nodeId === nodeId && row.canResume));
+    assert.equal(history.at(-1)?.preview, '整理路线 1');
+    assert.equal((await list('?limit=2')).length, 2);
+    assert.equal((await list('?provider=codex&limit=2')).length, 23);
+    assert.deepEqual(await list('?provider=pi'), []);
+    for (const invalid of ['', 'unsupported', 'codex&provider=agy']) {
+      assert.equal((await fetch(api + '/session-history?provider=' + invalid)).status, 400);
+    }
+    const probeFailure = createAgentsService({
+      workbenchRoot: root, nodeId, agentsRepository, tasksRepository,
+      probeProviders: async () => { throw new Error('probe unavailable'); },
+    });
+    await assert.rejects(probeFailure.listAgentSessionHistory(id, { provider: 'codex' }),
+      { code: 'AGENT_HISTORY_PROBE_FAILED', statusCode: 503 });
+    installed = false;
+    assert.deepEqual(await list(), []);
+    installed = true;
+    for (const key of denied) assert.equal((await post(key)).status, 422);
+    const chosen = ids[0];
+    await fs.unlink(file(1));
+    const missing = await post(chosen);
+    assert.equal(missing.status, 422);
+    assert.equal((await missing.json() as { code: string }).code, 'AGENT_RESUME_UNAVAILABLE');
+    assert.equal(stops, 0);
+    await write(1);
+    removeOnStop = file(1);
+    assert.equal((await post(chosen)).status, 422);
+    assert.equal(service.readAgent(id)?.sessionId, source);
+    assert.equal(calls.length, 0);
+    removeOnStop = null;
+    await write(1);
+    const restored = await post(chosen);
+    assert.equal(restored.status, 200);
+    assert.equal(service.readAgent(id)?.sessionId, sid(1));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sessionId, sid(1));
+    assert.equal(calls[0].requireResume, true);
+    assert.match(calls[0].prompt, /中间进度唯一标记/);
+    assert.ok(!calls[0].prompt.includes('整理路线'));
+    assert.deepEqual(await list(), []);
+  } finally {
+    await http.close();
+    if (CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = CODEX_HOME;
+    if (ANTIGRAVITY_CLI_DIR === undefined) delete process.env.ANTIGRAVITY_CLI_DIR;
+    else process.env.ANTIGRAVITY_CLI_DIR = ANTIGRAVITY_CLI_DIR;
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it('uses only a short meaningful user topic and rejects late native identity conflicts', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-preview-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'transcript.jsonl');
+  const preview = async (...lines: string[]) => {
+    await fs.writeFile(file, lines.map((content) => JSON.stringify({ type: 'USER_INPUT', content })).join('\n'));
+    return readSessionPreview('agy', 'local', file);
+  };
+  assert.equal(await preview('<USER_REQUEST>整理周报</USER_REQUEST><ADDITIONAL_METADATA>内部</ADDITIONAL_METADATA>',
+    '<system-reminder>\n内部注入\n</system-reminder>', '收到', 'Authorization: Bearer dummysecret'), '整理周报');
+  assert.equal(await preview('[项目群新消息 · 工程] 请求唤醒\n项目目录：PRIVATE\n- [20:31] [某人] 修复跳行'), '修复跳行');
+  assert.equal(await preview('password=private', 'token: 123', 'FRIDAY_ACTOR_TOKEN=secret', 'https://a/?token=abc'), null);
+  assert.equal(await preview('token is fake-test', '密钥是 fake-key', 'password:\nfake-secret'), null);
+  assert.equal(await preview('已核对行号', '[系统静默交接通知]\n请读取内部文件\n- 私有数据'), '已核对行号');
+  assert.equal(await preview('外观调整', '[项目群新消息 · 工程]\n请调用 send_group_message'), '外观调整');
+  assert.equal(await preview('找回话题 0123456789abcdef0123456789abcdef'), '找回话题');
+  assert.equal(await preview('🧭'.repeat(110)), '🧭'.repeat(79) + '…');
+  await fs.appendFile(file, '\n' + JSON.stringify({ type: 'USER_INPUT', conversationId: 'other', content: 'wrong' }));
+  await assert.rejects(readSessionPreview('agy', 'local', file), /标识不匹配/);
 });

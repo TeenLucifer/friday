@@ -99,7 +99,7 @@ function makeAgent(
   id: string,
   nodeId: string,
   name: string,
-  role: string,
+  isCoordinator: boolean,
   nodeName?: string,
 ): TaskAgentRecord {
   return {
@@ -107,7 +107,7 @@ function makeAgent(
     nodeId,
     nodeName,
     name,
-    role,
+    isCoordinator,
     provider: 'claude',
     sessionId: `sess-${nodeId}-${id}`,
     avatarPokemonId: id === '_friday' ? 493 : 25,
@@ -139,7 +139,7 @@ function makeMember(
       id: agent.id,
       nodeId: agent.nodeId,
       name: agent.name,
-      role: agent.role,
+      isCoordinator: agent.isCoordinator,
       provider: agent.provider,
       sessionId: agent.sessionId,
       avatarPokemonId: agent.avatarPokemonId,
@@ -276,9 +276,9 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to canonical a
 });
 
 test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer 星期五 options show distinct machine labels, and subtask assignee sends composite nodeId + agentId', async () => {
-  const fridayA = makeAgent('_friday', PEER_ALPHA, '星期五', '总控', 'MacBook A');
-  const fridayB = makeAgent('_friday', 'node-e2e-beta', '星期五', '总控', 'Win 节点 B');
-  const fridayC = makeAgent('_friday', 'node-e2e-gamma', '星期五', '总控', 'Linux 节点 C');
+  const fridayA = makeAgent('_friday', PEER_ALPHA, '星期五', true, 'MacBook A');
+  const fridayB = makeAgent('_friday', 'node-e2e-beta', '星期五', true, 'Win 节点 B');
+  const fridayC = makeAgent('_friday', 'node-e2e-gamma', '星期五', true, 'Linux 节点 C');
 
   let liveMembers: TaskProjectMemberRecord[] = [
     makeMember('cross-proj', PEER_ALPHA, fridayA, 'pm'),
@@ -569,6 +569,59 @@ test('v3 local-first mirror: TasksProvider hydrates from GET /api/tasks?scope=al
   assert.equal(createdPayloads[0]!.body.assigneeNodeId, 'node-e2e-beta');
 });
 
+test('remote project memory opens on the owner and ignores late same-id responses from another node', async () => {
+  const openTaskFile = vi.fn();
+  const drawer = (nodeId: string) => (
+    <TaskDetailDrawer
+      task={makeRemoteTask({ nodeId, taskDir: '', readmePath: '' })}
+      subtasks={[]}
+      availableAgents={[]}
+      availableRepos={[]}
+      workbenchRoot=""
+      activeNodeId={nodeId}
+      activeRepoDrawer={null}
+      repoGitSummaries={{}}
+      busySessionIds={new Set()}
+      workspaceActions={{ ...DEFAULT_WORKSPACE_ACTIONS, openTaskFile }}
+      onClose={vi.fn()}
+      onSelectTask={vi.fn()}
+      onToggleRepoByName={vi.fn()}
+      onToggleRepoDrawer={vi.fn()}
+      onUpdateTask={mockUpdateTask}
+      onUpdateTaskStatus={mockUpdateTaskStatus}
+      onCreateSubtask={mockCreateSubtask}
+      onRefreshTasks={mockRefreshTasks}
+    />
+  );
+  const beta = 'node-e2e-beta';
+  const gamma = 'node-e2e-gamma';
+  const response = (nodeId: string, taskDir: string) => jsonResponse({
+    task: makeRemoteTask({ nodeId, taskDir, files: [
+      { name: 'memory.md', path: `${taskDir}/memory.md`, relativePath: 'memory.md' },
+    ] }),
+  });
+  let release!: (value: Response) => void;
+  const pending = new Promise<Response>((resolve) => { release = resolve; });
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (url === `/api/nodes/${beta}/proxy/api/tasks/shared-proj`) return pending;
+    if (url === `/api/nodes/${gamma}/proxy/api/tasks/shared-proj`) return response(gamma, '/gamma/tasks/shared-proj');
+    return jsonResponse({ members: [] });
+  });
+  const { rerender } = render(drawer(beta));
+  assert.ok(mockAuthenticatedFetch.mock.calls.some(([url]) => url === `/api/nodes/${beta}/proxy/api/tasks/shared-proj`));
+  rerender(drawer(gamma));
+  const docs = await screen.findByTestId('drawer-overview-docs');
+  await act(async () => { release(response(beta, 'D:/tasks/shared-proj')); });
+  fireEvent.click(within(docs).getByTitle('memory.md'));
+  fireEvent.click(screen.getByTestId('task-summary-tab-artifacts'));
+  fireEvent.click(screen.getByTestId('drawer-task-file-memory.md'));
+  assert.deepEqual(openTaskFile.mock.calls, [
+    ['/gamma/tasks/shared-proj/memory.md', gamma],
+    ['/gamma/tasks/shared-proj/memory.md', gamma],
+  ]);
+  assert.ok(!mockAuthenticatedFetch.mock.calls.some(([url]) => String(url).startsWith('/api/tasks/')));
+});
+
 test('v3 offline read-only: TaskDetailDrawer displays offline banner, disables mutations, and skips remote member fetch when owner peer is offline', async () => {
   mockNodesState = [
     { id: PEER_ALPHA, name: 'Node A', displayName: 'MacBook A', status: 'online', isLocal: true, platform: 'darwin' },
@@ -578,9 +631,10 @@ test('v3 offline read-only: TaskDetailDrawer displays offline banner, disables m
   const offlineTask = makeRemoteTask({
     id: 'offline-proj',
     title: '离线节点只读项目',
+    taskDir: '', readmePath: '',
     nodeId: 'node-e2e-beta',
     members: [
-      makeMember('offline-proj', 'node-e2e-beta', makeAgent('_friday', 'node-e2e-beta', '星期五', '总控', 'Win 节点 B'), 'pm'),
+      makeMember('offline-proj', 'node-e2e-beta', makeAgent('_friday', 'node-e2e-beta', '星期五', true, 'Win 节点 B'), 'pm'),
     ],
   });
 

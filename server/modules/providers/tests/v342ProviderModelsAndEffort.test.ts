@@ -467,7 +467,7 @@ fi`,
     try {
       const baseCtx = {
         agentId: 'test-agent',
-        agentRole: '工程全栈',
+        isCoordinator: false,
         actorToken: 'fmat1.test.token',
         dispatchToken: 'dispatch-secret',
         serverPort: 3001,
@@ -567,7 +567,7 @@ fi`,
           body: JSON.stringify({
             id: 'codex-model-worker',
             name: '模型专员',
-            role: '工程全栈',
+            isCoordinator: false,
             provider: 'codex',
             model: 'gpt-6.3-astra',
             reasoningEffort: 'high',

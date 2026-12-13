@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Load environment variables before other imports execute.
 import './load-env.js';
+import crypto from 'crypto';
 import fs, { promises as fsPromises } from 'fs';
 import path from 'path';
 import os from 'os';
@@ -183,7 +184,20 @@ function wireCrossModuleHooks(modules: {
     );
     tasksModule.setSelfPeerIdResolver(() => nodesModule.service.getSelfId());
     tasksModule.setOnProjectMemberNewlyBound((payload) =>
-        groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
+        groupChatModule.coordinator
+            .wakeAgentForProjectOnboarding({
+                ...payload,
+                projectNodeId: nodesModule.service.getSelfId(),
+            })
+            .then(() => undefined),
+    );
+    tasksModule.setOnProjectMemberUnbound((payload) =>
+        groupChatModule.coordinator
+            .wakeAgentForProjectOffboarding({
+                ...payload,
+                unbindEventId: crypto.randomUUID(),
+            })
+            .then(() => undefined),
     );
 
     const recentlyProjectOnboardedAgents = new Map<string, number>();
@@ -206,6 +220,7 @@ function wireCrossModuleHooks(modules: {
                     ?? '';
                 if (!resolvedChannelId) return;
                 const wakeResult = await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
+                    projectNodeId: project.nodeId || selfPeerId,
                     projectId,
                     projectTitle: project.title,
                     projectDir: project.taskDir,

@@ -933,7 +933,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       matchesAnyFuzzyField(
         [
           item.displayName,
-          item.agentRole,
           item.taskTitle,
           item.taskId,
           item.agentId,
@@ -1483,9 +1482,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 || (candidate.isOwner
                   ? formatOwnerDisplayName(candidate.displayName)
                   : candidate.displayName);
-              const roleOrProject = candidate.isOwner
-                ? null
-                : (candidate.agentRole?.trim() || (labelText !== candidate.taskTitle ? candidate.taskTitle : null));
+              const projectLabel = !candidate.isOwner && labelText !== candidate.taskTitle ? candidate.taskTitle : null;
               const candidateNodeBadge = resolveNodeMachineBadge(
                 candidate.nodeId,
                 candidate.nodeName,
@@ -1495,7 +1492,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 candidateNodeBadge
                 && (!isLocalNode(candidate.nodeId, selfPeerId) || hasMultipleNodes),
               );
-              const subtitle = [roleOrProject, statusLabel].filter(Boolean).join(' · ');
+              const subtitle = [projectLabel, statusLabel].filter(Boolean).join(' · ');
               const testIdSuffix =
                 candidate.sessionId
                 || (candidate.agentId && candidate.agentId !== candidate.taskId ? candidate.agentId : 'task');
@@ -1525,7 +1522,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                   type="button"
                   data-testid={`chat-dm-candidate-${candidate.nodeId}-${candidate.taskId}-${testIdSuffix}`}
                   data-candidate-status={candidate.status}
-                  title={[labelText, roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ')}
+                  title={[labelText, projectLabel, candidate.nodeName, statusLabel].filter(Boolean).join(' · ')}
                   disabled={startingKey === candidate.key}
                   onMouseEnter={() => setPickerHighlightedIndex(index)}
                   onClick={() => void handlePickDmCandidate(candidate)}

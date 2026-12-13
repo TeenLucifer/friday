@@ -9,7 +9,6 @@ import {
   type AuthenticatedRequest,
   type McpActorIdentity,
 } from '@/modules/auth/index.js';
-import { isCoordinatorAgentId } from '@/modules/group-chat/index.js';
 import {
   PINNED_FRIDAY_TASK_ID,
   type TasksService,
@@ -26,7 +25,7 @@ const TASKS_MCP_INSTRUCTIONS = [
   '- Use `create_task` to create a project or break multi-step work down into 1-level subtasks (`parentId` + `assigneeAgentId`) with 5-state `status` and optional initial `members`. Ordinary worker agents passing `callerTaskId` (non-`_friday`) MUST specify `parentId` to create subtasks only.',
   '- Use `update_task` to update title, 5-state `status` (`todo` | `in_progress` | `in_review` | `done` | `archived`), priority, description, `assigneeAgentId`, or repos. Top-level projects can close directly to `archived` (and restore from `archived` back to `in_progress`) without requiring `done`; subtasks follow `todo` -> `in_progress` -> `in_review` -> `done`. Break multi-step tracking into 1-level subtasks via `create_task(parentId)` rather than legacy checklists.',
   '- Use `attach_task_artifact` to register key produced file/chart/model paths on a task.',
-  '- Use `list_agents`, `bind_project_member`, and `unbind_project_member` (or the dedicated `friday-agents` MCP for full Agent lifecycle & role discovery) to manage project members.',
+  '- Use `list_agents`, `bind_project_member`, and `unbind_project_member` (or the dedicated `friday-agents` MCP for full Agent lifecycle management) to manage project members.',
   '- Task deletion is intentionally NOT exposed via MCP and is restricted to manual human action in the web UI.',
 ].join('\n');
 
@@ -219,7 +218,7 @@ export function createTasksMcpServer(
           ],
         };
       }
-      const isCoord = isCoordinatorAgentId(callerActor.agentId, { role: callerActor.role });
+      const isCoord = callerActor.isCoordinator === true;
       const callerTaskId = args.callerTaskId?.trim() || '';
       if (callerTaskId) {
         const matchesActor =
@@ -398,16 +397,14 @@ export function createTasksMcpServer(
     {
       title: 'List Workbench Agents',
       description:
-        'List persistent FRIDAY 2.0 Agents (person = session) with their role, Pokémon avatar, personal workspace, bound active projects, and live alive/busy status.',
+        'List persistent FRIDAY 2.0 Agents (person = session) with their coordinator flag, Pokémon avatar, personal workspace, bound active projects, and live alive/busy status.',
       inputSchema: {
-        role: z.string().optional().describe('Optional role filter (e.g. "前端", "后端", "总控").'),
-        query: z.string().optional().describe('Case-insensitive substring search across agent id, name, and role.'),
+        query: z.string().optional().describe('Case-insensitive substring search across agent id and name.'),
         includeArchived: z.boolean().optional().describe('Include archived agents (default false).'),
       },
     },
     async (args) => {
       const agents = service.listAgentsLocal({
-        role: args.role,
         query: args.query,
         includeArchived: args.includeArchived,
       });
@@ -453,7 +450,7 @@ export function createTasksMcpServer(
     }
 
     // 1. Check active coordinator privilege (verified against DB if an agent record exists).
-    let isActiveCoordinator = isCoordinatorAgentId(callerActor.agentId, { role: callerActor.role });
+    let isActiveCoordinator = callerActor.isCoordinator === true;
     try {
       const agents = service.listAgentsLocal({ includeArchived: true });
       const dbRecord = agents.find(
@@ -464,10 +461,10 @@ export function createTasksMcpServer(
       if (dbRecord) {
         isActiveCoordinator =
           dbRecord.status === 'active'
-          && isCoordinatorAgentId(dbRecord.id, { role: dbRecord.role, nodeId: dbRecord.nodeId });
+          && dbRecord.isCoordinator === true;
       }
     } catch {
-      // Fallback to verified actor token role check when agent listing is unavailable.
+      // Fallback to verified actor token coordinator check when agent listing is unavailable.
     }
     if (isActiveCoordinator) {
       return { ok: true };

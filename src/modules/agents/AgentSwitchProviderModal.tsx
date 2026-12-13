@@ -7,8 +7,10 @@ import {
   AgentProviderSwitchError,
   isAgentBusyConfirmError,
   normalizeProviderProbeList,
+  normalizeSessionHistoryList,
   type AgentProviderProbeWithModels,
   type AgentRecord,
+  type AgentSessionHistoryEntry,
   type SupportedAgentProvider,
   type SwitchAgentProviderInput,
   type SwitchAgentProviderResult,
@@ -50,9 +52,217 @@ function getSwitchErrorMessage(err: unknown): string {
     if (err.code === 'SAME_PROVIDER') {
       return '目标引擎与当前引擎一致，无需切换';
     }
+    if (err.code === 'INVALID_RESUME_HISTORY_ID') {
+      return err.message || '无效的历史会话记录，请重新选择';
+    }
+    if (err.code === 'AGENT_RESUME_UNAVAILABLE') {
+      return err.message || '上次会话已失效或无法恢复，请重试或明确选择新建会话';
+    }
+    if (err.code === 'AGENT_HANDOFF_SOURCE_UNREADABLE') {
+      return err.message || '无法读取刚切出的会话正文，已保留原会话。请恢复原文后重试。';
+    }
+    if (err.code === 'AGENT_SESSION_CHANGED') {
+      return err.message || '会话已变更，请刷新后重试';
+    }
     return err.message || '引擎切换失败，请重试';
   }
   return err instanceof Error ? err.message : '引擎切换失败，请重试';
+}
+
+/** Error state blocking silent new-session fallback when history lookup fails or a selected cached session disappears mid-flow. */
+type HistoryErrorState = {
+  message: string;
+  /** When set, only applies while this target engine remains selected (cleared on switching to another engine). */
+  scopedProvider?: SupportedAgentProvider;
+};
+
+/** Tracks the user's or auto-locked history selection for the current target engine. */
+type SelectedHistoryChoice =
+  | { kind: 'auto' }
+  | { kind: 'history'; id: string }
+  | { kind: 'new'; explicit: boolean };
+
+const MAX_HISTORY_PREVIEW_CHARS = 36;
+
+/**
+ * Strictly parses a `GET /api/agents/:id/session-history` payload for the switch-engine modal.
+ * Returns `null` when the payload lacks a valid `history` array or contains malformed elements
+ * (e.g. `[null]`, `[{}]`, or missing required `id`/`provider`) so the modal never silently mistakes
+ * a broken response for "no resumable history".
+ */
+function parseSessionHistoryForSwitch(payload: unknown): AgentSessionHistoryEntry[] | null {
+  const body =
+    payload && typeof payload === 'object' && 'data' in payload && (payload as { data?: unknown }).data != null
+      ? (payload as { data: unknown }).data
+      : payload;
+
+  const rawList: unknown[] | null = Array.isArray(body)
+    ? body
+    : body && typeof body === 'object' && Array.isArray((body as { history?: unknown }).history)
+      ? ((body as { history: unknown[] }).history)
+      : null;
+  if (!rawList) {
+    return null;
+  }
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return null;
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || !rec.id.trim()) {
+      return null;
+    }
+    if (typeof rec.provider !== 'string' || !rec.provider.trim()) {
+      return null;
+    }
+  }
+  const normalized = normalizeSessionHistoryList(payload);
+  if (rawList.length > 0 && normalized.length !== rawList.length) {
+    return null;
+  }
+  return normalized;
+}
+
+/** Filters backend-verified (`canResume === true`) history records matching `(node, agent, targetProvider)` in server order, deduplicated by history ID and native session ID. */
+function filterResumableEntries(
+  entries: readonly AgentSessionHistoryEntry[],
+  targetProvider: SupportedAgentProvider | null,
+  agentId: string,
+  targetNode: string,
+  selfPeerId?: string,
+): AgentSessionHistoryEntry[] {
+  if (!targetProvider) return [];
+  const result: AgentSessionHistoryEntry[] = [];
+  const seenIds = new Set<string>();
+  const seenSessions = new Set<string>();
+  for (const entry of entries) {
+    if (entry.canResume !== true) continue;
+    if (entry.provider.trim().toLowerCase() !== targetProvider) continue;
+    if (entry.agentId && entry.agentId !== agentId) continue;
+    if (entry.nodeId && normalizePeerId(entry.nodeId, selfPeerId) !== targetNode) continue;
+    const cleanId = entry.id.trim();
+    const cleanSessionId = entry.sessionId?.trim() || '';
+    if (!cleanId || !cleanSessionId) continue;
+    const normSession = cleanSessionId.toLowerCase();
+    if (seenIds.has(cleanId) || seenSessions.has(normSession)) continue;
+    seenIds.add(cleanId);
+    seenSessions.add(normSession);
+    result.push(entry);
+  }
+  return result;
+}
+
+function sanitizeHistoryPreviewText(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      cleaned += ' ';
+      continue;
+    }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue;
+    cleaned += raw[i];
+  }
+  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= MAX_HISTORY_PREVIEW_CHARS) return collapsed;
+  return `${collapsed.slice(0, MAX_HISTORY_PREVIEW_CHARS)}…`;
+}
+
+function formatHistoryDateParts(iso: string): {
+  valid: boolean;
+  base: string;
+  withSeconds: string;
+} {
+  if (!iso) return { valid: false, base: '时间未知', withSeconds: '时间未知' };
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { valid: false, base: '时间未知', withSeconds: '时间未知' };
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const year = date.getFullYear();
+  const currentYear = new Date().getFullYear();
+  const datePrefix = year === currentYear
+    ? `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    : `${year}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const hms = `${hm}:${pad(date.getSeconds())}`;
+  return {
+    valid: true,
+    base: `${datePrefix} ${hm}`,
+    withSeconds: `${datePrefix} ${hms}`,
+  };
+}
+
+function shortSessionTag(entry: Pick<AgentSessionHistoryEntry, 'id' | 'sessionId'>): string {
+  // Use trailing alphanumeric chars because UUIDv7 IDs created close together share leading timestamp bits.
+  const compact = entry.sessionId?.replace(/[^a-zA-Z0-9]/g, '') || '';
+  if (compact.length >= 6) return compact.slice(-6).toLowerCase();
+  if (compact.length > 0) return compact.toLowerCase();
+  return entry.id;
+}
+
+/**
+ * Formats dropdown options so both collapsed trigger and expanded rows show date/time, topic,
+ * and deterministic disambiguation for missing or duplicate topics.
+ * Disambiguator short codes are placed immediately after date/time and BEFORE the topic so long
+ * topics truncated by the collapsed trigger never hide the distinguishing code.
+ */
+function buildResumableHistoryOptions(entries: readonly AgentSessionHistoryEntry[]): FridaySelectOption[] {
+  const items = entries.map((entry) => ({
+    entry,
+    topic: sanitizeHistoryPreviewText(entry.preview),
+    time: formatHistoryDateParts(entry.endedAt),
+    shortTag: shortSessionTag(entry),
+  }));
+
+  const baseTimeCounts = new Map<string, number>();
+  const topicCounts = new Map<string, number>();
+  for (const item of items) {
+    baseTimeCounts.set(item.time.base, (baseTimeCounts.get(item.time.base) ?? 0) + 1);
+    if (item.topic) {
+      topicCounts.set(item.topic, (topicCounts.get(item.topic) ?? 0) + 1);
+    }
+  }
+
+  const draftMeta = items.map((item) => {
+    const timeText =
+      item.time.valid && (baseTimeCounts.get(item.time.base) ?? 0) > 1
+        ? item.time.withSeconds
+        : item.time.base;
+    if (!item.topic) {
+      return {
+        timeText,
+        label: `${timeText} (${item.shortTag}) · 未命名会话`,
+      };
+    }
+    const isDuplicateTopic = (topicCounts.get(item.topic) ?? 0) > 1;
+    return {
+      timeText,
+      label: isDuplicateTopic
+        ? `${timeText} (${item.shortTag}) · ${item.topic}`
+        : `${timeText} · ${item.topic}`,
+    };
+  });
+
+  const labelCounts = new Map<string, number>();
+  for (const meta of draftMeta) {
+    labelCounts.set(meta.label, (labelCounts.get(meta.label) ?? 0) + 1);
+  }
+
+  const historyOptions: FridaySelectOption[] = items.map((item, idx) => {
+    const meta = draftMeta[idx]!;
+    const finalLabel = (labelCounts.get(meta.label) ?? 0) > 1
+      ? `${meta.timeText} (${item.shortTag}/#${item.entry.id}) · ${item.topic || '未命名会话'}`
+      : meta.label;
+    return {
+      value: item.entry.id,
+      label: finalLabel,
+    };
+  });
+
+  return [{ value: '', label: '新建会话' }, ...historyOptions];
 }
 
 type BusyConfirmSnapshot = {
@@ -60,6 +270,7 @@ type BusyConfirmSnapshot = {
   provider: SupportedAgentProvider;
   model: string;
   reasoningEffort: string;
+  resumeHistoryId: string | null;
 };
 
 type CachedProviderProbes = {
@@ -67,16 +278,42 @@ type CachedProviderProbes = {
   cachedAt: number;
 };
 
+type CachedSessionHistory = {
+  entries: AgentSessionHistoryEntry[];
+  provider: string;
+  sessionId: string | null;
+  updatedAt: string;
+  cachedAt: number;
+};
+
 // Module-level per-node probe cache so reopening the switch-engine modal renders cached
 // engines & model dropdowns immediately while silently refreshing in the background.
 const availableProvidersCacheByNode = new Map<string, CachedProviderProbes>();
 
-/** Test-only helper to clear the per-node available-provider probe cache between unit tests. */
-export function __resetAvailableProvidersCacheForTests(): void {
-  availableProvidersCacheByNode.clear();
+// Module-level per-(node, agent, targetProvider) session-history cache stamped by `(provider, sessionId, updatedAt)` so
+// reopening the modal for the unchanged agent renders immediately while silently refreshing.
+const sessionHistoryCacheByAgentProvider = new Map<string, CachedSessionHistory>();
+
+function getHistoryCacheKey(nodeId: string, agentId: string, targetProvider: SupportedAgentProvider): string {
+  return `${nodeId}:${agentId}:${targetProvider}`;
 }
 
-/** Modal for hot-swapping an Agent's underlying coding CLI engine with automatic silent handoff & busy-interrupt confirmation. */
+function invalidateAgentHistoryCache(nodeId: string, agentId: string): void {
+  const prefix = `${nodeId}:${agentId}:`;
+  for (const key of sessionHistoryCacheByAgentProvider.keys()) {
+    if (key.startsWith(prefix)) {
+      sessionHistoryCacheByAgentProvider.delete(key);
+    }
+  }
+}
+
+/** Test-only helper to clear the per-node probe cache and per-agent history cache between unit tests. */
+export function __resetAvailableProvidersCacheForTests(): void {
+  availableProvidersCacheByNode.clear();
+  sessionHistoryCacheByAgentProvider.clear();
+}
+
+/** Used by `AgentDetailDrawer` to hot-swap an Agent's coding CLI engine with automatic silent handoff, optional resume of the target engine's last valid session, and 409 busy confirmation. */
 export default function AgentSwitchProviderModal({
   open,
   agent,
@@ -107,12 +344,201 @@ export default function AgentSwitchProviderModal({
   targetProviderRef.current = targetProvider;
   const [targetModel, setTargetModel] = useState<string>('');
   const [targetReasoningEffort, setTargetReasoningEffort] = useState<string>('');
+  // Archived session-history entries for the selected target engine, used to populate the `历史会话` dropdown.
+  const [sessionHistory, setSessionHistory] = useState<AgentSessionHistoryEntry[]>([]);
+  const sessionHistoryRef = useRef<AgentSessionHistoryEntry[]>([]);
+  // Key (`nodeId:agentId:targetProvider`) of the currently loaded history snapshot so switching engines
+  // immediately treats history as pending until the new target engine's response arrives.
+  const [loadedHistoryKey, setLoadedHistoryKey] = useState<string | null>(null);
+  // True while an initial, per-engine, or manual session-history fetch is in flight; disables submission to prevent racing past history defaults.
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  // True while a warm-cache background session-history refresh is in flight; keeps cached UI visible while blocking submit until freshness is verified.
+  const [silentRefreshingHistory, setSilentRefreshingHistory] = useState(false);
+  // Non-null when session-history lookup failed or a selected cached session disappeared mid-flow; blocks silent new-session submission.
+  const [historyError, setHistoryError] = useState<HistoryErrorState | null>(null);
+  // Explicit user opt-in to create a fresh session despite a history error; resets on engine switch, refresh, or reopen.
+  const [confirmedNewOnHistoryError, setConfirmedNewOnHistoryError] = useState(false);
+  // Locked or user-selected history choice for the current target engine; preserved across same-target refresh/retry and reset only on target switch/reopen.
+  const [selectedHistoryChoice, setSelectedHistoryChoice] = useState<SelectedHistoryChoice>({ kind: 'auto' });
+  const selectedHistoryChoiceRef = useRef<SelectedHistoryChoice>({ kind: 'auto' });
   const [submitting, setSubmitting] = useState(false);
   const [busyConfirm, setBusyConfirm] = useState<BusyConfirmSnapshot | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Marks when the current error came from a resume attempt so the alert clarifies no silent fallback occurred.
+  const [resumeFailedHint, setResumeFailedHint] = useState(false);
 
   const probeSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+  const submitSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
+  const openIdentityRef = useRef<string | null>(null);
+  const lastRequestedHistoryProviderRef = useRef<SupportedAgentProvider | null>(null);
+
+  const loadSessionHistory = useCallback(
+    async (forProvider: SupportedAgentProvider, options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (nodeOffline) {
+        setLoadingHistory(false);
+        setSilentRefreshingHistory(false);
+        return;
+      }
+      const seq = ++historySeqRef.current;
+      lastRequestedHistoryProviderRef.current = forProvider;
+      const expectedAgentId = agent.id;
+      const expectedNode = targetNode;
+      const expectedProvider = currentProvider;
+      const expectedSessionId = agent.sessionId ?? null;
+      const expectedUpdatedAt = agent.updatedAt ?? '';
+      const cacheKey = getHistoryCacheKey(expectedNode, expectedAgentId, forProvider);
+      if (silent) {
+        setSilentRefreshingHistory(true);
+      } else {
+        setSilentRefreshingHistory(false);
+        setLoadingHistory(true);
+        setHistoryError(null);
+        setConfirmedNewOnHistoryError(false);
+      }
+      const failHistoryLoad = (message: string) => {
+        sessionHistoryRef.current = [];
+        setSessionHistory([]);
+        setLoadedHistoryKey(cacheKey);
+        setBusyConfirm(null);
+        setConfirmedNewOnHistoryError(false);
+        setHistoryError({ message, scopedProvider: forProvider });
+      };
+      try {
+        const response = await api.agents.sessionHistory(
+          expectedAgentId,
+          isLocalNode(expectedNode, selfPeerId) ? undefined : expectedNode,
+          { provider: forProvider },
+        );
+        if (historySeqRef.current !== seq) return;
+        if (!response?.ok) {
+          failHistoryLoad(`检测历史会话失败（HTTP ${response?.status ?? 'ERR'}），无法确认是否有可续接记录。`);
+          return;
+        }
+        let payload: unknown;
+        try {
+          payload = await response.json();
+        } catch {
+          if (historySeqRef.current !== seq) return;
+          failHistoryLoad('解析历史会话响应失败，无法确认是否有可续接记录。');
+          return;
+        }
+        if (historySeqRef.current !== seq) return;
+        const normalized = parseSessionHistoryForSwitch(payload);
+        if (normalized === null) {
+          failHistoryLoad('历史会话响应格式异常，无法确认是否有可续接记录。');
+          return;
+        }
+        sessionHistoryCacheByAgentProvider.set(cacheKey, {
+          entries: normalized,
+          provider: expectedProvider,
+          sessionId: expectedSessionId,
+          updatedAt: expectedUpdatedAt,
+          cachedAt: Date.now(),
+        });
+        const nextEntries = filterResumableEntries(normalized, forProvider, expectedAgentId, expectedNode, selfPeerId);
+        const prevChoice = selectedHistoryChoiceRef.current;
+        sessionHistoryRef.current = normalized;
+        setSessionHistory(normalized);
+        setLoadedHistoryKey(cacheKey);
+        if (prevChoice.kind === 'history') {
+          if (nextEntries.some((entry) => entry.id === prevChoice.id)) {
+            setHistoryError(null);
+            setConfirmedNewOnHistoryError(false);
+          } else {
+            // Locked or user-selected history ID disappeared on refresh/retry: keep stale selection
+            // (renders `请重新选择历史会话`), clear any stale 409, and block submission without
+            // silently falling back to the 1st item or creating a new session.
+            setBusyConfirm(null);
+            setConfirmedNewOnHistoryError(false);
+            setHistoryError({
+              message:
+                nextEntries.length > 0
+                  ? '当前选中的历史会话已失效或不可恢复，请重新选择其他历史会话或明确新建会话。'
+                  : '目标引擎上次可续接会话已失效或不可恢复，未自动按新建处理。',
+              scopedProvider: forProvider,
+            });
+          }
+        } else if (prevChoice.kind === 'new' && prevChoice.explicit) {
+          // Preserve user's explicit `新建会话` selection across refresh, retry, and silent refresh.
+          setHistoryError(null);
+          setConfirmedNewOnHistoryError(false);
+        } else {
+          // Initial load (`auto`) or auto-empty (`new` with explicit: false): lock to latest concrete entry if available.
+          const nextChoice: SelectedHistoryChoice = nextEntries[0]
+            ? { kind: 'history', id: nextEntries[0].id }
+            : { kind: 'new', explicit: false };
+          selectedHistoryChoiceRef.current = nextChoice;
+          setSelectedHistoryChoice(nextChoice);
+          setHistoryError(null);
+          setConfirmedNewOnHistoryError(false);
+        }
+      } catch (err) {
+        if (historySeqRef.current !== seq) return;
+        const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
+        failHistoryLoad(`检测历史会话失败${detail}，无法确认是否有可续接记录。`);
+      } finally {
+        if (historySeqRef.current === seq) {
+          if (silent) {
+            setSilentRefreshingHistory(false);
+          } else {
+            setLoadingHistory(false);
+          }
+        }
+      }
+    },
+    [agent.id, agent.sessionId, agent.updatedAt, currentProvider, nodeOffline, selfPeerId, targetNode],
+  );
+
+  const loadSessionHistoryForTarget = useCallback(
+    (forProvider: SupportedAgentProvider, options?: { forceFresh?: boolean }) => {
+      if (nodeOffline) {
+        setLoadingHistory(false);
+        setSilentRefreshingHistory(false);
+        return;
+      }
+      const cacheKey = getHistoryCacheKey(targetNode, agent.id, forProvider);
+      const cachedHistory = !options?.forceFresh ? sessionHistoryCacheByAgentProvider.get(cacheKey) : undefined;
+      const currentSessionId = agent.sessionId ?? null;
+      const currentUpdatedAt = agent.updatedAt ?? '';
+      if (
+        cachedHistory
+        && cachedHistory.provider === currentProvider
+        && cachedHistory.sessionId === currentSessionId
+        && cachedHistory.updatedAt === currentUpdatedAt
+      ) {
+        sessionHistoryRef.current = cachedHistory.entries;
+        setSessionHistory(cachedHistory.entries);
+        setLoadedHistoryKey(cacheKey);
+        setLoadingHistory(false);
+        setHistoryError(null);
+        setConfirmedNewOnHistoryError(false);
+        if (selectedHistoryChoiceRef.current.kind === 'auto') {
+          const cachedResumable = filterResumableEntries(
+            cachedHistory.entries,
+            forProvider,
+            agent.id,
+            targetNode,
+            selfPeerId,
+          );
+          const lockedChoice: SelectedHistoryChoice = cachedResumable[0]
+            ? { kind: 'history', id: cachedResumable[0].id }
+            : { kind: 'new', explicit: false };
+          selectedHistoryChoiceRef.current = lockedChoice;
+          setSelectedHistoryChoice(lockedChoice);
+        }
+        void loadSessionHistory(forProvider, { silent: true });
+      } else {
+        sessionHistoryRef.current = [];
+        setSessionHistory([]);
+        setLoadedHistoryKey(null);
+        void loadSessionHistory(forProvider, { silent: false });
+      }
+    },
+    [agent.id, agent.sessionId, agent.updatedAt, currentProvider, loadSessionHistory, nodeOffline, selfPeerId, targetNode],
+  );
 
   const loadAvailableProviders = useCallback(
     async (
@@ -165,12 +591,35 @@ export default function AgentSwitchProviderModal({
         );
         const desiredTarget = preferredTarget ?? targetProviderRef.current;
         if (desiredTarget && usableTargets.some((entry) => entry.provider === desiredTarget)) {
+          targetProviderRef.current = desiredTarget;
           setTargetProvider(desiredTarget);
+          if (lastRequestedHistoryProviderRef.current !== desiredTarget) {
+            loadSessionHistoryForTarget(desiredTarget, { forceFresh: refresh });
+          }
         } else {
-          setTargetProvider(usableTargets[0]?.provider ?? null);
+          const fallbackTarget = usableTargets[0]?.provider ?? null;
+          targetProviderRef.current = fallbackTarget;
+          setTargetProvider(fallbackTarget);
           setTargetModel('');
           setTargetReasoningEffort('');
+          selectedHistoryChoiceRef.current = { kind: 'auto' };
+          setSelectedHistoryChoice({ kind: 'auto' });
+          setConfirmedNewOnHistoryError(false);
+          setHistoryError(null);
           setBusyConfirm(null);
+          setErrorMessage(null);
+          setResumeFailedHint(false);
+          if (fallbackTarget) {
+            loadSessionHistoryForTarget(fallbackTarget, { forceFresh: refresh });
+          } else {
+            historySeqRef.current += 1;
+            lastRequestedHistoryProviderRef.current = null;
+            sessionHistoryRef.current = [];
+            setSessionHistory([]);
+            setLoadedHistoryKey(null);
+            setLoadingHistory(false);
+            setSilentRefreshingHistory(false);
+          }
         }
       } catch (err) {
         if (probeSeqRef.current !== seq) return;
@@ -187,63 +636,118 @@ export default function AgentSwitchProviderModal({
         }
       }
     },
-    [currentProvider, nodeOffline, selfPeerId, targetNode],
+    [currentProvider, loadSessionHistoryForTarget, nodeOffline, selfPeerId, targetNode],
   );
 
-  // Initialize form state ONLY on open: false -> true transitions so background live-status
-  // updates (alive/busy flips) never wipe the user's selected engine or 409 confirm state.
-  // When per-node cache hits, render cached engines & dropdowns immediately and silently refresh in background.
+  // Invalidate any in-flight requests if the modal unmounts directly while open.
   useEffect(() => {
+    return () => {
+      probeSeqRef.current += 1;
+      historySeqRef.current += 1;
+      submitSeqRef.current += 1;
+    };
+  }, []);
+
+  // Initialize form state ONLY on open: false -> true transitions or target (node, agent) identity changes
+  // so background live-status updates (alive/busy flips) and our own in-flight provider switch never abort submit or wipe state.
+  // When caches hit, render cached engines & history immediately and silently refresh in background.
+  useEffect(() => {
+    const openIdentity = `${targetNode}:${agent.id}`;
     const justOpened = open && !wasOpenRef.current;
     const justClosed = !open && wasOpenRef.current;
+    const identityChanged = open && wasOpenRef.current && openIdentityRef.current !== openIdentity;
     wasOpenRef.current = open;
     if (justClosed) {
+      openIdentityRef.current = null;
+      lastRequestedHistoryProviderRef.current = null;
       probeSeqRef.current += 1;
+      historySeqRef.current += 1;
+      submitSeqRef.current += 1;
       setLoadingProbes(false);
       setSilentRefreshing(false);
+      setLoadingHistory(false);
+      setSilentRefreshingHistory(false);
+      setSubmitting(false);
       return;
     }
-    if (!justOpened) return;
+    if (!justOpened && !identityChanged) return;
+    openIdentityRef.current = openIdentity;
+    lastRequestedHistoryProviderRef.current = null;
+    submitSeqRef.current += 1;
 
+    setSubmitting(false);
     setBusyConfirm(null);
     setErrorMessage(null);
+    setResumeFailedHint(false);
     setProbeError(null);
+    setHistoryError(null);
+    setConfirmedNewOnHistoryError(false);
     setTargetModel('');
     setTargetReasoningEffort('');
+    selectedHistoryChoiceRef.current = { kind: 'auto' };
+    setSelectedHistoryChoice({ kind: 'auto' });
+    setSilentRefreshingHistory(false);
 
     if (nodeOffline) {
+      probeSeqRef.current += 1;
+      historySeqRef.current += 1;
       setProbes([]);
+      sessionHistoryRef.current = [];
+      setSessionHistory([]);
+      setLoadedHistoryKey(null);
       setTargetProvider(null);
       targetProviderRef.current = null;
       setLoadingProbes(false);
       setSilentRefreshing(false);
+      setLoadingHistory(false);
+      setSilentRefreshingHistory(false);
       return;
     }
 
-    const cached = availableProvidersCacheByNode.get(targetNode);
-    if (cached && cached.probes.length > 0) {
-      const usableTargets = cached.probes.filter(
+    const cachedProbes = availableProvidersCacheByNode.get(targetNode);
+    if (cachedProbes && cachedProbes.probes.length > 0) {
+      const usableTargets = cachedProbes.probes.filter(
         (entry) =>
           entry.installed
           && entry.supportsManagedAgent
           && entry.provider !== currentProvider,
       );
       const initialTarget = usableTargets[0]?.provider ?? null;
-      probesRef.current = cached.probes;
-      setProbes(cached.probes);
+      probesRef.current = cachedProbes.probes;
+      setProbes(cachedProbes.probes);
       setTargetProvider(initialTarget);
       targetProviderRef.current = initialTarget;
       setLoadingProbes(false);
+      if (initialTarget) {
+        loadSessionHistoryForTarget(initialTarget);
+      } else {
+        sessionHistoryRef.current = [];
+        setSessionHistory([]);
+        setLoadedHistoryKey(null);
+        setLoadingHistory(false);
+      }
       void loadAvailableProviders(false, initialTarget, { silent: true });
     } else {
       probesRef.current = [];
       setProbes([]);
+      sessionHistoryRef.current = [];
+      setSessionHistory([]);
+      setLoadedHistoryKey(null);
+      setLoadingHistory(false);
       setTargetProvider(null);
       targetProviderRef.current = null;
       setSilentRefreshing(false);
       void loadAvailableProviders(false, null, { silent: false });
     }
-  }, [currentProvider, loadAvailableProviders, nodeOffline, open, targetNode]);
+  }, [
+    agent.id,
+    currentProvider,
+    loadAvailableProviders,
+    loadSessionHistoryForTarget,
+    nodeOffline,
+    open,
+    targetNode,
+  ]);
 
   // Close on Escape when not submitting (yield first Escape to open FridaySelect menus).
   useEffect(() => {
@@ -314,17 +818,83 @@ export default function AgentSwitchProviderModal({
       ? targetReasoningEffort
       : '';
 
+  const currentHistoryKey =
+    open && !nodeOffline && targetProvider
+      ? getHistoryCacheKey(targetNode, agent.id, targetProvider)
+      : null;
+
+  // Guard against any 1-frame stale history bleed when switching target engines before the new request starts/finishes.
+  const isHistoryPendingForTarget = Boolean(
+    currentHistoryKey && (loadingHistory || loadedHistoryKey !== currentHistoryKey),
+  );
+
+  // Backend-verified resumable history entries strictly belonging to the currently selected target engine.
+  const resumableEntriesForTarget = useMemo<AgentSessionHistoryEntry[]>(() => {
+    if (nodeOffline || !currentHistoryKey || loadedHistoryKey !== currentHistoryKey) return [];
+    return filterResumableEntries(sessionHistory, targetProvider, agent.id, targetNode, selfPeerId);
+  }, [agent.id, currentHistoryKey, loadedHistoryKey, nodeOffline, selfPeerId, sessionHistory, targetNode, targetProvider]);
+
+  const activeHistoryError =
+    historyError && (!historyError.scopedProvider || historyError.scopedProvider === targetProvider)
+      ? historyError
+      : null;
+
+  const historyBlocksSubmit = Boolean(activeHistoryError && !confirmedNewOnHistoryError);
+
+  const effectiveSelectedHistoryValue = useMemo(() => {
+    if (isHistoryPendingForTarget) return '';
+    if (activeHistoryError && confirmedNewOnHistoryError) return '';
+    if (selectedHistoryChoice.kind === 'new') return '';
+    if (selectedHistoryChoice.kind === 'history') {
+      return resumableEntriesForTarget.some((entry) => entry.id === selectedHistoryChoice.id)
+        ? selectedHistoryChoice.id
+        : '__stale__';
+    }
+    return resumableEntriesForTarget[0]?.id ?? '';
+  }, [
+    activeHistoryError,
+    confirmedNewOnHistoryError,
+    isHistoryPendingForTarget,
+    resumableEntriesForTarget,
+    selectedHistoryChoice,
+  ]);
+
+  const effectiveResumeHistoryId =
+    !isHistoryPendingForTarget && effectiveSelectedHistoryValue && effectiveSelectedHistoryValue !== '__stale__'
+      ? effectiveSelectedHistoryValue
+      : null;
+
   const activeBusyConfirm = useMemo(() => {
-    if (!busyConfirm || !targetProvider || loadingProbes) return null;
+    if (
+      !busyConfirm
+      || !targetProvider
+      || loadingProbes
+      || isHistoryPendingForTarget
+      || silentRefreshingHistory
+      || historyBlocksSubmit
+    ) {
+      return null;
+    }
     if (
       busyConfirm.provider !== targetProvider
       || busyConfirm.model !== effectiveModel
       || busyConfirm.reasoningEffort !== effectiveEffort
+      || busyConfirm.resumeHistoryId !== effectiveResumeHistoryId
     ) {
       return null;
     }
     return busyConfirm;
-  }, [busyConfirm, effectiveEffort, effectiveModel, loadingProbes, targetProvider]);
+  }, [
+    busyConfirm,
+    effectiveEffort,
+    effectiveModel,
+    effectiveResumeHistoryId,
+    historyBlocksSubmit,
+    isHistoryPendingForTarget,
+    loadingProbes,
+    silentRefreshingHistory,
+    targetProvider,
+  ]);
 
   const targetModelOptions = useMemo<readonly FridaySelectOption[]>(() => {
     if (loadingProbes) {
@@ -352,17 +922,60 @@ export default function AgentSwitchProviderModal({
     ];
   }, [loadingProbes, targetSupportedEfforts]);
 
+  const targetHistoryOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    if (loadingProbes || isHistoryPendingForTarget) {
+      return [{ value: '', label: '检测中…' }];
+    }
+    return buildResumableHistoryOptions(resumableEntriesForTarget);
+  }, [isHistoryPendingForTarget, loadingProbes, resumableEntriesForTarget]);
+
+  const handleManualRefresh = () => {
+    setBusyConfirm(null);
+    setErrorMessage(null);
+    setResumeFailedHint(false);
+    setConfirmedNewOnHistoryError(false);
+    setHistoryError(null);
+    const currentTarget = targetProviderRef.current;
+    void loadAvailableProviders(true, currentTarget);
+    if (currentTarget) {
+      loadSessionHistoryForTarget(currentTarget, { forceFresh: true });
+    }
+  };
+
   const handleSelectTargetProvider = (providerId: SupportedAgentProvider) => {
     if (providerId === targetProvider) {
       setErrorMessage(null);
+      setResumeFailedHint(false);
       return;
     }
+    targetProviderRef.current = providerId;
     setTargetProvider(providerId);
     setTargetModel('');
     setTargetReasoningEffort('');
+    selectedHistoryChoiceRef.current = { kind: 'auto' };
+    setSelectedHistoryChoice({ kind: 'auto' });
+    setConfirmedNewOnHistoryError(false);
+    setHistoryError(null);
     setBusyConfirm(null);
     setErrorMessage(null);
+    setResumeFailedHint(false);
+    loadSessionHistoryForTarget(providerId);
     void loadAvailableProviders(false, providerId);
+  };
+
+  const handleSelectHistoryOption = (nextValue: string) => {
+    const nextChoice: SelectedHistoryChoice = nextValue === ''
+      ? { kind: 'new', explicit: true }
+      : { kind: 'history', id: nextValue };
+    selectedHistoryChoiceRef.current = nextChoice;
+    setSelectedHistoryChoice(nextChoice);
+    setBusyConfirm(null);
+    setErrorMessage(null);
+    setResumeFailedHint(false);
+    setConfirmedNewOnHistoryError(false);
+    if (activeHistoryError) {
+      setHistoryError(null);
+    }
   };
 
   const handleSelectTargetModel = (nextModel: string) => {
@@ -385,7 +998,17 @@ export default function AgentSwitchProviderModal({
   };
 
   const executeSwitch = async (forceInterrupt: boolean) => {
-    if (!targetProvider || submitting || nodeOffline || loadingProbes) return;
+    if (
+      !targetProvider
+      || submitting
+      || nodeOffline
+      || loadingProbes
+      || isHistoryPendingForTarget
+      || silentRefreshingHistory
+      || historyBlocksSubmit
+    ) {
+      return;
+    }
 
     const boundTarget = forceInterrupt
       ? activeBusyConfirm
@@ -393,11 +1016,17 @@ export default function AgentSwitchProviderModal({
           provider: targetProvider,
           model: effectiveModel,
           reasoningEffort: effectiveEffort,
+          resumeHistoryId: effectiveResumeHistoryId,
         };
     if (!boundTarget) return;
 
+    const seq = ++submitSeqRef.current;
+    const submittedAgentId = agent.id;
+    const submittedNode = targetNode;
+
     setSubmitting(true);
     setErrorMessage(null);
+    setResumeFailedHint(false);
     if (forceInterrupt) {
       setBusyConfirm(null);
     }
@@ -408,19 +1037,21 @@ export default function AgentSwitchProviderModal({
       ...(boundTarget.reasoningEffort ? { reasoningEffort: boundTarget.reasoningEffort } : {}),
       generateHandoff: true,
       wakeForHandoff: true,
+      ...(boundTarget.resumeHistoryId ? { resumeHistoryId: boundTarget.resumeHistoryId } : {}),
       ...(forceInterrupt ? { forceInterrupt: true } : {}),
     };
 
     try {
       const result = agentsCtx
-        ? await agentsCtx.switchAgentProvider(agent.id, payload, targetNode)
-        : await submitSwitchAgentProvider(agent.id, payload, targetNode, selfPeerId);
+        ? await agentsCtx.switchAgentProvider(submittedAgentId, payload, submittedNode)
+        : await submitSwitchAgentProvider(submittedAgentId, payload, submittedNode, selfPeerId);
+      invalidateAgentHistoryCache(submittedNode, submittedAgentId);
       if (!agentsCtx && typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('friday:agents-changed', {
             detail: {
-              agentId: agent.id,
-              nodeId: targetNode,
+              agentId: submittedAgentId,
+              nodeId: submittedNode,
               provider: result.agent?.provider,
               sessionId: result.agent?.sessionId ?? null,
               previousSessionId: result.switchResult?.archivedSessionId ?? null,
@@ -428,22 +1059,31 @@ export default function AgentSwitchProviderModal({
           }),
         );
       }
+      if (submitSeqRef.current !== seq) return;
       onSwitched?.(result);
       onClose();
     } catch (err) {
+      if (submitSeqRef.current !== seq) return;
       if (!forceInterrupt && isAgentBusyConfirmError(err)) {
         setBusyConfirm({
           message: err.message || '该成员当前正在执行任务，强制切换将立即中断正在运行的 CLI 进程。',
           provider: boundTarget.provider,
           model: boundTarget.model,
           reasoningEffort: boundTarget.reasoningEffort,
+          resumeHistoryId: boundTarget.resumeHistoryId,
         });
       } else {
         setBusyConfirm(null);
         setErrorMessage(getSwitchErrorMessage(err));
+        const isNonResumeSpecificFailure =
+          err instanceof AgentProviderSwitchError
+          && (err.code === 'AGENT_HANDOFF_SOURCE_UNREADABLE' || err.code === 'AGENT_SESSION_CHANGED');
+        setResumeFailedHint(Boolean(boundTarget.resumeHistoryId) && !isNonResumeSpecificFailure);
       }
     } finally {
-      setSubmitting(false);
+      if (submitSeqRef.current === seq) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -522,11 +1162,13 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-refresh-btn"
                   title="重新检测"
                   aria-label="重新检测"
-                  disabled={loadingProbes || submitting || nodeOffline}
-                  onClick={() => void loadAvailableProviders(true)}
+                  disabled={loadingProbes || isHistoryPendingForTarget || submitting || nodeOffline}
+                  onClick={handleManualRefresh}
                   className="inline-flex h-6 w-6 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loadingProbes || silentRefreshing ? 'animate-spin' : ''}`} />
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${loadingProbes || silentRefreshing || isHistoryPendingForTarget || silentRefreshingHistory ? 'animate-spin' : ''}`}
+                  />
                 </button>
               </div>
 
@@ -643,10 +1285,94 @@ export default function AgentSwitchProviderModal({
                   />
                 </div>
               </div>
+
+              {/* Historical session dropdown: lists this agent's resumable sessions for the selected engine + explicit 新建会话 */}
+              <div
+                data-testid="switch-provider-history-section"
+                className="space-y-1.5 pt-1"
+              >
+                <span className="block text-xs font-medium text-foreground">历史会话</span>
+                <FridaySelect
+                  ariaLabel="选择历史会话"
+                  placeholder="请重新选择历史会话"
+                  data-testid="switch-provider-history-select"
+                  size="sm"
+                  menuMaxHeight={260}
+                  disabled={
+                    submitting
+                    || loadingProbes
+                    || isHistoryPendingForTarget
+                    || !targetProvider
+                    || Boolean(activeHistoryError && resumableEntriesForTarget.length === 0)
+                  }
+                  value={loadingProbes || isHistoryPendingForTarget ? '' : effectiveSelectedHistoryValue}
+                  options={targetHistoryOptions}
+                  onChange={handleSelectHistoryOption}
+                  className="w-full"
+                />
+              </div>
+
+              {!isHistoryPendingForTarget && activeHistoryError && (
+                <div
+                  role="alert"
+                  data-testid="switch-provider-history-error"
+                  className="friday-gba-card space-y-2 bg-[var(--gba-warm)] px-3 py-2.5 text-xs text-[var(--gba-gold-text)]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0 flex-1 text-[11px] leading-relaxed">
+                      {activeHistoryError.message}
+                      {confirmedNewOnHistoryError
+                        ? '已明确选择新建会话，可直接点击「切换」。'
+                        : '为避免误开新会话已暂停切换，请重试、重新选择或明确选择新建会话。'}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      data-testid="switch-provider-history-retry"
+                      disabled={submitting || isHistoryPendingForTarget || nodeOffline || !targetProvider}
+                      onClick={() => {
+                        if (!targetProvider) return;
+                        setBusyConfirm(null);
+                        setErrorMessage(null);
+                        setResumeFailedHint(false);
+                        loadSessionHistoryForTarget(targetProvider, { forceFresh: true });
+                      }}
+                      className="friday-gba-btn-secondary px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
+                    >
+                      重试检测
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="switch-provider-history-confirm-new"
+                      aria-pressed={confirmedNewOnHistoryError}
+                      disabled={submitting || isHistoryPendingForTarget || loadingProbes || nodeOffline}
+                      onClick={() => {
+                        const next = !confirmedNewOnHistoryError;
+                        setConfirmedNewOnHistoryError(next);
+                        setBusyConfirm(null);
+                        setErrorMessage(null);
+                        setResumeFailedHint(false);
+                      }}
+                      className={`friday-gba-card inline-flex items-center gap-1 px-2.5 py-1 text-[11px] transition-colors disabled:opacity-45 ${
+                        confirmedNewOnHistoryError
+                          ? 'bg-primary/[0.12] font-semibold text-foreground shadow-[inset_0_0_0_1.5px_var(--gba-border-focus)] dark:bg-primary/[0.22]'
+                          : 'bg-[var(--surface-card)] font-medium text-foreground hover:bg-[var(--surface-hover)]'
+                      }`}
+                    >
+                      {confirmedNewOnHistoryError && (
+                        <Check className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+                      )}
+                      <span>明确新建会话</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
-          {/* Busy 409 secondary confirmation warning (strictly bound to original provider/model/effort snapshot) */}
+          {/* Busy 409 secondary confirmation warning (strictly bound to original provider/model/effort/resume snapshot) */}
           {activeBusyConfirm && (
             <div
               role="alert"
@@ -672,7 +1398,15 @@ export default function AgentSwitchProviderModal({
                 <button
                   type="button"
                   data-testid="switch-provider-force-confirm"
-                  disabled={submitting || nodeOffline || loadingProbes || !activeBusyConfirm}
+                  disabled={
+                    submitting
+                    || nodeOffline
+                    || loadingProbes
+                    || isHistoryPendingForTarget
+                    || silentRefreshingHistory
+                    || historyBlocksSubmit
+                    || !activeBusyConfirm
+                  }
                   onClick={() => void executeSwitch(true)}
                   className="bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity [clip-path:var(--gba-cut-sm)] hover:opacity-90 disabled:opacity-45"
                 >
@@ -682,14 +1416,22 @@ export default function AgentSwitchProviderModal({
             </div>
           )}
 
-          {/* Regular error */}
+          {/* Regular error (explicitly preserves selected history on resume failure; never silently switches or creates new) */}
           {errorMessage && (
             <div
               role="alert"
               data-testid="switch-provider-error"
-              className="friday-gba-card bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              className="friday-gba-card space-y-1 bg-destructive/10 px-3 py-2 text-xs text-destructive"
             >
-              {errorMessage}
+              <div>{errorMessage}</div>
+              {resumeFailedHint && Boolean(effectiveResumeHistoryId) && (
+                <div
+                  data-testid="switch-provider-resume-failed-hint"
+                  className="text-[11px] text-destructive/85"
+                >
+                  未自动切换其他会话或新建会话，请重新选择历史会话或改选「新建会话」后重试。
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -708,7 +1450,16 @@ export default function AgentSwitchProviderModal({
           <button
             type="button"
             data-testid="switch-provider-submit"
-            disabled={submitting || nodeOffline || loadingProbes || !targetProvider || Boolean(activeBusyConfirm)}
+            disabled={
+              submitting
+              || nodeOffline
+              || loadingProbes
+              || isHistoryPendingForTarget
+              || silentRefreshingHistory
+              || historyBlocksSubmit
+              || !targetProvider
+              || Boolean(activeBusyConfirm)
+            }
             onClick={() => void executeSwitch(false)}
             className="friday-gba-btn-primary h-8 min-w-[76px] px-4 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
           >

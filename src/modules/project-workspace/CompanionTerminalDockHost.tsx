@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
   ChevronDown,
-  FileCode2,
   Maximize2,
   Minimize2,
   PanelBottom,
@@ -31,8 +30,6 @@ export const FRIDAY_OPEN_COMPANION_TERMINAL_EVENT = 'friday:open-companion-termi
 export const FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT = 'friday:toggle-companion-terminal';
 export const FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT = 'friday:focus-companion-terminal';
 export const FRIDAY_RENAME_COMPANION_TERMINAL_EVENT = 'friday:rename-companion-terminal';
-export const FRIDAY_RENAME_COMPANION_EDITOR_EVENT = 'friday:rename-companion-editor';
-export const FRIDAY_COMPANION_EDITOR_CLOSED_EVENT = 'friday:companion-editor-closed';
 export const FRIDAY_COMPANION_TERMINAL_STATE_EVENT = 'friday:companion-terminal-state';
 const WORKSPACE_TERMINAL_COUNT_EVENT = 'workbench:terminal-count';
 
@@ -54,9 +51,6 @@ export type OpenCompanionTerminalDetail = {
   /** Optional pre-resolved ProjectSession metadata (preserves `lastActivity`, `title`, etc.). */
   session?: ProjectSession | null;
   project?: Project;
-  /** Optional Neovim/Vim editor sync session metadata when launching/focusing an editor capsule. */
-  editorSyncSessionId?: string;
-  editorKind?: 'nvim' | 'vim';
   command?: string;
 };
 
@@ -77,8 +71,6 @@ type CompanionTerminalTab = {
   label: string;
   autoFocus: boolean;
   busy?: boolean;
-  editorSyncSessionId?: string;
-  editorKind?: 'nvim' | 'vim';
   command?: string;
 };
 
@@ -104,7 +96,6 @@ type CompanionTerminalPaneProps = {
   isVisible: boolean;
   onRegisterTabKill: (tabId: string, kill: () => void) => () => void;
   onSessionBound: (tabId: string, sessionId: string, provider: string) => void;
-  onEditorExit?: (tab: CompanionTerminalTab, exitCode: number) => void;
   onOpenFile?: (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId?: string) => void;
   onTabFocus?: (taskId: string, nodeId: string) => void;
 };
@@ -114,7 +105,6 @@ const CompanionTerminalPane = memo(function CompanionTerminalPane({
   isVisible,
   onRegisterTabKill,
   onSessionBound,
-  onEditorExit,
   onOpenFile,
   onTabFocus,
 }: CompanionTerminalPaneProps) {
@@ -126,15 +116,6 @@ const CompanionTerminalPane = memo(function CompanionTerminalPane({
   const handleSessionBound = useCallback(
     (sessionId: string, provider: string) => onSessionBound(tab.id, sessionId, provider),
     [onSessionBound, tab.id],
-  );
-
-  const handleComplete = useCallback(
-    (exitCode: number) => {
-      if (tab.editorSyncSessionId) {
-        onEditorExit?.(tab, exitCode);
-      }
-    },
-    [onEditorExit, tab],
   );
 
   const handleOpenFile = useCallback(
@@ -166,7 +147,6 @@ const CompanionTerminalPane = memo(function CompanionTerminalPane({
         initialProvider={tab.provider}
         isPlainShell={tab.isPlainShell}
         command={tab.command ?? null}
-        onComplete={tab.editorSyncSessionId ? handleComplete : null}
         onSessionIdentified={handleSessionBound}
         onRegisterKill={handleRegisterKill}
         onOpenFile={onOpenFile ? handleOpenFile : undefined}
@@ -676,31 +656,8 @@ function CompanionTerminalDockHost({
   const openOrFocusTab = useCallback(
     (detail: OpenCompanionTerminalDetail) => {
       const normalizedNode = normalizePeerId(detail.nodeId ?? activeNodeId, selfPeerId);
-      const editorSyncSessionId = detail.editorSyncSessionId?.trim() || undefined;
-      const isPlainShell = editorSyncSessionId
-        ? true
-        : (detail.isPlainShell ?? (!detail.agentId && !detail.sessionId && !detail.provider));
+      const isPlainShell = detail.isPlainShell ?? (!detail.agentId && !detail.sessionId && !detail.provider);
       const trimmedSessionId = detail.sessionId?.trim() || undefined;
-
-      // Re-use existing companion editor capsule when targeting the same editorSyncSessionId.
-      if (editorSyncSessionId) {
-        const existingEditor = tabsRef.current.find(
-          (tab) => tab.editorSyncSessionId === editorSyncSessionId,
-        );
-        if (existingEditor) {
-          const nextLabel = detail.label?.trim();
-          if (nextLabel && nextLabel !== existingEditor.label) {
-            const renameList = (list: CompanionTerminalTab[]) =>
-              list.map((t) => (t.id === existingEditor.id ? { ...t, label: nextLabel } : t));
-            tabsRef.current = renameList(tabsRef.current);
-            setTabs(renameList);
-          }
-          setActiveTabId(existingEditor.id);
-          if (detail.dockMode) onDockModeChange(detail.dockMode);
-          onOpenChange(true);
-          return;
-        }
-      }
 
       const authMeta = !isPlainShell
         ? lookupAuthoritativeAgentMeta(
@@ -771,11 +728,9 @@ function CompanionTerminalDockHost({
 
       seqRef.current += 1;
       const terminalId = `companion-${Date.now()}-${seqRef.current}`;
-      const id = editorSyncSessionId
-        ? `editor:${normalizedNode}:${editorSyncSessionId}`
-        : isPlainShell
-          ? `shell:${normalizedNode}:${terminalId}`
-          : `agent:${normalizedNode}:${resolvedAgentId || 'session'}:${trimmedSessionId || terminalId}`;
+      const id = isPlainShell
+        ? `shell:${normalizedNode}:${terminalId}`
+        : `agent:${normalizedNode}:${resolvedAgentId || 'session'}:${trimmedSessionId || terminalId}`;
       const resolvedNodeProj = !detail.project && !detail.cwd?.trim()
         ? resolveNodeProject?.(normalizedNode) ?? null
         : null;
@@ -845,8 +800,6 @@ function CompanionTerminalDockHost({
         avatarPokemonId: resolvedAvatarId ?? null,
         label,
         autoFocus: Boolean(detail.focus),
-        ...(editorSyncSessionId ? { editorSyncSessionId } : {}),
-        ...(detail.editorKind ? { editorKind: detail.editorKind } : {}),
         ...(detail.command ? { command: detail.command } : {}),
       };
 
@@ -855,7 +808,6 @@ function CompanionTerminalDockHost({
           !isPlainShell
           && resolvedAgentId
           && !tab.isPlainShell
-          && !tab.editorSyncSessionId
           && tab.agentId === resolvedAgentId
           && normalizePeerId(tab.nodeId, selfPeerId) === normalizedNode,
         );
@@ -871,9 +823,6 @@ function CompanionTerminalDockHost({
       const nextList = [...tabsRef.current.filter((tab) => !isStaleDuplicateForSameAgent(tab)), nextTab];
       tabsRef.current = nextList;
       setTabs((prev) => {
-        if (editorSyncSessionId && prev.some((tab) => tab.editorSyncSessionId === editorSyncSessionId)) {
-          return prev;
-        }
         if (
           !isPlainShell
           && prev.some((tab) =>
@@ -934,7 +883,6 @@ function CompanionTerminalDockHost({
             const matchingOpenTab = tabsRef.current.find(
               (t) =>
                 !t.isPlainShell
-                && !t.editorSyncSessionId
                 && normalizePeerId(t.nodeId, selfPeerId) === updateNode
                 && (t.agentId === cleanId
                   || (!t.agentId && t.taskId === cleanId)
@@ -1020,7 +968,7 @@ function CompanionTerminalDockHost({
 
       for (let tabIndex = 0; tabIndex < currentTabs.length; tabIndex += 1) {
         const tab = currentTabs[tabIndex];
-        if (tab.isPlainShell || tab.editorSyncSessionId) {
+        if (tab.isPlainShell) {
           nextTabs.push(tab);
           continue;
         }
@@ -1296,29 +1244,15 @@ function CompanionTerminalDockHost({
       tabsRef.current = updateList(tabsRef.current);
       setTabs(updateList);
     };
-    const handleRenameEditor = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{ editorSyncSessionId?: string; label?: string } | undefined>
-      ).detail;
-      const targetId = detail?.editorSyncSessionId?.trim();
-      const nextLabel = detail?.label?.trim();
-      if (!targetId || !nextLabel) return;
-      const updateList = (list: CompanionTerminalTab[]) =>
-        list.map((tab) => (tab.editorSyncSessionId === targetId ? { ...tab, label: nextLabel } : tab));
-      tabsRef.current = updateList(tabsRef.current);
-      setTabs(updateList);
-    };
     window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpen);
     window.addEventListener(FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT, handleToggle);
     window.addEventListener(FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT, handleFocusExisting);
     window.addEventListener(FRIDAY_RENAME_COMPANION_TERMINAL_EVENT, handleRename);
-    window.addEventListener(FRIDAY_RENAME_COMPANION_EDITOR_EVENT, handleRenameEditor);
     return () => {
       window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpen);
       window.removeEventListener(FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT, handleToggle);
       window.removeEventListener(FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT, handleFocusExisting);
       window.removeEventListener(FRIDAY_RENAME_COMPANION_TERMINAL_EVENT, handleRename);
-      window.removeEventListener(FRIDAY_RENAME_COMPANION_EDITOR_EVENT, handleRenameEditor);
     };
   }, [onOpenChange, openOrFocusTab, selfPeerId]);
 
@@ -1343,7 +1277,6 @@ function CompanionTerminalDockHost({
 
   const removeTab = useCallback(
     (tabId: string, shouldKillBackendPty: boolean) => {
-      const closingTab = tabsRef.current.find((t) => t.id === tabId) ?? null;
       if (shouldKillBackendPty) {
         const kill = killRegistryRef.current.get(tabId);
         kill?.();
@@ -1352,16 +1285,6 @@ function CompanionTerminalDockHost({
       const next = tabsRef.current.filter((t) => t.id !== tabId);
       tabsRef.current = next;
       setTabs(next);
-      if (closingTab?.editorSyncSessionId && typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent(FRIDAY_COMPANION_EDITOR_CLOSED_EVENT, {
-            detail: {
-              editorSyncSessionId: closingTab.editorSyncSessionId,
-              nodeId: closingTab.nodeId,
-            },
-          }),
-        );
-      }
       if (next.length === 0) {
         onOpenChange(false);
         setActiveTabId(null);
@@ -1370,26 +1293,6 @@ function CompanionTerminalDockHost({
       }
     },
     [activeTabId, onOpenChange],
-  );
-
-  const handleEditorExit = useCallback(
-    (tab: CompanionTerminalTab, exitCode: number) => {
-      if (tab.editorSyncSessionId && typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent(FRIDAY_COMPANION_EDITOR_CLOSED_EVENT, {
-            detail: {
-              editorSyncSessionId: tab.editorSyncSessionId,
-              nodeId: tab.nodeId,
-              exitCode,
-            },
-          }),
-        );
-      }
-      if (exitCode === 0) {
-        removeTab(tab.id, false);
-      }
-    },
-    [removeTab],
   );
 
   const handleCloseTabClick = useCallback(
@@ -1610,9 +1513,6 @@ function CompanionTerminalDockHost({
                   className="flex h-full max-w-[168px] items-center gap-1.5 px-2 text-xs font-medium"
                   title={tab.label}
                 >
-                  {tab.editorSyncSessionId && (
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--gba-blue)]" aria-hidden />
-                  )}
                   {!tab.isPlainShell && liveAvatarId && (
                     <img
                       src={`/avatars/pokemon/${liveAvatarId}.png`}
@@ -1704,7 +1604,6 @@ function CompanionTerminalDockHost({
             isVisible={open && activeTab?.id === tab.id}
             onRegisterTabKill={registerTabKill}
             onSessionBound={handleTabSessionBound}
-            onEditorExit={handleEditorExit}
             onOpenFile={onOpenFile}
             onTabFocus={onTabFocus}
           />

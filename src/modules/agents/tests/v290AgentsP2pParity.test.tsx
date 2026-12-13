@@ -10,6 +10,7 @@ import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 const mockAgentsList = vi.fn();
 const mockAgentsCreate = vi.fn();
 const mockAgentsListTemplates = vi.fn();
+const mockSaveTemplate = vi.fn();
 const mockAgentsAvailableProviders = vi.fn();
 const mockAuthenticatedFetch = vi.fn();
 const mockOpenTaskSession = vi.fn();
@@ -108,6 +109,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
         list: (...args: unknown[]) => mockAgentsList(...args),
         create: (...args: unknown[]) => mockAgentsCreate(...args),
         listTemplates: (...args: unknown[]) => mockAgentsListTemplates(...args),
+        updateGlobalTemplate: (...args: unknown[]) => mockSaveTemplate(...args),
         availableProviders: (...args: unknown[]) => mockAgentsAvailableProviders(...args),
       },
       providers: {
@@ -139,7 +141,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '本地开发',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-shared',
     avatarPokemonId: 7,
@@ -157,23 +159,9 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
 
 const LOCAL_GLOBAL_TPL: AgentTemplateRecord = {
   id: 'global',
-  kind: 'global',
-  roleName: '',
   content: 'LOCAL_GLOBAL_RULE',
-  sortOrder: 0,
   updatedAt: '2026-12-10T00:00:00.000Z',
 };
-
-const LOCAL_ROLE_TPLS: AgentTemplateRecord[] = [
-  {
-    id: 'r-eng',
-    kind: 'role',
-    roleName: '工程全栈',
-    content: 'LOCAL_ENG_SPEC',
-    sortOrder: 1,
-    updatedAt: '2026-12-10T00:00:00.000Z',
-  },
-];
 
 beforeEach(() => {
   setCurrentSelfPeerId('local');
@@ -223,19 +211,9 @@ beforeEach(() => {
     if (nodeId === 'node-win') {
       return jsonRes({
         globalTemplate: { ...LOCAL_GLOBAL_TPL, content: 'WIN_GLOBAL_RULE' },
-        roleTemplates: [
-          {
-            id: 'r-win-gpu',
-            kind: 'role',
-            roleName: 'GPU 算力专家',
-            content: 'WIN_GPU_SPEC',
-            sortOrder: 1,
-            updatedAt: '2026-12-10T00:00:00.000Z',
-          },
-        ],
       });
     }
-    return jsonRes({ globalTemplate: LOCAL_GLOBAL_TPL, roleTemplates: LOCAL_ROLE_TPLS });
+    return jsonRes({ globalTemplate: LOCAL_GLOBAL_TPL });
   });
   mockAgentsAvailableProviders.mockResolvedValue(
     jsonRes({
@@ -252,19 +230,9 @@ beforeEach(() => {
     if (url.includes('/api/nodes/node-win/proxy/api/agents/templates')) {
       return jsonRes({
         globalTemplate: { ...LOCAL_GLOBAL_TPL, content: 'WIN_GLOBAL_RULE' },
-        roleTemplates: [
-          {
-            id: 'r-win-gpu',
-            kind: 'role',
-            roleName: 'GPU 算力专家',
-            content: 'WIN_GPU_SPEC',
-            sortOrder: 1,
-            updatedAt: '2026-12-10T00:00:00.000Z',
-          },
-        ],
       });
     }
-    return jsonRes({ globalTemplate: LOCAL_GLOBAL_TPL, roleTemplates: LOCAL_ROLE_TPLS });
+    return jsonRes({ globalTemplate: LOCAL_GLOBAL_TPL });
   });
 });
 
@@ -300,7 +268,6 @@ test('AgentsContext filters offline remote nodes, scopes local busySessionIds to
             void createAgent(
               {
                 name: '跨机新兵',
-                role: '工程全栈',
                 provider: 'codex',
                 avatarPokemonId: 7,
                 initialProjects: [
@@ -363,7 +330,6 @@ test('AgentCreateModal filters offline host nodes, lists all online node project
   fireEvent.click(screen.getByTestId('agent-create-preview-toggle'));
   await waitFor(() => {
     assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('WIN_GLOBAL_RULE'));
-    assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('WIN_GPU_SPEC'));
   });
 
   // 2. Optional initial-project binding is folded under「更多选项」when defaultProjectId is omitted; expanding reveals online projects from local and node-win (excluding offline node-linux).
@@ -478,7 +444,11 @@ test('AgentTemplatesModal automatically falls back to LOCAL_NODE_ID when the rem
   });
   assert.equal(screen.getByTestId('agent-templates-node-tab-node-win').getAttribute('aria-pressed'), 'true');
 
-  // Remote node-win drops offline while user is editing its templates.
+  // The pending remote response must never replace a freshly loaded local draft.
+  let resolveSave!: (response: Response) => void;
+  mockSaveTemplate.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveSave = resolve; }));
+  fireEvent.click(screen.getByTestId('agent-templates-save-global'));
+  assert.deepEqual(mockSaveTemplate.mock.calls[0], ['WIN_GLOBAL_RULE', 'node-win']);
   mockNodesState = [
     { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
     { id: 'node-win', name: 'Win机', displayName: 'Win机', status: 'offline', isLocal: false, platform: 'win32' },
@@ -489,6 +459,8 @@ test('AgentTemplatesModal automatically falls back to LOCAL_NODE_ID when the rem
     </AgentsProvider>,
   );
 
+  assert.equal((screen.getByTestId('agent-templates-global-textarea') as HTMLTextAreaElement).readOnly, true);
+  resolveSave(jsonRes({ template: { ...LOCAL_GLOBAL_TPL, content: 'WIN_RESPONSE' } }));
   await waitFor(() => {
     assert.equal(screen.getByTestId('agent-templates-node-tab-local').getAttribute('aria-pressed'), 'true');
     const textarea = screen.getByTestId('agent-templates-global-textarea') as HTMLTextAreaElement;

@@ -18,7 +18,6 @@ import {
   type UpdateImBridgeSettingsPatch,
 } from '@/modules/database/index.js';
 import {
-  isCoordinatorAgentId,
   OWNER_TASK_ID,
   type GroupChatService,
   type GroupMessageOriginMeta,
@@ -303,7 +302,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
           if (agent.status !== 'active') return false;
           const agNode = agent.nodeId?.trim();
           const isLocal = !agNode || agNode === 'local' || agNode === selfPeerId;
-          return isLocal && isCoordinatorAgentId(agent.id, { role: agent.role, nodeId: agent.nodeId });
+          return isLocal && agent.isCoordinator;
         });
         const preferred =
           localCoords.find((agent) => agent.id === OWNER_TASK_ID || agent.id.endsWith('-high'))
@@ -498,7 +497,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       const cards = buildOutboundFeishuCards({
         message,
         senderDisplayName: displayName,
-        roleLabel: '总控',
+        isCoordinator: true,
         memberRole: null,
         nodeTag,
       });

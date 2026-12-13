@@ -278,6 +278,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   },
 
   tasks: {
+    get: (taskId: string, nodeId?: string) =>
+      get(withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}`, nodeId)),
     list: (
       options?: {
         scope?: 'all' | 'local';
@@ -440,7 +442,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       payload: {
         id?: string;
         name: string;
-        role: string;
         provider: string;
         avatarPokemonId?: number | null;
         launchCwd?: string;
@@ -453,7 +454,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       agentId: string,
       payload: {
         name?: string;
-        role?: string;
         provider?: string;
         sessionId?: string | null;
         avatarPokemonId?: number | null;
@@ -474,9 +474,12 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       agentId: string,
       payload: {
         targetProvider: string;
+        model?: string | null;
+        reasoningEffort?: string | null;
         generateHandoff?: boolean;
         wakeForHandoff?: boolean;
         forceInterrupt?: boolean;
+        resumeHistoryId?: string;
       },
       nodeId?: string,
     ) =>
@@ -484,8 +487,20 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/switch-provider`, nodeId),
         payload,
       ),
-    sessionHistory: (agentId: string, nodeId?: string) =>
-      get(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/session-history`, nodeId)),
+    sessionHistory: (
+      agentId: string,
+      nodeId?: string,
+      params?: { provider?: string; limit?: number },
+    ) =>
+      get(
+        withNodeApiPrefix(
+          `/api/agents/${encodeURIComponent(agentId)}/session-history${query({
+            provider: params?.provider,
+            limit: params?.limit,
+          })}`,
+          nodeId,
+        ),
+      ),
     delete: (agentId: string, nodeId?: string) =>
       del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
     remove: (agentId: string, nodeId?: string) =>
@@ -496,27 +511,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       get(withNodeApiPrefix('/api/agents/templates', nodeId)),
     updateGlobalTemplate: (content: string, nodeId?: string) =>
       put(withNodeApiPrefix('/api/agents/templates/global', nodeId), { content }),
-    createRoleTemplate: (
-      input: { roleName: string; content?: string; sortOrder?: number },
-      nodeId?: string,
-    ) => post(withNodeApiPrefix('/api/agents/templates/roles', nodeId), input),
-    updateRoleTemplate: (
-      roleName: string,
-      input: {
-        roleName?: string;
-        newRoleName?: string;
-        content?: string;
-        sortOrder?: number;
-        syncExistingAgents?: boolean;
-      },
-      nodeId?: string,
-    ) =>
-      put(
-        withNodeApiPrefix(`/api/agents/templates/roles/${encodeURIComponent(roleName)}`, nodeId),
-        input,
-      ),
-    deleteRoleTemplate: (roleName: string, nodeId?: string) =>
-      del(withNodeApiPrefix(`/api/agents/templates/roles/${encodeURIComponent(roleName)}`, nodeId)),
   },
 
   providers: {
@@ -648,6 +642,11 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         options,
       ),
   },
+
+  prepareEditorSync: (
+    payload: { syncSessionId: string; filePath: string; line?: number },
+    nodeId?: string,
+  ) => post(withNodeApiPrefix('/api/editor-sync/prepare', nodeId), payload),
   };
 }
 

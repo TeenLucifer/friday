@@ -143,6 +143,8 @@ export type SessionDiscoveryOptions = {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   excludeSessionIds?: ReadonlySet<string>;
+  /** For a fresh managed Codex launch require one new, attributable rollout. */
+  acceptFreshCodexSession?: (id: string) => boolean;
 };
 
 function normalizeEpochMs(raw: unknown): number | null {
@@ -454,7 +456,7 @@ function extractCodexSessionMetaFromPrefix(rawLine: string): {
 
 /**
  * Discovers the most recently created top-level Codex rollout session (`rollout-*.jsonl`)
- * matching `cwd` with `createdAt >= sinceMs - 2000`. Used to reliably bind headless Codex PTYs
+ * matching `cwd`. Managed launches require native creation time at or after spawn, even
  * when OSC terminal titles are absent (`v3.3.0 G2-P1-1`).
  */
 export function findRecentCodexSessionForCwd(
@@ -468,7 +470,8 @@ export function findRecentCodexSessionForCwd(
   const homeDir = options?.homeDir ?? os.homedir();
   const env = options?.env ?? process.env;
   const exclude = options?.excludeSessionIds;
-  const cutoffMs = sinceMs - 2000;
+  const acceptFresh = options?.acceptFreshCodexSession;
+  const cutoffMs = acceptFresh ? sinceMs : sinceMs - 2000;
   const sessionsRoot = path.join(resolveCodexHomeDir({ homeDir, env }), 'sessions');
 
   const candidates: Array<{ id: string; ts: number }> = [];
@@ -520,6 +523,7 @@ export function findRecentCodexSessionForCwd(
             const parsed = JSON.parse(line) as unknown;
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
             const record = parsed as Record<string, unknown>;
+            if (acceptFresh && record.type !== 'session_meta') break;
             const payload =
               record.payload && typeof record.payload === 'object' && !Array.isArray(record.payload)
                 ? (record.payload as Record<string, unknown>)
@@ -529,6 +533,8 @@ export function findRecentCodexSessionForCwd(
             rawCwd = typeof payload.cwd === 'string' ? payload.cwd : '';
             rawTs = payload.timestamp ?? record.timestamp;
           } catch {
+            if (acceptFresh && (stat.size <= CODEX_SESSION_META_HEAD_BYTES
+              || !/"type"\s*:\s*"session_meta"/.test(line))) break;
             const fallback = extractCodexSessionMetaFromPrefix(line);
             if (!fallback) continue;
             isSubagent = fallback.isSubagent;
@@ -548,6 +554,7 @@ export function findRecentCodexSessionForCwd(
             typeof rawTs === 'string'
               ? Date.parse(rawTs)
               : normalizeEpochMs(rawTs) ?? Number.NaN;
+          if (acceptFresh && !Number.isFinite(parsedDateMs)) break;
           const effectiveTs = Number.isFinite(parsedDateMs) ? parsedDateMs : stat.mtimeMs;
           if (effectiveTs < cutoffMs) break;
 
@@ -561,6 +568,10 @@ export function findRecentCodexSessionForCwd(
   };
 
   scanDir(sessionsRoot, 0);
+  if (acceptFresh) {
+    const eligible = candidates.filter(({ id }) => acceptFresh(id));
+    return eligible.length === 1 ? eligible[0].id : null;
+  }
   candidates.sort((a, b) => b.ts - a.ts);
   return candidates[0]?.id ?? null;
 }

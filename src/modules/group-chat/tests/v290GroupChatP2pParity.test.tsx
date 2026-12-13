@@ -112,9 +112,9 @@ test('GroupChatMembersSidebar disables terminal open on offline remote project m
 
 test('GroupChatMessageCard keeps bubble headers minimal (clean sender names without noisy machine/node badges)', () => {
   const index = buildAgentAvatarIndex([
-    { id: 'agent-linux', nodeId: 'node-linux', name: '骑拉帝纳', role: '总控', avatarPokemonId: 487 },
-    { id: 'agent-mac', nodeId: 'node-mac-remote', name: '阿尔宙斯', role: '总控', avatarPokemonId: 493 },
-    { id: 'agent-win', nodeId: 'node-win-remote', name: '固拉多', role: '总控', avatarPokemonId: 383 },
+    { id: 'agent-linux', nodeId: 'node-linux', name: '骑拉帝纳', isCoordinator: true, avatarPokemonId: 487 },
+    { id: 'agent-mac', nodeId: 'node-mac-remote', name: '阿尔宙斯', isCoordinator: true, avatarPokemonId: 493 },
+    { id: 'agent-win', nodeId: 'node-win-remote', name: '固拉多', isCoordinator: true, avatarPokemonId: 383 },
   ]);
 
   const makeMsg = (id: number, nodeId: string, nodeName: string, agentId: string, senderName: string): GroupMessage => ({

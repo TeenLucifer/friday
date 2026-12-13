@@ -68,7 +68,6 @@ test('Markdown viewer injects data-source-line, preserves single-click reading, 
 
   const onLoaded = vi.fn();
   const onOpenInTerminal = vi.fn();
-  const onToggleFollow = vi.fn();
   const onBack = vi.fn();
 
   const baseSync: EditorSyncState = {
@@ -92,7 +91,6 @@ test('Markdown viewer injects data-source-line, preserves single-click reading, 
       onBack={onBack}
       onLoaded={onLoaded}
       syncState={baseSync}
-      onToggleFollow={onToggleFollow}
       onOpenInTerminal={onOpenInTerminal}
     />,
   );
@@ -133,11 +131,7 @@ test('Markdown viewer injects data-source-line, preserves single-click reading, 
     source: 'dblclick',
   });
 
-  // Follow toggle invokes callback.
-  const followBtn = screen.getByTestId('file-viewer-follow-toggle');
-  expect(followBtn.getAttribute('aria-pressed')).toBe('true');
-  fireEvent.click(followBtn);
-  expect(onToggleFollow).toHaveBeenCalledTimes(1);
+  expect(screen.queryByTestId('file-viewer-follow-toggle')).toBeNull();
 
   // When buffer becomes modified, shows「等待保存」and suspends active line highlight;
   // when undone/saved (`modified: false`), highlight resumes cleanly.
@@ -152,7 +146,6 @@ test('Markdown viewer injects data-source-line, preserves single-click reading, 
       onBack={onBack}
       onLoaded={onLoaded}
       syncState={{ ...baseSync, modified: true, activeLine: 5 }}
-      onToggleFollow={onToggleFollow}
       onOpenInTerminal={onOpenInTerminal}
     />,
   );
@@ -175,7 +168,6 @@ test('Markdown viewer injects data-source-line, preserves single-click reading, 
       onBack={onBack}
       onLoaded={onLoaded}
       syncState={{ ...baseSync, modified: false, activeLine: 5, fileRev: 'rev-2' }}
-      onToggleFollow={onToggleFollow}
       onOpenInTerminal={onOpenInTerminal}
     />,
   );

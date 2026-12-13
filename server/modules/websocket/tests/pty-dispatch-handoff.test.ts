@@ -44,12 +44,18 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
       id: 'eng-lazy',
       nodeId: 'node-local-test',
       name: '冷启员工',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'codex',
       sessionId: null,
       workspaceDir: dir,
       launchCwd: dir,
       status: 'active',
+    });
+    const transcriptPath = path.join(dir, 'original.jsonl');
+    await fs.writeFile(transcriptPath, JSON.stringify({ type: 'USER_INPUT', content: 'RAW-ONLY-LAZY' }));
+    agentsRepository.insertAgentSessionHistory({
+      agentId: 'eng-lazy', nodeId: 'node-local-test', provider: 'agy',
+      sessionId: 'original-sid', transcriptPath, handoffPath: handoffFile,
     });
     agentsRepository.setPendingHandoff('eng-lazy', handoffFile, 0);
 
@@ -110,10 +116,11 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
         cwd: dir,
         prompt: '请帮我查一下今天的日志',
         timing: { submitDelayMs: 0, pasteChunkDelayMs: 0, busyGraceMs: 0 },
-        consumePendingHandoff: (id) => agentsRepository.consumePendingHandoff(id, 1),
-      });
+      }, { resolveProviderSessionId: (sid) => sid, handoffAgentsRepository: agentsRepository });
       assert.equal(turn1.status, 'reused');
+      await new Promise((resolve) => setTimeout(resolve, 30));
       const turn1Payload = writtenChunks.join('');
+      assert.ok(turn1Payload.includes('RAW-ONLY-LAZY'));
       assert.ok(turn1Payload.includes(HANDOFF_START_MARKER));
       assert.ok(turn1Payload.includes(handoffFile));
       assert.ok(turn1Payload.includes('请帮我查一下今天的日志'));
@@ -137,8 +144,7 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
         cwd: dir,
         prompt: '第二轮普通对话',
         timing: { submitDelayMs: 0, pasteChunkDelayMs: 0, busyGraceMs: 0 },
-        consumePendingHandoff: (id) => agentsRepository.consumePendingHandoff(id, 1),
-      });
+      }, { resolveProviderSessionId: (sid) => sid, handoffAgentsRepository: agentsRepository });
       assert.equal(turn2.status, 'reused');
       const turn2Payload = writtenChunks.join('');
       assert.ok(!turn2Payload.includes(HANDOFF_START_MARKER));
@@ -347,12 +353,18 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
       id: 'eng-shell-handoff',
       nodeId: 'node-local-test',
       name: '终端交接员',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'gemini',
       sessionId: null,
       workspaceDir: dir,
       launchCwd: dir,
       status: 'active',
+    });
+    const transcriptPath = path.join(dir, 'original.jsonl');
+    await fs.writeFile(transcriptPath, JSON.stringify({ type: 'user', message: { role: 'user', content: 'RAW-ONLY-INTERACTIVE' } }));
+    agentsRepository.insertAgentSessionHistory({
+      agentId: 'eng-shell-handoff', nodeId: 'node-local-test', provider: 'claude',
+      sessionId: 'original-sid', transcriptPath, handoffPath: handoffFile,
     });
     agentsRepository.setPendingHandoff('eng-shell-handoff', handoffFile, 0);
 
@@ -367,6 +379,7 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
     } as unknown as WebSocket;
     const mockSession = {
       ptyKey: 'test-shell-handoff',
+      ws: fakeWs,
       pty: { write: (d: string) => written.push(d) },
       provider: 'gemini',
       pendingInjection: false,
@@ -396,6 +409,20 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
         pendingHandoffAttempts: 0,
       });
 
+      // The digest is intact but the original is unavailable. No prompt or claim is allowed.
+      await fs.rename(transcriptPath, transcriptPath + '.offline');
+      assert.equal(maybeScheduleInteractivePendingHandoff({
+        sessionEntry: mockSession, agentId: 'eng-shell-handoff', provider: 'gemini', ws: fakeWs,
+        agentsRepository, timing: { maxWaitMs: 0, submitDelayMs: 0 },
+      }), true);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(written.length, 0);
+      assert.ok(sentFrames.join('').includes('AGENT_HANDOFF_SOURCE_UNREADABLE'));
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-shell-handoff'), {
+        pendingHandoffPath: handoffFile, pendingHandoffAttempts: 0,
+      });
+      await fs.rename(transcriptPath + '.offline', transcriptPath);
+
       // 2. Retry after abort: consumes lazily ONLY when TUI becomes ready and writes once
       const scheduled = maybeScheduleInteractivePendingHandoff({
         sessionEntry: mockSession,
@@ -418,6 +445,7 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
       const pasted = written.join('');
       assert.ok(pasted.includes(HANDOFF_START_MARKER));
       assert.ok(pasted.includes(handoffFile));
+      assert.ok(pasted.includes('RAW-ONLY-INTERACTIVE'));
       assert.ok(pasted.includes('memory.md'));
       assert.deepEqual(agentsRepository.getPendingHandoff('eng-shell-handoff'), {
         pendingHandoffPath: null,

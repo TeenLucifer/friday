@@ -33,7 +33,7 @@ vi.mock('@/modules/group-chat', () => ({
 
 vi.mock('@/modules/agents/AgentsContext', () => ({
   useAgentsOptional: () => ({
-    roleTemplates: [],
+
     globalTemplate: null,
     createAgent: vi.fn(),
   }),

@@ -86,7 +86,7 @@ export type ProjectGroupChannelMemberInput = {
   taskId?: string | null;
   sessionId?: string | null;
   name?: string | null;
-  role?: string | null;
+  isCoordinator?: boolean;
   avatarPokemonId?: number | null;
 };
 
@@ -127,6 +127,18 @@ export type OnProjectMemberNewlyBoundPayload = {
 export type OnProjectMemberNewlyBoundFn = (
   input: OnProjectMemberNewlyBoundPayload,
 ) => void | Promise<void>;
+
+/** Captures the exact employee session for delivery after membership is gone. */
+export type OnProjectMemberUnboundPayload = Omit<OnProjectMemberNewlyBoundPayload, 'projectChannelId'> & {
+  projectNodeId: string;
+  projectChannelId: string | null;
+  agentName: string;
+  provider: string;
+  sessionId: string;
+};
+
+/** Registered by server startup to enqueue one private offboarding prompt after a successful removal. */
+export type OnProjectMemberUnboundFn = (input: OnProjectMemberUnboundPayload) => void | Promise<void>;
 
 export type BackfillActiveProjectGroupChatsResult = {
   checkedProjects: number;
@@ -610,7 +622,7 @@ export function buildFridayAgentsTemplate(options: {
     '- 轻量调研、整理、汇总（简报/周报/述职）：直接自己完成，或用内置子 Agent 并行处理。',
     `- **禁止在子 Shell 中裸跑 \`agy\` / \`codex\` / \`claude\` CLI**（会与网页端双开撞锁 \`conversation is already open\`），旧 HTTP 派活接口已彻底下线。所有跨会话派活、协作与跨机统筹，必须统一通过本机 \`friday-group\` MCP（\`${groupMcpEndpoint}\`）、\`friday-tasks\` MCP（\`${tasksMcpEndpoint}\`）与 \`friday-agents\` MCP（\`${agentsMcpEndpoint}\`）完成，全程对用户透明可见：`,
     '  - **`friday-tasks` MCP**：提供 `list_tasks`、`get_task`、`create_task`、`update_task`、`attach_task_artifact`、`list_agents`、`bind_project_member`、`unbind_project_member`（支持 5 态看板 `todo` / `in_progress` / `in_review` / `done` / `archived` 与 `assigneeAgentId`；多步/独立需求拆成 1 层子任务 `parentId` 并由执行 Agent 自主推进到 `in_review` 待验收，几分钟小微调不刷屏建碎片卡片；项目结项时引导成员将改动清单、关键决策与排查入口沉淀进项目目录 `SUMMARY.md`；删除任务仅限网页端人工操作）。',
-    '  - **`friday-agents` MCP**：提供 `list_agents`、`get_agent`、`list_agent_roles`、`create_agent`、`update_agent`、`bind_project_member`、`unbind_project_member`（新建/更新人员必须使用数据库中已存在的标准职能，禁止自造职能或修改模板）。',
+    '  - **`friday-agents` MCP**：提供 `list_agents`、`get_agent`、`create_agent`、`update_agent`、`bind_project_member`、`unbind_project_member`（员工使用通用模板，个人特长写入个人说明）。',
     '  - **`list_group_members`**：实时查询本机与所有已配对对等节点（如 Mac / Windows / Linux 工作机）的在线成员、空闲/忙碌状态与未启动任务清单，拿到精准的 `agentId`、`mentionId`、`taskId`、`nodeId` 与 `memberId`。',
     '  - **结构化唤醒规则（严格）**：正文手打 `@名字` 仅作展示、不会触发唤醒或通知！如需唤醒本机/远端成员、对等节点星期五或提醒用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<peerId>:<agentId>`、`session:<peerId>:<taskId>:<sessionId>`、`<peerId>:<taskId>:<sessionId>`、`task:<peerId>:<taskId>`、`user:global` 或项目群全员 `all`；裸显示名会被 `400` 拒绝）。',
     '  - **`send_group_message`（总工作群）**：不传目标参数（或 `channelId="group"`），务必带上 `taskId="_friday"` 与自然聊天文本 `content`；总工作群不传 `mentions` 不会自动唤醒任何机器的星期五，需要联动其他节点总控时在 `mentions` 显式传入对方结构化 ID；仅在需要用户拍板、审批或存在阻塞异常时才在 `mentions` 传入 `"user:global"` 或设 `needsUserAttention=true`。',
@@ -714,6 +726,16 @@ export function buildFridayMemoryTemplate(options: {
   ].join('\n');
 }
 
+const PROJECT_MEMORY_TEMPLATE = [
+  '# 项目经验与共用记忆',
+  '',
+  '> **记录规则（全员可读写）**',
+  '> - **写什么**：测试/部署环境入口、架构与产品红线、踩过的真实大坑与避坑做法。',
+  '> - **不写什么**：不记开发流水账和一次性进度汇报，严禁写入明文密码 / API Key / Token。',
+  '> - **怎么写**：在下方按主题直接补充或修正，条目前标日期与署名（如 `[12-13 水箭龟]`）；发现旧条目过时直接更新或删除，保持文档精简。',
+  '',
+].join('\n');
+
 async function writeFileIfMissing(filePath: string, content: string): Promise<boolean> {
   try {
     await fs.writeFile(filePath, content, { encoding: 'utf8', flag: 'wx' });
@@ -776,6 +798,7 @@ type TasksServiceOptions = {
   syncNativeSessionTitle?: (input: SyncNativeSessionTitleInput) => Promise<NativeSessionTitleSyncResult>;
   getEnsureProjectGroupChannel?: () => EnsureProjectGroupChannelFn | null | undefined;
   getSyncProjectGroupChannel?: () => SyncProjectGroupChannelFn | null | undefined;
+  getOnProjectMemberUnbound?: () => OnProjectMemberUnboundFn | null | undefined;
   getOnProjectMemberNewlyBound?: () => OnProjectMemberNewlyBoundFn | null | undefined;
   getOnTasksMutated?: () => ((event: { taskId?: string }) => void) | null | undefined;
   getFindProjectChannelId?: () => ((projectNodeId: string, projectId: string) => string | null) | null | undefined;
@@ -973,7 +996,7 @@ export function createTasksService(options: TasksServiceOptions) {
                   id: ag.agentId,
                   nodeId: ag.ownerPeerId,
                   name: ag.name,
-                  role: ag.role,
+                  isCoordinator: ag.isCoordinator,
                   provider: ag.provider,
                   sessionId: ag.boundSessionId,
                   avatarPokemonId: ag.avatarPokemonId,
@@ -1105,15 +1128,16 @@ export function createTasksService(options: TasksServiceOptions) {
     return activeMembers.map((rawMember) => {
       const member = normalizeMemberRecord(rawMember);
       const sessionId = member.agent?.sessionId?.trim() || null;
-      const matchedTaskId = member.agent?.role?.trim() === '总控' ? PINNED_FRIDAY_TASK_ID : null;
+      const matchedTaskId = member.agent?.isCoordinator ? PINNED_FRIDAY_TASK_ID : null;
       return {
         agentId: member.agentId,
         agentNodeId: member.agentNodeId,
         memberRole: member.memberRole,
         taskId: matchedTaskId,
         sessionId,
-        name: member.agent?.name ?? member.agentId,
-        role: member.agent?.role ?? null,
+        // Leave missing fields to the authoritative remote mirror in group chat.
+        name: member.agent?.name,
+        isCoordinator: member.agent?.isCoordinator,
         avatarPokemonId: member.agent?.avatarPokemonId ?? null,
       };
     });
@@ -1277,11 +1301,40 @@ export function createTasksService(options: TasksServiceOptions) {
     return rawDir || resolveTaskDir(row.id);
   }
 
-  async function listTaskFiles(taskDir: string): Promise<TaskFileItem[]> {
+  // Only the owning node's ordinary project directory may receive a shared document.
+  // Do not write through links or expose redirected personal memory as a project document.
+  async function ensureProjectMemory(row: WorkbenchTaskDbRecord, taskDir: string): Promise<boolean> {
+    if (row.parentId || row.id === PINNED_FRIDAY_TASK_ID) return true;
+    if (row.nodeId !== nodeId) return false;
+    try {
+      if (path.resolve(taskDir) !== resolveTaskDir(row.id)) return false;
+      if (!(await fs.lstat(tasksRoot)).isDirectory()) return false;
+      const dir = await fs.lstat(taskDir).catch(async (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        await fs.mkdir(taskDir, { recursive: true });
+        return fs.lstat(taskDir);
+      });
+      if (!dir.isDirectory()) return false;
+      const memoryPath = path.join(taskDir, 'memory.md');
+      const existing = await fs.lstat(memoryPath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (existing) return existing.isFile();
+      await writeFileIfMissing(memoryPath, PROJECT_MEMORY_TEMPLATE);
+      return true;
+    } catch (error) {
+      // A read-only legacy folder must not prevent listing other projects. Retry on next access.
+      console.warn(`[WARN] Unable to create project memory for "${row.id}"`, error);
+      return false;
+    }
+  }
+
+  async function listTaskFiles(taskDir: string, includeMemory: boolean): Promise<TaskFileItem[]> {
     const files: TaskFileItem[] = [];
     const entries = await fs.readdir(taskDir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('.') || (!includeMemory && entry.name === 'memory.md')) continue;
       const fullPath = path.join(taskDir, entry.name);
       if (entry.isFile()) {
         files.push({ name: entry.name, path: fullPath, relativePath: entry.name });
@@ -1306,7 +1359,7 @@ export function createTasksService(options: TasksServiceOptions) {
 
   /**
    * Ensures the task directory exists. Only pinned `_friday` auto-generates `tasks/_friday/AGENTS.md`;
-   * ordinary projects (`id !== '_friday'`) manage only project docs (`README.md` / `SUMMARY.md`)
+   * ordinary projects (`id !== '_friday'`) manage only project docs (`README.md` / `memory.md` / `SUMMARY.md`)
    * because personal `AGENTS.md` now lives under `workbench/agents/<agentId>/`.
    * Never deletes or overwrites any existing `AGENTS.md` on disk.
    */
@@ -1384,7 +1437,8 @@ export function createTasksService(options: TasksServiceOptions) {
   ): Promise<WorkbenchTaskRecord> {
     const taskDir = resolveEffectiveTaskDir(row);
     const readmePath = path.join(taskDir, 'README.md');
-    const files = await listTaskFiles(taskDir);
+    const includeMemory = await ensureProjectMemory(row, taskDir);
+    const files = await listTaskFiles(taskDir, includeMemory);
 
     const ptyBySession = readOptions?.ptyBySession ?? buildLivePtyBySessionMap();
     const members = safeListMembersForTask(row.id, ptyBySession, readOptions?.membersByProject);
@@ -2140,27 +2194,50 @@ export function createTasksService(options: TasksServiceOptions) {
     return { member, task };
   }
 
+  function snapshotDepartingMember(member: ProjectMemberRecord) {
+    const owner = member.agentNodeId;
+    const remote = owner !== nodeId ? syncService?.repository.getReplicatedAgent(owner, member.agentId) : null;
+    if (remote?.deletedAt) return null;
+    // The local join is exact on node + agent. Never substitute a local namesake for a missing mirror.
+    const agent = remote ?? member.agent;
+    if (!agent || agent.status !== 'active' || agent.isCoordinator !== false) return null;
+    const sessionId = ('boundSessionId' in agent ? agent.boundSessionId : agent.sessionId)?.trim();
+    if (!sessionId || !agent.provider) return null;
+    return {
+      agentId: member.agentId, agentNodeId: owner, agentName: agent.name,
+      memberRole: member.memberRole, provider: agent.provider, sessionId,
+    };
+  }
+
   async function unbindTaskMember(
     taskId: string,
     agentId: string,
     agentNodeId?: string,
   ): Promise<{ removed: boolean; agentId: string; agentNodeId?: string; task: WorkbenchTaskRecord }> {
     const safeId = assertValidTaskId(taskId);
-    if (!repository.hasTask(safeId, nodeId)) {
+    const project = repository.getTask(safeId, nodeId);
+    if (!project) {
       throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
     }
     const cleanAgentId = agentId.trim();
     if (!cleanAgentId) {
       throw new AppError('agentId is required', { code: 'INVALID_AGENT_ID', statusCode: 400 });
     }
-    const normalizedAgentNodeId = agentNodeId?.trim()
-      ? normalizeIncomingAgentNodeId(agentNodeId, cleanAgentId)
-      : undefined;
-    const existingAgent = !normalizedAgentNodeId || normalizedAgentNodeId === nodeId
-      ? agentsRepository.getAgent(cleanAgentId)
-      : null;
-    const displayName = existingAgent?.name?.trim() || cleanAgentId;
-    const removed = agentsRepository.unbindProjectMember({
+    const requestedNode = agentNodeId?.trim() ? normalizeIncomingAgentNodeId(agentNodeId, cleanAgentId) : undefined;
+    const matches = agentsRepository.listProjectMembers({
+      projectNodeId: nodeId, projectId: safeId, includeUnbound: false,
+    }).filter((member) => member.agentId === cleanAgentId && (!requestedNode || member.agentNodeId === requestedNode));
+    // The repository's unscoped DELETE would otherwise remove all namesakes in a single operation.
+    if (matches.length > 1) {
+      throw new AppError('同名成员分布在多个节点，请指定成员节点', { code: 'AMBIGUOUS_AGENT_NODE', statusCode: 400 });
+    }
+    const member = matches[0];
+    const normalizedAgentNodeId = member?.agentNodeId ?? requestedNode;
+    const onUnbound = options.getOnProjectMemberUnbound?.();
+    const departing = onUnbound && member && !project.parentId && project.status !== 'archived'
+      && safeId !== PINNED_FRIDAY_TASK_ID ? snapshotDepartingMember(member) : null;
+    const displayName = departing?.agentName || member?.agent?.name?.trim() || cleanAgentId;
+    const removed = Boolean(member) && agentsRepository.unbindProjectMember({
       projectNodeId: nodeId,
       projectId: safeId,
       agentId: cleanAgentId,
@@ -2179,10 +2256,21 @@ export function createTasksService(options: TasksServiceOptions) {
       broadcast({ type: 'tasks_updated', taskId: safeId });
       broadcast({ type: 'agents_updated', agentId: cleanAgentId });
       if (!task.parentId && task.id !== PINNED_FRIDAY_TASK_ID) {
-        await syncProjectGroupChat(safeId, {
+        const synced = await syncProjectGroupChat(safeId, {
           onlyIfExists: true,
           systemNotice: `已将 ${displayName} 移出项目群`,
         });
+        if (onUnbound && departing && task.status !== 'archived' && task.files.some((file) => file.relativePath === 'memory.md')) {
+          // Never block the HTTP/MCP result on CLI readiness or let a failed delivery undo the removal.
+          void Promise.resolve().then(() => onUnbound({
+            ...departing, projectNodeId: nodeId, projectId: safeId, projectTitle: task.title,
+            projectDir: task.taskDir, repos: task.repos,
+            projectChannelId: synced?.channel?.id ?? options.getFindProjectChannelId?.()?.(nodeId, safeId) ?? null,
+          })).catch((error: unknown) => {
+            console.warn(`[WARN] Project offboarding failed for "${cleanAgentId}" on "${safeId}"`,
+              error instanceof Error ? error.message : String(error));
+          });
+        }
       }
     }
     return {
@@ -2323,13 +2411,11 @@ export function createTasksService(options: TasksServiceOptions) {
 
   function listAgentsLocal(queryOptions?: {
     includeArchived?: boolean;
-    role?: string;
     query?: string;
   }): AgentRecord[] {
     const rows = agentsRepository.listAgents({
       nodeId,
       includeArchived: queryOptions?.includeArchived,
-      role: queryOptions?.role,
       query: queryOptions?.query,
     });
     const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: nodeId });
@@ -2588,6 +2674,10 @@ export function createTasksService(options: TasksServiceOptions) {
       importedTaskIds.push(PINNED_FRIDAY_TASK_ID);
     }
 
+    // Wait until legacy parent links are restored so a child never gets a project template.
+    for (const project of repository.listTasks({ nodeId, includeArchived: false })) {
+      if (!project.parentId) await ensureProjectMemory(project, resolveEffectiveTaskDir(project));
+    }
     const backfilledAgentsTaskIds = await backfillTaskAgentsMd();
 
     return {

@@ -158,12 +158,12 @@ describe('FRIDAY v3.3.0 Track A — 6-Provider Unified Adapters, Strong-Identity
       );
 
       const secretDispatch = 'dispatch-secret-oc';
-      const actorToken = mintMcpActorToken({ peerId: 'node-oc', agentId: 'oc-worker', role: '工程全栈' }, secretDispatch);
+      const actorToken = mintMcpActorToken({ peerId: 'node-oc', agentId: 'oc-worker', isCoordinator: false }, secretDispatch);
       const adapter = getProviderAdapter('opencode')!;
 
       const plan = adapter.prepareMcpInjection({
         agentId: 'oc-worker',
-        agentRole: '工程全栈',
+        isCoordinator: false,
         actorToken,
         dispatchToken: secretDispatch,
         serverPort: 3456,
@@ -272,7 +272,7 @@ describe('FRIDAY v3.3.0 Track A — 6-Provider Unified Adapters, Strong-Identity
 
     try {
       const dispatchSecret = 'pi-dispatch-secret';
-      const actorToken = mintMcpActorToken({ peerId: 'node-pi', agentId: 'pi-worker', role: '工程全栈' }, dispatchSecret);
+      const actorToken = mintMcpActorToken({ peerId: 'node-pi', agentId: 'pi-worker', isCoordinator: false }, dispatchSecret);
       const extPath = ensureFridayPiBridgeExtension({ dataDir: tmpDir });
       assert.equal(fs.existsSync(extPath), true);
       const extSource = fs.readFileSync(extPath, 'utf8');
@@ -748,7 +748,7 @@ describe('FRIDAY v3.3.0 Track A — 6-Provider Unified Adapters, Strong-Identity
       const piAdapter = getProviderAdapter('pi')!;
       const piPlan = piAdapter.prepareMcpInjection({
         agentId: 'pi-g2-worker',
-        agentRole: '工程全栈',
+        isCoordinator: false,
         actorToken: 'fmat1.test.sig',
         dispatchToken: 'disp-g2',
         serverPort: 3001,
@@ -760,7 +760,7 @@ describe('FRIDAY v3.3.0 Track A — 6-Provider Unified Adapters, Strong-Identity
       assert.equal(piPlan.env.FRIDAY_DATA_DIR, dataDir);
       const piSpec = piAdapter.buildLaunchSpec({
         agentId: 'pi-g2-worker',
-        agentRole: '工程全栈',
+        isCoordinator: false,
         actorToken: 'fmat1.test.sig',
         dispatchToken: 'disp-g2',
         serverPort: 3001,

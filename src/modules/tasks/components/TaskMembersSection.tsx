@@ -167,7 +167,6 @@ export function TaskMembersSection({
             const poolAgent = agentByCompositeKey.get(memberKey);
             const agent = poolAgent ?? resolveSameNodeEmbedded(member, normalizedMemberNode);
             const memberName = agent?.name ?? member.agentId;
-            const roleLabel = agent?.role?.trim() || '成员';
             const isPm = member.memberRole.toLowerCase() === 'pm';
             const isMemberNodeOffline = Boolean(isNodeOffline?.(normalizedMemberNode));
             const isMemberArchived = (poolAgent?.status ?? agent?.status) === 'archived';
@@ -257,12 +256,7 @@ export function TaskMembersSection({
                           PM
                         </span>
                       )}
-                      <span
-                        data-testid={`drawer-member-role-badge-${member.agentId}`}
-                        className="rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
-                      >
-                        {roleLabel}
-                      </span>
+                      {agent?.isCoordinator && <span className="shrink-0 text-xs text-primary">总控</span>}
                     </div>
                   </div>
                 </div>

@@ -81,26 +81,6 @@ const DOC_TABS: ReadonlyArray<{ filename: AgentDocumentFilename; label: string }
   { filename: 'memory.md', label: 'memory.md' },
 ];
 
-function cleanRoleParagraph(raw: string): string {
-  const lines: string[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('<!--') || trimmed.endsWith('-->') || trimmed === '---') {
-      continue;
-    }
-    if (/^#{1,6}\s+/.test(trimmed)) continue;
-    const cleaned = trimmed
-      .replace(/^[-*+]\s+/, '')
-      .replace(/^\d+\.\s+/, '')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/`([^`]+)`/g, '$1')
-      .trim();
-    if (cleaned) lines.push(cleaned);
-    if (lines.join(' ').length >= 260) break;
-  }
-  return lines.join('\n').trim();
-}
-
 function extractResponsibilityFromAgentsMd(markdown: string): string {
   const extractByHeading = (headingPattern: RegExp): string => {
     const lines = markdown.split(/\r?\n/);
@@ -131,10 +111,7 @@ function extractResponsibilityFromAgentsMd(markdown: string): string {
     return collected.join('\n').trim();
   };
 
-  const personal = extractByHeading(/^#{1,3}\s+个人补充说明/);
-  const roleSection = extractByHeading(/^#{1,3}\s+(?:职能定位|职责)/);
-  if (roleSection && personal) return `${roleSection}\n${personal}`;
-  return roleSection || personal;
+  return extractByHeading(/^#{1,3}\s+(?:(?:个人)?补充说明|个人说明|个人简介)/);
 }
 
 const STATUS_BADGE_META: Record<
@@ -433,7 +410,7 @@ function AgentDetailDrawerContent({
     return () => document.removeEventListener('mousedown', handleMouseDown);
   }, [moreMenuOpen]);
 
-  // Fetch agent's real AGENTS.md responsibility section when online (falls back to DB role template or explicit 待补充).
+  // Read the employee’s own introduction from their workspace document.
   useEffect(() => {
     let fetchFn: ((url: string) => Promise<Response>) | undefined;
     try {
@@ -460,7 +437,7 @@ function AgentDetailDrawerContent({
         setAgentsMdResponsibility(extracted || null);
       })
       .catch(() => {
-        // Degrade cleanly to matched DB role template or explicit 待补充.
+        // Offline profiles show a placeholder when no personal introduction is available.
       });
     return () => {
       cancelled = true;
@@ -566,7 +543,7 @@ function AgentDetailDrawerContent({
       ...(liveAgentFromContext
         ? {
             name: liveAgentFromContext.name,
-            role: liveAgentFromContext.role,
+            isCoordinator: liveAgentFromContext.isCoordinator,
             provider: liveAgentFromContext.provider,
             model: liveAgentFromContext.model,
             reasoningEffort: liveAgentFromContext.reasoningEffort,
@@ -687,19 +664,7 @@ function AgentDetailDrawerContent({
     || matchedNode?.displayName?.trim()
     || matchedNode?.name?.trim()
     || (isRemoteNode(nodeId, selfPeerId) ? nodeId : '本机');
-  const matchedRoleTemplate = useMemo(() => {
-    const targetRole = (displayAgent.role || '').trim();
-    if (!targetRole) return null;
-    return (agentsCtx?.roleTemplates ?? []).find((tpl) => tpl.roleName.trim() === targetRole) ?? null;
-  }, [agentsCtx?.roleTemplates, displayAgent.role]);
-  const responsibilityText = useMemo(() => {
-    if (agentsMdResponsibility?.trim()) return agentsMdResponsibility.trim();
-    if (matchedRoleTemplate?.content?.trim()) {
-      const cleaned = cleanRoleParagraph(matchedRoleTemplate.content);
-      if (cleaned) return cleaned;
-    }
-    return null;
-  }, [agentsMdResponsibility, matchedRoleTemplate?.content]);
+  const responsibilityText = agentsMdResponsibility?.trim() || null;
 
   if (hidden) {
     return null;
@@ -918,7 +883,7 @@ function AgentDetailDrawerContent({
                   <section data-testid="agent-drawer-responsibility-section" className="space-y-2.5">
                     <div className="flex min-h-[36px] items-baseline justify-between gap-3">
                       <h3 className="text-[18px] font-semibold leading-9 text-foreground">
-                        职责介绍
+                        个人简介
                       </h3>
                       <span className="shrink-0 text-[13px] text-muted-foreground">
                         {nodeDisplayLabel}

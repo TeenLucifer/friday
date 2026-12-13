@@ -127,7 +127,7 @@ describe('FRIDAY v3.4.2 — PTY Shell Launch Flags for Per-Agent Model & Reasoni
           spawnPty: fakeSpawn,
           resolveAgentForShell: () => ({
             id: 'mock-codex-agent',
-            role: '工程全栈',
+            isCoordinator: false,
             provider: 'codex',
             model: 'gpt-6.3-astra',
             reasoningEffort: 'high',
@@ -154,7 +154,7 @@ describe('FRIDAY v3.4.2 — PTY Shell Launch Flags for Per-Agent Model & Reasoni
           spawnPty: fakeSpawn,
           resolveAgentForShell: () => ({
             id: 'mock-codex-agent',
-            role: '工程全栈',
+            isCoordinator: false,
             provider: 'codex',
             model: 'gpt-6.3-astra',
             reasoningEffort: 'high',

@@ -5,8 +5,8 @@ import path from 'node:path';
 
 import {
   buildSilentHandoffPrompt,
-  HANDOFF_START_MARKER,
   prependLazyHandoffPrompt,
+  readHandoffSource,
 } from '@/modules/agents/index.js';
 import { workbenchAgentsDb } from '@/modules/database/index.js';
 import {
@@ -136,16 +136,14 @@ export type DispatchManagedPtyTiming = {
   postSubmitNudgeDelayMs?: number;
 };
 
-export type ConsumePendingHandoffFn = (
-  agentId: string,
-) => { consumed: boolean; handoffPath: string | null; attempts: number };
-
 export type DispatchManagedPtyInput = {
   taskId: string;
   agentId?: string;
   provider: DispatchProvider;
   prompt: string;
   sessionId?: string;
+  /** A switch back must launch this exact native ID or fail before creating a fresh PTY. */
+  requireResume?: boolean;
   cwd: string;
   addDirs?: string[];
   bypassPermissions?: boolean;
@@ -155,8 +153,6 @@ export type DispatchManagedPtyInput = {
   timing?: DispatchManagedPtyTiming;
   /** Skips automatic lazy handoff consumption (used by explicit silent handoff turns). */
   skipPendingHandoff?: boolean;
-  /** Optional dependency override for consuming pending handoff state in isolated tests. */
-  consumePendingHandoff?: ConsumePendingHandoffFn;
   /** Optional callback invoked if a queued injection aborts before writing to the PTY (e.g. exit/hibernate/lock/restart). */
   onInjectionAborted?: () => void;
 };
@@ -525,7 +521,11 @@ export function schedulePromptInjectionWhenReady(
   session: PtySessionEntry,
   promptOrResolver: string | (() => string | null),
   timing?: DispatchManagedPtyTiming,
-  options?: { onAborted?: () => void },
+  options?: {
+    onAborted?: () => void;
+    prepare?: () => Promise<void>;
+    onPreparationFailed?: () => void;
+  },
 ): void {
   const USER_TYPING_DEFER_POLL_MS = 200;
   const normalizedProvider = session.provider.trim().toLowerCase();
@@ -615,8 +615,10 @@ export function schedulePromptInjectionWhenReady(
     session.onDataHooks.delete(onChunk);
   };
 
+  let preparing = false;
+  let prepared = false;
   const triggerInjection = () => {
-    if (done) return;
+    if (done || preparing) return;
     if (deferTimer) {
       clearTimeout(deferTimer);
       deferTimer = null;
@@ -642,6 +644,21 @@ export function schedulePromptInjectionWhenReady(
       }
       deferTimer = setTimeout(triggerInjection, USER_TYPING_DEFER_POLL_MS);
       deferTimer.unref?.();
+      return;
+    }
+    // Keep cancellation live while reading the transcript. Re-check typing/exit before claiming it.
+    if (options?.prepare && !prepared) {
+      preparing = true;
+      cleanupTimersAndHook();
+      void options.prepare().then(() => {
+        prepared = true;
+        preparing = false;
+        triggerInjection();
+      }, () => {
+        if (done) return;
+        cancel();
+        options.onPreparationFailed?.();
+      });
       return;
     }
     done = true;
@@ -942,45 +959,67 @@ export function schedulePromptInjectionWhenReady(
 }
 
 /**
- * Dispatches a prompt into a FRIDAY-managed interactive PTY:
- * - Reuses an existing live PTY for `(provider, sessionId)` when idle, injecting via bracketed paste.
- * - Reuses an existing unbound (`sessionId: null`) headless dispatch PTY for the same `(taskId, provider, cwd)`
- *   instead of stacking duplicate empty PTYs.
- * - Returns `{ status: 'busy' }` when the PTY (or an external AGY session) is mid-turn.
- * - Spawns a new headless (`ws === null`) managed PTY in `ptySessionsMap` when none exists so the
- *   browser sidebar can seamlessly reattach to the exact same process later.
+ * Shared by manual terminal open and task dispatch. The database identifies the outgoing
+ * session, never the incoming session or user-editable Markdown. An unreadable source stays pending.
  */
-function defaultConsumePendingHandoff(
+export function schedulePendingHandoff(
+  session: PtySessionEntry,
   agentId: string,
-): { consumed: boolean; handoffPath: string | null; attempts: number } {
-  try {
-    return workbenchAgentsDb.consumePendingHandoff(agentId, 1);
-  } catch {
-    // Non-fatal: isolated tests without initialized SQLite skip pending handoff cleanly.
-    return { consumed: false, handoffPath: null, attempts: 0 };
-  }
+  provider: string,
+  repo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']>,
+  timing?: DispatchManagedPtyTiming,
+  basePrompt?: string,
+  onAborted?: () => void,
+): boolean {
+  const pending = repo.getPendingHandoff(agentId);
+  const key = pending.pendingHandoffPath;
+  if (!key || pending.pendingHandoffAttempts >= 1) return false;
+  const source = repo.getHandoffSource?.(agentId, key);
+  let sourceBody: string | undefined;
+  let claimed = false;
+  const reportFailure = () => {
+    const message = '交接失败，无法读取刚切出的原会话正文。请恢复文件后重新打开终端或重试派发。';
+    console.warn(`[WARN] ${message} agentId=${agentId}`);
+    if (session.ws?.readyState === 1) session.ws.send(JSON.stringify({ type: 'error', code: 'AGENT_HANDOFF_SOURCE_UNREADABLE', message }));
+  };
+  schedulePromptInjectionWhenReady(session, () => {
+    const agent = repo.getAgent(agentId);
+    if (!agent || (agent.provider && agent.provider !== provider)) return null;
+    if (source && repo.getHandoffSource?.(agentId, key)?.id !== source.id) return null;
+    if (repo.getPendingHandoff(agentId).pendingHandoffPath !== key) return null;
+    const result = repo.consumePendingHandoff(agentId, 1, key);
+    if (!result.consumed || result.handoffPath !== key) return null;
+    claimed = true;
+    const context = {
+      sourceTranscriptPath: source?.transcriptPath,
+      sourceSessionId: source?.sessionId,
+      sourceBody,
+    };
+    return basePrompt ? prependLazyHandoffPrompt(basePrompt, key, context) : buildSilentHandoffPrompt({
+      ...context,
+      agentName: agent.name || agentId,
+      fromProvider: source?.provider ?? 'previous-engine',
+      targetProvider: provider,
+      handoffPath: source ? source.handoffPath : key,
+      workspaceDir: agent.workspaceDir,
+    });
+  }, timing, {
+    prepare: async () => {
+      if (!source) throw new Error('缺少原会话记录');
+      sourceBody = await readHandoffSource(source.provider, source.sessionId, source.transcriptPath);
+    },
+    onPreparationFailed: reportFailure,
+    onAborted: () => {
+      if (claimed && repo.getPendingHandoff(agentId).pendingHandoffAttempts === 1) {
+        repo.setPendingHandoff?.(agentId, key, 0);
+      }
+      onAborted?.();
+    },
+  });
+  return true;
 }
 
-function resolvePromptWithLazyHandoff(input: DispatchManagedPtyInput, basePrompt: string): string {
-  const cleanAgentId = input.agentId?.trim();
-  if (!cleanAgentId || input.skipPendingHandoff || basePrompt.includes(HANDOFF_START_MARKER)) {
-    return basePrompt;
-  }
-  const consume = input.consumePendingHandoff ?? defaultConsumePendingHandoff;
-  try {
-    const result = consume(cleanAgentId);
-    if (!result.consumed || !result.handoffPath) {
-      return basePrompt;
-    }
-    if (!fs.existsSync(result.handoffPath)) {
-      return basePrompt;
-    }
-    return prependLazyHandoffPrompt(basePrompt, result.handoffPath);
-  } catch {
-    return basePrompt;
-  }
-}
-
+/** Dispatches to a ready or cold managed PTY without consuming a queued handoff before readiness. */
 export function dispatchManagedPtySession(
   input: DispatchManagedPtyInput,
   dependencies: ShellWebSocketDependencies = { resolveProviderSessionId: (id) => id },
@@ -1002,7 +1041,12 @@ export function dispatchManagedPtySession(
     throw new Error(`Invalid dispatch working directory: ${input.cwd}`);
   }
 
-  const requestedSessionId = input.sessionId?.trim() || null;
+  const binding = input.agentId ? workbenchAgentsDb.getBoundResumeRecord(input.agentId, input.provider) : null;
+  const strictResume = input.requireResume || Boolean(binding);
+  const requestedSessionId = input.sessionId?.trim() || binding?.sessionId || null;
+  if (strictResume && (!requestedSessionId || (binding && binding.sessionId !== requestedSessionId))) {
+    throw new Error('原会话绑定已变更，请重新选择');
+  }
   if (requestedSessionId && !SAFE_SESSION_ID_PATTERN.test(requestedSessionId)) {
     throw new Error('Invalid session ID');
   }
@@ -1021,8 +1065,22 @@ export function dispatchManagedPtySession(
     return result;
   };
 
+  const deliver = (session: PtySessionEntry, cold: boolean) => {
+    const agentId = input.agentId?.trim();
+    if (agentId && !input.skipPendingHandoff
+      && schedulePendingHandoff(session, agentId, input.provider, dependencies.handoffAgentsRepository ?? workbenchAgentsDb,
+        cold ? input.timing : { ...input.timing, maxWaitMs: 0 }, prompt, input.onInjectionAborted)) return;
+    if (cold) {
+      schedulePromptInjectionWhenReady(session, prompt, input.timing, { onAborted: input.onInjectionAborted });
+    } else {
+      injectBracketedPastePrompt(session, prompt, input.timing, { onAbortedBeforeWrite: input.onInjectionAborted });
+    }
+  };
+
   let resolvedResumeId: string | null = null;
-  if (requestedSessionId) {
+  if (strictResume) {
+    resolvedResumeId = requestedSessionId;
+  } else if (requestedSessionId) {
     let resolved: string | null | undefined;
     try {
       resolved = dependencies.resolveProviderSessionId(requestedSessionId, input.provider);
@@ -1041,6 +1099,9 @@ export function dispatchManagedPtySession(
     const existing = findManagedPtyBySessionId(input.provider, lookupIds);
     const cleanInputAgentId = input.agentId?.trim() || null;
     const existingAgentId = existing?.[1].agentId?.trim() || null;
+    if (strictResume && existing && (existingAgentId !== cleanInputAgentId || existing[1].externalLockDetected)) {
+      throw new Error('原会话被其他终端占用');
+    }
     if (
       existing
       && !existing[1].externalLockDetected
@@ -1075,10 +1136,7 @@ export function dispatchManagedPtySession(
       }
       const dispatchedAt = Date.now();
       existingSession.lastDispatchedAt = dispatchedAt;
-      const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
-      injectBracketedPastePrompt(existingSession, effectivePrompt, input.timing, {
-        onAbortedBeforeWrite: input.onInjectionAborted,
-      });
+      deliver(existingSession, false);
       return logDispatchOutcome({
         status: 'reused',
         ptyKey: existingKey,
@@ -1153,19 +1211,7 @@ export function dispatchManagedPtySession(
       }
       const dispatchedAt = Date.now();
       unboundSession.lastDispatchedAt = dispatchedAt;
-      if (!unboundSession.tuiStarted && unboundSession.lastInjectionCompletedAt === null) {
-        schedulePromptInjectionWhenReady(
-          unboundSession,
-          () => resolvePromptWithLazyHandoff(input, prompt),
-          input.timing,
-          { onAborted: input.onInjectionAborted },
-        );
-      } else {
-        const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
-        injectBracketedPastePrompt(unboundSession, effectivePrompt, input.timing, {
-          onAbortedBeforeWrite: input.onInjectionAborted,
-        });
-      }
+      deliver(unboundSession, !unboundSession.tuiStarted && unboundSession.lastInjectionCompletedAt === null);
       return logDispatchOutcome({
         status: 'reused',
         ptyKey: unboundKey,
@@ -1199,6 +1245,7 @@ export function dispatchManagedPtySession(
             claudeConfigDir: dependencies.claudeConfigDir,
           }));
       if (!checkTranscript(resolvedCwd, resolvedResumeId)) {
+        if (strictResume) throw new Error('Claude 原会话不可读，请重试或选择新建');
         console.warn(
           `[WARN] PTY dispatch missing Claude transcript for sessionId=${resolvedResumeId} in cwd=${resolvedCwd}; falling back to fresh --session-id`,
         );
@@ -1247,6 +1294,7 @@ export function dispatchManagedPtySession(
     dependencies: {
       ...dependencies,
       resolveProviderSessionId: (sid, prov) => {
+        if (strictResume) return requestedSessionId;
         const resolved = dependencies.resolveProviderSessionId(sid, prov);
         return resolved ?? sid;
       },
@@ -1255,12 +1303,7 @@ export function dispatchManagedPtySession(
 
   const dispatchedAt = Date.now();
   sessionEntry.lastDispatchedAt = dispatchedAt;
-  schedulePromptInjectionWhenReady(
-    sessionEntry,
-    () => resolvePromptWithLazyHandoff(input, prompt),
-    input.timing,
-    { onAborted: input.onInjectionAborted },
-  );
+  deliver(sessionEntry, true);
 
   return logDispatchOutcome({
     status: 'created',

@@ -77,7 +77,7 @@ function assertNoActorSpoofing(
   actor: McpActorIdentity,
   args: { agentId?: string; taskId?: string },
 ): { isCoordinator: boolean } {
-  const isCoordinator = isCoordinatorAgentId(actor.agentId, { role: actor.role });
+  const isCoordinator = isCoordinatorAgentId(actor.agentId, { isCoordinator: actor.isCoordinator });
   const rawAgentId = args.agentId?.trim() || '';
   if (rawAgentId && rawAgentId !== actor.agentId) {
     throw new AppError(

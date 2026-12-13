@@ -242,7 +242,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
 
     for (const agent of localAgents) {
       const isArchived = agent.status === 'archived';
-      const isCoord = isCoordinatorAgentId(agent.id, { role: agent.role, nodeId });
+      const isCoord = isCoordinatorAgentId(agent.id, { isCoordinator: agent.isCoordinator, nodeId });
       const boundProjects = agentProjectsMap.get(agent.id) ?? [];
       const visibleProjects = boundProjects.filter(
         (proj) => proj.projectStatus !== 'archived' && (includeDone || proj.projectStatus !== 'done'),
@@ -474,7 +474,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
         includeArchived: false,
       });
       for (const rep of offlineAgents) {
-        const role: GroupMemberRole = isCoordinatorAgentId(rep.agentId, { role: rep.role }) ? 'owner' : 'member';
+        const role: GroupMemberRole = isCoordinatorAgentId(rep.agentId, { isCoordinator: rep.isCoordinator }) ? 'owner' : 'member';
         const taskId = role === 'owner' ? OWNER_TASK_ID : rep.agentId;
         const memberId = buildGroupMemberId({
           nodeId: rep.ownerPeerId,

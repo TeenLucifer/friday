@@ -397,7 +397,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST v3.0.0 multi-channel 
       id: 'eng-1',
       nodeId: env.peerId,
       name: '杰尼龟',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       sessionId: 'sess-eng-1',
       avatarPokemonId: 7,
@@ -418,7 +418,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST v3.0.0 multi-channel 
             ownerPeerId: offlinePeerId,
             agentId: 'win-eng',
             name: '小火龙',
-            role: '工程全栈',
+            isCoordinator: false,
             provider: 'codex',
             avatarPokemonId: 4,
             status: 'active',
@@ -472,7 +472,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST v3.0.0 multi-channel 
       'X-Dispatch-Token': token,
     };
     const mcpActorToken = mintMcpActorToken(
-      { peerId: env.peerId, agentId: 'eng-1', role: '工程全栈' },
+      { peerId: env.peerId, agentId: 'eng-1', isCoordinator: false },
       token,
     );
     const mcpHeaders = {
@@ -733,7 +733,7 @@ describe('group-chat coordinator (wakeup routing, busy queue, onboarding, hot-PT
         id: '_friday',
         nodeId: env.peerId,
         name: '阿尔宙斯',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
         sessionId: 'sess-friday-1',
         avatarPokemonId: 493,
@@ -744,7 +744,7 @@ describe('group-chat coordinator (wakeup routing, busy queue, onboarding, hot-PT
         id: 'eng-1',
         nodeId: env.peerId,
         name: '工程 1 号',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'claude',
         sessionId: null, // sessionless -> auto-bootstrap & writeback!
         avatarPokemonId: 7,
@@ -983,8 +983,8 @@ describe('wakeup-routing & wakeup-prompts (v3.0.0 canonical rules, budget trunca
   it('enforces pure structured routing rules and prompt formatting budgets', () => {
     const selfPeerId = 'node-mac-1';
     const localAgents = [
-      { id: '_friday', name: '阿尔宙斯', role: '总控', status: 'active' },
-      { id: 'eng-1', name: '工程 1 号', role: '工程全栈', status: 'active' },
+      { id: '_friday', name: '阿尔宙斯', isCoordinator: true, sessionId: null, status: 'active' },
+      { id: 'eng-1', name: '工程 1 号', isCoordinator: false, sessionId: null, status: 'active' },
     ] as never;
 
     const baseMsg: GroupMessageRecord = {
@@ -1132,7 +1132,7 @@ describe('authoritative agent hydration & archived member scrubbing', () => {
         id: 'eng-ren',
         nodeId: env.peerId,
         name: '妙蛙种子',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'claude',
         sessionId: 'sess-bulba',
         avatarPokemonId: 1,

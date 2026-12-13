@@ -34,7 +34,6 @@ export type SessionMemberItem = {
   key: string;
   memberId?: string;
   agentId?: string | null;
-  agentRole?: string | null;
   memberRole?: string | null;
   taskId: string;
   taskTitle: string;
@@ -235,7 +234,6 @@ export function groupSessionMembersByTask(
     if (!taskId) continue;
     const memberWithMeta = member as GroupMemberRecord & {
       agentId?: string | null;
-      agentRole?: string | null;
     };
     if (
       isArchivedAgentTarget(
@@ -284,7 +282,6 @@ export function groupSessionMembersByTask(
       key: sessionKey,
       memberId: member.memberId?.trim() || undefined,
       agentId: memberWithMeta.agentId?.trim() || authMeta?.id?.trim() || null,
-      agentRole: memberWithMeta.agentRole?.trim() || null,
       taskId,
       taskTitle,
       nodeId,
@@ -468,10 +465,7 @@ export function groupSessionMembersByTask(
       if (!cleanId) continue;
       if (meta.status === 'archived') continue;
       const normNode = normalizeAvatarNodeId(meta.nodeId);
-      const cleanRole = meta.role?.trim() || '';
-      const isOwner = cleanRole
-        ? cleanRole === '总控'
-        : (cleanId === COORDINATOR_TASK_ID || meta.primaryProjectId === COORDINATOR_TASK_ID);
+      const isOwner = meta.isCoordinator;
 
       const cleanSessionId = meta.sessionId?.trim() || null;
       const agentKey = `${normNode}:${cleanId}`;
@@ -501,7 +495,6 @@ export function groupSessionMembersByTask(
         key: cleanSessionId ? `${normNode}:${taskId}:${cleanSessionId}` : `agent:${normNode}:${cleanId}`,
         memberId: cleanSessionId ? `${normNode}:${taskId}:${cleanSessionId}` : `agent:${normNode}:${cleanId}`,
         agentId: cleanId,
-        agentRole: meta.role?.trim() || null,
         taskId,
         taskTitle,
         nodeId: normNode,

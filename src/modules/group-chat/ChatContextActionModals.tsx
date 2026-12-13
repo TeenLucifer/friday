@@ -102,7 +102,7 @@ export function ChatProjectDetailDrawerHost({
         nodeId: agent.nodeId,
         nodeName: agent.nodeName,
         name: agent.name,
-        role: agent.role,
+        isCoordinator: agent.isCoordinator,
         provider: agent.provider,
         sessionId: agent.sessionId,
         avatarPokemonId: agent.avatarPokemonId,
@@ -231,16 +231,6 @@ export function ChatAgentEditModalHost({
   onClose,
   onMutated,
 }: ChatAgentEditModalHostProps) {
-  const publishedAgents = usePublishedAgentsSnapshot();
-  const existingRoles = useMemo(() => {
-    const roles = new Set<string>();
-    for (const item of publishedAgents) {
-      const r = item.role?.trim();
-      if (r) roles.add(r);
-    }
-    return Array.from(roles);
-  }, [publishedAgents]);
-
   if (!agent) return null;
 
   return (
@@ -248,7 +238,6 @@ export function ChatAgentEditModalHost({
       <LazyAgentEditModal
         open
         agent={agent}
-        existingRoles={existingRoles}
         onClose={onClose}
         onUpdated={() => {
           onMutated?.();
@@ -283,7 +272,7 @@ export function ChatAgentDetailDrawerHost({
   if (!agent) return null;
 
   const nodeId = normalizePeerId(agent.nodeId);
-  const isCoordinator = agent.id === COORDINATOR_TASK_ID || agent.role.trim() === '总控';
+  const isCoordinator = agent.isCoordinator;
 
   const handleOpenTerminal = (target: AgentRecord) => {
     const targetNodeId = normalizePeerId(target.nodeId);

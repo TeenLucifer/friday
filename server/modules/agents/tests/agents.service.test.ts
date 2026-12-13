@@ -13,7 +13,6 @@ import {
   createAgentExpEventWatcher,
   createAgentsRouter,
   createAgentsService,
-  inferLegacyAgentRole,
   resolveDeterministicPokemonId,
   type AgentProgressionUpdatedPayload,
   type OnAgentCreatedMeta,
@@ -92,21 +91,7 @@ function makeLiveSnapshot(overrides: Partial<ManagedPtyStatusSnapshot> = {}): Ma
 }
 
 describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & remote aggregation)', () => {
-  it('infers roles converged to 总控 / 工程全栈 / 算法全栈 / 项目验收 and matches deterministic Pokémon IDs (_friday=493)', () => {
-    assert.equal(inferLegacyAgentRole({ taskId: '_friday' }), '总控');
-    assert.equal(inferLegacyAgentRole({ taskId: 'task-management' }), '工程全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'friday-group-chat' }), '工程全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'friday-desktop' }), '工程全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'web-dashboard', taskTitle: '前端看板与告警排查' }), '工程全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'unknown-new-task', taskTitle: '未分类需求' }), '工程全栈');
-
-    assert.equal(inferLegacyAgentRole({ taskId: 'model-train-pipeline' }), '算法全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'gpu-infer-bench', taskTitle: 'GPU 模型推理与评测管线' }), '算法全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'algo-research', taskTitle: '算法调研与量化优化' }), '算法全栈');
-
-    assert.equal(inferLegacyAgentRole({ taskId: 'release-qa-check', taskTitle: '发布回归测试' }), '项目验收');
-    assert.equal(inferLegacyAgentRole({ taskId: 'load-stress-plan' }), '项目验收');
-    assert.equal(inferLegacyAgentRole({ taskId: 'q4-review', taskTitle: '产品述职与项目验收 PM' }), '项目验收');
+  it('matches deterministic Pokémon IDs (_friday=493)', () => {
 
     assert.equal(resolveDeterministicPokemonId({ taskId: '_friday', sessionId: 'any-sid' }), 493);
     const poke1 = resolveDeterministicPokemonId({ taskId: 'friday-group-chat', nodeId: 'local', sessionId: 'sess-abc' });
@@ -173,7 +158,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       agentsRepository.createAgent({
         id: 'friday-custom',
         name: '阿尔宙斯',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
         sessionId: 'sess-arceus',
         avatarPokemonId: 493,
@@ -219,7 +204,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             ownerPeerId: 'node-win-1',
             agentId: 'win-gpu-trainer',
             name: 'GPU 训练专员',
-            role: 'GPU训练',
+            isCoordinator: false,
             avatarPokemonId: 6,
             level: 12,
             exp: 1728,
@@ -249,7 +234,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             id: 'win-gpu-trainer',
             nodeId: 'local',
             name: 'GPU 训练专员',
-            role: 'GPU训练',
+            isCoordinator: false,
             provider: 'codex',
             sessionId: 'win-sess-1',
             avatarPokemonId: 6,
@@ -316,7 +301,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         body: JSON.stringify({
           id: 'fe-specialist',
           name: '前端研发',
-          role: '前端',
+          isCoordinator: false,
           provider: 'agy',
           sessionId: 'sess-fe-live',
           initialProjects: [{ projectId: 'proj-alpha', memberRole: 'dev' }],
@@ -359,7 +344,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(listAllJson.nodes.length, 2);
       assert.equal(listAllJson.nodes[1].reachable, true);
 
-      // 3. PATCH /api/agents/:id updates name, role, everstone, status, while rejecting attempts to swap an already-bound Pokémon partner (400 AVATAR_LOCKED).
+      // 3. PATCH /api/agents/:id updates name, everstone, status, while rejecting attempts to swap an already-bound Pokémon partner (400 AVATAR_LOCKED).
       const lockedAvatarRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -374,16 +359,17 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: '前端架构师',
-          role: '业务全栈',
+          isCoordinator: true,
           everstone: true,
         }),
       });
       assert.equal(patchRes.status, 200);
       const patchedJson = (await patchRes.json()) as {
-        agent: { name: string; role: string; avatarPokemonId: number; everstone: boolean };
+        agent: { name: string; isCoordinator: boolean; avatarPokemonId: number; everstone: boolean };
       };
       assert.equal(patchedJson.agent.name, '前端架构师');
-      assert.equal(patchedJson.agent.role, '业务全栈');
+      assert.equal(patchedJson.agent.isCoordinator, false);
+      assert.equal('role' in patchedJson.agent, false);
       assert.equal(patchedJson.agent.avatarPokemonId, createdJson.agent.avatarPokemonId);
       assert.equal(patchedJson.agent.everstone, true);
 
@@ -438,7 +424,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     }
   });
 
-  it('manages two-layer templates via /api/agents/templates, assembles AGENTS.md on agent creation without mutating existing agents, and aggregates archivedProjects & assignedTasks', async () => {
+  it('manages the shared template via /api/agents/templates, assembles AGENTS.md on agent creation without mutating existing agents, and aggregates archivedProjects & assignedTasks', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-templates-'));
     const { db, tasksRepository, agentsRepository, syncService } = createMemoryRepos();
     syncService.applySyncOps(
@@ -455,7 +441,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             ownerPeerId: 'node-win-tpl',
             agentId: 'win-legacy',
             name: 'Win 老版本人员',
-            role: 'GPU训练',
+            isCoordinator: false,
             avatarPokemonId: 6,
             level: 1,
             exp: 0,
@@ -480,7 +466,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             ownerPeerId: 'node-win-tpl',
             agentId: 'win-v2',
             name: 'Win 新版本人员',
-            role: '算法',
+            isCoordinator: false,
             avatarPokemonId: 150,
             level: 1,
             exp: 0,
@@ -570,7 +556,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             id: 'win-legacy',
             nodeId: 'local',
             name: 'Win 老版本人员',
-            role: 'GPU训练',
+            isCoordinator: false,
             provider: 'codex',
             sessionId: null,
             avatarPokemonId: 6,
@@ -585,7 +571,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
             id: 'win-v2',
             nodeId: 'local',
             name: 'Win 新版本人员',
-            role: '算法',
+            isCoordinator: false,
             provider: 'agy',
             sessionId: null,
             avatarPokemonId: 150,
@@ -658,32 +644,25 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     const server = await startHttpServer(app);
 
     try {
-      // 1. GET /api/agents/templates returns seeded global + 3 core role templates (and is NOT swallowed by /:agentId).
       const tplRes = await fetch(`${server.baseUrl}/api/agents/templates`);
       assert.equal(tplRes.status, 200);
       const tplJson = (await tplRes.json()) as {
-        globalTemplate: { id: string; kind: string; content: string };
-        roleTemplates: Array<{ id: string; roleName: string; sortOrder: number; agentCount: number }>;
+        globalTemplate: { id: string; content: string };
       };
       assert.equal(tplJson.globalTemplate.id, '__global__');
-      assert.equal(tplJson.globalTemplate.kind, 'global');
-      assert.deepEqual(
-        tplJson.roleTemplates.map((r) => r.roleName),
-        ['工程全栈', '算法全栈', '项目验收'],
-      );
-
+      assert.deepEqual(Object.keys(tplJson), ['globalTemplate']);
+      assert.deepEqual(Object.keys(tplJson.globalTemplate).sort(), ['content', 'createdAt', 'id', 'updatedAt']);
       // 2. Create an initial agent BEFORE template modifications to verify old agents' AGENTS.md stay untouched.
       const oldAgentRes = await fetch(`${server.baseUrl}/api/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: 'old-be', name: '老全栈', role: '工程全栈' }),
+        body: JSON.stringify({ id: 'old-be', name: '老全栈' }),
       });
       assert.equal(oldAgentRes.status, 201);
       const oldAgentsMdPath = path.join(root, 'agents', 'old-be', 'AGENTS.md');
       const oldAgentsMdBefore = fs.readFileSync(oldAgentsMdPath, 'utf8');
-      assert.ok(oldAgentsMdBefore.includes('接口兼容与数据一致性'));
+      assert.ok(oldAgentsMdBefore.includes('通用协作规范'));
 
-      // 3. Update global template + create custom role template (duplicate -> 409) + rename role syncing existing agents.
       const putGlobalRes = await fetch(`${server.baseUrl}/api/agents/templates/global`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -691,39 +670,23 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       });
       assert.equal(putGlobalRes.status, 200);
 
-      const postRoleRes = await fetch(`${server.baseUrl}/api/agents/templates/roles`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          roleName: '数据工程',
-          content: '负责数据管道、离线仓与质量校验。',
-          sortOrder: 60,
-        }),
-      });
-      assert.equal(postRoleRes.status, 201);
-
-      const dupRoleRes = await fetch(`${server.baseUrl}/api/agents/templates/roles`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ roleName: '数据工程', content: '重复' }),
-      });
-      assert.equal(dupRoleRes.status, 409);
-
-      // Create an agent with custom role `数据工程`, verify assembled AGENTS.md has updated global + custom role + extraInstructions!
+      const obsolete = await fetch(`${server.baseUrl}/api/agents/templates/roles`, { method: 'POST' });
+      assert.equal(obsolete.status, 404);
       const dataAgentRes = await fetch(`${server.baseUrl}/api/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: 'data-eng-1',
           name: '数仓一号',
-          role: '数据工程',
+          isCoordinator: true,
           extraInstructions: '优先关注增量 Parquet 校验。',
         }),
       });
       assert.equal(dataAgentRes.status, 201);
       const dataAgentsMd = fs.readFileSync(path.join(root, 'agents', 'data-eng-1', 'AGENTS.md'), 'utf8');
       assert.ok(dataAgentsMd.includes('新版全局通用规范：必须跑完单测再推 in_review。'));
-      assert.ok(dataAgentsMd.includes('负责数据管道、离线仓与质量校验。'));
+      assert.doesNotMatch(dataAgentsMd, /职能|总控/);
+      assert.equal(service.readAgent('data-eng-1')?.isCoordinator, false);
       assert.ok(dataAgentsMd.includes('优先关注增量 Parquet 校验。'));
       // Older agent's AGENTS.md must remain completely untouched!
       assert.equal(fs.readFileSync(oldAgentsMdPath, 'utf8'), oldAgentsMdBefore);
@@ -735,7 +698,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         body: JSON.stringify({
           id: 'custom-override',
           name: '特化人员',
-          role: '后端',
           agentsMdOverride: '# 完全自定义 AGENTS.md\n原样落盘\n',
         }),
       });
@@ -745,35 +707,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         '# 完全自定义 AGENTS.md\n原样落盘\n',
       );
 
-      // Rename role template `数据工程` -> `数据架构` with syncExistingAgents=true -> updates `data-eng-1.role`!
-      const renameRoleRes = await fetch(
-        `${server.baseUrl}/api/agents/templates/roles/${encodeURIComponent('数据工程')}`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            newRoleName: '数据架构',
-            content: '负责数据架构与数仓治理。',
-            syncExistingAgents: true,
-          }),
-        },
-      );
-      assert.equal(renameRoleRes.status, 200);
-      const renamedJson = (await renameRoleRes.json()) as { template: { roleName: string; agentCount: number } };
-      assert.equal(renamedJson.template.roleName, '数据架构');
-      assert.equal(renamedJson.template.agentCount, 1);
-
-      const getDataAgentAfterRename = await fetch(`${server.baseUrl}/api/agents/data-eng-1`);
-      const dataAgentJson = (await getDataAgentAfterRename.json()) as { agent: { role: string } };
-      assert.equal(dataAgentJson.agent.role, '数据架构');
-
-      // Delete role template `数据架构` -> { ok: true }, does NOT delete `data-eng-1`!
-      const delRoleRes = await fetch(
-        `${server.baseUrl}/api/agents/templates/roles/${encodeURIComponent('数据架构')}`,
-        { method: 'DELETE' },
-      );
-      assert.equal(delRoleRes.status, 200);
-      assert.deepEqual(await delRoleRes.json(), { ok: true });
       assert.equal((await fetch(`${server.baseUrl}/api/agents/data-eng-1`)).status, 200);
 
       // 4. Verify `archivedProjects` & `assignedTasks` aggregation on GET /api/agents/:id and GET /api/agents?scope=all!
@@ -1252,7 +1185,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.ok(coord);
       assert.equal(coord.id, '_friday');
       assert.equal(coord.name, '星期五');
-      assert.equal(coord.role, '总控');
+      assert.equal(coord.isCoordinator, true);
       assert.equal(coord.provider, 'agy');
       assert.equal(coord.avatarPokemonId, null);
       assert.equal(coord.sessionId, null);
@@ -1275,7 +1208,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const fallbackCoord = await service.ensureLocalCoordinatorAgent();
       assert.equal(fallbackCoord.created, true);
       assert.equal(fallbackCoord.agent.id, 'friday');
-      assert.equal(fallbackCoord.agent.role, '总控');
+      assert.equal(fallbackCoord.agent.isCoordinator, true);
       assert.equal(fallbackCoord.agent.avatarPokemonId, null);
       assert.equal(fallbackCoord.agent.sessionId, null);
 
@@ -1294,7 +1227,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         await macService.createAgent({
           id: 'friday-high',
           name: '星期五 · high',
-          role: '总控',
+          isCoordinator: true,
           provider: 'agy',
           avatarPokemonId: 493,
           sessionId: 'mac-high-sess',
@@ -1360,25 +1293,15 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     const server = await startHttpServer(app);
 
     try {
-      // 1. Auto-bootstrapped coordinator starts with avatarPokemonId=null; createAgent(role='总控') also defaults to null unless explicit.
+      // 1. Auto-bootstrapped coordinator starts with avatarPokemonId=null; createAgent(isCoordinator=true) also defaults to null unless explicit.
       const ensured = await service.ensureLocalCoordinatorAgent();
       assert.equal(ensured.agent.avatarPokemonId, null);
 
-      const customCoordRes = await fetch(`${server.baseUrl}/api/agents`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: 'win-coord-custom',
-          name: 'Win 总控',
-          role: '总控',
-          provider: 'agy',
-          sessionId: 'coord-sess-1',
-          initialProjects: [{ projectId: 'proj-v210', memberRole: 'pm' }],
-        }),
+      const customCoordinator = await service.createAgent({
+        id: 'win-coord-custom', name: 'Win 总控', isCoordinator: true, provider: 'agy',
+        sessionId: 'coord-sess-1', initialProjects: [{ projectId: 'proj-v210', memberRole: 'pm' }],
       });
-      assert.equal(customCoordRes.status, 201);
-      const customCoordJson = (await customCoordRes.json()) as { agent: AgentRecord };
-      assert.equal(customCoordJson.agent.avatarPokemonId, null);
+      assert.equal(customCoordinator.avatarPokemonId, null);
 
       const explicitLegendaryRes = await fetch(`${server.baseUrl}/api/agents`, {
         method: 'POST',
@@ -1386,7 +1309,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         body: JSON.stringify({
           id: 'dialga-coord',
           name: '帝牙卢卡总控',
-          role: '总控',
+          isCoordinator: true,
           provider: 'agy',
           avatarPokemonId: 483,
         }),
@@ -1648,7 +1571,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       await service.createAgent({
         id: 'friday-high',
         name: '星期五 · high',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
         sessionId: 'fri-high-sym',
         avatarPokemonId: 493,
@@ -1686,7 +1609,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     }
   });
 
-  it('updateAgent syncs name & role into workspace AGENTS.md profile header while preserving custom body and non-template files', async () => {
+  it('updateAgent syncs name into workspace AGENTS.md profile header while preserving custom body and non-template files', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-md-sync-'));
     const { db, agentsRepository, tasksRepository } = createMemoryRepos();
     try {
@@ -1702,7 +1625,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const created = await service.createAgent({
         id: 'eng-rename',
         name: '杰尼龟前端',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         avatarPokemonId: 7,
       });
@@ -1711,26 +1634,24 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const customNote = '\n## 自定义补充守则\n\n- 严禁覆盖这条手写规则\n';
       const initialContent = fs.readFileSync(agentsMdPath, 'utf8');
       assert.ok(initialContent.startsWith('# Agent 档案：杰尼龟前端（`eng-rename`）'));
-      assert.ok(initialContent.includes('- **职能分类**：`工程全栈`'));
+      assert.doesNotMatch(initialContent, /职能/);
       fs.writeFileSync(agentsMdPath, `${initialContent}${customNote}`, 'utf8');
 
       await service.updateAgent('eng-rename', {
         name: '固拉多 · 主力',
-        role: '算法全栈',
       });
 
       const updatedContent = fs.readFileSync(agentsMdPath, 'utf8');
       const lines = updatedContent.split('\n');
       assert.equal(lines[0], '# Agent 档案：固拉多 · 主力（`eng-rename`）');
-      assert.ok(updatedContent.includes('- **职能分类**：`算法全栈`'));
-      assert.equal(updatedContent.includes('- **职能分类**：`工程全栈`'), false);
+      assert.doesNotMatch(updatedContent, /职能/);
       assert.ok(updatedContent.includes('严禁覆盖这条手写规则'));
 
       // Custom hand-written AGENTS.md not starting with `# Agent 档案：` must remain completely untouched.
       const customAgent = await service.createAgent({
         id: 'custom-doc-agent',
         name: '旧名字',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         avatarPokemonId: 25,
       });
@@ -1738,7 +1659,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const handWritten = '# My Hand-Written Guide\n\n- **职能分类**：`不可动`\n';
       fs.writeFileSync(customAgentsMdPath, handWritten, 'utf8');
 
-      await service.updateAgent('custom-doc-agent', { name: '新名字', role: '项目验收' });
+      await service.updateAgent('custom-doc-agent', { name: '新名字' });
       assert.equal(fs.readFileSync(customAgentsMdPath, 'utf8'), handWritten);
     } finally {
       db.close();
@@ -1764,7 +1685,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const coord = await service.createAgent({
         id: 'coord-fresh',
         name: '星期五',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
       });
       const coordAgentsMdPath = path.join(coord.workspaceDir, 'AGENTS.md');
@@ -1792,7 +1713,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const squirtle = await service.createAgent({
         id: 'eng-squirtle-persona',
         name: '工程 1 号',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-squirtle-persona',
         avatarPokemonId: 7,
@@ -1852,7 +1773,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const squirtle = await service.createAgent({
         id: 'eng-exp-squirtle',
         name: '杰尼龟',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'agy',
         sessionId: 'sess-squirtle-exp',
         avatarPokemonId: 7,
@@ -2034,7 +1955,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
               ownerPeerId: 'peer-win-bidi',
               agentId: 'win-dev',
               name: 'Win 研发',
-              role: '工程全栈',
+              isCoordinator: false,
               avatarPokemonId: 25,
               level: 1,
               exp: 0,
@@ -2123,7 +2044,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       await macService.createAgent({
         id: 'mac-pm',
         name: 'Mac PM',
-        role: '项目验收',
+        isCoordinator: false,
         provider: 'agy',
       });
       macRepos.agentsRepository.bindProjectMember({
@@ -2215,7 +2136,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       agentsRepository.createAgent({
         id: 'friday-legacy',
         name: '小新总控',
-        role: '总控',
+        isCoordinator: true,
         provider: 'claude',
         sessionId: 'sess-1111',
         avatarPokemonId: 487,
@@ -2293,7 +2214,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         agentsRepository.createAgent({
           id: 'friday-symlink-case',
           name: '软链总控',
-          role: '总控',
+          isCoordinator: true,
           provider: 'agy',
           sessionId: null,
           avatarPokemonId: null,
@@ -2386,7 +2307,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       agentsRepository.createAgent({
         id: 'friday-claude-v290',
         name: '小新总控',
-        role: '总控',
+        isCoordinator: true,
         provider: 'claude',
         sessionId: 'sess-claude-bound',
         avatarPokemonId: 487,
@@ -2397,7 +2318,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       agentsRepository.createAgent({
         id: 'friday-agy-v290',
         name: '阿尔宙斯',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
         sessionId: 'sess-agy-provider',
         avatarPokemonId: 493,
@@ -2408,7 +2329,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       agentsRepository.createAgent({
         id: 'friday-other-cwd',
         name: '其他总控',
-        role: '总控',
+        isCoordinator: true,
         provider: 'claude',
         sessionId: 'sess-unrelated',
         avatarPokemonId: 483,
@@ -2540,7 +2461,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const newAgent = await service.createAgent({
         id: 'agent-new-codex',
         name: '新入职工程师',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'codex',
         initialProjects: ['proj-onboard'],
       });
@@ -2600,7 +2521,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const claudeAgent = await service.createAgent({
         id: 'agent-new-claude',
         name: '新 Claude 研发',
-        role: '算法全栈',
+        isCoordinator: false,
         provider: 'claude',
         skipSessionBootstrap: true,
       });

@@ -199,7 +199,7 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     id: '_friday',
     nodeId: 'local',
     name: '星期五',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: 'sess-friday',
     avatarPokemonId: 493,
@@ -215,7 +215,7 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     id: 'agent-dev',
     nodeId: 'local',
     name: '小火龙前端',
-    role: '前端开发',
+    isCoordinator: false,
     provider: 'claude',
     sessionId: 'sess-dev-1',
     avatarPokemonId: 4,
@@ -231,7 +231,7 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     id: 'agent-qa',
     nodeId: 'local',
     name: '杰尼龟验收',
-    role: '测试验收',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: 'sess-qa-1',
     avatarPokemonId: 7,
@@ -247,7 +247,7 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     id: 'agent-new',
     nodeId: 'local',
     name: '妙蛙种子新兵',
-    role: '待启动成员',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: null,
     avatarPokemonId: 1,
@@ -278,7 +278,7 @@ function makeMember(
       id: agent.id,
       nodeId: agent.nodeId,
       name: agent.name,
-      role: agent.role,
+      isCoordinator: agent.isCoordinator,
       provider: agent.provider,
       sessionId: agent.sessionId,
       avatarPokemonId: agent.avatarPokemonId,
@@ -570,6 +570,11 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     title: 'Alpha 项目',
     files: [
       {
+        name: 'memory.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/memory.md',
+        relativePath: 'memory.md',
+      },
+      {
         name: 'DESIGN.md',
         path: '/Users/dev/workbench/tasks/proj-alpha/DESIGN.md',
         relativePath: 'DESIGN.md',
@@ -667,6 +672,13 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   const drawer = await screen.findByTestId('task-detail-drawer');
   assert.equal(drawer.getAttribute('data-summary-page'), 'project');
 
+  const overviewDocs = within(drawer).getByTestId('drawer-overview-docs');
+  assert.deepEqual(within(overviewDocs).getAllByRole('button').map((btn) => btn.title),
+    ['README.md', 'memory.md', 'DESIGN.md']);
+  fireEvent.click(within(overviewDocs).getByRole('button', { name: /memory\.md/ }));
+  assert.deepEqual(mockTasksContext.workspaceActions.openTaskFile.mock.calls.at(-1),
+    ['/Users/dev/workbench/tasks/proj-alpha/memory.md', 'local']);
+
   // Zero native <select> elements and zero legacy "拉人进组" copy remain inside TaskDetailDrawer.
   assert.equal(drawer.querySelectorAll('select').length, 0);
   assert.equal(drawer.textContent?.includes('拉人进组'), false);
@@ -700,9 +712,9 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     assert.ok(screen.getByTestId('drawer-member-row-agent-dev'));
   });
   assert.equal(screen.getByTestId('drawer-member-pm-badge-_friday').textContent, 'PM');
-  assert.equal(screen.getByTestId('drawer-member-role-badge-_friday').textContent, SAMPLE_AGENTS[0]!.role);
+  assert.ok(within(screen.getByTestId('drawer-member-row-_friday')).getByText('总控'));
   assert.equal(Boolean(screen.queryByTestId('drawer-member-pm-badge-agent-dev')), false);
-  assert.equal(screen.getByTestId('drawer-member-role-badge-agent-dev').textContent, SAMPLE_AGENTS[1]!.role);
+  assert.equal(screen.queryByTestId('drawer-member-role-badge-agent-dev'), null);
 
   fireEvent.click(screen.getByTestId('drawer-add-member-toggle'));
   const addMemberForm = await screen.findByTestId('drawer-add-member-form');
@@ -805,7 +817,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   const rootDocLabels = within(rootDocsBar)
     .getAllByRole('button')
     .map((btn) => btn.textContent?.trim());
-  assert.deepEqual(rootDocLabels, ['README.md', 'DESIGN.md', '项目目录']);
+  assert.deepEqual(rootDocLabels, ['README.md', 'memory.md', 'DESIGN.md', '项目目录']);
 
   // Duplicate artifact matching root README.md is deduplicated; non-root artifact remains visible.
   const artifactsBar = within(drawer).getByTestId('drawer-artifacts-bar');
@@ -813,9 +825,12 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   assert.ok(within(artifactsBar).getByRole('button', { name: 'report.md' }));
 
   fireEvent.click(within(rootDocsBar).getByRole('button', { name: 'README.md' }));
+  fireEvent.click(within(rootDocsBar).getByRole('button', { name: 'memory.md' }));
   fireEvent.click(within(rootDocsBar).getByRole('button', { name: 'DESIGN.md' }));
   assert.deepEqual(mockTasksContext.workspaceActions.openTaskFile.mock.calls, [
+    ['/Users/dev/workbench/tasks/proj-alpha/memory.md', 'local'],
     ['/Users/dev/workbench/tasks/proj-alpha/README.md', 'local'],
+    ['/Users/dev/workbench/tasks/proj-alpha/memory.md', 'local'],
     ['/Users/dev/workbench/tasks/proj-alpha/DESIGN.md', 'local'],
   ]);
 
@@ -1042,7 +1057,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
       nodeId: 'node-win',
       nodeName: 'Win工作机',
       name: '训练专家',
-      role: '算法全栈',
+      isCoordinator: false,
       provider: 'codex',
       sessionId: 'sess-win-1',
       avatarPokemonId: 149,
@@ -1057,7 +1072,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
       nodeId: 'local',
       nodeName: '测试用户的MacBook Air',
       name: '验收同学',
-      role: '项目验收',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'sess-mac-qa',
       avatarPokemonId: 133,
@@ -1072,7 +1087,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
       nodeId: 'local',
       nodeName: '测试用户的MacBook Air',
       name: '前端同学',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'sess-mac-fe',
       avatarPokemonId: 658,
@@ -1134,10 +1149,10 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   const filterOptions = Array.from(filterMenu.querySelectorAll('[role="option"]')).map((el) =>
     el.getAttribute('data-option-value'),
   );
-  // 全部人员 first, then MAC (工程全栈 before 项目验收), then WIN (算法全栈), each with Pokémon avatar thumbnail + role badge.
+  // Group by node, without employee categories.
   assert.deepEqual(filterOptions, ['all', 'agent-mac-fe', 'agent-mac-qa', 'agent-win-algo']);
   const winFilterOption = within(filterMenu).getByTestId('kanban-member-filter-option-agent-win-algo');
-  assert.equal(winFilterOption.querySelector('[data-option-badge]')?.textContent, '算法全栈');
+  assert.equal(winFilterOption.querySelector('[data-option-badge]'), null);
   assert.equal(
     winFilterOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
     '149',
@@ -1162,7 +1177,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   );
   assert.deepEqual(addOptionValues, ['local:agent-mac-fe', 'local:agent-mac-qa', 'node-win:agent-win-algo']);
   const macFeOption = within(addMenu).getByTestId('drawer-add-member-agent-select-option-local:agent-mac-fe');
-  assert.equal(macFeOption.querySelector('[data-option-badge]')?.textContent, '工程全栈');
+  assert.equal(macFeOption.querySelector('[data-option-badge]'), null);
   assert.equal(
     macFeOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
     '658',
@@ -1181,7 +1196,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
 });
 
 test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previous PM) and toggles PM off cleanly', async () => {
-  const fridayWithCtrlRole: TaskAgentRecord = { ...SAMPLE_AGENTS[0]!, role: '总控' };
+  const fridayWithCtrlRole: TaskAgentRecord = { ...SAMPLE_AGENTS[0]!, isCoordinator: true };
   const pmTestAgents: TaskAgentRecord[] = [fridayWithCtrlRole, SAMPLE_AGENTS[1]!];
   let liveMembers: TaskProjectMemberRecord[] = [
     makeMember('proj-pm', fridayWithCtrlRole, 'pm'),
@@ -1236,9 +1251,9 @@ test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previ
   assert.equal(devPmBtn.getAttribute('aria-pressed'), 'false');
   assert.equal(devPmBtn.getAttribute('title'), '设为项目 PM');
   assert.equal(within(drawer).getByTestId('drawer-member-pm-badge-_friday').textContent, 'PM');
-  assert.equal(within(drawer).getByTestId('drawer-member-role-badge-_friday').textContent, '总控');
+  assert.ok(within(screen.getByTestId('drawer-member-row-_friday')).getByText('总控'));
   assert.equal(Boolean(within(drawer).queryByTestId('drawer-member-pm-badge-agent-dev')), false);
-  assert.equal(within(drawer).getByTestId('drawer-member-role-badge-agent-dev').textContent, '前端开发');
+  assert.equal(within(drawer).queryByTestId('drawer-member-role-badge-agent-dev'), null);
 
   // 1. Click crown on agent-dev -> promotes agent-dev to PM AND auto-demotes previous PM (_friday) to member.
   fireEvent.click(devPmBtn);
@@ -1246,7 +1261,7 @@ test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previ
     assert.equal(within(drawer).getByTestId('drawer-toggle-pm-agent-dev').getAttribute('aria-pressed'), 'true');
     assert.equal(within(drawer).getByTestId('drawer-toggle-pm-_friday').getAttribute('aria-pressed'), 'false');
     assert.equal(within(drawer).getByTestId('drawer-member-pm-badge-agent-dev').textContent, 'PM');
-    assert.equal(within(drawer).getByTestId('drawer-member-role-badge-agent-dev').textContent, '前端开发');
+    assert.equal(within(drawer).queryByTestId('drawer-member-role-badge-agent-dev'), null);
     assert.equal(Boolean(within(drawer).queryByTestId('drawer-member-pm-badge-_friday')), false);
   });
   assert.deepEqual(
@@ -1299,23 +1314,19 @@ test('KanbanBoard renders compact node switcher capsule when multiple nodes exis
   assert.deepEqual(mockSetActiveNodeId.mock.calls, [['node-win']]);
 });
 
-test('isFridayAgent and TaskFormModal identify coordinator strictly by role === 总控 without name/prefix guessing', async () => {
+test('isFridayAgent and TaskFormModal use only the coordinator flag', async () => {
   // 1. Direct unit checks for isFridayAgent:
-  assert.equal(isFridayAgent({ id: 'chief-01', name: '大管家', role: '总控' }), true);
-  assert.equal(isFridayAgent({ id: 'friday-desktop-056fdd', name: '星期五桌面端工程 4 号', role: '工程全栈' }), false);
-  assert.equal(isFridayAgent({ id: 'friday-high', name: '星期五 · high', role: '工程全栈' }), false);
-  assert.equal(isFridayAgent({ id: '_friday', name: '星期五', role: '' }), true);
-  assert.equal(isFridayAgent({ id: '_friday' }), true);
-  assert.equal(isFridayAgent({ id: 'friday', name: '星期五分身' }), false);
+  assert.equal(isFridayAgent({ isCoordinator: true }), true);
+  assert.equal(isFridayAgent({ isCoordinator: false }), false);
 
-  // 2. TaskFormModal pre-selects the custom-named `role === '总控'` agent even when an earlier agent has `星期五` in its name.
+  // A custom name must not affect coordinator selection.
   const customAgents: TaskAgentRecord[] = [
     {
       id: 'friday-desktop-056fdd',
       nodeId: 'node-win',
       nodeName: 'Win工作机',
       name: '星期五桌面端工程 4 号',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'codex',
       sessionId: 'sess-win-4',
       avatarPokemonId: 123,
@@ -1330,7 +1341,7 @@ test('isFridayAgent and TaskFormModal identify coordinator strictly by role === 
       nodeId: 'local',
       nodeName: '本机',
       name: '大管家',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       sessionId: 'sess-chief',
       avatarPokemonId: 493,
@@ -1362,7 +1373,7 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
     nodeId: 'local',
     nodeName: 'MacBook',
     name: 'Mac 同名工程',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-mac-shared',
     avatarPokemonId: 7,
@@ -1377,7 +1388,7 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
     nodeId: 'node-win',
     nodeName: 'Win工作机',
     name: 'Win 同名工程',
-    role: '项目验收',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: null,
     avatarPokemonId: 25,
@@ -1750,7 +1761,7 @@ test('P0-2 cross-node isolation: preserves bound remote nodeId when global pool 
       id: '_friday',
       nodeId: 'node-remote',
       name: '远端星期五',
-      role: '远端总控',
+      isCoordinator: true,
       provider: 'codex',
       sessionId: 'sess-remote-friday',
       avatarPokemonId: 386,

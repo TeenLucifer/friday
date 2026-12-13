@@ -34,18 +34,15 @@ export const OWNER_DISPLAY_NAME = '星期五';
 /** Default display name for the human operator when no custom `userDisplayName` preference is set. */
 export const DEFAULT_USER_DISPLAY_NAME = '我';
 
-const COORDINATOR_ROLE_NAME = '总控';
-
 /**
  * Precisely identifies whether an agent is a node's coordinator (`总控`) across peer nodes.
  */
 export function isCoordinatorAgentId(
   agentId: string | null | undefined,
-  options?: { role?: string | null; nodeId?: string | null },
+  options?: { isCoordinator?: boolean | null; nodeId?: string | null },
 ): boolean {
-  const cleanRole = options?.role?.trim();
-  if (cleanRole) {
-    return cleanRole === COORDINATOR_ROLE_NAME;
+  if (typeof options?.isCoordinator === 'boolean') {
+    return options.isCoordinator;
   }
   const cleanId = agentId?.trim() || '';
   if (!cleanId) return false;
@@ -106,7 +103,7 @@ export function buildSessionParticipantKey(peerId: string, taskId: string, sessi
 /** Parses a canonical participant key (`user:global`, `agent:<peerId>:<agentId>`, `task:<peerId>:<taskId>`, or `session:<peerId>:<taskId>:<sessionId>`). */
 export function parseParticipantKey(
   rawKey: string,
-  options?: { resolveAgentRole?: (peerId: string, agentId: string) => string | null | undefined },
+  options?: { resolveAgentIsCoordinator?: (peerId: string, agentId: string) => boolean | null | undefined },
 ): {
   kind: GroupChannelParticipantKind;
   nodeId: string;
@@ -137,9 +134,9 @@ export function parseParticipantKey(
     const nodeId = rest.slice(0, splitIdx).trim();
     const agentId = rest.slice(splitIdx + 1).trim();
     if (!nodeId || !agentId) return null;
-    const resolvedRole = options?.resolveAgentRole?.(nodeId, agentId);
+    const resolvedIsCoordinator = options?.resolveAgentIsCoordinator?.(nodeId, agentId);
     const kind: GroupChannelParticipantKind =
-      isCoordinatorAgentId(agentId, { role: resolvedRole, nodeId })
+      isCoordinatorAgentId(agentId, { isCoordinator: resolvedIsCoordinator, nodeId })
         ? 'owner'
         : 'task';
     return {

@@ -355,7 +355,7 @@ describe('FRIDAY v3.0.0 Local-First & Relay Sync — All 8 Red Lines', () => {
         ownerPeerId: nodeC.peerId,
         agentId: 'c-dev',
         name: '杰尼龟',
-        role: '前端',
+        isCoordinator: false,
         avatarPokemonId: 9,
         level: 36,
         exp: 46656,
@@ -376,7 +376,7 @@ describe('FRIDAY v3.0.0 Local-First & Relay Sync — All 8 Red Lines', () => {
         ownerPeerId: nodeC.peerId,
         agentId: 'c-trash',
         name: '临时工',
-        role: '测试',
+        isCoordinator: false,
         avatarPokemonId: 10,
         level: 1,
         exp: 0,
@@ -604,7 +604,7 @@ describe('FRIDAY v3.0.0 Local-First & Relay Sync — All 8 Red Lines', () => {
         ownerPeerId: nodeC.peerId,
         agentId: 'ghost-x',
         name: '幽灵员工',
-        role: '研发',
+        isCoordinator: false,
         avatarPokemonId: 94,
         level: 5,
         exp: 125,
@@ -874,8 +874,8 @@ describe('FRIDAY v3.0.0 Local-First & Relay Sync — All 8 Red Lines', () => {
     ].join('\n'));
 
     // Seed v2.10 legacy rows:
-    db.prepare(`INSERT INTO workbench_agents (id, node_id, name, role, provider, session_id, avatar_pokemon_id, exp_tokens, status)
-      VALUES ('friday-high', 'local', '阿尔宙斯', '总控', 'agy', 'sess-coord', 493, 270000, 'active')`).run();
+    db.prepare(`INSERT INTO workbench_agents (id, node_id, name, is_coordinator, provider, session_id, avatar_pokemon_id, exp_tokens, status)
+      VALUES ('friday-high', 'local', '阿尔宙斯', 1, 'agy', 'sess-coord', 493, 270000, 'active')`).run();
     db.prepare(`INSERT INTO workbench_tasks (node_id, id, title, status, priority, task_dir)
       VALUES ('local', 'task-mac', 'Mac项目', 'in_progress', 'high', '/tmp/task-mac')`).run();
 
@@ -1030,7 +1030,7 @@ describe('FRIDAY v3.0.0 Local-First & Relay Sync — All 8 Red Lines', () => {
         ownerPeerId: nodeC.peerId,
         agentId: 'c-hero',
         name: '喷火龙',
-        role: '后端',
+        isCoordinator: false,
         avatarPokemonId: 6,
         level: 40,
         exp: 64000,
@@ -1084,7 +1084,7 @@ describe('FRIDAY v3.0.0 Local-First & Relay Sync — All 8 Red Lines', () => {
             ownerPeerId: nodeB.peerId,
             agentId: 'b-instant',
             name: '极速可达鸭',
-            role: '全栈',
+            isCoordinator: false,
             avatarPokemonId: 54,
             level: 1,
             exp: 0,
@@ -1709,8 +1709,8 @@ describe('v3.0.0 Phase 1 Code Review Regression Suite (P0 #1-#3 & P1 #4-#8)', ()
     db.pragma('foreign_keys = ON');
 
     db.prepare(
-      `INSERT INTO workbench_agents (id, node_id, name, role, provider, status)
-       VALUES ('dev-1', 'local', '工程1号', '工程全栈', 'claude', 'active')`,
+      `INSERT INTO workbench_agents (id, node_id, name, is_coordinator, provider, status)
+       VALUES ('dev-1', 'local', '工程1号', 0, 'claude', 'active')`,
     ).run();
     db.prepare(
       `INSERT INTO workbench_tasks (node_id, id, title, status, priority, sort_order, description)
@@ -1857,7 +1857,7 @@ describe('v3.0.0 Phase 1 Code Review Regression Suite (P0 #1-#3 & P1 #4-#8)', ()
         ownerPeerId: nodeB.peerId,
         agentId: 'friday-win',
         name: '创世神·Win',
-        role: '总控',
+        isCoordinator: true,
         provider: 'agy',
         status: 'active',
         boundSessionId: 'sess-win-friday',

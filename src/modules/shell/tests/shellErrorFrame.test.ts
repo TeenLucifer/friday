@@ -49,7 +49,7 @@ function renderConnection() {
   const terminal = { write, cols: 80, rows: 24, options: { disableStdin: false }, element: document.createElement('div'), resize: vi.fn(), refresh: vi.fn() };
   const terminalRef = ref(terminal as unknown as Terminal | null);
   const options = {
-    wsRef, terminalRef,
+    wsRef, terminalRef, terminalIdRef: ref<string | undefined>(undefined),
     fitAddonRef: ref({ fit: vi.fn() } as unknown as FitAddon | null),
     selectedProjectRef: ref<Project | null | undefined>({ fullPath: '/tmp/gone', path: '/tmp/gone' } as Project),
     selectedSessionRef: ref<ProjectSession | null | undefined>(null),
@@ -79,6 +79,20 @@ describe('shell socket error frames', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('does not close a Neovim pane when the document contains a process exit message', () => {
+    const { options, socket } = renderConnection();
+    options.terminalIdRef.current = 'ed-test';
+    options.isPlainShellRef.current = true;
+    const complete = vi.fn();
+    options.onProcessCompleteRef.current = complete;
+    const output = (data: string) => act(() => socket.onmessage?.({ data: JSON.stringify({ type: 'output', data }) }));
+    output('Process exited with code 0');
+    output('log: Process exited with code 42');
+    expect(complete).not.toHaveBeenCalled();
+    output('\r\n\x1b[33mProcess exited with code 0\x1b[0m\r\n');
+    expect(complete).toHaveBeenCalledExactlyOnceWith(0);
   });
 
   it('writes the server error into the terminal instead of dropping it', () => {

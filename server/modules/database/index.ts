@@ -50,12 +50,9 @@ export type {
 } from '@/modules/database/repositories/tasks.db.js';
 // workbenchAgentsDb / createWorkbenchAgentsRepository: FRIDAY 2.0 persistent agents & project membership ledger.
 export {
-  buildRoleTemplateId,
   createWorkbenchAgentsRepository,
   DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT,
-  DEFAULT_ROLE_AGENT_TEMPLATES,
   GLOBAL_AGENT_TEMPLATE_ID,
-  TEMPLATES_SEEDED_CONFIG_KEY,
   workbenchAgentsDb,
 } from '@/modules/database/repositories/agents.db.js';
 export type {

@@ -8,6 +8,7 @@ import type {
   GroupChatService,
   RemoteNodeMembersQueryOutcome,
 } from '@/modules/group-chat/group-chat.service.js';
+import type { ProjectOffboardingWakeupInput, ProjectOnboardingWakeupInput } from '@/modules/group-chat/wakeup-prompts.js';
 import {
   deriveNodeDisplayName,
   isValidPeerId,
@@ -85,6 +86,8 @@ export type GroupChatSyncManagerDependencies = {
       >
     >;
   createWebSocket?: GroupSyncSocketFactory;
+  onProjectOnboardingWakeup?: (input: ProjectOnboardingWakeupInput) => void | Promise<void>;
+  onProjectOffboardingWakeup?: (input: ProjectOffboardingWakeupInput) => void | Promise<void>;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   handshakeTimeoutMs?: number;
@@ -92,6 +95,10 @@ export type GroupChatSyncManagerDependencies = {
   replayBatchSize?: number;
   maxReplayBatchesPerRound?: number;
 };
+
+type ProjectWakeup =
+  | { type: 'project_onboarding_wakeup'; payload: ProjectOnboardingWakeupInput & { projectNodeId: string } }
+  | { type: 'project_offboarding_wakeup'; payload: ProjectOffboardingWakeupInput };
 
 type PeerSocketEntry = {
   ws: WebSocket;
@@ -281,6 +288,9 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   const outboundConnections = new Map<string, OutboundNodeConnection>();
   const pendingMemberRequests = new Map<string, PendingMemberRequest>();
   const reportedNeighborsByPeer = new Map<string, Set<string>>();
+  const seenProjectDeliveryIds = new Set<string>();
+  let projectOffboardingHandler: ((input: ProjectOffboardingWakeupInput) => void | Promise<void>) | null =
+    deps.onProjectOffboardingWakeup ?? null;
   const lastMembersSnapshotByPeer = new Map<
     string,
     {
@@ -1022,6 +1032,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     context: {
       onPeerIdentified: (peerId: string, capabilities: string[]) => void;
       getPeerId?: () => string | null;
+      identifiedPeerId: string | null;
+      expectedPeerId?: string;
       isInbound: boolean;
       remoteAddress?: string;
       onOutboundHandshakeComplete?: () => void;
@@ -1032,7 +1044,9 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       const remotePeerId = typeof raw.peerId === 'string' && isValidPeerId(raw.peerId)
         ? raw.peerId.trim()
         : '';
-      if (!remotePeerId || remotePeerId === syncService.getSelfPeerId()) {
+      if (!remotePeerId || remotePeerId === syncService.getSelfPeerId()
+        || (context.identifiedPeerId && context.identifiedPeerId !== remotePeerId)
+        || (context.expectedPeerId && context.expectedPeerId !== remotePeerId)) {
         return;
       }
       const capabilities = Array.isArray(raw.capabilities)
@@ -1179,7 +1193,119 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
 
     if (type === 'members_response') {
       handleMembersResponseFrame(raw);
+      return;
     }
+
+    if ((type === 'project_offboarding_wakeup' || type === 'project_onboarding_wakeup')
+      && context.identifiedPeerId && ws.readyState === WS_OPEN_STATE) {
+      handleProjectWakeupFrame(context.identifiedPeerId, type, raw);
+    }
+  }
+
+  function recordSeenProjectDelivery(deliveryId: string): boolean {
+    if (seenProjectDeliveryIds.has(deliveryId)) return false;
+    seenProjectDeliveryIds.add(deliveryId);
+    if (seenProjectDeliveryIds.size > 500) {
+      const oldest = seenProjectDeliveryIds.values().next().value;
+      if (oldest) seenProjectDeliveryIds.delete(oldest);
+    }
+    return true;
+  }
+
+  function parseProjectWakeup(type: ProjectWakeup['type'], raw: unknown): ProjectWakeup | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const field = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+    const projectNodeId = field(obj.projectNodeId);
+    const agentNodeId = field(obj.agentNodeId);
+    const projectId = field(obj.projectId);
+    const agentId = field(obj.agentId);
+    if (!isValidPeerId(projectNodeId) || !isValidPeerId(agentNodeId) || agentNodeId === projectNodeId
+      || !projectId || !agentId) return null;
+    const common = {
+      projectNodeId, agentNodeId, projectId, agentId,
+      projectNodeName: field(obj.projectNodeName) || null,
+      projectTitle: field(obj.projectTitle) || projectId,
+      projectDir: field(obj.projectDir) || null,
+      repos: Array.isArray(obj.repos)
+        ? obj.repos.filter((repo): repo is string => typeof repo === 'string' && Boolean(repo.trim()))
+        : [],
+      memberRole: field(obj.memberRole) || undefined,
+    };
+    const projectChannelId = field(obj.projectChannelId);
+    if (type === 'project_onboarding_wakeup') {
+      return projectChannelId ? { type, payload: { ...common, projectChannelId } } : null;
+    }
+    const provider = field(obj.provider);
+    const sessionId = field(obj.sessionId);
+    if (!provider || !sessionId) return null;
+    return {
+      type,
+      payload: {
+        ...common, provider, sessionId,
+        agentName: field(obj.agentName) || undefined,
+        unbindEventId: field(obj.unbindEventId) || undefined,
+        projectChannelId: projectChannelId || null,
+      },
+    };
+  }
+
+  function handleProjectWakeupFrame(sender: string, type: ProjectWakeup['type'], raw: Record<string, unknown>): void {
+    const deliveryId = typeof raw.deliveryId === 'string' ? raw.deliveryId.trim() : '';
+    const targetPeerId = typeof raw.targetPeerId === 'string' ? raw.targetPeerId.trim() : '';
+    const event = parseProjectWakeup(type, raw.payload);
+    const self = syncService.getSelfPeerId();
+    if (!deliveryId || !event || event.payload.agentNodeId !== targetPeerId || event.payload.projectNodeId === self
+      || sender === targetPeerId || raw.originPeerId !== event.payload.projectNodeId) return;
+    const owner = event.payload.projectNodeId;
+    const key = JSON.stringify([type, owner, deliveryId]);
+
+    // Only the selected relay may forward an owner frame, once, to a directly connected recipient.
+    if (self !== targetPeerId) {
+      if (raw.ttl !== 2 || raw.relayPeerId !== self || sender !== owner) return;
+      const target = findSocketForPeer(targetPeerId);
+      if (!target || !recordSeenProjectDelivery(key)) return;
+      sendJson(target, { ...event, deliveryId, ttl: 1, targetPeerId, originPeerId: sender, relayPeerId: self });
+      return;
+    }
+
+    // A paired relay must have announced the owner as its direct neighbor. Never use the
+    // caller's cross-node flag or redispatch an inbound event to a different recipient.
+    if (raw.ttl !== 1) return;
+    if (sender === owner) {
+      if (raw.relayPeerId != null) return;
+    } else if (raw.relayPeerId !== sender || !reportedNeighborsByPeer.get(sender)?.has(owner)) {
+      return;
+    }
+    if (!recordSeenProjectDelivery(key)) return;
+    void Promise.resolve().then(() => {
+      if (event.type === 'project_onboarding_wakeup') {
+        return deps.onProjectOnboardingWakeup?.({ ...event.payload, isCrossNodeProject: true });
+      }
+      return projectOffboardingHandler?.({ ...event.payload, isCrossNodeProject: true });
+    }).catch((error) => {
+      console.warn('[WARN] GroupChat remote project wakeup handler failed:', error);
+    });
+  }
+
+  function dispatchProjectWakeup(
+    type: ProjectWakeup['type'],
+    targetPeerId: string,
+    payload: ProjectOnboardingWakeupInput | ProjectOffboardingWakeupInput,
+  ): boolean {
+    const cleanTarget = targetPeerId.trim();
+    const originPeerId = syncService.getSelfPeerId();
+    const event = parseProjectWakeup(type, payload);
+    if (!event || event.payload.projectNodeId !== originPeerId || event.payload.agentNodeId !== cleanTarget) return false;
+    const frame = { ...event, deliveryId: crypto.randomUUID(), originPeerId, targetPeerId: cleanTarget };
+    const direct = findSocketForPeer(cleanTarget);
+    if (direct) return sendJson(direct, { ...frame, ttl: 1 });
+    for (const [relayPeerId, neighbors] of reportedNeighborsByPeer.entries()) {
+      if (!neighbors.has(cleanTarget)) continue;
+      const relay = findSocketForPeer(relayPeerId);
+      if (relay && sendJson(relay, { ...frame, ttl: 2, relayPeerId })) return true;
+    }
+    return false;
   }
 
   /** Accepts an inbound `/ws/group-sync` connection from a paired peer. */
@@ -1205,6 +1331,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
           isInbound: true,
           ...(remoteAddress ? { remoteAddress } : {}),
           getPeerId: () => entry.peerId,
+          identifiedPeerId: entry.greeted && inboundPeers.has(entry) ? entry.peerId : null,
           onPeerIdentified: (peerId, capabilities) => {
             entry.peerId = peerId;
             entry.greeted = true;
@@ -1294,6 +1421,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         handleIncomingSyncFrame(ws, parsed, {
           isInbound: false,
           getPeerId: () => conn.remotePeerId || conn.node.peerId || conn.node.id,
+          identifiedPeerId: conn.handshakeComplete ? conn.remotePeerId : null,
+          expectedPeerId: conn.node.peerId || undefined,
           onPeerIdentified: (peerId, capabilities) => {
             conn.remotePeerId = peerId;
             conn.handshakeComplete = true;
@@ -1673,6 +1802,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     pendingMemberRequests.clear();
     lastMembersSnapshotByPeer.clear();
     reportedNeighborsByPeer.clear();
+    seenProjectDeliveryIds.clear();
   }
 
   return {
@@ -1681,6 +1811,15 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     handleSyncConnection,
     nudgeOutboundReconnect,
     queryRemoteMembers,
+    dispatchRemoteProjectOnboarding: (target: string, payload: ProjectOnboardingWakeupInput) =>
+      dispatchProjectWakeup('project_onboarding_wakeup', target, payload),
+    dispatchRemoteProjectOffboarding: (target: string, payload: ProjectOffboardingWakeupInput) =>
+      dispatchProjectWakeup('project_offboarding_wakeup', target, payload),
+    setProjectOffboardingHandler: (
+      handler: ((input: ProjectOffboardingWakeupInput) => void | Promise<void>) | null,
+    ) => {
+      projectOffboardingHandler = handler;
+    },
     getStatusSnapshots,
     hasAnyLiveConnectionForPeer,
     isPeerReachable,

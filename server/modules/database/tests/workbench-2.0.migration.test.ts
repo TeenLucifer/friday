@@ -143,7 +143,6 @@ describe('FRIDAY 2.0 SQLite schema migration (workbench_tasks 5-state + workbenc
       const agentA = agentsRepo.createAgent({
         id: 'agent-fe',
         name: '前端研发',
-        role: '前端',
         provider: 'agy',
         sessionId: 'sess-fe-1',
         avatarPokemonId: 258,
@@ -182,25 +181,12 @@ describe('FRIDAY 2.0 SQLite schema migration (workbench_tasks 5-state + workbenc
         .get() as { cnt: number };
       assert.equal(remainingChildSessions.cnt, 0);
 
-      // 5. `workbench_agent_templates` is seeded once with `__global__` + 3 core roles,
-      //    and user deletions are never resurrected on subsequent migrations/restarts.
       const seededTemplates = agentsRepo.getTemplates();
       assert.equal(seededTemplates.globalTemplate.id, '__global__');
       assert.ok(seededTemplates.globalTemplate.content.includes('in_review'));
-      assert.deepEqual(
-        seededTemplates.roleTemplates.map((t) => ({ roleName: t.roleName, sortOrder: t.sortOrder })),
-        [
-          { roleName: '工程全栈', sortOrder: 10 },
-          { roleName: '算法全栈', sortOrder: 20 },
-          { roleName: '项目验收', sortOrder: 30 },
-        ],
-      );
-
-      assert.equal(agentsRepo.deleteRoleTemplate('项目验收'), true);
       runMigrations(db);
       const afterRestart = agentsRepo.getTemplates();
-      assert.equal(afterRestart.roleTemplates.some((t) => t.roleName === '项目验收'), false);
-      assert.equal(afterRestart.roleTemplates.length, 2);
+      assert.deepEqual(afterRestart, seededTemplates);
 
       // 6. Custom avatar columns exist on both `workbench_tasks` and `group_channels` and round-trip cleanly.
       const taskCols = (db.prepare('PRAGMA table_info(workbench_tasks)').all() as Array<{ name: string }>).map((c) => c.name);
@@ -285,7 +271,6 @@ describe('FRIDAY 2.0 SQLite schema migration (workbench_tasks 5-state + workbenc
         id: 'shared-eng',
         nodeId: 'local',
         name: 'Mac 工程 1 号',
-        role: '工程全栈',
       });
 
       const localMember = agentsRepo.bindProjectMember({
@@ -349,4 +334,61 @@ describe('FRIDAY 2.0 SQLite schema migration (workbench_tasks 5-state + workbenc
       db.close();
     }
   });
+});
+
+it('upgrades local, archived, mirrored and replayed employee identities twice without disturbing membership or customization', (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  db.exec(INIT_SCHEMA_SQL);
+  for (const table of ['workbench_agents', 'replicated_agents']) {
+    db.exec(`ALTER TABLE ${table} DROP COLUMN is_coordinator;
+             ALTER TABLE ${table} ADD COLUMN role TEXT NOT NULL DEFAULT 'general';`);
+  }
+  db.exec(`
+    DROP TABLE workbench_agent_templates;
+    CREATE TABLE workbench_agent_templates (
+      id TEXT PRIMARY KEY, kind TEXT, role_name TEXT, content TEXT, sort_order INTEGER,
+      created_at TEXT, updated_at TEXT
+    );
+    CREATE UNIQUE INDEX idx_workbench_agent_templates_role_name ON workbench_agent_templates(role_name) WHERE kind = 'role';
+    INSERT INTO workbench_agent_templates VALUES
+      ('__global__', 'global', '', '手写通用模板  ', 0, 'old', 'saved'),
+      ('role:1', 'role', '测试', '旧岗位', 1, 'old', 'saved');
+    INSERT INTO workbench_agents (id, node_id, name, role, provider, session_id, status, avatar_pokemon_id, exp_tokens)
+      VALUES ('lead', 'local', '总管', '总控', 'agy', 'first', 'active', 493, 999),
+             ('friday-worker', 'local', '员工甲', '自定义职位', 'codex', 'second', 'active', 7, 100),
+             ('old', 'local', '旧员工', '算法全栈', 'pi', 'third', 'archived', 6, 8);
+    INSERT INTO workbench_project_members (project_node_id, project_id, agent_id, agent_node_id, member_role)
+      VALUES ('local', 'demo', 'friday-worker', 'local', 'pm');
+    INSERT INTO replicated_agents (owner_peer_id, agent_id, name, role, bound_session_id)
+      VALUES ('remote', 'friday-worker', '远端总控', '总控', 'other');
+    INSERT INTO sync_ops (origin_peer_id, origin_epoch, origin_seq, hlc, domain, entity_key, op_type, payload_json, local_change_seq)
+      VALUES ('remote', 'epoch', 1, 'a', 'agent', 'one', 'upsert', '{"role":"总控","name":"远端总控"}', 1),
+             ('local', 'epoch', 1, 'b', 'agent', 'two', 'upsert', '{"role":"自定义职位"}', 2),
+             ('local', 'epoch', 2, 'c', 'project_member', 'three', 'upsert', '{"memberRole":"pm"}', 3);
+  `);
+  const repo = createWorkbenchAgentsRepository(() => db);
+  for (let pass = 0; pass < 2; pass++) {
+    runMigrations(db);
+    assert.equal(repo.getAgent('lead')?.isCoordinator, true);
+    assert.equal(repo.getAgent('old')?.status, 'archived');
+    const worker = repo.getAgent('friday-worker')!;
+    assert.equal(worker.isCoordinator, false);
+    assert.equal(worker.sessionId, 'second');
+    assert.equal(worker.expTokens, 100);
+    assert.equal(worker.avatarPokemonId, 7);
+    assert.equal('role' in worker, false);
+    assert.deepEqual(db.prepare('SELECT member_role FROM workbench_project_members').get(), { member_role: 'pm' });
+    assert.deepEqual(db.prepare('SELECT is_coordinator, bound_session_id FROM replicated_agents').get(),
+      { is_coordinator: 1, bound_session_id: 'other' });
+    for (const table of ['workbench_agents', 'replicated_agents', 'workbench_agent_templates']) {
+      assert.equal(db.prepare(`SELECT name FROM pragma_table_info(?) WHERE name IN ('role', 'role_name', 'kind', 'sort_order')`).get(table), undefined);
+    }
+    assert.deepEqual(repo.getTemplates(), {
+      globalTemplate: { id: '__global__', content: '手写通用模板  ', createdAt: 'old', updatedAt: 'saved' },
+    });
+    const rows = db.prepare('SELECT payload_json FROM sync_ops ORDER BY local_change_seq').pluck().all() as string[];
+    assert.deepEqual(rows.map((x) => JSON.parse(x)), [{ name: '远端总控', isCoordinator: true }, { isCoordinator: false }, { memberRole: 'pm' }]);
+    assert.deepEqual(db.pragma('foreign_key_check'), []);
+  }
 });

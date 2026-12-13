@@ -103,14 +103,10 @@ export type AgentAssignedTaskSummary = {
   updatedAt: string;
 };
 
-/** Database-backed AGENTS.md template record (either global norm or role-specific). */
+/** Common employee template served by the agents API. */
 export type AgentTemplateRecord = {
   id: string;
-  kind: 'global' | 'role';
-  roleName: string;
   content: string;
-  sortOrder: number;
-  agentCount?: number;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -118,7 +114,6 @@ export type AgentTemplateRecord = {
 /** Payload returned by `GET /api/agents/templates`. */
 export type AgentTemplatesResponse = {
   globalTemplate: AgentTemplateRecord;
-  roleTemplates: AgentTemplateRecord[];
 };
 
 /** Canonical workbench Agent record returned by `GET /api/agents`. */
@@ -127,7 +122,7 @@ export type AgentRecord = AgentProgressionFields & {
   nodeId: string;
   nodeName?: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   provider: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -180,7 +175,7 @@ export type ProjectMemberRecord = {
     id: string;
     nodeId: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     provider: string;
     sessionId: string | null;
     avatarPokemonId: number | null;
@@ -206,7 +201,6 @@ export type CloseTaskResult = {
 export type CreateAgentInput = {
   id?: string;
   name: string;
-  role: string;
   provider: LLMProvider;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -223,7 +217,6 @@ export type CreateAgentInput = {
 
 export type UpdateAgentInput = {
   name?: string;
-  role?: string;
   provider?: LLMProvider;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -239,14 +232,6 @@ export type AddProjectMemberInput = {
   agentNodeId?: string;
   memberRole?: ProjectMemberRole;
 };
-
-/** Curated role presets prioritizing the 3 core roles plus coordinator. */
-export const AGENT_ROLE_PRESETS = [
-  '工程全栈',
-  '算法全栈',
-  '项目验收',
-  '总控',
-] as const;
 
 let cachedAgentPoolById: Map<number, PokemonAvatarSpec> | null = null;
 
@@ -264,7 +249,7 @@ export function resolveAgentPokemonSpec(agent: {
   id: string;
   nodeId: string;
   name: string;
-  role?: string;
+  isCoordinator?: boolean;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
 }): PokemonAvatarSpec {
@@ -281,7 +266,7 @@ export function resolveAgentPokemonSpec(agent: {
       fallbackTextClass: 'text-sky-700 dark:text-sky-300',
     };
   }
-  if (agent.id === '_friday') {
+  if (agent.isCoordinator) {
     return FRIDAY_POKEMON;
   }
   return getPokemonAvatarForTask(agent.id, agent.nodeId, agent.name, agent.sessionId);
@@ -406,6 +391,7 @@ export type SwitchAgentProviderInput = {
   generateHandoff?: boolean;
   wakeForHandoff?: boolean;
   forceInterrupt?: boolean;
+  resumeHistoryId?: string;
 };
 
 /** Server switch summary returned inside `POST /api/agents/:id/switch-provider`. */
@@ -417,6 +403,8 @@ export type SwitchAgentProviderSummary = {
   handoffGenerated: boolean;
   handoffBytes: number;
   handoffTurnCount: number;
+  handoffExtractionWarning?: string | null;
+  sourceTranscriptPath?: string | null;
   wakeDispatched: boolean;
   historyId: string;
 };
@@ -439,6 +427,8 @@ export type AgentSessionHistoryEntry = {
   provider: string;
   sessionId: string | null;
   hasHandoff: boolean;
+  canResume?: boolean;
+  preview?: string | null;
   expTokens: number;
   switchReason: AgentSessionHistorySwitchReason;
   startedAt?: string | null;
@@ -622,6 +612,13 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
       rec.hasHandoff
       || (typeof rec.handoffFilename === 'string' && rec.handoffFilename.trim()),
     );
+    const canResume = typeof rec.canResume === 'boolean' ? rec.canResume : undefined;
+    const preview =
+      typeof rec.preview === 'string' && rec.preview.trim()
+        ? rec.preview.trim()
+        : rec.preview === null
+          ? null
+          : undefined;
     entries.push({
       id,
       agentId: typeof rec.agentId === 'string' ? rec.agentId : '',
@@ -629,6 +626,8 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
       provider,
       sessionId,
       hasHandoff,
+      ...(canResume !== undefined ? { canResume } : {}),
+      ...(preview !== undefined ? { preview } : {}),
       expTokens,
       switchReason,
       startedAt: typeof rec.startedAt === 'string' ? rec.startedAt : null,

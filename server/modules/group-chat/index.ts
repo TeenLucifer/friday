@@ -25,6 +25,7 @@ import {
   buildMainGroupUserMentionPrompt,
   buildOwnerWakeupPrompt,
   buildProjectGroupWakeupPrompt,
+  buildProjectOffboardingPrompt,
   buildProjectOnboardingPrompt,
   createGroupChatCoordinator,
   DEFAULT_MAX_AGENT_DM_HOPS,
@@ -42,6 +43,8 @@ import {
   type GroupChatCoordinator,
   type GroupChatCoordinatorDependencies,
   type OwnerWakeupResult,
+  type ProjectOffboardingWakeupInput,
+  type ProjectOffboardingWakeupResult,
   type ProjectOnboardingWakeupInput,
   type ProjectOnboardingWakeupResult,
 } from '@/modules/group-chat/group-chat.coordinator.js';
@@ -137,6 +140,7 @@ export {
   buildMainGroupUserMentionPrompt,
   buildOwnerWakeupPrompt,
   buildProjectGroupWakeupPrompt,
+  buildProjectOffboardingPrompt,
   buildProjectOnboardingPrompt,
   buildRemoteGroupSyncWsUrl,
   buildSessionParticipantKey,
@@ -233,6 +237,8 @@ export type {
   McpClientTarget,
   OwnerWakeupResult,
   ParsedStructuredMention,
+  ProjectOffboardingWakeupInput,
+  ProjectOffboardingWakeupResult,
   ProjectOnboardingWakeupInput,
   ProjectOnboardingWakeupResult,
   RegisterLocalMcpOptions,
@@ -282,7 +288,17 @@ export function createGroupChatModule(options: {
     groupChatService: service,
     syncService: options.syncService,
     nodesService: options.nodesService,
+    onProjectOnboardingWakeup: (payload) =>
+      coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
+    onProjectOffboardingWakeup: (payload) =>
+      coordinator.wakeAgentForProjectOffboarding(payload).then(() => undefined),
   });
+  coordinator.setRemoteOnboardingDispatcher((targetPeerId, payload) =>
+    syncManager.dispatchRemoteProjectOnboarding(targetPeerId, payload),
+  );
+  coordinator.setRemoteOffboardingDispatcher((targetPeerId, payload) =>
+    syncManager.dispatchRemoteProjectOffboarding(targetPeerId, payload),
+  );
   service.setRemoteMembersQuerier((queryOptions) => syncManager.queryRemoteMembers(queryOptions));
   const router = createGroupChatRouter(service, {
     workbenchRoot: options.workbenchRoot,

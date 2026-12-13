@@ -21,7 +21,6 @@ import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import AgentTemplatesModal from '@/modules/agents/AgentTemplatesModal';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
-  AGENT_ROLE_PRESETS,
   joinAgentPath,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
@@ -65,14 +64,6 @@ const STATUS_FILTER_OPTIONS: readonly FridaySelectOption[] = [
 
 const MAX_VISIBLE_PROJECTS = 3;
 
-const CANONICAL_ROLE_ORDER = ['总控', '工程全栈', '算法全栈', '项目验收'] as const;
-const CANONICAL_ROLE_RANK = new Map<string, number>(
-  CANONICAL_ROLE_ORDER.map((role, index) => [role, index]),
-);
-const PRESET_ROLE_ORDER = new Map<string, number>(
-  AGENT_ROLE_PRESETS.map((role, index) => [role, index]),
-);
-
 function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): string | undefined {
   const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
   if (!normalized) return undefined;
@@ -94,7 +85,7 @@ type DepartmentMeta = {
 
 type DepartmentBoardSection = DepartmentMeta & {
   totalActive: number;
-  roleGroups: Array<[string, AgentRecord[]]>;
+  agents: AgentRecord[];
 };
 
 export type TeamBoardProps = {
@@ -108,7 +99,7 @@ export type TeamBoardProps = {
   externalSelectedNodeIds?: string[];
 };
 
-/** Wide-screen FRIDAY 2.0 Team Board Dockview panel: single-row Linear-style toolbar, department & role sections, and minimalist agent cards. */
+/** Wide-screen FRIDAY 2.0 Team Board Dockview panel: single-row Linear-style toolbar, department sections, and minimalist agent cards. */
 function TeamBoard({
   embedded = false,
   hideEmbeddedHeader = false,
@@ -136,7 +127,6 @@ function TeamBoard({
   const [archivedExpanded, setArchivedExpanded] = useState(false);
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
-  const [createDefaultRole, setCreateDefaultRole] = useState<string | null>(null);
   const [createDefaultNodeId, setCreateDefaultNodeId] = useState<string | null>(null);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [detailAgentKey, setDetailAgentKey] = useState<string | null>(null);
@@ -146,9 +136,6 @@ function TeamBoard({
   } | null>(null);
 
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
-  const [templatesModalTab, setTemplatesModalTab] = useState<'global' | 'roles'>('global');
-  const [templatesModalRole, setTemplatesModalRole] = useState<string | null>(null);
-  const [templatesModalCreatingRole, setTemplatesModalCreatingRole] = useState(false);
 
   const [restoringAgentKey, setRestoringAgentKey] = useState<string | null>(null);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
@@ -193,7 +180,6 @@ function TeamBoard({
   }, [embedded, hideEmbeddedHeader]);
 
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
-  const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
 
   useEffect(() => {
     const handleOpenDetail = (event: Event) => {
@@ -229,30 +215,6 @@ function TeamBoard({
     }
     return allAgents.find((agent) => getAgentKey(agent, selfPeerId) === detailAgentKey) ?? null;
   }, [allAgents, detailAgentKey, selfPeerId]);
-
-  const allExistingRoles = useMemo(() => {
-    const set = new Set<string>();
-    for (const tpl of roleTemplates) {
-      const trimmed = tpl.roleName.trim();
-      if (trimmed) set.add(trimmed);
-    }
-    for (const agent of allAgents) {
-      const trimmed = agent.role.trim();
-      if (trimmed) set.add(trimmed);
-    }
-    return Array.from(set);
-  }, [allAgents, roleTemplates]);
-
-  const templateSortOrderByRole = useMemo(() => {
-    const map = new Map<string, number>();
-    roleTemplates.forEach((tpl, index) => {
-      const trimmed = tpl.roleName.trim();
-      if (trimmed && !map.has(trimmed)) {
-        map.set(trimmed, Number.isFinite(tpl.sortOrder) ? tpl.sortOrder : index);
-      }
-    });
-    return map;
-  }, [roleTemplates]);
 
   // Build ordered department list from all paired nodes (including offline mirrors) + any peerIds seen on agents.
   const departments = useMemo<DepartmentMeta[]>(() => {
@@ -336,7 +298,7 @@ function TeamBoard({
     const pokemonName = resolveAgentPokemonSpec(agent).name;
     const fields: Array<string | null | undefined> = [
       agent.name,
-      agent.role,
+      agent.isCoordinator ? '总控' : null,
       agent.nodeName,
       deptLabel,
       pokemonName,
@@ -354,29 +316,6 @@ function TeamBoard({
   };
 
   const departmentSections = useMemo<DepartmentBoardSection[]>(() => {
-    const compareRoles = (roleA: string, roleB: string): number => {
-      const canonA = CANONICAL_ROLE_RANK.get(roleA);
-      const canonB = CANONICAL_ROLE_RANK.get(roleB);
-      if (canonA !== undefined && canonB !== undefined && canonA !== canonB) {
-        return canonA - canonB;
-      }
-      if (canonA !== undefined && canonB === undefined) return -1;
-      if (canonA === undefined && canonB !== undefined) return 1;
-
-      const tplRankA = templateSortOrderByRole.get(roleA);
-      const tplRankB = templateSortOrderByRole.get(roleB);
-      if (tplRankA !== undefined && tplRankB !== undefined && tplRankA !== tplRankB) {
-        return tplRankA - tplRankB;
-      }
-      if (tplRankA !== undefined && tplRankB === undefined) return -1;
-      if (tplRankA === undefined && tplRankB !== undefined) return 1;
-
-      const presetA = PRESET_ROLE_ORDER.get(roleA) ?? 999;
-      const presetB = PRESET_ROLE_ORDER.get(roleB) ?? 999;
-      if (presetA !== presetB) return presetA - presetB;
-      return roleA.localeCompare(roleB, 'zh-CN');
-    };
-
     const statusRank = (item: AgentRecord) => {
       const st = resolveAgentLiveStatus(item, busySessionIds);
       if (st === 'busy') return 0;
@@ -404,30 +343,17 @@ function TeamBoard({
 
       if (deptAgents.length === 0 && !showEmptyDepartments) continue;
 
-      const roleMap = new Map<string, AgentRecord[]>();
-      for (const agent of deptAgents) {
-        const roleKey = agent.role.trim() || '其他';
-        const bucket = roleMap.get(roleKey) ?? [];
-        bucket.push(agent);
-        roleMap.set(roleKey, bucket);
-      }
-
-      const roleGroups = Array.from(roleMap.entries()).sort(([roleA], [roleB]) =>
-        compareRoles(roleA, roleB),
-      );
-
-      for (const [, list] of roleGroups) {
-        list.sort((a, b) => {
-          const diff = statusRank(a) - statusRank(b);
-          if (diff !== 0) return diff;
-          return a.name.localeCompare(b.name, 'zh-CN');
-        });
-      }
+      deptAgents.sort((a, b) => {
+        if (a.isCoordinator !== b.isCoordinator) return a.isCoordinator ? -1 : 1;
+        const diff = statusRank(a) - statusRank(b);
+        if (diff !== 0) return diff;
+        return a.name.localeCompare(b.name, 'zh-CN');
+      });
 
       sections.push({
         ...dept,
         totalActive: deptAgents.length,
-        roleGroups,
+        agents: deptAgents,
       });
     }
 
@@ -442,7 +368,6 @@ function TeamBoard({
     normalizedExternalNodeSet,
     normalizedQuery,
     statusFilter,
-    templateSortOrderByRole,
   ]);
 
   const archivedAgents = useMemo(
@@ -454,25 +379,13 @@ function TeamBoard({
     [allAgents, busySessionIds, departments, effectiveDeptFilter, embedded, normalizedExternalNodeSet, normalizedQuery, statusFilter],
   );
 
-  const openCreateModalForRole = (roleName: string | null, nodeId: string | null = null) => {
+  const openCreateModal = () => {
     const singleExternalNode =
       normalizedExternalNodeSet && normalizedExternalNodeSet.size === 1
         ? Array.from(normalizedExternalNodeSet)[0] ?? null
         : null;
-    setCreateDefaultRole(roleName);
-    setCreateDefaultNodeId(nodeId ?? singleExternalNode ?? (effectiveDeptFilter !== 'all' ? effectiveDeptFilter : null));
+    setCreateDefaultNodeId(singleExternalNode ?? (effectiveDeptFilter !== 'all' ? effectiveDeptFilter : null));
     setCreateModalOpen(true);
-  };
-
-  const openTemplatesModal = (
-    tab: 'global' | 'roles',
-    roleName: string | null = null,
-    creatingRole = false,
-  ) => {
-    setTemplatesModalTab(tab);
-    setTemplatesModalRole(roleName);
-    setTemplatesModalCreatingRole(creatingRole);
-    setTemplatesModalOpen(true);
   };
 
   const handleOpenAgentTerminal = (agent: AgentRecord) => {
@@ -486,7 +399,7 @@ function TeamBoard({
       ?? (normalizedNode === normalizePeerId(activeNodeId, selfPeerId) ? availableRepos : []);
     const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
     const provider = toAgentProvider(agent.provider);
-    const taskId = agent.id === '_friday' || agent.role === '总控'
+    const taskId = agent.isCoordinator
       ? '_friday'
       : (activeProject?.projectId ?? agent.id);
 
@@ -522,7 +435,7 @@ function TeamBoard({
       (proj) => proj.projectStatus !== 'archived',
     );
     const toTaskId =
-      agent.id === '_friday' || agent.role === '总控'
+      agent.isCoordinator
         ? '_friday'
         : (activeProject?.projectId ?? agent.id);
     void groupChat.startDmChannel({
@@ -741,13 +654,13 @@ function TeamBoard({
               </span>
             </div>
 
-            {/* Row 2: 12px Role + busy/offline text | Hover quick actions (never crowds LV) */}
+            {/* Status and hover actions */}
             <div className="mt-1 flex min-h-[20px] items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-tight text-muted-foreground">
-                <span className="truncate">{agent.role || '成员'}</span>
+                {agent.isCoordinator && <span className="shrink-0 text-primary">总控</span>}
                 {liveStatus === 'busy' && (
                   <>
-                    <span aria-hidden="true" className="shrink-0 opacity-60">·</span>
+                    {agent.isCoordinator && <span aria-hidden="true" className="opacity-60">·</span>}
                     <span
                       data-testid={`team-card-status-text-${agent.id}`}
                       className="shrink-0 font-medium text-[var(--gba-green)]"
@@ -758,7 +671,7 @@ function TeamBoard({
                 )}
                 {isAgentOffline && (
                   <>
-                    <span aria-hidden="true" className="shrink-0 opacity-60">·</span>
+                    {(agent.isCoordinator || liveStatus === 'busy') && <span aria-hidden="true" className="opacity-60">·</span>}
                     <span
                       data-testid={`team-card-offline-badge-${agent.id}`}
                       title="所属节点当前离线，仅支持只读查看"
@@ -918,7 +831,7 @@ function TeamBoard({
       <button
         type="button"
         data-testid="team-board-templates-button"
-        onClick={() => openTemplatesModal('global', null, false)}
+        onClick={() => setTemplatesModalOpen(true)}
         className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center px-4 text-[14px] font-medium"
       >
         <span>提示词模板</span>
@@ -927,7 +840,7 @@ function TeamBoard({
       <button
         type="button"
         data-testid="team-board-create-button"
-        onClick={() => openCreateModalForRole(null)}
+        onClick={() => openCreateModal()}
         className="friday-gba-btn-primary inline-flex h-10 items-center justify-center gap-1.5 px-4 text-[14px] font-medium"
       >
         <PixelPlusIcon className="h-3.5 w-3.5" />
@@ -1038,7 +951,7 @@ function TeamBoard({
         </header>
       )}
 
-      {/* Main Department -> Role Card Wall (1240px centered container) */}
+      {/* Member cards grouped by node */}
       <div className={embedded ? 'mx-auto w-full max-w-[1240px] pt-4' : 'min-h-0 flex-1 overflow-y-auto px-6 py-8'}>
         <div className={embedded ? '' : 'mx-auto w-full max-w-[1240px]'}>
           {isLoading && departmentSections.length === 0 && archivedAgents.length === 0 ? (
@@ -1054,7 +967,7 @@ function TeamBoard({
               {!hasAnyFilter && (
                 <button
                   type="button"
-                  onClick={() => openCreateModalForRole(null)}
+                  onClick={() => openCreateModal()}
                   className="friday-gba-btn-primary mt-1 inline-flex h-10 items-center gap-1.5 px-4 text-[14px] font-medium"
                 >
                   <PixelPlusIcon className="h-3.5 w-3.5" />
@@ -1128,8 +1041,7 @@ function TeamBoard({
                     </div>
                   )}
 
-                  {/* Role groups inside this department (or compact empty state for 0-member online nodes) */}
-                  {dept.roleGroups.length === 0 ? (
+                  {dept.agents.length === 0 ? (
                     <p
                       data-testid={`team-dept-empty-${dept.nodeId}`}
                       className="py-2 text-xs text-muted-foreground/75"
@@ -1137,26 +1049,9 @@ function TeamBoard({
                       暂无成员
                     </p>
                   ) : (
-                    <div className="space-y-3">
-                      {dept.roleGroups.map(([roleName, roleAgents]) => (
-                        <div
-                          key={`${dept.nodeId}:${roleName}`}
-                          data-testid={`team-role-section-${roleName}`}
-                          data-dept-id={dept.nodeId}
-                          className="space-y-3"
-                        >
-                          <div className="flex min-h-[36px] items-center gap-2">
-                            <h3 className="truncate text-[18px] font-semibold leading-9 text-foreground">
-                              {roleName}
-                            </h3>
-                          </div>
-
                           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                            {roleAgents.map((agent) => renderAgentCard(agent, false))}
+                            {dept.agents.map((agent) => renderAgentCard(agent, false))}
                           </div>
-                        </div>
-                      ))}
-                    </div>
                   )}
                 </section>
                 );
@@ -1234,11 +1129,7 @@ function TeamBoard({
         open={templatesModalOpen}
         onClose={() => {
           setTemplatesModalOpen(false);
-          setTemplatesModalCreatingRole(false);
         }}
-        initialTab={templatesModalTab}
-        initialRoleName={templatesModalRole}
-        initialCreatingRole={templatesModalCreatingRole}
         onTemplatesChanged={() => {
           void agentsCtx?.refreshTemplates();
           void agentsCtx?.refreshAgents();
@@ -1248,13 +1139,11 @@ function TeamBoard({
       {/* Create Agent Modal */}
       {createModalOpen && (
         <AgentCreateModal
-          key={`team-create-${createDefaultNodeId ?? 'default'}-${createDefaultRole ?? 'default'}`}
+          key={`team-create-${createDefaultNodeId ?? 'default'}`}
           open={createModalOpen}
-          defaultRole={createDefaultRole}
           defaultNodeId={createDefaultNodeId}
           onClose={() => {
             setCreateModalOpen(false);
-            setCreateDefaultRole(null);
             setCreateDefaultNodeId(null);
           }}
         />
@@ -1266,7 +1155,6 @@ function TeamBoard({
           key={`${editingAgent.nodeId}:${editingAgent.id}`}
           open={Boolean(editingAgent)}
           agent={editingAgent}
-          existingRoles={allExistingRoles}
           onDeleted={(deleted) => {
             if (detailAgentKey === getAgentKey(deleted, selfPeerId)) {
               setDetailAgentKey(null);

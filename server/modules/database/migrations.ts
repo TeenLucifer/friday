@@ -5,10 +5,7 @@ import type { Database } from 'better-sqlite3';
 import { calcAgentProgression } from '@shared/pokemonEvolution.js';
 import {
   DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT,
-  DEFAULT_ROLE_AGENT_TEMPLATES,
   GLOBAL_AGENT_TEMPLATE_ID,
-  TEMPLATES_SEEDED_CONFIG_KEY,
-  buildRoleTemplateId,
 } from '@/modules/database/repositories/agents.db.js';
 import {
   APP_CONFIG_TABLE_SCHEMA_SQL,
@@ -939,61 +936,50 @@ const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupG
   }
 };
 
-const seedDefaultAgentTemplatesIfNeeded = (db: Database): void => {
-  if (!tableExists(db, 'workbench_agent_templates')) return;
+/** Migrate both local identity and replicated history before rebuilding any derived records. */
+function migrateAgentIdentity(db: Database, backup: MigrationBackupGuard): void {
+  const tables = ['workbench_agents', 'replicated_agents'].filter((table) =>
+    tableExists(db, table) && getTableInfo(db, table).some((column) => column.name === 'role'),
+  );
+  const legacyTemplates = getTableInfo(db, 'workbench_agent_templates').some((column) => column.name === 'kind');
+  for (const table of tables) backup.ensureBackupBeforeDestructiveMigration(table);
+  if (legacyTemplates) backup.ensureBackupBeforeDestructiveMigration('workbench_agent_templates');
 
-  let alreadySeeded = false;
-  if (tableExists(db, 'app_config')) {
-    const marker = db
-      .prepare('SELECT value FROM app_config WHERE key = ?')
-      .get(TEMPLATES_SEEDED_CONFIG_KEY) as { value?: string } | undefined;
-    alreadySeeded = marker?.value === '1';
-  }
-
-  const countRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM workbench_agent_templates')
-    .get() as { cnt: number };
-
-  if (alreadySeeded) {
-    // Only guarantee `__global__` exists if somehow deleted directly; never resurrect user-deleted role templates.
-    const hasGlobal = db
-      .prepare('SELECT 1 AS found FROM workbench_agent_templates WHERE id = ?')
-      .get(GLOBAL_AGENT_TEMPLATE_ID) as { found: number } | undefined;
-    if (!hasGlobal) {
-      db.prepare(`
-        INSERT OR IGNORE INTO workbench_agent_templates (id, kind, role_name, content, sort_order)
-        VALUES (?, 'global', '', ?, 0)
-      `).run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
-    }
-    return;
-  }
-
-  // First-time seed: insert global + 5 default role templates when table is empty (or missing defaults before first init).
-  const runTx = db.transaction(() => {
-    db.prepare(`
-      INSERT OR IGNORE INTO workbench_agent_templates (id, kind, role_name, content, sort_order)
-      VALUES (?, 'global', '', ?, 0)
-    `).run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
-
-    if (countRow.cnt === 0) {
-      const insertRole = db.prepare(`
-        INSERT OR IGNORE INTO workbench_agent_templates (id, kind, role_name, content, sort_order)
-        VALUES (?, 'role', ?, ?, ?)
+  db.transaction(() => {
+    for (const table of tables) {
+      db.exec(`
+        ALTER TABLE ${table} ADD COLUMN is_coordinator INTEGER NOT NULL DEFAULT 0 CHECK (is_coordinator IN (0, 1));
+        UPDATE ${table} SET is_coordinator = 1 WHERE trim(role) = '总控';
+        ALTER TABLE ${table} DROP COLUMN role;
       `);
-      for (const tpl of DEFAULT_ROLE_AGENT_TEMPLATES) {
-        insertRole.run(buildRoleTemplateId(tpl.roleName), tpl.roleName, tpl.content, tpl.sortOrder);
-      }
     }
-
-    if (tableExists(db, 'app_config')) {
-      db.prepare(`
-        INSERT INTO app_config (key, value) VALUES (?, '1')
-        ON CONFLICT(key) DO UPDATE SET value = '1'
-      `).run(TEMPLATES_SEEDED_CONFIG_KEY);
+    if (legacyTemplates) {
+      db.exec(`
+        ALTER TABLE workbench_agent_templates RENAME TO old_agent_templates;
+        CREATE TABLE workbench_agent_templates (
+          id TEXT PRIMARY KEY NOT NULL CHECK (id = '__global__'),
+          content TEXT NOT NULL DEFAULT '',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO workbench_agent_templates (id, content, created_at, updated_at)
+          SELECT id, content, created_at, updated_at FROM old_agent_templates WHERE id = '__global__';
+        DROP TABLE old_agent_templates;
+        DELETE FROM app_config WHERE key = 'workbench_agent_templates_seeded_v1';
+      `);
     }
-  });
-  runTx();
-};
+    // An offline peer may request pre-upgrade operations. Preserve sequence numbers and JSON booleans.
+    if ((tables.length || legacyTemplates) && tableExists(db, 'sync_ops')) {
+      db.exec(`
+        UPDATE sync_ops SET payload_json = json_remove(json_set(payload_json, '$.isCoordinator',
+          json(CASE WHEN trim(json_extract(payload_json, '$.role')) = '总控' THEN 'true' ELSE 'false' END)), '$.role')
+        WHERE domain = 'agent' AND json_valid(payload_json) AND json_type(payload_json, '$.role') IS NOT NULL;
+      `);
+    }
+    db.prepare('INSERT OR IGNORE INTO workbench_agent_templates (id, content) VALUES (?, ?)')
+      .run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
+  })();
+}
 
 const escapeSqlLikePattern = (raw: string): string =>
   raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
@@ -1017,7 +1003,7 @@ type MigrationAgentRow = {
   id: string;
   node_id: string;
   name: string;
-  role: string;
+  is_coordinator: number;
   session_id: string | null;
   avatar_pokemon_id: number | null;
   status: string;
@@ -1131,7 +1117,7 @@ export const migrateSessionDmsToAgentDms = (
   const agents: MigrationAgentRow[] = hasAgentsTable
     ? (db
         .prepare(`
-          SELECT id, node_id, name, role, session_id, avatar_pokemon_id, status, updated_at
+          SELECT id, node_id, name, is_coordinator, session_id, avatar_pokemon_id, status, updated_at
           FROM workbench_agents
           ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, updated_at DESC
         `)
@@ -1155,7 +1141,7 @@ export const migrateSessionDmsToAgentDms = (
         agentByNodeAndSession.set(sessionKey, agent);
       }
     }
-    if (agent.role?.trim() === '总控' || agent.id.trim() === '_friday') {
+    if (agent.is_coordinator === 1 || agent.id.trim() === '_friday') {
       const list = coordinatorsByNode.get(nodeKey) ?? [];
       list.push(agent);
       coordinatorsByNode.set(nodeKey, list);
@@ -1414,7 +1400,7 @@ export const migrateSessionDmsToAgentDms = (
       const agent = resolved.agentRow;
       const agentId = resolved.resolvedAgentId;
       const isCoord =
-        agent?.role?.trim() === '总控'
+        agent?.is_coordinator === 1
         || agentId === '_friday'
         || (parsed.kind !== 'agent' && parsed.taskId === '_friday')
         || prev?.kind === 'owner';
@@ -1723,7 +1709,7 @@ export const runMigrations = (db: Database) => {
     addGroupMessagesAgentIdColumn(db);
     addGroupMessagesAvatarPokemonIdColumn(db);
     upgradeWorkbenchProjectMembersPrimaryKey(db, backupGuard);
-    seedDefaultAgentTemplatesIfNeeded(db);
+    migrateAgentIdentity(db, backupGuard);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
     migrateSessionDmsToAgentDms(db, backupGuard);
 

@@ -133,7 +133,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'node-mac',
     nodeName: 'MacBook',
     name: '工程 2 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'claude',
     avatarPokemonId: 4,
     workspaceDir: '/Users/dev/workbench/agents/agent-eng-1',
@@ -1239,14 +1239,19 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     expect(macCallCount).toBe(1);
     first.unmount();
 
-    // 2. Second open on `node-mac` hits cache -> engines, model dropdown & submit are IMMEDIATELY enabled (zero `检测中…`),
-    // while background silent refresh is still pending!
+    // 2. Second open on `node-mac` hits cache -> engines & model dropdown render IMMEDIATELY (zero `检测中…`),
+    // while `submit` waits only for the fast background `session-history` refresh (NOT the slow provider probe `bgRefreshHolder`)!
     const second = render(<AgentSwitchProviderModal open agent={agentMac} onClose={vi.fn()} />);
     expect(macCallCount).toBe(2);
     expect(screen.getByTestId('switch-provider-option-claude').getAttribute('aria-pressed')).toBe('true');
     expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
     expect(screen.getByTestId('switch-provider-model-select').textContent).not.toContain('检测中…');
-    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByTestId('switch-provider-history-select').textContent).not.toContain('检测中…');
+    // Submit is briefly blocked while silent session-history refresh is in flight, then unlocks while `bgRefreshHolder` is still pending.
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
     expect((screen.getByTestId('switch-provider-option-opencode') as HTMLButtonElement).disabled).toBe(true);
 
     // Background silent refresh resolves -> newly installed `opencode` becomes enabled without disrupting selection.
@@ -1276,5 +1281,950 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
     expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId('switch-provider-model-select').textContent).toContain('检测中…');
+  });
+
+  test('switch-history-dropdown: replaces 2-button toggle with 历史会话 FridaySelect showing topic & datetime collapsed/expanded, disambiguating missing/duplicate topics, supporting earlier selection & explicit 新建会话, and never silently downgrading on failure', async () => {
+    const agent = makeAgent({
+      id: 'agent-hist-dd-1',
+      nodeId: 'node-mac',
+      provider: 'claude',
+      alive: false,
+      busy: false,
+    });
+
+    mockAgentsSessionHistory.mockImplementation(
+      async (_agentId: string, _nodeId?: string, params?: { provider?: string }) => {
+        if (params?.provider === 'agy') {
+          return jsonResponse({
+            agentId: 'agent-hist-dd-1',
+            history: [
+              {
+                id: '301',
+                agentId: 'agent-hist-dd-1',
+                nodeId: 'node-mac',
+                provider: 'agy',
+                sessionId: '01a26f6a-af30-79b0-aa88-15512ce6ca88',
+                preview: '重构文件预览 Neovim 主区域',
+                hasHandoff: true,
+                canResume: true,
+                expTokens: 8_000,
+                switchReason: 'engine_switch',
+                endedAt: '2026-12-13T12:15:30.000Z',
+              },
+            ],
+          });
+        }
+        if (params?.provider === 'codex') {
+          return jsonResponse({
+            agentId: 'agent-hist-dd-1',
+            history: [
+              {
+                id: '405',
+                agentId: 'agent-hist-dd-1',
+                nodeId: 'node-mac',
+                provider: 'codex',
+                sessionId: '01a26f6a-af30-79b0-aa88-111111aaaaaa',
+                preview: '排查构建失败',
+                hasHandoff: true,
+                canResume: true,
+                expTokens: 12_000,
+                switchReason: 'engine_switch',
+                endedAt: '2026-12-13T12:15:45.000Z',
+              },
+              {
+                id: '404',
+                agentId: 'agent-hist-dd-1',
+                nodeId: 'node-mac',
+                provider: 'codex',
+                sessionId: '01a26f6a-af30-79b0-aa88-222222bbbbbb',
+                preview: '排查构建失败',
+                hasHandoff: true,
+                canResume: true,
+                expTokens: 6_000,
+                switchReason: 'engine_switch',
+                endedAt: '2026-12-13T12:15:10.000Z',
+              },
+              {
+                id: '403',
+                agentId: 'agent-hist-dd-1',
+                nodeId: 'node-mac',
+                provider: 'codex',
+                sessionId: '01a26f6a-af30-79b0-aa88-333333cccccc',
+                preview: null,
+                hasHandoff: true,
+                canResume: true,
+                expTokens: 4_000,
+                switchReason: 'engine_switch',
+                endedAt: '2026-12-13T11:30:00.000Z',
+              },
+              {
+                id: '402',
+                agentId: 'agent-hist-dd-1',
+                nodeId: 'node-mac',
+                provider: 'codex',
+                sessionId: '01a26f6a-af30-79b0-aa88-444444dddddd',
+                preview: '早期主题：移动端多行粘贴',
+                hasHandoff: true,
+                canResume: true,
+                expTokens: 2_000,
+                switchReason: 'engine_switch',
+                endedAt: '2026-12-12T08:05:00.000Z',
+              },
+            ],
+          });
+        }
+        // opencode / gemini: empty resumable list
+        return jsonResponse({ agentId: 'agent-hist-dd-1', history: [] });
+      },
+    );
+
+    mockAgentsSwitchProvider
+      .mockImplementationOnce(async () =>
+        jsonResponse(
+          {
+            error: {
+              code: 'AGENT_RESUME_UNAVAILABLE',
+              message: '所选历史会话已失效或无法恢复，请重新选择或明确选择新建会话',
+            },
+          },
+          422,
+        ),
+      )
+      .mockImplementationOnce(async () =>
+        jsonResponse({
+          ok: true,
+          agent: makeAgent({ id: 'agent-hist-dd-1', provider: 'codex', sessionId: 'sess-codex-new' }),
+        }),
+      );
+
+    const onSwitched = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <AgentSwitchProviderModal
+        open
+        agent={agent}
+        onSwitched={onSwitched}
+        onClose={onClose}
+      />,
+    );
+
+    // 1. Default target is `agy` -> queries ?provider=agy, old 2-button toggle is removed, 历史会话 FridaySelect defaults to latest concrete session (`301`).
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(mockAgentsSessionHistory).toHaveBeenCalledWith('agent-hist-dd-1', undefined, { provider: 'agy' });
+    expect(screen.queryByTestId('switch-provider-mode-resume')).toBeNull();
+    expect(screen.queryByTestId('switch-provider-mode-new')).toBeNull();
+    const historyTrigger = screen.getByTestId('switch-provider-history-select');
+    expect(historyTrigger.getAttribute('data-value')).toBe('301');
+    // Collapsed trigger shows BOTH date/time AND topic!
+    expect(historyTrigger.textContent).toMatch(/\d{2}-\d{2} \d{2}:\d{2}/);
+    expect(historyTrigger.textContent).toContain('重构文件预览 Neovim 主区域');
+    // Keeps GBA chamfered style (zero rounded-xl/lg/md) & clean `切换` CTA.
+    expect(screen.getByTestId('agent-switch-provider-modal').innerHTML).not.toMatch(/\brounded-(?:xl|lg|md)\b/);
+    expect(screen.getByTestId('switch-provider-submit').textContent).toBe('切换');
+
+    // Escape closes open 历史会话 dropdown first without closing the modal.
+    fireEvent.click(historyTrigger);
+    expect(screen.getByTestId('switch-provider-history-select-menu')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('switch-provider-history-select-menu')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Pick `新建会话` on `agy`, then switch to `codex` -> MUST query ?provider=codex and reset to latest codex session (`405`).
+    fireEvent.click(historyTrigger);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-'));
+    expect(historyTrigger.getAttribute('data-value')).toBe('');
+    expect(historyTrigger.textContent).toBe('新建会话');
+
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(mockAgentsSessionHistory).toHaveBeenCalledWith('agent-hist-dd-1', undefined, { provider: 'codex' });
+    expect(historyTrigger.getAttribute('data-value')).toBe('405');
+
+    // Open dropdown on `codex` -> duplicate topics in same minute show seconds + trailing session tag; missing preview shows 未命名会话 + tag; earlier topic selectable!
+    fireEvent.click(historyTrigger);
+    const codexMenu = screen.getByTestId('switch-provider-history-select-menu');
+    expect(codexMenu.className).toContain('overflow-y-auto');
+    const optionTexts = within(codexMenu).getAllByRole('option').map((el) => el.textContent ?? '');
+    expect(optionTexts[0]).toBe('新建会话');
+    expect(optionTexts[1]).toContain('排查构建失败');
+    expect(optionTexts[1]).toContain('aaaaaa');
+    expect(optionTexts[2]).toContain('排查构建失败');
+    expect(optionTexts[2]).toContain('bbbbbb');
+    expect(optionTexts[1]).not.toBe(optionTexts[2]);
+    expect(optionTexts[3]).toContain('未命名会话');
+    expect(optionTexts[3]).toContain('cccccc');
+    expect(optionTexts[4]).toContain('早期主题：移动端多行粘贴');
+
+    // Pick the earlier session (`402`) -> collapsed trigger shows earlier topic & date/time!
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-402'));
+    expect(historyTrigger.getAttribute('data-value')).toBe('402');
+    expect(historyTrigger.textContent).toContain('早期主题：移动端多行粘贴');
+    expect(historyTrigger.textContent).toMatch(/\d{2}-\d{2} \d{2}:\d{2}/);
+
+    // 2. Submit earlier session `402` -> server returns 422 AGENT_RESUME_UNAVAILABLE -> MUST stay open, preserve `402` (never silently switch to `405` or `新建会话`)!
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    const errBanner = await screen.findByTestId('switch-provider-error');
+    expect(errBanner.textContent).toContain('所选历史会话已失效或无法恢复');
+    expect(screen.getByTestId('switch-provider-resume-failed-hint').textContent).toContain('未自动切换其他会话或新建会话');
+    expect(historyTrigger.getAttribute('data-value')).toBe('402');
+    expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(1);
+    expect(mockAgentsSwitchProvider.mock.calls[0]?.[1]).toEqual({
+      targetProvider: 'codex',
+      generateHandoff: true,
+      wakeForHandoff: true,
+      resumeHistoryId: '402',
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 3. Target with 0 history (`opencode`) shows ONLY `新建会话`!
+    fireEvent.click(screen.getByTestId('switch-provider-option-opencode'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('');
+    expect(historyTrigger.textContent).toBe('新建会话');
+    fireEvent.click(historyTrigger);
+    expect(
+      within(screen.getByTestId('switch-provider-history-select-menu'))
+        .getAllByRole('option')
+        .map((el) => el.textContent),
+    ).toEqual(['新建会话']);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 4. Switch back to `codex`, explicitly select `新建会话` -> error clears -> submit sends WITHOUT `resumeHistoryId`.
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(historyTrigger);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-'));
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await waitFor(() => {
+      expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(2);
+    });
+    expect(mockAgentsSwitchProvider.mock.calls[1]?.[1]).toEqual({
+      targetProvider: 'codex',
+      generateHandoff: true,
+      wakeForHandoff: true,
+    });
+    expect(onSwitched).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('switch-history-dropdown: strictly binds 409 busy confirmation to chosen historyId, invalidates on dropdown switch or silent refresh revocation, and drops delayed per-engine responses on rapid switch', async () => {
+    const slowCodexHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    const silentRefreshHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let codex409Calls = 0;
+
+    mockAgentsSessionHistory.mockImplementation(
+      async (agentId: string, _nodeId?: string, params?: { provider?: string }) => {
+        if (agentId === 'agent-rapid') {
+          if (params?.provider === 'codex') {
+            return new Promise<Response>((resolve) => {
+              slowCodexHolder.resolve = resolve;
+            });
+          }
+          if (params?.provider === 'opencode') {
+            return jsonResponse({
+              agentId: 'agent-rapid',
+              history: [
+                {
+                  id: '901',
+                  agentId: 'agent-rapid',
+                  nodeId: 'node-mac',
+                  provider: 'opencode',
+                  sessionId: 'sess-oc-901',
+                  preview: 'OpenCode 目标话题',
+                  hasHandoff: true,
+                  canResume: true,
+                  expTokens: 1_000,
+                  switchReason: 'engine_switch',
+                  endedAt: '2026-12-13T12:00:00.000Z',
+                },
+              ],
+            });
+          }
+          return jsonResponse({ agentId: 'agent-rapid', history: [] });
+        }
+        if (agentId === 'agent-409-dd' && params?.provider === 'codex') {
+          codex409Calls += 1;
+          if (codex409Calls === 1) {
+            return jsonResponse({
+              agentId: 'agent-409-dd',
+              history: [
+                {
+                  id: '502',
+                  agentId: 'agent-409-dd',
+                  nodeId: 'node-mac',
+                  provider: 'codex',
+                  sessionId: 'sess-codex-502',
+                  preview: '最新 Codex 会话',
+                  hasHandoff: true,
+                  canResume: true,
+                  expTokens: 5_000,
+                  switchReason: 'engine_switch',
+                  endedAt: '2026-12-13T12:10:00.000Z',
+                },
+                {
+                  id: '501',
+                  agentId: 'agent-409-dd',
+                  nodeId: 'node-mac',
+                  provider: 'codex',
+                  sessionId: 'sess-codex-501',
+                  preview: '较早 Codex 会话',
+                  hasHandoff: true,
+                  canResume: true,
+                  expTokens: 3_000,
+                  switchReason: 'engine_switch',
+                  endedAt: '2026-12-13T11:10:00.000Z',
+                },
+              ],
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            silentRefreshHolder.resolve = resolve;
+          });
+        }
+        return jsonResponse({ history: [] });
+      },
+    );
+
+    mockAgentsSwitchProvider
+      .mockImplementationOnce(async () =>
+        jsonResponse({ error: { code: 'AGENT_BUSY_CONFIRM_REQUIRED', message: '忙碌中，确认继续 501' } }, 409),
+      )
+      .mockImplementationOnce(async () =>
+        jsonResponse({ error: { code: 'AGENT_BUSY_CONFIRM_REQUIRED', message: '忙碌中，确认继续 502' } }, 409),
+      )
+      .mockImplementationOnce(async () =>
+        jsonResponse({
+          ok: true,
+          agent: makeAgent({ id: 'agent-409-dd', provider: 'codex', sessionId: 'sess-codex-502' }),
+        }),
+      );
+
+    // 1. Select older session `501` -> trigger 409 -> switching dropdown to `502` MUST invalidate old 409!
+    const busyAgent = makeAgent({ id: 'agent-409-dd', provider: 'claude', alive: true, busy: true });
+    const first = render(<AgentSwitchProviderModal open agent={busyAgent} onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('switch-provider-history-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-501'));
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await screen.findByTestId('switch-provider-busy-confirm');
+
+    // Change dropdown to `502` -> old 409 clears immediately!
+    fireEvent.click(screen.getByTestId('switch-provider-history-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-502'));
+    expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
+
+    // Submit `502` -> fresh 409 -> confirm sends `resumeHistoryId: '502', forceInterrupt: true`.
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await screen.findByTestId('switch-provider-busy-confirm');
+    fireEvent.click(screen.getByTestId('switch-provider-force-confirm'));
+
+    await waitFor(() => {
+      expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(3);
+    });
+    expect(mockAgentsSwitchProvider.mock.calls[0]?.[1]).toEqual({
+      targetProvider: 'codex',
+      generateHandoff: true,
+      wakeForHandoff: true,
+      resumeHistoryId: '501',
+    });
+    expect(mockAgentsSwitchProvider.mock.calls[2]?.[1]).toEqual({
+      targetProvider: 'codex',
+      generateHandoff: true,
+      wakeForHandoff: true,
+      resumeHistoryId: '502',
+      forceInterrupt: true,
+    });
+    first.unmount();
+
+    // 2. Warm cache on `codex` with `[502, 501]`, reopen: cached dropdown renders immediately (zero `检测中…`),
+    // submit stays DISABLED while silent refresh is in flight, user selects `501`, then silent refresh revokes `501` while `502` stays:
+    // MUST show history-error, render placeholder (`请重新选择历史会话`), keep submit disabled (never silently switch to `502`!),
+    // and recover when user explicitly picks `502`!
+    codex409Calls = 0;
+    mockAgentsSwitchProvider.mockReset();
+    mockAgentsSwitchProvider.mockImplementation(async () =>
+      jsonResponse({ error: { code: 'AGENT_BUSY_CONFIRM_REQUIRED', message: '忙碌中' } }, 409),
+    );
+    const warm = render(<AgentSwitchProviderModal open agent={busyAgent} onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    warm.unmount();
+
+    const reopened = render(<AgentSwitchProviderModal open agent={busyAgent} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    // Wait for provider probe microtask; warm history cache renders `502` immediately without `检测中…`,
+    // while `submit` stays blocked until `silentRefreshHolder` resolves!
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
+    const reopenedHistorySelect = screen.getByTestId('switch-provider-history-select');
+    expect(reopenedHistorySelect.getAttribute('data-value')).toBe('502');
+    expect(reopenedHistorySelect.textContent).not.toContain('检测中…');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // User picks `501` from cached dropdown while silent refresh is still in flight -> submit remains blocked.
+    fireEvent.click(reopenedHistorySelect);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-501'));
+    expect(reopenedHistorySelect.getAttribute('data-value')).toBe('501');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    silentRefreshHolder.resolve?.(
+      jsonResponse({
+        agentId: 'agent-409-dd',
+        history: [
+          {
+            id: '502',
+            agentId: 'agent-409-dd',
+            nodeId: 'node-mac',
+            provider: 'codex',
+            sessionId: 'sess-codex-502',
+            preview: '最新 Codex 会话',
+            hasHandoff: true,
+            canResume: true,
+            expTokens: 5_000,
+            switchReason: 'engine_switch',
+            endedAt: '2026-12-13T12:10:00.000Z',
+          },
+        ],
+      }),
+    );
+    await screen.findByTestId('switch-provider-history-error');
+    expect(reopenedHistorySelect.getAttribute('data-value')).toBe('__stale__');
+    expect(reopenedHistorySelect.textContent).toContain('请重新选择历史会话');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // Explicitly choosing `502` from the dropdown clears the revocation error and re-enables submit!
+    fireEvent.click(reopenedHistorySelect);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-502'));
+    expect(screen.queryByTestId('switch-provider-history-error')).toBeNull();
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    reopened.unmount();
+
+    // 3. Rapid engine switch: click `codex` (slow history), immediately click `opencode` (fast history `901`),
+    // then resolve late `codex` -> MUST be dropped so `opencode` keeps `901`!
+    mockAgentsSwitchProvider.mockReset();
+    mockAgentsSwitchProvider.mockImplementationOnce(async () =>
+      jsonResponse({ ok: true, agent: makeAgent({ id: 'agent-rapid', provider: 'opencode', sessionId: 'sess-oc-901' }) }),
+    );
+    render(
+      <AgentSwitchProviderModal
+        open
+        agent={makeAgent({ id: 'agent-rapid', provider: 'claude', alive: false, busy: false })}
+        onClose={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId('switch-provider-option-opencode'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.getByTestId('switch-provider-history-select').getAttribute('data-value')).toBe('901');
+
+    slowCodexHolder.resolve?.(
+      jsonResponse({
+        agentId: 'agent-rapid',
+        history: [
+          {
+            id: '777',
+            agentId: 'agent-rapid',
+            nodeId: 'node-mac',
+            provider: 'codex',
+            sessionId: 'sess-codex-777',
+            preview: '迟到的 Codex 响应',
+            hasHandoff: true,
+            canResume: true,
+            expTokens: 1_000,
+            switchReason: 'engine_switch',
+            endedAt: '2026-12-13T12:00:00.000Z',
+          },
+        ],
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('switch-provider-history-select').getAttribute('data-value')).toBe('901');
+    });
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await waitFor(() => {
+      expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAgentsSwitchProvider.mock.calls[0]?.[1]).toEqual({
+      targetProvider: 'opencode',
+      generateHandoff: true,
+      wakeForHandoff: true,
+      resumeHistoryId: '901',
+    });
+  });
+
+  test('switch-history-dropdown: forwards remote nodeId + provider query, supports long scrollable list (>20 entries), and skips session-history when offline', async () => {
+    const remoteAgent = makeAgent({
+      id: 'agent-win-dd',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      provider: 'claude',
+      alive: true,
+      busy: true,
+    });
+
+    mockAgentsSessionHistory.mockImplementation(
+      async (_agentId: string, _nodeId?: string, params?: { provider?: string }) => {
+        if (params?.provider === 'gemini') {
+          return jsonResponse({
+            agentId: 'agent-win-dd',
+            history: Array.from({ length: 24 }, (_, idx) => ({
+              id: String(240 - idx),
+              agentId: 'agent-win-dd',
+              nodeId: 'node-win',
+              provider: 'gemini',
+              sessionId: `sess-win-gemini-${240 - idx}`,
+              preview: `远端长列表主题 #${24 - idx}`,
+              hasHandoff: true,
+              canResume: true,
+              expTokens: 1_000,
+              switchReason: 'engine_switch',
+              endedAt: new Date(Date.UTC(2026, 11, 13, 12, 0 - idx * 5)).toISOString(),
+            })),
+          });
+        }
+        return jsonResponse({ agentId: 'agent-win-dd', history: [] });
+      },
+    );
+
+    mockAgentsSwitchProvider
+      .mockImplementationOnce(async () =>
+        jsonResponse({ error: { code: 'AGENT_BUSY_CONFIRM_REQUIRED', message: '远端忙碌' } }, 409),
+      )
+      .mockImplementationOnce(async () =>
+        jsonResponse({
+          ok: true,
+          agent: { ...remoteAgent, provider: 'gemini', sessionId: 'sess-win-gemini-217' },
+        }),
+      );
+
+    const onlineRender = render(
+      <AgentSwitchProviderModal open agent={remoteAgent} onClose={vi.fn()} />,
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(mockAgentsSessionHistory).toHaveBeenCalledWith('agent-win-dd', 'node-win', { provider: 'agy' });
+
+    fireEvent.click(screen.getByTestId('switch-provider-option-gemini'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(mockAgentsSessionHistory).toHaveBeenCalledWith('agent-win-dd', 'node-win', { provider: 'gemini' });
+
+    // Open long list (24 entries + 新建会话 = 25 options) and select the 24th (oldest) session `217`.
+    fireEvent.click(screen.getByTestId('switch-provider-history-select'));
+    const longMenu = screen.getByTestId('switch-provider-history-select-menu');
+    expect(longMenu.className).toContain('overflow-y-auto');
+    expect(within(longMenu).getAllByRole('option')).toHaveLength(25);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-217'));
+    expect(screen.getByTestId('switch-provider-history-select').textContent).toContain('远端长列表主题 #1');
+
+    // Trigger 409 and confirm force retry -> MUST preserve `resumeHistoryId: '217'` and `node-win`.
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await screen.findByTestId('switch-provider-busy-confirm');
+    fireEvent.click(screen.getByTestId('switch-provider-force-confirm'));
+
+    await waitFor(() => {
+      expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(2);
+    });
+    expect(mockAgentsSwitchProvider.mock.calls[1]).toEqual([
+      'agent-win-dd',
+      {
+        targetProvider: 'gemini',
+        generateHandoff: true,
+        wakeForHandoff: true,
+        resumeHistoryId: '217',
+        forceInterrupt: true,
+      },
+      'node-win',
+    ]);
+    onlineRender.unmount();
+
+    // Offline remote node skips sessionHistory completely.
+    mockNodesState = [
+      { id: 'node-mac', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline', platform: 'win32' },
+    ];
+    mockAgentsSessionHistory.mockClear();
+    render(<AgentSwitchProviderModal open agent={remoteAgent} onClose={vi.fn()} />);
+    expect(screen.getByTestId('switch-provider-node-offline')).toBeTruthy();
+    expect(mockAgentsSessionHistory).not.toHaveBeenCalled();
+  });
+
+  test('switch-history-dropdown: blocks silent new-session submit on HTTP 500 / malformed HTTP 200 JSON / non-array history, supports retry recovery & explicit new-session override, and handles 422/non-busy 409 codes', async () => {
+    const agent = makeAgent({
+      id: 'agent-hist-err-dd',
+      nodeId: 'node-mac',
+      provider: 'claude',
+      alive: false,
+      busy: false,
+    });
+
+    // 1. Initial session-history fails with HTTP 500 -> blocks submit!
+    mockAgentsSessionHistory
+      .mockImplementationOnce(async () => jsonResponse({ error: { message: 'db read error' } }, 500))
+      .mockImplementationOnce(
+        async () => new Response('<html>502 proxy error</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+      )
+      .mockImplementationOnce(async () => jsonResponse({ ok: true, history: 'not-an-array' }, 200))
+      .mockImplementationOnce(async () =>
+        jsonResponse({
+          agentId: 'agent-hist-err-dd',
+          history: [
+            {
+              id: '42',
+              agentId: 'agent-hist-err-dd',
+              nodeId: 'node-mac',
+              provider: 'agy',
+              sessionId: 'sess-agy-42',
+              preview: '恢复成功的 AGY 话题',
+              hasHandoff: true,
+              canResume: true,
+              expTokens: 9_000,
+              switchReason: 'engine_switch',
+              endedAt: '2026-12-13T12:15:00.000Z',
+            },
+          ],
+        }),
+      );
+
+    const first = render(<AgentSwitchProviderModal open agent={agent} onClose={vi.fn()} />);
+    await screen.findByTestId('switch-provider-history-error');
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.getByTestId('switch-provider-history-error').textContent).toContain('HTTP 500');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // Retry #1 -> HTTP 200 invalid JSON -> still blocked!
+    fireEvent.click(screen.getByTestId('switch-provider-history-retry'));
+    await waitFor(() => {
+      expect(screen.getByTestId('switch-provider-history-error').textContent).toContain('解析历史会话响应失败');
+    });
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // Retry #2 -> HTTP 200 non-array `history` -> still blocked!
+    fireEvent.click(screen.getByTestId('switch-provider-history-retry'));
+    await waitFor(() => {
+      expect(screen.getByTestId('switch-provider-history-error').textContent).toContain('格式异常');
+    });
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // Explicit `明确新建会话` enables submit; retrying clears error and restores default session `42`!
+    fireEvent.click(screen.getByTestId('switch-provider-history-confirm-new'));
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId('switch-provider-history-retry'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('switch-provider-history-error')).toBeNull();
+    });
+    expect(screen.getByTestId('switch-provider-history-select').getAttribute('data-value')).toBe('42');
+    expect(screen.getByTestId('switch-provider-history-select').textContent).toContain('恢复成功的 AGY 话题');
+
+    // 2. Backend 422 AGENT_HANDOFF_SOURCE_UNREADABLE & non-busy 409 AGENT_SESSION_CHANGED -> regular error only, zero busy confirm!
+    mockAgentsSwitchProvider
+      .mockImplementationOnce(async () =>
+        jsonResponse(
+          { error: { code: 'AGENT_HANDOFF_SOURCE_UNREADABLE', message: '无法读取刚切出的会话正文，已保留原会话。请恢复原文后重试。' } },
+          422,
+        ),
+      )
+      .mockImplementationOnce(async () =>
+        jsonResponse({ error: { code: 'AGENT_SESSION_CHANGED', message: '会话已变更，请刷新后重试' } }, 409),
+      );
+
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    const unreadableErr = await screen.findByTestId('switch-provider-error');
+    expect(unreadableErr.textContent).toContain('无法读取刚切出的会话正文');
+    expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
+    expect(screen.queryByTestId('switch-provider-resume-failed-hint')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await waitFor(() => {
+      expect(screen.getByTestId('switch-provider-error').textContent).toContain('会话已变更');
+    });
+    expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
+    first.unmount();
+
+    // 3. Persistent history error -> explicit `明确新建会话` submits WITHOUT `resumeHistoryId`.
+    mockAgentsSessionHistory.mockImplementation(async () => jsonResponse({ error: { message: 'timeout' } }, 503));
+    mockAgentsSwitchProvider.mockReset();
+    mockAgentsSwitchProvider.mockImplementationOnce(async () =>
+      jsonResponse({ ok: true, agent: makeAgent({ id: 'agent-hist-err-dd-2', provider: 'agy', sessionId: null }) }),
+    );
+    const onClose = vi.fn();
+    render(
+      <AgentSwitchProviderModal
+        open
+        agent={makeAgent({ id: 'agent-hist-err-dd-2', provider: 'claude', alive: false, busy: false })}
+        onClose={onClose}
+      />,
+    );
+    await screen.findByTestId('switch-provider-history-error');
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('switch-provider-history-confirm-new'));
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await waitFor(() => {
+      expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAgentsSwitchProvider.mock.calls[0]?.[1]).toEqual({
+      targetProvider: 'agy',
+      generateHandoff: true,
+      wakeForHandoff: true,
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('switch-history-dropdown review fixes: preserves selected ID & explicit 新建会话 across same-target refresh/retry, blocks submit on empty-cache silent refresh & malformed array items, locks concrete IDs, and places duplicate-topic disambiguators before topic', async () => {
+    const longDupTopic = '这是一个非常长的同名中文会话主题用来验证收起态也能区分不同历史记录';
+    const makeRow = (
+      id: string,
+      provider: string,
+      sessionId: string,
+      preview: string | null,
+      endedAt: string,
+    ) => ({
+      id,
+      agentId: 'agent-review-fixes',
+      nodeId: 'node-mac',
+      provider,
+      sessionId,
+      preview,
+      hasHandoff: true,
+      canResume: true,
+      expTokens: 4_000,
+      switchReason: 'engine_switch',
+      endedAt,
+    });
+
+    const rowLatest = makeRow('601', 'codex', '01a26f6a-af30-79b0-aa88-1111117467da', longDupTopic, '2026-12-13T12:15:30.000Z');
+    const rowSecond = makeRow('602', 'codex', '01a26f6a-af30-79b0-aa88-222222bdae1a', longDupTopic, '2026-12-13T12:15:30.000Z');
+    const rowCollision = makeRow('603', 'codex', '01a26f6a-af30-79b0-aa88-9999997467da', longDupTopic, '2026-12-13T12:15:30.000Z');
+    const rowNewer = makeRow('604', 'codex', '01a26f6a-af30-79b0-aa88-444444eeeeee', '刚产生的新会话', '2026-12-13T12:20:00.000Z');
+    const rowAgy = makeRow('701', 'agy', '01a26f6a-af30-79b0-aa88-777777ffffff', 'AGY 独立会话', '2026-12-13T12:00:00.000Z');
+
+    let codexCalls = 0;
+    let emptyCacheSilentHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let opencodeCalls = 0;
+
+    mockAgentsSessionHistory.mockImplementation(
+      async (_agentId: string, _nodeId?: string, params?: { provider?: string }) => {
+        if (params?.provider === 'agy') {
+          return jsonResponse({ agentId: 'agent-review-fixes', history: [rowAgy] });
+        }
+        if (params?.provider === 'opencode') {
+          opencodeCalls += 1;
+          if (opencodeCalls === 1) {
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [] });
+          }
+          return new Promise<Response>((resolve) => {
+            emptyCacheSilentHolder.resolve = resolve;
+          });
+        }
+        if (params?.provider === 'codex') {
+          codexCalls += 1;
+          if (codexCalls === 1) {
+            // Initial load: duplicate long Chinese topic + same-tag collision.
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [rowLatest, rowSecond, rowCollision] });
+          }
+          if (codexCalls === 2) {
+            // Manual refresh #1 (prepends rowNewer while keeping rowSecond) -> MUST preserve rowSecond (`602`)!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [rowNewer, rowLatest, rowSecond] });
+          }
+          if (codexCalls === 3) {
+            // Manual refresh #2 while explicit 新建会话 is selected -> MUST preserve `''`!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [rowNewer, rowLatest, rowSecond] });
+          }
+          if (codexCalls === 4) {
+            // Manual refresh #3 fails with malformed `[null]` -> MUST reject as format error!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [null] });
+          }
+          if (codexCalls === 5) {
+            // Retry #1 fails with malformed `[{}]` -> MUST reject as format error!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [{}] });
+          }
+          if (codexCalls === 6) {
+            // Retry #2 fails with missing `provider` -> MUST reject as format error!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [{ id: '999' }] });
+          }
+          if (codexCalls === 7) {
+            // Retry #3 succeeds with rowSecond still present -> MUST STILL preserve `602`!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [rowNewer, rowLatest, rowSecond] });
+          }
+          if (codexCalls === 8) {
+            // Manual refresh #4 revokes `602` -> MUST show placeholder + historyError & disable submit (never fall back to `604`)!
+            return jsonResponse({ agentId: 'agent-review-fixes', history: [rowNewer, rowLatest] });
+          }
+          // Subsequent silent refresh on locked default `604` prepends nothing -> keeps locked selection.
+          return jsonResponse({ agentId: 'agent-review-fixes', history: [rowNewer, rowLatest] });
+        }
+        return jsonResponse({ agentId: 'agent-review-fixes', history: [] });
+      },
+    );
+
+    const agent = makeAgent({ id: 'agent-review-fixes', nodeId: 'node-mac', provider: 'claude', alive: false, busy: false });
+    const view = render(<AgentSwitchProviderModal open agent={agent} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // 1. Switch to `codex`: verify duplicate long Chinese topic & collision disambiguators appear BEFORE the topic in BOTH collapsed trigger & menu.
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    const historyTrigger = screen.getByTestId('switch-provider-history-select');
+    expect(historyTrigger.getAttribute('data-value')).toBe('601');
+    const collapsed601 = historyTrigger.textContent ?? '';
+    expect(collapsed601).toContain('(7467da/#601)');
+    expect(collapsed601.indexOf('(7467da/#601)')).toBeGreaterThan(-1);
+    expect(collapsed601.indexOf('(7467da/#601)')).toBeLessThan(collapsed601.indexOf('这是一个非常长'));
+
+    fireEvent.click(historyTrigger);
+    const menuOpts = within(screen.getByTestId('switch-provider-history-select-menu'))
+      .getAllByRole('option')
+      .map((el) => el.textContent ?? '');
+    expect(menuOpts[1]).toContain('(7467da/#601)');
+    expect(menuOpts[2]).toContain('(bdae1a)');
+    expect(menuOpts[3]).toContain('(7467da/#603)');
+    expect(menuOpts[2]!.indexOf('(bdae1a)')).toBeLessThan(menuOpts[2]!.indexOf('这是一个非常长'));
+    expect(menuOpts[3]!.indexOf('(7467da/#603)')).toBeLessThan(menuOpts[3]!.indexOf('这是一个非常长'));
+
+    // Select 2nd item `602` -> collapsed trigger ALSO shows `(bdae1a)` before the long topic.
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-602'));
+    expect(historyTrigger.getAttribute('data-value')).toBe('602');
+    const collapsed602 = historyTrigger.textContent ?? '';
+    expect(collapsed602.indexOf('(bdae1a)')).toBeGreaterThan(-1);
+    expect(collapsed602.indexOf('(bdae1a)')).toBeLessThan(collapsed602.indexOf('这是一个非常长'));
+
+    // 2. Click top-right manual refresh (prepends `604`) -> MUST preserve user-selected `602`!
+    fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('602');
+
+    // 3. Explicitly select `新建会话`, then click manual refresh -> MUST preserve `新建会话` (`''`)!
+    fireEvent.click(historyTrigger);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-'));
+    expect(historyTrigger.getAttribute('data-value')).toBe('');
+    fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('');
+
+    // 4. Re-select `602`, then manual refresh returns `[null]`, retry returns `[{}]`, retry returns `[{ id: '999' }]`:
+    // all 3 malformed payloads MUST show format error & disable submit (never treated as empty `[]`)!
+    fireEvent.click(historyTrigger);
+    fireEvent.click(screen.getByTestId('switch-provider-history-select-option-602'));
+    expect(historyTrigger.getAttribute('data-value')).toBe('602');
+
+    fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
+    await screen.findByTestId('switch-provider-history-error');
+    expect(screen.getByTestId('switch-provider-history-error').textContent).toContain('格式异常');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId('switch-provider-history-retry'));
+    await waitFor(() => {
+      expect(codexCalls).toBe(5);
+      expect(screen.getByTestId('switch-provider-history-error').textContent).toContain('格式异常');
+    });
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId('switch-provider-history-retry'));
+    await waitFor(() => {
+      expect(codexCalls).toBe(6);
+      expect(screen.getByTestId('switch-provider-history-error').textContent).toContain('格式异常');
+    });
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // Retry #3 succeeds with `602` still present -> MUST restore & preserve `602`!
+    fireEvent.click(screen.getByTestId('switch-provider-history-retry'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('switch-provider-history-error')).toBeNull();
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('602');
+
+    // 5. Manual refresh #4 revokes `602` while `604` & `601` remain -> MUST show placeholder & block submit (NEVER fall back to `604`)!
+    fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
+    await screen.findByTestId('switch-provider-history-error');
+    expect(historyTrigger.getAttribute('data-value')).toBe('__stale__');
+    expect(historyTrigger.textContent).toContain('请重新选择历史会话');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    // 6. Switching to a DIFFERENT target engine (`agy`) resets selection to `agy`'s latest (`701`).
+    fireEvent.click(screen.getByTestId('switch-provider-option-agy'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('701');
+
+    // 7. Empty-cache silent refresh protection (`opencode`): first open caches `[]`; switching away & back hits empty cache
+    // -> renders `新建会话` immediately (no flicker), keeps submit DISABLED while silent refresh is pending,
+    // and locks onto newly discovered session `801` when silent refresh resolves!
+    fireEvent.click(screen.getByTestId('switch-provider-option-opencode'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('');
+
+    fireEvent.click(screen.getByTestId('switch-provider-option-agy'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId('switch-provider-option-opencode'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('');
+    expect(historyTrigger.textContent).toBe('新建会话');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+
+    emptyCacheSilentHolder.resolve?.(
+      jsonResponse({
+        agentId: 'agent-review-fixes',
+        history: [makeRow('801', 'opencode', 'sess-oc-801', '磁盘新恢复会话', '2026-12-13T12:25:00.000Z')],
+      }),
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(historyTrigger.getAttribute('data-value')).toBe('801');
+    expect(historyTrigger.textContent).toContain('磁盘新恢复会话');
+    view.unmount();
   });
 });

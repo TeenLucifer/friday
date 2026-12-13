@@ -48,7 +48,6 @@ export type { SidebarAgentsPanelProps } from '@/modules/agents/SidebarAgentsPane
 export { default as TeamBoard } from '@/modules/agents/TeamBoard';
 export type { TeamBoardProps } from '@/modules/agents/TeamBoard';
 export {
-  AGENT_ROLE_PRESETS,
   AgentProviderSwitchError,
   formatCompactTokens,
   getEvolutionTriggerLabel,

@@ -13,7 +13,7 @@ export type AgentAvatarSourceRecord = {
   nodeName?: string | null;
   name?: string | null;
   sessionId?: string | null;
-  role?: string | null;
+  isCoordinator?: boolean;
   provider?: string | null;
   status?: string | null;
   alive?: boolean;
@@ -31,7 +31,7 @@ export type AuthoritativeAgentMeta = {
   nodeName?: string | null;
   name: string | null;
   sessionId: string | null;
-  role: string | null;
+  isCoordinator: boolean;
   provider?: string | null;
   status?: string | null;
   alive?: boolean;
@@ -116,7 +116,7 @@ export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]
       nodeName: agent.nodeName?.trim() || null,
       name: agent.name?.trim() || null,
       sessionId: cleanSessionRaw,
-      role: agent.role?.trim() || null,
+      isCoordinator: agent.isCoordinator === true,
       provider: agent.provider?.trim() || null,
       status: agent.status?.trim() || null,
       alive: isAlive,
@@ -155,17 +155,14 @@ function findActiveCoordinatorMetaForNode(
   for (const meta of metaByAgentId.values()) {
     if (meta.nodeId !== normNode) continue;
     if (meta.status === 'archived') continue;
-    const isCoordinator = meta.role === '总控'
-      || meta.id === COORDINATOR_TASK_ID
-      || meta.primaryProjectId === COORDINATOR_TASK_ID;
-    if (!isCoordinator) continue;
+    if (!meta.isCoordinator) continue;
     if (meta.alive) return meta;
     if (!fallback) fallback = meta;
   }
   return fallback;
 }
 
-/** Looks up full-network authoritative agent metadata (`name`, `sessionId`, `role`, `avatarPokemonId`) for a local or remote agent/session/task. */
+/** Looks up full-network authoritative agent metadata (`name`, `sessionId`, `isCoordinator`, `avatarPokemonId`) for a local or remote agent/session/task. */
 export function lookupAuthoritativeAgentMeta(
   target: {
     nodeId?: string | null;
@@ -363,7 +360,6 @@ export function hydrateMembersWithAgentAvatarIndex(
   const next = members.map((member) => {
     const memberWithMeta = member as GroupMemberRecord & {
       agentId?: string | null;
-      agentRole?: string | null;
       avatarPokemonId?: number | null;
     };
     const lookupTarget = {
@@ -379,13 +375,11 @@ export function hydrateMembersWithAgentAvatarIndex(
     const authoritativeName = meta?.name?.trim() || '';
     const nextSessionLabel = authoritativeName || member.sessionLabel;
     const nextAgentId = meta?.id || memberWithMeta.agentId;
-    const nextAgentRole = meta?.role || memberWithMeta.agentRole;
 
     if (
       nextAvatar === existingAvatar
       && nextSessionLabel === member.sessionLabel
       && nextAgentId === memberWithMeta.agentId
-      && nextAgentRole === memberWithMeta.agentRole
     ) {
       return member;
     }
@@ -395,7 +389,6 @@ export function hydrateMembersWithAgentAvatarIndex(
       ...(nextAvatar !== undefined ? { avatarPokemonId: nextAvatar } : {}),
       ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
       ...(nextAgentId !== undefined ? { agentId: nextAgentId } : {}),
-      ...(nextAgentRole !== undefined ? { agentRole: nextAgentRole } : {}),
     } as GroupMemberRecord;
   });
   return changed ? next : members;

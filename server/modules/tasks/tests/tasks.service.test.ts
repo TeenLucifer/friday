@@ -10,6 +10,7 @@ import express from 'express';
 
 import { createAgentsRouter, createAgentsService } from '@/modules/agents/index.js';
 import {
+  APP_CONFIG_TABLE_SCHEMA_SQL,
   createGroupChatRepository,
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
@@ -21,6 +22,7 @@ import {
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
 import { createGroupChatService } from '@/modules/group-chat/index.js';
+import { createSyncRepository, createSyncService } from '@/modules/sync/index.js';
 import { createTasksRouter } from '@/modules/tasks/tasks.routes.js';
 import {
   buildFridayAgentsTemplate,
@@ -29,6 +31,7 @@ import {
   ensureFridayBootstrap,
   normalizeProjectAvatar,
   normalizeRepos,
+  type OnProjectMemberUnboundPayload,
 } from '@/modules/tasks/tasks.service.js';
 
 function createMemoryTasksRepo() {
@@ -132,6 +135,94 @@ test('tasks service persists tasks in SQLite without writing task.yaml or ordina
   }
 });
 
+test('shared project memory uses the approved header and preserves existing bytes across startup, list and detail', async () => {
+  const root = createTempWorkbench();
+  const { db, repository, agentsRepository } = createMemoryTasksRepo();
+  const service = createTasksService({ workbenchRoot: root, repository, agentsRepository, broadcast: () => undefined });
+  const expected = [
+    '# 项目经验与共用记忆',
+    '',
+    '> **记录规则（全员可读写）**',
+    '> - **写什么**：测试/部署环境入口、架构与产品红线、踩过的真实大坑与避坑做法。',
+    '> - **不写什么**：不记开发流水账和一次性进度汇报，严禁写入明文密码 / API Key / Token。',
+    '> - **怎么写**：在下方按主题直接补充或修正，条目前标日期与署名（如 `[12-13 水箭龟]`）；发现旧条目过时直接更新或删除，保持文档精简。',
+    '',
+  ].join('\n');
+  try {
+    const project = await service.createTask({ id: 'shared', title: '项目' });
+    const memory = path.join(project.taskDir, 'memory.md');
+    assert.equal(fs.readFileSync(memory, 'utf8'), expected);
+    assert.deepEqual(project.files.map((file) => file.path), [memory]);
+
+    fs.unlinkSync(memory);
+    await service.createTask({ id: 'child', title: '子任务', parentId: project.id });
+    assert.equal(fs.existsSync(memory), false);
+    assert.equal(fs.existsSync(path.join(root, 'tasks', 'child')), false);
+    const reads = await Promise.all(Array.from({ length: 8 }, () => service.readTask(project.id)));
+    for (const read of reads) assert.deepEqual(read?.files.map((file) => file.path), [memory]);
+    assert.equal(fs.readFileSync(memory, 'utf8'), expected);
+    fs.unlinkSync(memory);
+    await service.listTasksPayload();
+    assert.equal(fs.readFileSync(memory, 'utf8'), expected);
+
+    const promoted = await service.updateTask('child', { parentId: null });
+    assert.equal(fs.readFileSync(path.join(root, 'tasks', 'child', 'memory.md'), 'utf8'), expected);
+    assert.notEqual(promoted.taskDir, project.taskDir);
+
+    for (const original of [Buffer.alloc(0), Buffer.from('\uFEFF# 保留原样\r\n自定义内容，末行无换行')]) {
+      fs.writeFileSync(memory, original);
+      const before = fs.statSync(memory);
+      await service.migrateLegacyTasksToDatabase();
+      await service.listTasksPayload();
+      await service.readTask(project.id);
+      assert.deepEqual(fs.readFileSync(memory), original);
+      assert.equal(fs.statSync(memory).mtimeMs, before.mtimeMs);
+    }
+    fs.unlinkSync(memory);
+    await service.migrateLegacyTasksToDatabase();
+    assert.equal(fs.readFileSync(memory, 'utf8'), expected);
+    assert.equal(fs.existsSync(path.join(root, 'tasks', '_friday', 'memory.md')), false);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('project memory never follows a redirected folder, stored directory or file into an employee workspace', async () => {
+  const root = createTempWorkbench();
+  const { db, repository, agentsRepository } = createMemoryTasksRepo();
+  const service = createTasksService({ workbenchRoot: root, repository, agentsRepository, broadcast: () => undefined });
+  const personal = path.join(root, 'agents', 'employee');
+  const secret = path.join(personal, 'memory.md');
+  try {
+    fs.mkdirSync(personal, { recursive: true });
+    fs.symlinkSync(personal, path.join(root, 'tasks', 'redirected'), 'junction');
+    await service.createTask({ id: 'redirected', title: '软链' });
+    const project = await service.createTask({ id: 'stored', title: '旧路径' });
+    repository.updateTask(project.id, { taskDir: personal }, service.nodeId);
+    await service.migrateLegacyTasksToDatabase();
+    await service.listTasksPayload();
+    assert.equal(fs.existsSync(secret), false);
+
+    fs.writeFileSync(secret, 'private');
+    for (const id of ['redirected', 'stored']) {
+      assert.deepEqual((await service.readTask(id))?.files, []);
+    }
+    if (process.platform !== 'win32') {
+      const dir = path.join(root, 'tasks', 'linked-file');
+      fs.mkdirSync(dir);
+      fs.symlinkSync(secret, path.join(dir, 'memory.md'));
+      const linked = await service.createTask({ id: 'linked-file', title: '文件软链' });
+      assert.deepEqual(linked.files, []);
+      assert.equal(fs.lstatSync(path.join(dir, 'memory.md')).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(secret, 'utf8'), 'private');
+    }
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('migrateLegacyTasksToDatabase idempotently imports task.yaml + README.md checklists, preserves existing files, and does not generate ordinary project AGENTS.md', async () => {
   const root = createTempWorkbench();
   const { db, repository } = createMemoryTasksRepo();
@@ -183,6 +274,8 @@ test('migrateLegacyTasksToDatabase idempotently imports task.yaml + README.md ch
     assert.deepEqual(first.backfilledAgentsTaskIds, []);
     assert.equal(fs.existsSync(path.join(parentDir, 'AGENTS.md')), false);
     assert.equal(fs.existsSync(path.join(childDir, 'AGENTS.md')), false);
+    assert.equal(fs.existsSync(path.join(parentDir, 'memory.md')), true);
+    assert.equal(fs.existsSync(path.join(childDir, 'memory.md')), false);
 
     // Verify existing files untouched.
     assert.equal(fs.readFileSync(path.join(fridayDir, 'AGENTS.md'), 'utf8'), customFridayAgents);
@@ -501,7 +594,7 @@ test('REST /api/tasks supports 5-state status, assigneeAgentId, project<->agent 
     agentsRepository.createAgent({
       id: 'friday-high',
       name: '星期五 · high',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       sessionId: 'f-high-sid',
       avatarPokemonId: 493,
@@ -511,7 +604,7 @@ test('REST /api/tasks supports 5-state status, assigneeAgentId, project<->agent 
     agentsRepository.createAgent({
       id: 'be-dev',
       name: '后端研发',
-      role: '后端',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'be-sid',
       avatarPokemonId: 258,
@@ -650,7 +743,7 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable pro
     agentsRepository.createAgent({
       id: 'friday-high',
       name: '星期五 · high',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       sessionId: 'f-high-sid',
       avatarPokemonId: 493,
@@ -660,7 +753,7 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable pro
     agentsRepository.createAgent({
       id: 'be-dev',
       name: '后端研发',
-      role: '后端',
+      isCoordinator: false,
       provider: 'agy',
       sessionId: 'be-sid',
       avatarPokemonId: 258,
@@ -670,7 +763,7 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable pro
     agentsRepository.createAgent({
       id: 'fe-dev',
       name: '前端研发',
-      role: '前端',
+      isCoordinator: false,
       provider: 'codex',
       sessionId: 'fe-sid',
       avatarPokemonId: 131,
@@ -782,7 +875,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     agentsRepository.createAgent({
       id: 'friday-high',
       name: '星期五 · high',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       sessionId: 'f-high-sid',
       avatarPokemonId: 493,
@@ -792,7 +885,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     agentsRepository.createAgent({
       id: 'fe-dev',
       name: '小火龙前端',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       sessionId: 'fe-sid',
       avatarPokemonId: 4,
@@ -802,7 +895,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     agentsRepository.createAgent({
       id: 'qa-dev',
       name: '杰尼龟验收',
-      role: '项目验收',
+      isCoordinator: false,
       provider: 'codex',
       sessionId: 'qa-sid',
       avatarPokemonId: 7,
@@ -1039,7 +1132,7 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     agentsRepository.createAgent({
       id: 'fe-avatar',
       name: '小火龙前端',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       sessionId: 'sess-fe-avatar',
       avatarPokemonId: 4,
@@ -1317,7 +1410,7 @@ test('bindTaskMember triggers onProjectMemberNewlyBound ONLY for newly bound act
     agentsRepository.createAgent({
       id: 'adas-pm',
       name: 'ADAS PM',
-      role: '项目经理',
+      isCoordinator: false,
       provider: 'claude',
       workspaceDir: path.join(root, 'agents', 'adas-pm'),
       launchCwd: path.join(root, 'agents', 'adas-pm'),
@@ -1448,7 +1541,7 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
   const { db, repository, agentsRepository } = createMemoryTasksRepo();
   let selfRemoteNodeId: string | null = 'node-63b0110dc139';
   const selfPeerId = 'peer-self-win-001';
-  const syncedGroupInputs: Array<{ projectId: string; members: Array<{ agentId: string; agentNodeId?: string }> }> = [];
+  const syncedGroupInputs: Array<{ projectId: string; members: Array<{ agentId: string; agentNodeId?: string; isCoordinator?: boolean; name?: string | null }> }> = [];
   const newlyBoundPayloads: Array<{ agentId: string; agentNodeId: string }> = [];
 
   const service = createTasksService({
@@ -1465,7 +1558,7 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
     getSyncProjectGroupChannel: () => (input) => {
       syncedGroupInputs.push({
         projectId: input.projectId,
-        members: input.members.map((m) => ({ agentId: m.agentId, agentNodeId: m.agentNodeId })),
+        members: input.members,
       });
       return { channel: null, created: false };
     },
@@ -1479,7 +1572,7 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
       id: 'win-qa-2',
       nodeId: selfPeerId,
       name: 'Win 验收 2 号',
-      role: '验收',
+      isCoordinator: false,
       provider: 'codex',
       workspaceDir: path.join(root, 'agents', 'win-qa-2'),
     });
@@ -1487,7 +1580,7 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
       id: 'win-eng-1',
       nodeId: selfPeerId,
       name: 'Win 工程 1 号',
-      role: '工程',
+      isCoordinator: false,
       provider: 'codex',
       workspaceDir: path.join(root, 'agents', 'win-eng-1'),
     });
@@ -1578,6 +1671,10 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
     assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, selfPeerId);
     assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'node-mac-peer');
     assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
+    const syncedMembers = syncedGroupInputs.at(-1)!.members;
+    assert.equal(syncedMembers.find((m) => m.agentId === 'mac-pm')!.isCoordinator, undefined);
+    assert.equal(syncedMembers.find((m) => m.agentId === 'mac-pm')!.name, undefined);
+    assert.equal(syncedMembers.find((m) => m.agentId === 'win-qa-2')!.isCoordinator, false);
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -1627,7 +1724,7 @@ test('propagates authoritative projectStatus to project group channels across cl
     agentsRepository.createAgent({
       id: 'eng-archive',
       name: '工程归档测试',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       sessionId: 'sess-eng-archive',
       avatarPokemonId: 25,
@@ -1783,5 +1880,96 @@ test('normalizeProjectAvatar accepts expanded Poké Ball, Evolution Stone, 18 Ty
 
   for (const invalid of ['ball:invalid', 'stone:unknown', 'type:bird', 'item:fake', 'pokemon:0', 'pokemon:1026']) {
     assert.throws(() => normalizeProjectAvatar(invalid), { name: 'AppError' });
+  }
+});
+
+test('offboarding snapshots the exact departing peer before removal, once per successful unbind', async () => {
+  const root = createTempWorkbench();
+  const { db, repository, agentsRepository } = createMemoryTasksRepo();
+  const nodeId = 'node-self';
+  const projectId = 'app-core';
+  const agentId = 'staff';
+  const calls: OnProjectMemberUnboundPayload[] = [];
+  db.exec(APP_CONFIG_TABLE_SCHEMA_SQL);
+  const syncService = createSyncService({
+    repository: createSyncRepository(() => db),
+    getSelfPeerId: () => nodeId,
+    getSelfDisplayName: () => 'Test',
+    getSelfPlatform: () => 'darwin',
+  });
+  const service = createTasksService({
+    workbenchRoot: root, nodeId, repository, agentsRepository, syncService,
+    broadcast: () => undefined,
+    getFindProjectChannelId: () => () => 'project:test',
+    getOnProjectMemberUnbound: () => (payload) => { calls.push(payload); },
+  });
+  const bind = (agentNodeId: string) => agentsRepository.bindProjectMember({
+    projectNodeId: nodeId, projectId, agentNodeId, agentId, memberRole: 'pm',
+  });
+  try {
+    const project = await service.createTask({ id: projectId, title: '正式项目', repos: ['app-core'] });
+    agentsRepository.createAgent({
+      id: agentId, nodeId, name: '本机员工', isCoordinator: false, sessionId: 'session-local',
+      provider: 'codex', workspaceDir: path.join(root, 'agents', agentId),
+    });
+    db.prepare(`INSERT INTO replicated_agents (owner_peer_id, agent_id, name, bound_session_id, provider)
+      VALUES (?, ?, ?, ?, ?)`).run('node-peer', agentId, '异机员工', 'session-peer', 'agy');
+    bind(nodeId);
+    bind('node-peer');
+    await assert.rejects(service.unbindTaskMember(projectId, agentId), { code: 'AMBIGUOUS_AGENT_NODE' });
+    assert.equal((await service.unbindTaskMember(projectId, agentId, 'unknown')).removed, false);
+    const results = await Promise.all([1, 2].map(() => service.unbindTaskMember(projectId, agentId, 'node-peer')));
+    assert.deepEqual(results.map((item) => item.removed), [true, false]);
+    assert.deepEqual(calls, [{
+      projectNodeId: nodeId, projectId, projectTitle: project.title, projectDir: project.taskDir,
+      repos: ['app-core'], projectChannelId: 'project:test', memberRole: 'pm',
+      agentId, agentNodeId: 'node-peer', agentName: '异机员工', provider: 'agy', sessionId: 'session-peer',
+    }]);
+    assert.equal((await service.unbindTaskMember(projectId, agentId)).removed, true);
+    assert.equal(calls[1]?.sessionId, 'session-local');
+    bind('node-peer');
+    await service.unbindTaskMember(projectId, agentId);
+    assert.deepEqual(calls.map((item) => item.agentNodeId), ['node-peer', nodeId, 'node-peer']);
+    db.prepare('UPDATE replicated_agents SET deleted_at = ?').run(new Date().toISOString());
+    bind('node-peer');
+    await service.unbindTaskMember(projectId, agentId);
+    bind('unknown');
+    await service.unbindTaskMember(projectId, agentId);
+    assert.equal(calls.length, 3);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('offboarding skips coordinators, never-started and archived staff, archived projects and subtasks', async () => {
+  const root = createTempWorkbench();
+  const { db, repository, agentsRepository } = createMemoryTasksRepo();
+  const nodeId = 'node-self';
+  const calls: string[] = [];
+  const service = createTasksService({
+    workbenchRoot: root, nodeId, repository, agentsRepository, broadcast: () => undefined,
+    getOnProjectMemberUnbound: () => (payload) => { calls.push(payload.agentId); },
+  });
+  try {
+    await service.createTask({ id: 'app-core', title: '项目' });
+    await service.createTask({ id: 'sub', parentId: 'app-core', title: '子任务' });
+    await service.createTask({ id: 'old', title: '旧项目' });
+    await service.updateTask('old', { status: 'archived' });
+    for (const [id, projectId] of [
+      ['chief', 'app-core'], ['unused', 'app-core'], ['archived', 'app-core'], ['substaff', 'sub'], ['oldstaff', 'old'],
+    ] as const) {
+      agentsRepository.createAgent({
+        id, nodeId, name: id, provider: 'codex', workspaceDir: path.join(root, 'agents', id),
+        isCoordinator: id === 'chief', sessionId: id === 'unused' ? null : 'session-' + id,
+      });
+      agentsRepository.bindProjectMember({ projectNodeId: nodeId, projectId, agentNodeId: nodeId, agentId: id, memberRole: 'member' });
+      if (id === 'archived') db.prepare("UPDATE workbench_agents SET status = 'archived' WHERE id = ?").run(id);
+      assert.equal((await service.unbindTaskMember(projectId, id, nodeId)).removed, true);
+    }
+    assert.deepEqual(calls, []);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

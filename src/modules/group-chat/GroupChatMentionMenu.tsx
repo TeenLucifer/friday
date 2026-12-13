@@ -359,10 +359,7 @@ export function buildMentionCandidates(options: {
     for (const meta of agentAvatarIndex.metaByAgentId.values()) {
       const cleanId = meta.id?.trim();
       if (!cleanId || meta.status === 'archived') continue;
-      const cleanRole = meta.role?.trim() || '';
-      const isOwner = cleanRole
-        ? cleanRole === '总控'
-        : (cleanId === COORDINATOR_TASK_ID || meta.primaryProjectId === COORDINATOR_TASK_ID);
+      const isOwner = meta.isCoordinator;
       if (!isOwner) continue;
       const normNode = normalizeAvatarNodeId(meta.nodeId);
       const cleanSessionId = meta.sessionId?.trim() || null;

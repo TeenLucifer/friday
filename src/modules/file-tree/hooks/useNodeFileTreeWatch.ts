@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 
 import { getStoredAuthToken } from '@/shared/authToken';
 import { IS_PLATFORM } from '@/shared/utils';
-import { isLocalNode, normalizePathKey, normalizePeerId } from '@/shared/nodeRouting';
+import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 
 const NO_PATHS: string[] = [];
 const NO_FILES: string[] = [];
@@ -122,11 +122,13 @@ export function stripMacPrivateAlias(raw: string): string {
 }
 
 /**
- * Canonical case-insensitive comparison key that treats macOS `/private/(tmp|var|etc)`
+ * Preserve distinct POSIX filenames, fold Windows drive/UNC casing and match macOS `/private/(tmp|var|etc)`
  * realpaths and their logical aliases (`/tmp`, `/var`, `/etc`) as identical.
  */
 export function canonicalFilePathKey(raw: string): string {
-  return normalizePathKey(stripMacPrivateAlias(raw));
+  if (raw === '/') return raw;
+  const path = stripMacPrivateAlias(raw);
+  return /^[a-z]:|^\/\//i.test(path) ? path.toLowerCase() : path;
 }
 
 /**

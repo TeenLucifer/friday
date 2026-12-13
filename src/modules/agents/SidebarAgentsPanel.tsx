@@ -16,7 +16,6 @@ import AgentEditModal from '@/modules/agents/AgentEditModal';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
-  AGENT_ROLE_PRESETS,
   joinAgentPath,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
@@ -47,14 +46,6 @@ export type SidebarAgentsPanelProps = {
   /** When embedded inside the unified Workbench sidebar, drop the h-full independent scroll wrapper so the parent scrolls naturally. */
   embedded?: boolean;
 };
-
-const CANONICAL_ROLE_ORDER = ['总控', '工程全栈', '算法全栈', '项目验收'] as const;
-const CANONICAL_ROLE_RANK = new Map<string, number>(
-  CANONICAL_ROLE_ORDER.map((role, index) => [role, index]),
-);
-const PRESET_ROLE_RANK = new Map<string, number>(
-  AGENT_ROLE_PRESETS.map((role, index) => [role, index]),
-);
 
 function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): string | undefined {
   const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
@@ -100,11 +91,11 @@ type DepartmentGroup = {
   isRemote: boolean;
   isOffline: boolean;
   totalCount: number;
-  roleGroups: Array<[string, AgentRecord[]]>;
+  agents: AgentRecord[];
   archivedAgents: AgentRecord[];
 };
 
-/** Drawer panel for the FRIDAY 2.0 "团队" Activity Rail tab: machine-department first, then fixed role groups with compact single-line agent rows. */
+/** Team sidebar with one compact employee list per node. */
 function SidebarAgentsPanel({
   searchFilter = '',
   createAgentRequestNonce = 0,
@@ -154,17 +145,6 @@ function SidebarAgentsPanel({
     [nodes, selfPeerId],
   );
 
-  const templateSortOrderByRole = useMemo(() => {
-    const map = new Map<string, number>();
-    (agentsCtx?.roleTemplates ?? []).forEach((tpl, index) => {
-      const trimmed = tpl.roleName.trim();
-      if (trimmed && !map.has(trimmed)) {
-        map.set(trimmed, Number.isFinite(tpl.sortOrder) ? tpl.sortOrder : index);
-      }
-    });
-    return map;
-  }, [agentsCtx?.roleTemplates]);
-
   const normalizedQuery = searchFilter.trim().toLowerCase();
 
   const matchesQuery = (agent: AgentRecord): boolean => {
@@ -172,7 +152,7 @@ function SidebarAgentsPanel({
     const nodeInfo = nodesById.get(normalizePeerId(agent.nodeId, selfPeerId));
     const fields: Array<string | null | undefined> = [
       agent.name,
-      agent.role,
+      agent.isCoordinator ? '总控' : null,
       agent.nodeName,
       nodeInfo?.displayName,
       resolveAgentPokemonSpec(agent).name,
@@ -182,19 +162,6 @@ function SidebarAgentsPanel({
     }
     return matchesAnyFuzzyField(fields, searchFilter);
   };
-
-  const allExistingRoles = useMemo(() => {
-    const roles = new Set<string>();
-    for (const tpl of agentsCtx?.roleTemplates ?? []) {
-      const trimmed = tpl.roleName.trim();
-      if (trimmed) roles.add(trimmed);
-    }
-    for (const agent of agentsCtx?.agents ?? []) {
-      const trimmed = agent.role.trim();
-      if (trimmed) roles.add(trimmed);
-    }
-    return Array.from(roles);
-  }, [agentsCtx?.agents, agentsCtx?.roleTemplates]);
 
   const departmentGroups = useMemo<DepartmentGroup[]>(() => {
     const activeAgents = (agentsCtx?.agents ?? []).filter(
@@ -232,29 +199,6 @@ function SidebarAgentsPanel({
       archivedByNode.set(nid, bucket);
     }
 
-    const compareRoles = (roleA: string, roleB: string): number => {
-      const canonA = CANONICAL_ROLE_RANK.get(roleA);
-      const canonB = CANONICAL_ROLE_RANK.get(roleB);
-      if (canonA !== undefined && canonB !== undefined && canonA !== canonB) {
-        return canonA - canonB;
-      }
-      if (canonA !== undefined && canonB === undefined) return -1;
-      if (canonA === undefined && canonB !== undefined) return 1;
-
-      const tplA = templateSortOrderByRole.get(roleA);
-      const tplB = templateSortOrderByRole.get(roleB);
-      if (tplA !== undefined && tplB !== undefined && tplA !== tplB) {
-        return tplA - tplB;
-      }
-      if (tplA !== undefined && tplB === undefined) return -1;
-      if (tplA === undefined && tplB !== undefined) return 1;
-
-      const presetA = PRESET_ROLE_RANK.get(roleA) ?? 999;
-      const presetB = PRESET_ROLE_RANK.get(roleB) ?? 999;
-      if (presetA !== presetB) return presetA - presetB;
-      return roleA.localeCompare(roleB, 'zh-CN');
-    };
-
     const statusRank = (item: AgentRecord) => {
       const st = resolveAgentLiveStatus(item, busySessionIds);
       if (st === 'busy') return 0;
@@ -277,25 +221,12 @@ function SidebarAgentsPanel({
         || nodeArchived.find((a) => a.nodeName?.trim())?.nodeName?.trim()
         || (isRemote ? nodeId : localFallbackLabel);
 
-      const roleMap = new Map<string, AgentRecord[]>();
-      for (const agent of nodeAgents) {
-        const roleKey = agent.role.trim() || '其他';
-        const bucket = roleMap.get(roleKey) ?? [];
-        bucket.push(agent);
-        roleMap.set(roleKey, bucket);
-      }
-
-      const roleGroups = Array.from(roleMap.entries()).sort(([roleA], [roleB]) =>
-        compareRoles(roleA, roleB),
-      );
-
-      for (const [, list] of roleGroups) {
-        list.sort((a, b) => {
-          const diff = statusRank(a) - statusRank(b);
-          if (diff !== 0) return diff;
-          return a.name.localeCompare(b.name, 'zh-CN');
-        });
-      }
+      nodeAgents.sort((a, b) => {
+        if (a.isCoordinator !== b.isCoordinator) return a.isCoordinator ? -1 : 1;
+        const diff = statusRank(a) - statusRank(b);
+        if (diff !== 0) return diff;
+        return a.name.localeCompare(b.name, 'zh-CN');
+      });
 
       return {
         nodeId,
@@ -303,7 +234,7 @@ function SidebarAgentsPanel({
         isRemote,
         isOffline,
         totalCount: nodeAgents.length,
-        roleGroups,
+        agents: nodeAgents,
         archivedAgents: nodeArchived,
       };
     });
@@ -318,7 +249,7 @@ function SidebarAgentsPanel({
 
     return departments;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentsCtx?.agents, busySessionIds, isNodeOffline, nodes, nodesById, normalizedQuery, selfPeerId, templateSortOrderByRole]);
+  }, [agentsCtx?.agents, busySessionIds, isNodeOffline, nodes, nodesById, normalizedQuery, selfPeerId]);
 
   const toggleDeptArchivedCollapse = (nodeId: string) => {
     setArchivedExpandedByNode((prev) => ({
@@ -349,7 +280,7 @@ function SidebarAgentsPanel({
       ?? (normalizedNode === normalizePeerId(activeNodeId, selfPeerId) ? availableRepos : []);
     const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
     const provider = toAgentProvider(agent.provider);
-    const taskId = agent.id === '_friday' || agent.role === '总控'
+    const taskId = agent.isCoordinator
       ? '_friday'
       : (activeProject?.projectId ?? agent.id);
 
@@ -383,7 +314,7 @@ function SidebarAgentsPanel({
     const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
     const activeProject = (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
-    const toTaskId = agent.id === '_friday' || agent.role === '总控'
+    const toTaskId = agent.isCoordinator
       ? '_friday'
       : (activeProject?.projectId ?? agent.id);
     void groupChat.startDmChannel({
@@ -570,7 +501,7 @@ function SidebarAgentsPanel({
 
                   {isExpanded && (
                     <div className="space-y-2.5 pl-0.5">
-                      {dept.roleGroups.length === 0 && dept.archivedAgents.length === 0 ? (
+                      {dept.agents.length === 0 && dept.archivedAgents.length === 0 ? (
                         <p
                           data-testid={`agents-dept-empty-${dept.nodeId}`}
                           className="px-2.5 py-1.5 text-[11px] text-muted-foreground/65"
@@ -578,23 +509,8 @@ function SidebarAgentsPanel({
                           暂无成员
                         </p>
                       ) : (
-                        dept.roleGroups.map(([roleName, roleAgents]) => (
-                        <div
-                          key={`${dept.nodeId}:${roleName}`}
-                          data-testid={`agents-role-group-${dept.nodeId}-${roleName}`}
-                          data-role-name={roleName}
-                        >
-                          <div className="mb-1 flex items-center justify-between gap-1 px-2">
-                            <span className="truncate text-[11px] font-medium text-muted-foreground/65">
-                              {roleName}
-                            </span>
-                            <span className="text-[10px] tabular-nums text-muted-foreground/50">
-                              {roleAgents.length}
-                            </span>
-                          </div>
-
                           <div className="space-y-0.5">
-                            {roleAgents.map((agent) => {
+                            {dept.agents.map((agent) => {
                               const spec = resolveAgentPokemonSpec(agent);
                               const liveStatus = dept.isOffline
                                 ? 'offline'
@@ -604,12 +520,7 @@ function SidebarAgentsPanel({
                               const activeProjects = (agent.projects ?? []).filter(
                                 (proj) => proj.projectStatus !== 'archived',
                               );
-                              const isCoordinator = agent.id === '_friday' || agent.role === '总控';
-                              const isIdleUnassigned =
-                                !dept.isOffline
-                                && agent.status !== 'archived'
-                                && !isCoordinator
-                                && activeProjects.length === 0;
+                              const isCoordinator = agent.isCoordinator;
                               const activeProjectsSummary = activeProjects.length > 0
                                 ? ` · 项目：${activeProjects.map((proj) => `${proj.projectTitle}${proj.memberRole === 'pm' ? ' (PM)' : ''}`).join('、')}`
                                 : '';
@@ -665,6 +576,7 @@ function SidebarAgentsPanel({
                                         <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
                                           {agent.name}
                                         </span>
+                                        {isCoordinator && <span className="shrink-0 text-[10px] text-primary">总控</span>}
                                         <span
                                           data-testid={`sidebar-agent-level-${agent.id}`}
                                           data-max-level={progression.isMaxLevel ? 'true' : 'false'}
@@ -701,8 +613,6 @@ function SidebarAgentsPanel({
                               );
                             })}
                           </div>
-                        </div>
-                        ))
                       )}
 
                       {dept.archivedAgents.length > 0 && (() => {
@@ -765,9 +675,6 @@ function SidebarAgentsPanel({
                                               </span>
                                             )}
                                           </div>
-                                          <div className="truncate text-[11px] text-muted-foreground/65">
-                                            {agent.role}
-                                          </div>
                                         </div>
                                       </div>
 
@@ -827,7 +734,6 @@ function SidebarAgentsPanel({
           key={`${editingAgent.nodeId}:${editingAgent.id}:${editingAgent.updatedAt}`}
           open
           agent={editingAgent}
-          existingRoles={allExistingRoles}
           onDeleted={(deleted) => {
             if (detailAgentKey === getAgentKey(deleted)) {
               setDetailAgentKey(null);

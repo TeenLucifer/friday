@@ -768,6 +768,7 @@ export function useDockviewPanelManager({
       api.addPanel({
         id: spec.id,
         component: spec.component,
+        ...(key === 'files' ? { renderer: 'always' as const } : {}),
         ...(spec.tabComponent ? { tabComponent: spec.tabComponent } : {}),
         title: spec.title,
         ...(params ? { params } : {}),

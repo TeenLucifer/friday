@@ -496,7 +496,7 @@ test('Archived project group renders 历史成员 heading without redundant read
   assert.equal(screen.queryByTestId('chat-members-online-count'), null);
 });
 
-test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot in both main group and project group while preserving avatar busy badge, role, PM, level, and dormant labels', () => {
+test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot in both main group and project group while preserving avatar busy badge, PM, level, and dormant labels', () => {
   const busyMembers: GroupMemberRecord[] = [
     {
       ...SAMPLE_MEMBERS[0],
@@ -523,7 +523,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
       nodeId: 'local',
       name: '阿尔宙斯',
       sessionId: 'sess-friday',
-      role: '总控',
+      isCoordinator: true,
       provider: 'claude',
       avatarPokemonId: 493,
       level: 45,
@@ -535,7 +535,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
       nodeId: 'local',
       name: '工程 1 号',
       sessionId: 'sess-eng1',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 8,
       level: 40,
@@ -547,7 +547,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
       nodeId: 'local',
       name: '工程 2 号',
       sessionId: 'sess-eng2',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 25,
       level: 31,
@@ -556,7 +556,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
     },
   ]);
 
-  // 1. Main group (`renderSessionRow`): busy rows omit 「输入中…」 in subtitle & title while keeping busy avatar, role, level, and dormant label.
+  // 1. Main group (`renderSessionRow`): busy rows omit 「输入中…」 in subtitle & title while keeping busy avatar, level, and dormant label.
   const mainView = render(
     <GroupChatMembersSidebar
       activeChannel={makeMainGroupChannel()}
@@ -572,7 +572,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
   const mainBusyRow = screen.getByTestId('chat-member-row-local-task-management-sess-eng1');
   assert.equal(mainBusyRow.getAttribute('data-member-status'), 'busy');
   assert.equal(mainBusyRow.textContent?.includes('输入中'), false);
-  assert.equal(mainBusyRow.textContent?.includes('工程全栈'), true);
+  assert.equal(mainBusyRow.textContent?.includes('工程全栈'), false);
   assert.equal(mainBusyRow.textContent?.includes('Lv.40'), true);
   assert.equal(mainBusyRow.textContent?.includes(' · '), false);
   assert.equal((mainBusyRow.getAttribute('title') ?? '').includes('输入中'), false);
@@ -581,7 +581,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
   assert.equal(mainDormantRow.textContent?.includes('休眠'), true);
   mainView.unmount();
 
-  // 2. Project group (`renderProjectMemberRow`): busy rows omit 「输入中…」 in subtitle & title while keeping busy avatar, PM, role, level, and dormant label.
+  // 2. Project group (`renderProjectMemberRow`): busy rows omit 「输入中…」 in subtitle & title while keeping busy avatar, PM, level, and dormant label.
   const projectChannelWithPmAndDormant: GroupChannelSummary = {
     ...makeProjectGroupChannel(),
     participants: [
@@ -635,7 +635,7 @@ test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot i
   const projectEngRow = screen.getByTestId('chat-member-row-local-task-management-sess-eng1');
   assert.equal(projectEngRow.getAttribute('data-member-status'), 'busy');
   assert.equal(projectEngRow.textContent?.includes('输入中'), false);
-  assert.equal(projectEngRow.textContent?.includes('工程全栈'), true);
+  assert.equal(projectEngRow.textContent?.includes('工程全栈'), false);
   assert.equal(projectEngRow.textContent?.includes('Lv.40'), true);
   assert.equal((projectEngRow.getAttribute('title') ?? '').includes('输入中'), false);
   assert.ok(projectEngRow.querySelector('[data-avatar-status="busy"]'));
@@ -744,7 +744,7 @@ test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing ident
       nodeId: 'local',
       name: '阿尔宙斯',
       sessionId: 'sess-friday',
-      role: '总控',
+      isCoordinator: true,
       provider: 'claude',
       avatarPokemonId: 493,
       level: 45,
@@ -756,7 +756,7 @@ test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing ident
       nodeId: 'local',
       name: '同名测试',
       sessionId: 'sess-dup-a',
-      role: '前端工程',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 1,
       level: 12,
@@ -768,7 +768,7 @@ test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing ident
       nodeId: 'local',
       name: '同名测试',
       sessionId: 'sess-dup-b',
-      role: '后端工程',
+      isCoordinator: false,
       provider: 'claude',
       avatarPokemonId: 4,
       level: 18,
@@ -780,7 +780,7 @@ test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing ident
       nodeId: 'node-win',
       name: '同名测试',
       sessionId: 'sess-dup-win',
-      role: '测试验收',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 7,
       level: 20,
@@ -821,11 +821,11 @@ test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing ident
   assert.ok(rowA.querySelector('[data-avatar-status="busy"]'));
   assert.equal(rowA.textContent?.includes('输入中'), false);
   assert.equal((rowA.getAttribute('title') ?? '').includes('输入中'), false);
-  assert.equal(rowA.textContent?.includes('前端工程'), true);
+  assert.equal(rowA.textContent?.includes('前端工程'), false);
   assert.equal(rowA.textContent?.includes('Lv.12'), true);
 
   assert.equal(rowB.getAttribute('data-member-status'), 'idle');
-  assert.equal(rowB.textContent?.includes('后端工程'), true);
+  assert.equal(rowB.textContent?.includes('后端工程'), false);
   assert.equal(rowB.textContent?.includes('Lv.18'), true);
 
   // Cross-node namesake preserved independently in node-win group with busy dot and no 「输入中…」.
@@ -972,7 +972,7 @@ test('v3.5.2 (v3-5-2-drnr): preserves case-sensitive agentIds (qa-A vs qa-a) on 
       nodeId: 'local',
       name: '同名大小写',
       sessionId: 'sess-upper',
-      role: '前端工程',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 1,
       level: 10,
@@ -984,7 +984,7 @@ test('v3.5.2 (v3-5-2-drnr): preserves case-sensitive agentIds (qa-A vs qa-a) on 
       nodeId: 'local',
       name: '同名大小写',
       sessionId: 'new',
-      role: '后端工程',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 4,
       level: 11,
@@ -1051,7 +1051,7 @@ test('v3.5.2 (v3-5-2-drnr round 2): after hydrateMembersWithAgentAvatarIndex, au
       nodeId: 'local',
       name: '同名测试',
       sessionId: 'new',
-      role: '后端工程',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 4,
       level: 11,
@@ -1207,7 +1207,7 @@ test('v3.5.2 (v3-5-2-drnr round 2): after hydrateMembersWithAgentAvatarIndex, au
       nodeId: 'local',
       name: '同名测试',
       sessionId: null,
-      role: '后端工程',
+      isCoordinator: false,
       provider: 'codex',
       avatarPokemonId: 4,
       level: 11,

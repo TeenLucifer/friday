@@ -4,10 +4,7 @@ import {
   createAgentsMcpRouter,
   createAgentsMcpServer,
   type AgentsMcpDependencies,
-  type AgentsMcpNodesService,
   type AgentsMcpTasksService,
-  type RemoteRoleTemplateSyncItem,
-  type RemoteRoleTemplateSyncResult,
 } from '@/modules/agents/agents.mcp.js';
 import { createAgentsRouter } from '@/modules/agents/agents.routes.js';
 import {
@@ -18,7 +15,6 @@ import {
   buildNewAgentOnboardingPrompt,
   createAgentExpEventWatcher,
   createAgentsService,
-  inferLegacyAgentRole,
   resolveDeterministicBaseFormPokemonId,
   resolveDeterministicPokemonId,
   type AgentExpEventWatcher,
@@ -34,7 +30,6 @@ import {
   type BorrowedAgentAssignedTasks,
   type BorrowedAgentProjectMembership,
   type CreateAgentInput,
-  type CreateRoleTemplateInput,
   type EvolveAgentInput,
   type EvolveAgentResult,
   type InitialProjectAssignment,
@@ -49,7 +44,6 @@ import {
   type SwitchAgentProviderSummary,
   type SyncAgentExpResult,
   type UpdateAgentInput,
-  type UpdateRoleTemplateInput,
 } from '@/modules/agents/agents.service.js';
 import {
   buildHandoffDigestMarkdown,
@@ -63,6 +57,7 @@ import {
   hasRawConversationRecords,
   parseProviderTranscriptTurns,
   prependLazyHandoffPrompt,
+  readHandoffSource,
   redactHandoffSecrets,
   resolveProviderTranscriptPath,
   stripAgyUserRequestWrapper,
@@ -75,6 +70,7 @@ import {
   type HandoffTurn,
   type PersistHandoffFileResult,
 } from '@/modules/agents/services/handoff-extractor.service.js';
+import { syncAgentLocalSkills } from '@/modules/agents/services/local-skills.service.js';
 import {
   buildManagedRulesMirrorContent,
   isManagedRulesMirrorContent,
@@ -124,13 +120,13 @@ export {
   HANDOFF_START_MARKER,
   hasPokemonPersonaSection,
   hasRawConversationRecords,
-  inferLegacyAgentRole,
   isManagedRulesMirrorContent,
   MANAGED_RULES_MIRROR_HEADER,
   parseProviderTranscriptTurns,
   POKEMON_PERSONA_END_MARKER,
   POKEMON_PERSONA_START_MARKER,
   prependLazyHandoffPrompt,
+  readHandoffSource,
   redactHandoffSecrets,
   refreshManagedRulesMirrors,
   renderPokemonPersonaSection,
@@ -141,6 +137,7 @@ export {
   stripAgyUserRequestWrapper,
   stripFridayWakeTemplateHeader,
   stripNestedHandoffAndThinking,
+  syncAgentLocalSkills,
   syncWorkspaceRulesFile,
   upsertPokemonPersonaInAgentsMd,
   writeHandoffDigestFile,
@@ -153,7 +150,6 @@ export type {
   AgentProgressionUpdatedPayload,
   AgentSessionHistoryItem,
   AgentsMcpDependencies,
-  AgentsMcpNodesService,
   AgentsMcpTasksService,
   AgentsService,
   AgentsServiceOptions,
@@ -163,7 +159,6 @@ export type {
   BorrowedAgentAssignedTasks,
   BorrowedAgentProjectMembership,
   CreateAgentInput,
-  CreateRoleTemplateInput,
   EvolveAgentInput,
   EvolveAgentResult,
   ExtractHandoffDigestInput,
@@ -179,8 +174,6 @@ export type {
   PokemonEvolutionStage,
   PokemonLineageRef,
   PokemonPersonaProfile,
-  RemoteRoleTemplateSyncItem,
-  RemoteRoleTemplateSyncResult,
   StartupCoordinatorResult,
   SupportedAgentProviderId,
   SwitchAgentProviderInput,
@@ -189,7 +182,6 @@ export type {
   SyncAgentExpResult,
   SyncWorkspaceRulesResult,
   UpdateAgentInput,
-  UpdateRoleTemplateInput,
 };
 
 /**
@@ -232,7 +224,6 @@ export function createAgentsModule(options: {
   const mcpRouter = createAgentsMcpRouter({
     agentsService: service,
     getTasksService: () => tasksServiceRef,
-    nodesService: options.nodesService,
   });
 
   return {

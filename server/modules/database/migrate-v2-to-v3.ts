@@ -815,14 +815,14 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
       if (tableExists(db, 'workbench_agents')) {
         const localAgents = db
           .prepare(
-            `SELECT id, node_id, name, role, provider, session_id, avatar_pokemon_id, exp_tokens, everstone, status
+            `SELECT id, node_id, name, is_coordinator, provider, session_id, avatar_pokemon_id, exp_tokens, everstone, status
              FROM workbench_agents WHERE node_id = ?`,
           )
           .all(selfPeerId) as Array<{
             id: string;
             node_id: string;
             name: string;
-            role: string;
+            is_coordinator: number;
             provider: string;
             session_id: string | null;
             avatar_pokemon_id: number | null;
@@ -837,7 +837,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             ownerPeerId: selfPeerId,
             agentId: ag.id,
             name: ag.name,
-            role: ag.role,
+            isCoordinator: ag.is_coordinator === 1,
             avatarPokemonId: ag.avatar_pokemon_id,
             level: progress.level,
             exp: progress.exp,
@@ -852,14 +852,14 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
           const hlc = recordSeedOp('agent', `${selfPeerId}:${ag.id}`, 'upsert', payload);
           db.prepare(
             `INSERT OR REPLACE INTO replicated_agents (
-               owner_peer_id, agent_id, name, role, avatar_pokemon_id, level, exp, total_tokens,
+               owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
                everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)`,
           ).run(
             selfPeerId,
             ag.id,
             ag.name,
-            ag.role,
+            ag.is_coordinator,
             ag.avatar_pokemon_id,
             progress.level,
             progress.exp,

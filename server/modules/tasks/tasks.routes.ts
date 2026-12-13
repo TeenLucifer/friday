@@ -20,7 +20,7 @@ export type ProjectGroupChannelMemberPayload = {
   taskId?: string | null;
   sessionId?: string | null;
   name?: string | null;
-  role?: string | null;
+  isCoordinator?: boolean;
   avatarPokemonId?: number | null;
 };
 
@@ -340,15 +340,16 @@ export function createTasksRouter(
     const members = await service.listTaskMembers(task.id, { includeUnbound: false });
     const resolvedMembers: ProjectGroupChannelMemberPayload[] = members.map((member) => {
       const sessionId = member.agent?.sessionId?.trim() || null;
-      const matchedTaskId = member.agent?.role?.trim() === '总控' ? '_friday' : null;
+      const matchedTaskId = member.agent?.isCoordinator ? '_friday' : null;
       return {
         agentId: member.agentId,
         agentNodeId: member.agentNodeId,
         memberRole: member.memberRole,
         taskId: matchedTaskId,
         sessionId,
-        name: member.agent?.name ?? member.agentId,
-        role: member.agent?.role ?? null,
+        // Leave missing fields to the authoritative remote mirror in group chat.
+        name: member.agent?.name,
+        isCoordinator: member.agent?.isCoordinator,
         avatarPokemonId: member.agent?.avatarPokemonId ?? null,
       };
     });

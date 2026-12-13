@@ -100,7 +100,7 @@ export default function ProjectMembersPopover({
     if (!filterQuery.trim()) return activeAgents;
     return activeAgents.filter((agent) =>
       matchesAnyFuzzyField(
-        [agent.name, agent.role, agent.nodeName, resolveAgentPokemonSpec(agent).name],
+        [agent.name, agent.isCoordinator ? '总控' : '', agent.nodeName, resolveAgentPokemonSpec(agent).name],
         filterQuery,
       ),
     );
@@ -259,7 +259,7 @@ export default function ProjectMembersPopover({
                         </span>
                       )}
                     </div>
-                    <div className="truncate text-[10px] text-muted-foreground">{agent.role}</div>
+                    {agent.isCoordinator && <div className="text-[10px] text-muted-foreground">总控</div>}
                   </div>
                 </button>
 

@@ -184,7 +184,7 @@ export type AgentHeroCardProps = {
   agent: {
     id: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     provider: string;
     model?: string | null;
     reasoningEffort?: string | null;
@@ -548,22 +548,13 @@ export function AgentHeroCard({
             </span>
           </div>
 
-          {/* Row 2: Compact 2-col Facts (职能 | 引擎) */}
+          {/* The engine is common to all employees. Only the coordinator has an identity badge. */}
           <div
-            className={`grid grid-cols-[1fr_45%] items-center gap-3 ${
+            className={`flex items-center gap-3 ${
               isUltraCompact ? 'text-[13px] leading-[18px]' : 'text-[14px]'
             }`}
           >
-            <div className="flex min-w-0 items-center">
-              <span className="mr-3 shrink-0 text-muted-foreground">职能</span>
-              <span
-                data-testid={`${testIdPrefix}-role-badge`}
-                className="truncate font-medium text-foreground"
-              >
-                {agent.role || '成员'}
-              </span>
-            </div>
-
+            {agent.isCoordinator && <span className="shrink-0 font-medium text-primary">总控</span>}
             <div className="flex min-w-0 items-center">
               <span className="mr-3 shrink-0 text-muted-foreground">引擎</span>
               <div className="flex min-w-0 items-center gap-1">

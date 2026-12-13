@@ -311,7 +311,7 @@ test('SidebarTaskList merges remote bound agent busy status so running remote pr
           id: 'win-alg-1',
           nodeId: 'node-win',
           name: 'Win 算法 1 号',
-          role: '算法全栈',
+          isCoordinator: false,
           provider: 'codex',
           sessionId: 'sess-win-alg-1',
           avatarPokemonId: 25,

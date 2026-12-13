@@ -23,6 +23,7 @@ export {
   DEFAULT_MAX_HOT_PTYS,
   dispatchManagedPtySession,
   ensureClaudeProjectTrusted,
+  resolveClaudeProjectDirs,
   evictHotPtys,
   findManagedPtyBySessionId,
   formatBracketedPaste,

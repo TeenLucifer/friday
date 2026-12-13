@@ -244,7 +244,7 @@ export default function PokedexPanel() {
           id: `pokedex-preview-${selectedEntry.id}`,
           nodeId: getCurrentSelfPeerId(),
           name: '图鉴',
-          role: '图鉴预览',
+          isCoordinator: false,
           provider: 'agy',
           sessionId: null,
           avatarPokemonId: selectedEntry.id,

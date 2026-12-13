@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS workbench_agents (
     id TEXT PRIMARY KEY NOT NULL,
     node_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'general',
+    is_coordinator INTEGER NOT NULL DEFAULT 0 CHECK (is_coordinator IN (0, 1)),
     provider TEXT NOT NULL DEFAULT 'agy',
     model TEXT,
     reasoning_effort TEXT,
@@ -327,17 +327,11 @@ CREATE INDEX IF NOT EXISTS idx_workbench_project_members_project
     ON workbench_project_members(project_node_id, project_id, unbound_at);
 
 CREATE TABLE IF NOT EXISTS workbench_agent_templates (
-    id TEXT PRIMARY KEY NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('global', 'role')),
-    role_name TEXT NOT NULL DEFAULT '',
+    id TEXT PRIMARY KEY NOT NULL CHECK (id = '__global__'),
     content TEXT NOT NULL DEFAULT '',
-    sort_order INTEGER NOT NULL DEFAULT 100,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_workbench_agent_templates_role_name
-    ON workbench_agent_templates(role_name)
-    WHERE kind = 'role';
 `;
 
 /** Database initialization and migrations create the FRIDAY <-> External IM (Feishu) bridge tables. */
@@ -427,7 +421,7 @@ CREATE TABLE IF NOT EXISTS replicated_agents (
     owner_peer_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     name TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'general',
+    is_coordinator INTEGER NOT NULL DEFAULT 0 CHECK (is_coordinator IN (0, 1)),
     avatar_pokemon_id INTEGER,
     level INTEGER NOT NULL DEFAULT 1,
     exp INTEGER NOT NULL DEFAULT 0,

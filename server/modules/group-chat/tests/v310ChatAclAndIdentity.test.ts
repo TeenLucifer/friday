@@ -120,7 +120,7 @@ function createTestFixture() {
     id: 'friday-high',
     nodeId: peerId,
     name: '阿尔宙斯',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: 'sess-friday-high',
     status: 'active',
@@ -129,7 +129,7 @@ function createTestFixture() {
     id: 'alice',
     nodeId: peerId,
     name: '工程 1 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-alice',
     status: 'active',
@@ -138,7 +138,7 @@ function createTestFixture() {
     id: 'bob',
     nodeId: peerId,
     name: '工程 2 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: 'sess-bob',
     status: 'active',
@@ -147,7 +147,7 @@ function createTestFixture() {
     id: 'charlie',
     nodeId: peerId,
     name: '工程 3 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'claude',
     sessionId: 'sess-charlie',
     status: 'active',
@@ -156,7 +156,7 @@ function createTestFixture() {
     id: 'retired-local',
     nodeId: peerId,
     name: '已归档本地员工',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-retired-local',
     status: 'archived',
@@ -165,15 +165,22 @@ function createTestFixture() {
     id: 'retired-remote',
     nodeId: remotePeerId,
     name: '已归档远端员工',
-    role: '验收测试',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: 'sess-retired-remote',
     status: 'archived',
   });
 
   const dispatchToken = getOrCreateLocalDispatchToken();
-  const mintToken = (agentId: string, role = '工程全栈', tokenPeerId = peerId) =>
-    mintMcpActorToken({ peerId: tokenPeerId, agentId, role }, dispatchToken);
+  const mintToken = (agentId: string, isCoordinatorOrRole: boolean | string = false, tokenPeerId = peerId) =>
+    mintMcpActorToken(
+      {
+        peerId: tokenPeerId,
+        agentId,
+        isCoordinator: typeof isCoordinatorOrRole === 'boolean' ? isCoordinatorOrRole : isCoordinatorOrRole === '总控',
+      },
+      dispatchToken,
+    );
 
   return {
     tmpDir,
@@ -205,7 +212,7 @@ describe('FRIDAY v3.1.0 Track 1 — Identity Badge, ACL Matrix, Independent Unre
       assert.ok(verified);
       assert.equal(verified.peerId, fx.peerId);
       assert.equal(verified.agentId, 'alice');
-      assert.equal(verified.role, '工程全栈');
+      assert.equal(verified.isCoordinator, false);
       assert.equal(verified.actorKey, buildCanonicalAgentKey(fx.peerId, 'alice'));
 
       assert.equal(verifyMcpActorToken(`${aliceToken}tampered`, fx.dispatchToken), null);
@@ -386,7 +393,7 @@ describe('FRIDAY v3.1.0 Track 1 — Identity Badge, ACL Matrix, Independent Unre
                 callerSessionId: 'sess-friday-high',
                 id: 'spoofed-agent',
                 name: '冒充创建',
-                role: '工程全栈',
+                isCoordinator: false,
               },
             },
           }),
@@ -837,7 +844,7 @@ describe('FRIDAY v3.1.0 Track 1 — Identity Badge, ACL Matrix, Independent Unre
         id: 'offline-peer-agent',
         nodeId: offlinePeerId,
         name: '离线节点员工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'codex',
         sessionId: 'sess-offline',
         status: 'active',
@@ -1115,12 +1122,12 @@ describe('FRIDAY v3.1.0 Track 1 — Identity Badge, ACL Matrix, Independent Unre
         assert.equal(bobUpdatesAlice.isError, true);
         assert.equal(bobUpdatesAlice.payload.code, 'FORBIDDEN_COORDINATOR_ONLY');
 
-        const bobEscalatesRole = await callMcp('/mcp/agents', 'bob', '工程全栈', 'update_agent', {
+        const bobEscalatesStatus = await callMcp('/mcp/agents', 'bob', '工程全栈', 'update_agent', {
           agentId: 'bob',
-          role: '总控',
+          status: 'archived',
         });
-        assert.equal(bobEscalatesRole.isError, true);
-        assert.equal(bobEscalatesRole.payload.code, 'FORBIDDEN_COORDINATOR_ONLY');
+        assert.equal(bobEscalatesStatus.isError, true);
+        assert.equal(bobEscalatesStatus.payload.code, 'FORBIDDEN_COORDINATOR_ONLY');
 
         // Ordinary worker CAN update own non-privileged name!
         const bobRenamesSelf = await callMcp('/mcp/agents', 'bob', '工程全栈', 'update_agent', {

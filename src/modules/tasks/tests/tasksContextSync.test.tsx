@@ -491,7 +491,7 @@ test('TaskFormModal defaults PM to the active project node coordinator before fa
     nodeId: PEER_MAC,
     nodeName: 'MacBook',
     name: '星期五 · Mac',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: 'mac-sess',
     avatarPokemonId: 493,

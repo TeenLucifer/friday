@@ -1,7 +1,6 @@
 import { AGENT_POKEMON_POOL, FRIDAY_POKEMON, type PokemonAvatarSpec } from '@/modules/group-chat';
 import { api, authenticatedFetch, readApiJson } from '@/shared/api';
 import {
-  COORDINATOR_TASK_ID,
   formatPlatformBadge,
   isRemoteNode,
   normalizePeerId,
@@ -27,7 +26,7 @@ export type TaskAgentRecord = {
   nodeId: string;
   nodeName?: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   provider: string;
   sessionId: string | null;
   avatarPokemonId: number | null;
@@ -54,7 +53,7 @@ export type TaskProjectMemberRecord = {
     id: string;
     nodeId: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     provider: string;
     sessionId: string | null;
     avatarPokemonId: number | null;
@@ -217,13 +216,6 @@ export function getRepoDisplayLabel(repo: string): string {
   return normalized.split('/').pop() || normalized;
 }
 
-export const CANONICAL_ROLE_RANK = new Map<string, number>([
-  ['总控', 0],
-  ['工程全栈', 1],
-  ['算法全栈', 2],
-  ['项目验收', 3],
-]);
-
 export function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {
   return `${normalizePeerId(nodeId)}:${agentId ?? ''}`;
 }
@@ -251,8 +243,8 @@ export function formatAgentNodeGroup(
 }
 
 export function compareGroupedAgents(
-  a: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-  b: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
+  a: { nodeId?: string | null; nodeName?: string | null; isCoordinator: boolean; name: string },
+  b: { nodeId?: string | null; nodeName?: string | null; isCoordinator: boolean; name: string },
 ): number {
   const aRemote = isRemoteNode(normalizePeerId(a.nodeId));
   const bRemote = isRemoteNode(normalizePeerId(b.nodeId));
@@ -262,24 +254,15 @@ export function compareGroupedAgents(
   const bGroup = formatAgentNodeGroup(b.nodeId, b.nodeName);
   if (aGroup !== bGroup) return aGroup.localeCompare(bGroup, 'zh-CN');
 
-  const aRole = a.role?.trim() || '';
-  const bRole = b.role?.trim() || '';
-  const aRank = CANONICAL_ROLE_RANK.get(aRole) ?? 99;
-  const bRank = CANONICAL_ROLE_RANK.get(bRole) ?? 99;
-  if (aRank !== bRank) return aRank - bRank;
-  if (aRole !== bRole) return aRole.localeCompare(bRole, 'zh-CN');
+  if (a.isCoordinator !== b.isCoordinator) return a.isCoordinator ? -1 : 1;
 
   return a.name.localeCompare(b.name, 'zh-CN');
 }
 
 export function isFridayAgent(
-  agent: Pick<TaskAgentRecord, 'id'> & { name?: string | null; role?: string | null },
+  agent: Pick<TaskAgentRecord, 'isCoordinator'>,
 ): boolean {
-  const cleanRole = agent.role?.trim();
-  if (cleanRole) {
-    return cleanRole === '总控';
-  }
-  return agent.id.trim().toLowerCase() === COORDINATOR_TASK_ID;
+  return agent.isCoordinator;
 }
 
 /** Fetches active workbench agents across nodes via `GET /api/agents?scope=all`. */

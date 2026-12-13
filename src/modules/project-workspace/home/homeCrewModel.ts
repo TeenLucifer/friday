@@ -37,7 +37,6 @@ export type LakesideCrewMember = {
   taskTitle: string;
   sessionId: string | null;
   displayName: string;
-  roleLabel: string | null;
   pokemonId: number;
   pokemonSrc: string;
   easterEggTitle: string | null;
@@ -197,7 +196,6 @@ export function buildAllActiveLakesideCrew(params: {
       taskTitle: member.taskTitle || member.taskId,
       sessionId: member.sessionId || authMeta?.sessionId || null,
       displayName,
-      roleLabel: authMeta?.role?.trim() || (member.role === 'owner' ? '总控' : null),
       pokemonId: pokemon.id,
       pokemonSrc: pokemon.src,
       easterEggTitle: getPokemonEasterEggTitle(pokemon.id),
@@ -215,7 +213,7 @@ export function buildAllActiveLakesideCrew(params: {
     const key = `${nodeId}:agent:${agent.id}`;
     if (byKey.has(key)) continue;
 
-    const isOwner = agent.id === COORDINATOR_TASK_ID || agent.role === '总控';
+    const isOwner = agent.isCoordinator;
     const taskId = isOwner ? COORDINATOR_TASK_ID : agent.id;
     const avatarId = agent.avatarPokemonId ?? lookupAuthoritativeAvatarPokemonId(
       { nodeId, agentId: agent.id, taskId, sessionId: agent.sessionId },
@@ -231,7 +229,6 @@ export function buildAllActiveLakesideCrew(params: {
       taskTitle: agent.name,
       sessionId: agent.sessionId || null,
       displayName: agent.name,
-      roleLabel: agent.role?.trim() || (isOwner ? '总控' : null),
       pokemonId: pokemon.id,
       pokemonSrc: pokemon.src,
       easterEggTitle: getPokemonEasterEggTitle(pokemon.id),
@@ -346,7 +343,6 @@ export function buildRecentHomeProjects(params: {
           taskTitle: liveMatch?.taskTitle || participant.taskTitle || displayName,
           sessionId: pSessionId,
           displayName,
-          roleLabel: authMeta?.role?.trim() || (participant.kind === 'owner' ? '总控' : null),
           pokemonId: pokemon.id,
           pokemonSrc: pokemon.src,
           easterEggTitle: getPokemonEasterEggTitle(pokemon.id),

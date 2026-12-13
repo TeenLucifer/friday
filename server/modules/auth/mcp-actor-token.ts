@@ -16,7 +16,7 @@ export type McpActorIdentity = {
   v: 1;
   peerId: string;
   agentId: string;
-  role: string;
+  isCoordinator: boolean;
   /** Canonical actor key: `agent:<peerId>:<agentId>`. */
   actorKey: string;
 };
@@ -61,15 +61,14 @@ export function isMcpActorTokenString(value: unknown): value is string {
 
 /**
  * Mints a stateless, domain-separated HMAC-SHA256 `FRIDAY_ACTOR_TOKEN` binding
- * `(peerId, agentId, role)` for local `/mcp/*` caller authentication only.
+ * `(peerId, agentId, isCoordinator)` for local `/mcp/*` caller authentication only.
  */
 export function mintMcpActorToken(
-  input: { peerId: string; agentId: string; role?: string | null },
+  input: { peerId: string; agentId: string; isCoordinator?: boolean },
   masterSecret: string,
 ): string {
   const peerId = input.peerId.trim();
   const agentId = input.agentId.trim();
-  const role = (input.role ?? '').trim() || 'member';
   if (!peerId || !agentId) {
     throw new Error('mintMcpActorToken requires non-empty peerId and agentId');
   }
@@ -81,7 +80,7 @@ export function mintMcpActorToken(
     v: 1,
     p: peerId,
     a: agentId,
-    r: role,
+    r: input.isCoordinator === true ? '总控' : 'member',
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signingKey = deriveActorSigningKey(masterSecret);
@@ -137,12 +136,11 @@ export function verifyMcpActorToken(
     }
     const peerId = parsed.p.trim();
     const agentId = parsed.a.trim();
-    const role = parsed.r.trim() || 'member';
     return {
       v: 1,
       peerId,
       agentId,
-      role,
+      isCoordinator: parsed.r === '总控',
       actorKey: buildCanonicalAgentKey(peerId, agentId),
     };
   } catch {

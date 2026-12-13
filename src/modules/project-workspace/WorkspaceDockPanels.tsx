@@ -1023,12 +1023,25 @@ function remapDockFilePath(
   return null;
 }
 
-/** Singleton Dockview content renderer for the unified read-only Files workspace (`FRIDAY v3.5.0`). */
-export function FilesWorkspaceDockPanel({ params }: IDockviewPanelProps<FilesWorkspaceDockParams>) {
+/** WorkspaceMain keeps the Files dock mounted so Neovim buffers survive tab switches. */
+export function FilesWorkspaceDockPanel({ api, params }: IDockviewPanelProps<FilesWorkspaceDockParams>) {
+  // Suppress focus and defer terminal redraws until this panel is visible again.
+  const [isActive, setIsActive] = useState(() => api.isActive && api.isVisible);
+  useEffect(() => {
+    const sync = () => setIsActive(api.isActive && api.isVisible);
+    sync();
+    const active = api.onDidActiveChange(sync);
+    const visible = api.onDidVisibilityChange(sync);
+    return () => {
+      active.dispose();
+      visible.dispose();
+    };
+  }, [api]);
+
   return (
     <div data-testid="files-workspace-dock-panel" className="h-full w-full overflow-hidden bg-[var(--surface-chat)]">
       <WorkspaceErrorBoundary showDetails>
-        <FilesWorkspaceView onReturnToSource={params?.onReturnToSource} />
+        <FilesWorkspaceView isActive={isActive} onReturnToSource={params?.onReturnToSource} />
       </WorkspaceErrorBoundary>
     </div>
   );

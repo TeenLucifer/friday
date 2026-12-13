@@ -12,7 +12,7 @@ const SAMPLE_TEAM_AGENTS: AgentRecord[] = [
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '工程 1 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-eng1',
     avatarPokemonId: 8, // 卡咪龟 (should also light up pre-evolution #7 杰尼龟)
@@ -27,7 +27,7 @@ const SAMPLE_TEAM_AGENTS: AgentRecord[] = [
     nodeId: 'node-win',
     nodeName: 'DESKTOP-TAC2FP7',
     name: 'Win 算法 1 号',
-    role: '算法全栈',
+    isCoordinator: false,
     provider: 'codex',
     sessionId: 'sess-win-alg1',
     avatarPokemonId: 26, // 雷丘 (should also light up #25 皮卡丘 and #172 皮丘)
@@ -42,7 +42,7 @@ const SAMPLE_TEAM_AGENTS: AgentRecord[] = [
     nodeId: 'local',
     nodeName: 'MacBook',
     name: '星期五 · high',
-    role: '总控',
+    isCoordinator: true,
     provider: 'agy',
     sessionId: 'sess-friday',
     avatarPokemonId: 493, // 阿尔宙斯 (single-stage, no evolution)
@@ -62,7 +62,7 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
     loading: false,
     error: null,
     globalTemplate: null,
-    roleTemplates: [],
+
     refreshAgents: vi.fn(),
     refreshTemplates: vi.fn(),
     createAgent: vi.fn(),
@@ -71,8 +71,8 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
     toggleEverstone: vi.fn(),
     evolveAgent: vi.fn(),
     updateTemplate: vi.fn(),
-    createRoleTemplate: vi.fn(),
-    deleteRoleTemplate: vi.fn(),
+
+
   }),
 }));
 

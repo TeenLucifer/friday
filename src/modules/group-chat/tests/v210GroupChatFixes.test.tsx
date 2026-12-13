@@ -713,7 +713,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
             nodeId: 'node-win',
             name: 'E2E Worker c',
             sessionId: 'sess-c',
-            role: '开发',
+            isCoordinator: false,
             avatarPokemonId: 25,
           },
         ],

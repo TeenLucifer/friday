@@ -191,13 +191,13 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     const makeAgent = (
       id: string,
       name: string,
-      role: string,
+      isCoordinator: boolean,
       nodeId = 'peer-mac-local',
       nodeName = 'MacBook',
     ): TaskAgentRecord => ({
       id,
       name,
-      role,
+      isCoordinator,
       provider: 'agy',
       sessionId: null,
       avatarPokemonId: 25,
@@ -212,14 +212,14 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
       nodeName,
     });
     const agents: TaskAgentRecord[] = [
-      makeAgent('friday-local', '星期五', '总控', 'peer-mac-local', 'MacBook'),
-      makeAgent('friday-xiaoxin', '星期五', '总控', 'peer-linux-xiaoxin', '小新'),
-      makeAgent('eng-1', '工程 1 号', '工程全栈'),
-      makeAgent('eng-2', '工程 2 号', '工程全栈'),
-      makeAgent('eng-3', '工程 3 号', '工程全栈'),
-      makeAgent('eng-4', '工程 4 号', '工程全栈'),
-      makeAgent('eng-5', '工程 5 号', '工程全栈'),
-      makeAgent('eng-6', '工程 6 号', '工程全栈'),
+      makeAgent('friday-local', '星期五', true, 'peer-mac-local', 'MacBook'),
+      makeAgent('friday-xiaoxin', '星期五', true, 'peer-linux-xiaoxin', '小新'),
+      makeAgent('eng-1', '工程 1 号', false),
+      makeAgent('eng-2', '工程 2 号', false),
+      makeAgent('eng-3', '工程 3 号', false),
+      makeAgent('eng-4', '工程 4 号', false),
+      makeAgent('eng-5', '工程 5 号', false),
+      makeAgent('eng-6', '工程 6 号', false),
     ];
 
     render(
@@ -253,7 +253,7 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     const buildAgent = (
       id: string,
       name: string,
-      role: string,
+      isCoordinator: boolean,
       nodeId: string,
       nodeName: string,
       overrides: Partial<TaskAgentRecord> = {},
@@ -262,7 +262,7 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
       nodeId,
       nodeName,
       name,
-      role,
+      isCoordinator,
       provider: 'claude',
       sessionId: `sess-${id}`,
       avatarPokemonId: 25,
@@ -276,17 +276,17 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
       ...overrides,
     });
 
-    const offlineWinAgent = buildAgent('win-1', '远端离线号', '全栈工程', 'peer-win-off', 'Win工作机', {
+    const offlineWinAgent = buildAgent('win-1', '远端离线号', false, 'peer-win-off', 'Win工作机', {
       busy: true, // stale busy flag from before node went offline MUST be suppressed
       alive: true,
       status: 'active',
     });
-    const archivedLocalAgent = buildAgent('arch-1', '已归档号', '设计', 'peer-mac-local', 'MacBook', {
+    const archivedLocalAgent = buildAgent('arch-1', '已归档号', false, 'peer-mac-local', 'MacBook', {
       busy: true,
       alive: false,
       status: 'archived',
     });
-    const dormantLocalAgent = buildAgent('dormant-1', '本机待命号', '全栈工程', 'peer-mac-local', 'MacBook', {
+    const dormantLocalAgent = buildAgent('dormant-1', '本机待命号', false, 'peer-mac-local', 'MacBook', {
       busy: false,
       alive: false,
       status: 'active',

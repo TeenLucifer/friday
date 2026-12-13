@@ -738,8 +738,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         const isCoordinator = Boolean(
           session.isOwner
           || resolvedAgentId === COORDINATOR_TASK_ID
-          || matchedAgent?.role?.trim() === '总控'
-          || authMeta?.role?.trim() === '总控',
+          || matchedAgent?.isCoordinator
+          || authMeta?.isCoordinator,
         );
         const activeAgentProject =
           matchedAgent?.projects?.find((proj) => proj.projectStatus !== 'archived')
@@ -903,8 +903,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         const isCoordinator = Boolean(
           resolvedAgentId === COORDINATOR_TASK_ID
           || targetTaskId === COORDINATOR_TASK_ID
-          || matchedAgent?.role?.trim() === '总控'
-          || authMeta?.role?.trim() === '总控',
+          || matchedAgent?.isCoordinator
+          || authMeta?.isCoordinator,
         );
         const activeAgentProject =
           matchedAgent?.projects?.find((proj) => proj.projectStatus !== 'archived')

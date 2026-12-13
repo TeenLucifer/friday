@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync, type Stats } from 'node:fs';
+import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -15,17 +15,22 @@ import {
 import {
   buildSilentHandoffPrompt,
   extractHandoffDigest,
+  readHandoffSource,
+  readSessionPreview,
   resolveProviderTranscriptPath,
   writeHandoffDigestFile,
   type ExtractHandoffDigestInput,
   type HandoffDigestResult,
 } from '@/modules/agents/services/handoff-extractor.service.js';
+import { migrateGeneratedProfile } from '@/modules/agents/services/profile-migration.js';
+import { syncAgentLocalSkills } from '@/modules/agents/services/local-skills.service.js';
 import {
   refreshManagedRulesMirrors,
   syncWorkspaceRulesFile,
 } from '@/modules/agents/services/rules-sync.service.js';
 import { removePerAgentClaudeMcpConfigFile } from '@/modules/auth/index.js';
 import {
+  DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT,
   getConnection,
   workbenchAgentsDb,
   workbenchTasksDb,
@@ -42,6 +47,8 @@ import {
   collectSessionNonCachedTokens,
   getProviderAdapter,
   listProviderAdapters,
+  resolvePiSessionFilePath,
+  validateSafeSessionId,
   probeAvailableProviders,
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
@@ -53,6 +60,7 @@ import {
   broadcastToConnectedClients,
   dispatchManagedPtySession,
   ensureClaudeProjectTrusted,
+  resolveClaudeProjectDirs,
   findManagedPtyBySessionId,
   listAllManagedPtySnapshots,
   stopManagedPtysForAgent,
@@ -103,13 +111,6 @@ const BASE_FORM_AGENT_POKEMON_POOL: readonly number[] = Array.from(BASE_FORM_POK
   .filter((id) => !RESERVED_POKEMON_IDS.has(id))
   .sort((a, b) => a - b);
 
-const ROLE_RESPONSIBILITY_HINTS: Record<string, string> = {
-  总控: '统筹跨机任务拆解、项目立项、成员编排、进度跟进与风险汇报。',
-  工程全栈: '负责前端/后端/桌面端/全栈工程实现、数据库 Schema 迁移、API 与系统告警排查，交付前完成类型检查、Lint 与单测验证。',
-  算法全栈: '负责模型调研、算法设计、数据与评测管线、GPU 训练与推理优化、多模态工作流与量化指标对比沉淀。',
-  项目验收: '负责产品与竞品调研、压测与测试方案、核心链路回归验收、缺陷复现定位、述职/结项文档沉淀与质量把关。',
-};
-
 export type InitialProjectAssignment =
   | string
   | {
@@ -120,7 +121,7 @@ export type InitialProjectAssignment =
 export type CreateAgentInput = {
   id?: string;
   name: string;
-  role?: string;
+  isCoordinator?: boolean;
   provider?: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -145,7 +146,7 @@ export type OnAgentCreatedHandler = (
 ) => void | Promise<void>;
 
 export type BootstrapNewAgentSessionOptions = {
-  agent: Pick<AgentRecord, 'id' | 'name' | 'role' | 'provider' | 'workspaceDir' | 'launchCwd' | 'sessionId' | 'status'>;
+  agent: Pick<AgentRecord, 'id' | 'name' | 'isCoordinator' | 'provider' | 'workspaceDir' | 'launchCwd' | 'sessionId' | 'status'>;
   boundProjectIds?: readonly string[];
   agentsRepository: Pick<WorkbenchAgentsRepository, 'getAgent' | 'updateAgent'>;
   broadcast: (payload: Record<string, unknown>) => void;
@@ -164,22 +165,8 @@ export type BootstrapNewAgentSessionResult =
   | { status: 'skipped'; reason: 'unsupported_provider' | 'already_has_session' | 'inactive' | 'cli_not_installed' | 'invalid_cwd' }
   | { status: 'failed'; error: string };
 
-export type CreateRoleTemplateInput = {
-  roleName: string;
-  content: string;
-  sortOrder?: number;
-};
-
-export type UpdateRoleTemplateInput = {
-  newRoleName?: string;
-  content?: string;
-  sortOrder?: number;
-  syncExistingAgents?: boolean;
-};
-
 export type UpdateAgentInput = {
   name?: string;
-  role?: string;
   provider?: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -264,6 +251,7 @@ export type DeleteAgentResult = {
 export type SupportedAgentProviderId = 'agy' | 'claude' | 'codex' | 'opencode' | 'pi' | 'gemini';
 
 export type SwitchAgentProviderInput = {
+  resumeHistoryId?: string;
   targetProvider: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -273,6 +261,8 @@ export type SwitchAgentProviderInput = {
 };
 
 export type AgentSessionHistoryItem = {
+  canResume?: boolean;
+  preview?: string | null;
   id: string;
   agentId: string;
   nodeId: string;
@@ -355,7 +345,6 @@ const DEFAULT_SWITCH_FLUSH_DELAY_MS = 150;
 export type ListAgentsQueryOptions = {
   scope?: 'local' | 'all';
   includeArchived?: boolean;
-  role?: string;
   query?: string;
   timeoutMs?: number;
 };
@@ -665,13 +654,13 @@ async function copyDirectoryNoClobber(
 /** Builds the initial onboarding prompt for a newly created agent to read its own persona files quietly. */
 export function buildNewAgentOnboardingPrompt(agent: {
   name: string;
-  role: string;
+  isCoordinator: boolean;
   workspaceDir: string;
 }): string {
   const agentsMdPath = path.join(agent.workspaceDir, 'AGENTS.md');
   const memoryMdPath = path.join(agent.workspaceDir, 'memory.md');
   return [
-    `欢迎入职！你是「${agent.name}」（角色：${agent.role}）。`,
+    `欢迎入职！你是「${agent.name}」${agent.isCoordinator ? '（总控）' : ''}。`,
     `请先阅读你的个人工作目录（${agent.workspaceDir}）下的 \`${agentsMdPath}\` 与 \`${memoryMdPath}\`，熟悉自身人设、职责与工作规范。`,
     '读完后仅在当前终端简短确认「已就绪」即可，严禁往任何群聊或单聊频道发送消息打扰他人。',
   ].join('\n');
@@ -703,7 +692,7 @@ export function bootstrapNewAgentSession(
   const provider: DispatchProvider = agent.provider;
 
   const latestRow = agentsRepository.getAgent(agent.id);
-  if (!latestRow || latestRow.status !== 'active') {
+  if (!latestRow || latestRow.status !== 'active' || latestRow.provider !== provider) {
     return { status: 'skipped', reason: 'inactive' };
   }
   if (latestRow.sessionId?.trim()) {
@@ -726,7 +715,7 @@ export function bootstrapNewAgentSession(
   const dispatchTaskId = firstBoundProjectId || agent.id;
   const prompt = buildNewAgentOnboardingPrompt({
     name: latestRow.name,
-    role: latestRow.role,
+    isCoordinator: latestRow.isCoordinator,
     workspaceDir: latestRow.workspaceDir || cwd,
   });
 
@@ -737,7 +726,8 @@ export function bootstrapNewAgentSession(
     lastPersistedSessionId = cleanSessionId;
     try {
       const current = agentsRepository.getAgent(agent.id);
-      if (!current || current.status !== 'active') return;
+      if (!current || current.status !== 'active' || current.provider !== boundProvider
+        || current.nodeId !== latestRow.nodeId || current.updatedAt !== latestRow.updatedAt) return;
       if (current.sessionId?.trim() && current.sessionId.trim() !== cleanSessionId) return;
       const updated = agentsRepository.updateAgent(agent.id, {
         sessionId: cleanSessionId,
@@ -827,72 +817,6 @@ export function resolveDeterministicBaseFormPokemonId(options: {
     : `${normalizedNode}:agent:${options.agentId?.trim() || 'agent'}`;
   const index = hashFnv1a32(seed) % BASE_FORM_AGENT_POKEMON_POOL.length;
   return BASE_FORM_AGENT_POKEMON_POOL[index];
-}
-
-/** Infers one of the 4 canonical roles (`总控` | `工程全栈` | `算法全栈` | `项目验收`) for a legacy task/session. */
-export function inferLegacyAgentRole(options: {
-  taskId: string;
-  taskTitle?: string | null;
-  sessionLabel?: string | null;
-}): string {
-  const cleanId = options.taskId.trim().toLowerCase();
-  if (cleanId === PINNED_FRIDAY_TASK_ID) {
-    return '总控';
-  }
-
-  const combined = `${cleanId} ${options.taskTitle ?? ''} ${options.sessionLabel ?? ''}`.toLowerCase();
-  if (combined.includes('星期五') || combined.includes('总控')) {
-    return '总控';
-  }
-  if (
-    combined.includes('gpu')
-    || combined.includes('训练')
-    || combined.includes('train')
-    || combined.includes('算法')
-    || combined.includes('模型')
-    || combined.includes('推理')
-    || combined.includes('infer')
-    || combined.includes('评测')
-    || /\beval\b/.test(combined)
-    || /\bml\b/.test(combined)
-  ) {
-    return '算法全栈';
-  }
-  if (
-    combined.includes('调研')
-    || combined.includes('压测')
-    || combined.includes('stress')
-    || combined.includes('测试')
-    || /\btest\b/.test(combined)
-    || /\bqa\b/.test(combined)
-    || combined.includes('验收')
-    || combined.includes('述职')
-    || combined.includes('产品')
-    || combined.includes('项目经理')
-    || /\bpm\b/.test(combined)
-  ) {
-    return '项目验收';
-  }
-  if (
-    combined.includes('前端')
-    || combined.includes('frontend')
-    || combined.includes('后端')
-    || combined.includes('backend')
-    || combined.includes('server')
-    || combined.includes('mcp')
-    || combined.includes('桌面')
-    || combined.includes('desktop')
-    || combined.includes('全栈')
-    || combined.includes('fullstack')
-    || combined.includes('webui')
-    || combined.includes('告警')
-    || combined.includes('排查')
-    || combined.includes('kanban')
-    || combined.includes('看板')
-  ) {
-    return '工程全栈';
-  }
-  return '工程全栈';
 }
 
 export function slugifyAgentId(raw: string, fallbackPrefix = 'agent'): string {
@@ -1011,70 +935,27 @@ function mergeRemoteAgentArchivedProjects(
   return merged;
 }
 
-/** Generates a role-tailored `AGENTS.md` for an Agent's personal workspace (`workbench/agents/<id>/AGENTS.md`). */
+/** Generates a default `AGENTS.md` for an Agent's personal workspace (`workbench/agents/<id>/AGENTS.md`). */
 export function buildAgentAgentsMdTemplate(options: {
   id: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   workbenchRoot: string;
   workspaceDir: string;
   avatarPokemonId?: number | null;
 }): string {
-  const roleHint = ROLE_RESPONSIBILITY_HINTS[options.role] ?? '按项目目标协作推进研发、实验与交付任务。';
-  const personaSection = renderPokemonPersonaSection(options.avatarPokemonId);
-  return [
-    `# Agent 档案：${options.name}（\`${options.id}\`）`,
-    '',
-    `- **人员 ID**：\`${options.id}\``,
-    `- **职能分类**：\`${options.role}\``,
-    `- **个人工作空间**：\`${options.workspaceDir}\`（存放你的个人记忆 \`memory.md\` 与笔记）`,
-    `- **全局 Workbench 根目录**：\`${options.workbenchRoot}\`（可按项目需要自由读写全局仓库与目录，不受限于个人文件夹）`,
-    '',
-    ...(personaSection ? [personaSection, ''] : []),
-    '## 职责定位',
-    '',
-    roleHint,
-    '',
-    '## 自主维护子任务看板与协作规范',
-    '',
-    '1. **项目与子任务看板维护（`friday-tasks` MCP）**：',
-    '   - 接手项目需求后，先用 `list_tasks` / `get_task` 查看项目目标、现有子任务与关联仓库；',
-    '   - **多步或独立需求自主建卡**：领到多步/独立研发需求时，由执行 Agent 自主调用 `create_task`（传入 `parentId` 与 `assigneeAgentId`）拆解子任务，并按进展用 `update_task` 登记进度与勾选题单；**几分钟的小微调不刷屏建碎片卡片**；',
-    '   - **验收流转（5 态看板）**：任务自测验证完成后，将子任务状态推进到 **`in_review`（待验收）**（状态流：`todo` → `in_progress` → `in_review` → `done`），产出关键文件/报告时调用 `attach_task_artifact` 挂载；',
-    '   - **项目结项沉淀（`SUMMARY.md`）**：项目结项时，将改动清单、关键决策与排查入口沉淀进对应项目目录文档（如 `SUMMARY.md`），并按下方四维规范将跨项目上层经验写入个人 `memory.md`。',
-    '2. **透明沟通规范（`friday-group` MCP · 项目群优先 · 结构化 @）**：',
-    '   - **结构化唤醒铁律**：正文里手打 `@名字` 仅作展示，**绝不触发唤醒或通知**！凡需要唤醒同事或提醒用户，必须在 `send_group_message` 的 `mentions` 参数中传入结构化 ID（`agent:<nodeId>:<agentId>`、`session:<nodeId>:<taskId>:<sessionId>`、`<nodeId>:<taskId>:<sessionId>`、`task:<nodeId>:<taskId>`，从 `list_group_members` 的 `mentionId` 或频道成员列表获取；裸显示名会被服务端 `400` 拒绝）；',
-    '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知项目全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
-    '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，**总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五**，需唤醒某机总控请显式传入对应 `agent:<nodeId>:<coordinatorId>`；',
-    '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
-    '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:global"` 或设置 `needsUserAttention=true`。',
-    '3. **长期记忆沉淀规范（`memory.md` · 四维上层沉淀）**：',
-    '   - **会话启动习惯**：新会话启动时先读个人 `memory.md`；凡涉及代码、文件或当前状态的记忆，一律先以当下实际为准，发现过时条目立即修正或删除；',
-    '   - **主动沉淀 4 个上层维度**（不等结项——每次收到明确纠偏或认可、敲定高层决策、发现关键外部入口或完成阶段里程碑时主动更新）：',
-    '     - **`user`（用户画像与偏好）**：用户与协作者的角色、技术背景、沟通风格、审美取向与长期工作偏好；',
-    '     - **`feedback`（纠偏与确认规范）**：被纠正过「不要这样做」的避坑规矩，以及被明确认可「以后按此执行」的工作方式（写清规则 + 原因 + 适用场景）；',
-    '     - **`project`（高层项目决策与约束）**：代码与 `git log` 读不出来的上层背景——架构选型理由、业务红线、非代码约定、关键外部依赖与阶段目标；',
-    '     - **`reference`（外部系统与资料索引）**：文档库、看板、监控、部署节点与工具入口指针（只记入口，不抄全文）；',
-    '   - **严格负面清单（严禁写入 `memory.md`）**：',
-    '     - 不记具体操作流水账、单次调试步骤、临时待办或当前任务进度；',
-    '     - 不记代码架构细节、文件路径、函数名（看代码即可，写记忆易过时误导）；',
-    '     - 不记 Git 提交历史或改动清单（`git log` 与项目 `SUMMARY.md` 负责）；',
-    '     - 不重复抄写 `AGENTS.md` 已有通用规矩；',
-    '     - 严禁写入任何明文 API Key / Token / 密码。',
-    '',
-  ].join('\n');
+  return assembleAgentAgentsMdFromTemplates({ ...options, globalContent: DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT });
 }
 
-/** Assembles a complete `AGENTS.md` from persisted two-layer templates (`global` + `role`) and optional extra instructions. */
+/** Assembles a complete `AGENTS.md` from the shared template and optional extra instructions. */
 export function assembleAgentAgentsMdFromTemplates(options: {
   id: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   workbenchRoot: string;
   workspaceDir: string;
   avatarPokemonId?: number | null;
   globalContent: string;
-  roleContent?: string | null;
   extraInstructions?: string | null;
 }): string {
   const sections: string[] = [
@@ -1082,7 +963,7 @@ export function assembleAgentAgentsMdFromTemplates(options: {
       `# Agent 档案：${options.name}（\`${options.id}\`）`,
       '',
       `- **人员 ID**：\`${options.id}\``,
-      `- **职能分类**：\`${options.role}\``,
+      ...(options.isCoordinator ? ['- **身份**：总控'] : []),
       `- **个人工作空间**：\`${options.workspaceDir}\`（存放个人记忆 \`memory.md\` 与笔记）`,
       `- **全局 Workbench 根目录**：\`${options.workbenchRoot}\`（可按项目需要自由读写全局仓库与目录，不受限于个人文件夹）`,
     ].join('\n'),
@@ -1098,9 +979,8 @@ export function assembleAgentAgentsMdFromTemplates(options: {
     sections.push(`## 通用协作规范\n\n${cleanGlobal}`);
   }
 
-  const cleanRole = options.roleContent?.trim() || '';
-  if (cleanRole) {
-    sections.push(`## 职能定位与交付规范（${options.role}）\n\n${cleanRole}`);
+  if (options.isCoordinator) {
+    sections.push('## 总控职责\n\n统筹跨机任务拆解、项目立项、成员编排、进度跟进与风险汇报。');
   }
 
   const cleanExtra = options.extraInstructions?.trim() || '';
@@ -1112,12 +992,12 @@ export function assembleAgentAgentsMdFromTemplates(options: {
 }
 
 /**
- * Syncs the generated profile header lines (`# Agent 档案：...` and `- **职能分类**：...`)
+ * Syncs the generated profile title
  * in an Agent's `AGENTS.md` while keeping custom body content and custom non-template files intact.
  */
 function syncAgentAgentsMdProfileHeader(
   content: string,
-  options: { id: string; name: string; role: string },
+  options: { id: string; name: string },
 ): string {
   const bom = content.startsWith('\uFEFF') ? '\uFEFF' : '';
   const body = bom ? content.slice(1) : content;
@@ -1128,14 +1008,6 @@ function syncAgentAgentsMdProfileHeader(
   const lines = body.split(/\r?\n/);
   lines[0] = `# Agent 档案：${options.name}（\`${options.id}\`）`;
 
-  const rolePrefix = '- **职能分类**：';
-  const scanLimit = Math.min(lines.length, 15);
-  for (let i = 1; i < scanLimit; i += 1) {
-    if (lines[i].startsWith(rolePrefix)) {
-      lines[i] = `${rolePrefix}\`${options.role}\``;
-      break;
-    }
-  }
   return `${bom}${lines.join(eol)}`;
 }
 
@@ -1143,12 +1015,9 @@ function syncAgentAgentsMdProfileHeader(
 export function buildAgentMemoryTemplate(options: {
   id: string;
   name: string;
-  role: string;
 }): string {
   return [
     `# ${options.name}（\`${options.id}\`）长期记忆`,
-    '',
-    `- 职能：${options.role}`,
     '',
     '> 沉淀红线：只记跨会话复用的上层记忆；严禁写入操作流水账/临时进度、代码细节/文件路径/函数名、Git 提交清单、重复的 `AGENTS.md` 规矩，以及任何明文 API Key / Token / 密码。涉及代码或状态的条目先以当前实际为准，过时即删改。',
     '',
@@ -1199,7 +1068,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         ownerPeerId,
         agentId: agent.id,
         name: agent.name,
-        role: agent.role,
+        isCoordinator: agent.isCoordinator,
         avatarPokemonId: agent.avatarPokemonId ?? null,
         level: agent.level ?? 1,
         exp: agent.exp ?? 0,
@@ -1331,7 +1200,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       nodeId: rep.ownerPeerId,
       nodeName: displayName,
       name: rep.name,
-      role: rep.role,
+      isCoordinator: rep.isCoordinator,
       provider: rep.provider,
       sessionId: rep.boundSessionId,
       avatarPokemonId: rep.avatarPokemonId,
@@ -1447,7 +1316,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
    * delegates to Track A's `probeAvailableProviders()` in production so `/api/providers/available`
    * and `POST /api/agents/:id/switch-provider` share the exact same installation truth source.
    */
-  const isProviderReadyForSwitch = async (provider: SupportedAgentProviderId): Promise<boolean> => {
+  const isProviderReadyForSwitch = async (
+    provider: SupportedAgentProviderId,
+    mode: 'new' | 'resume' | 'history',
+  ): Promise<boolean> => {
     if (options.isProviderInstalled) {
       return options.isProviderInstalled(provider);
     }
@@ -1458,9 +1330,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
     try {
       const probed = await probeProviders();
       const match = probed.providers.find((item) => item.provider === provider);
+      if (!match && mode === 'history') throw new Error('Missing provider probe');
       return Boolean(match?.installed && match.supportsManagedAgent);
     } catch {
-      return isManagedProviderInstalled(provider);
+      if (mode === 'history') {
+        throw new AppError('暂时无法检测引擎的恢复能力，请重试', { code: 'AGENT_HISTORY_PROBE_FAILED', statusCode: 503 });
+      }
+      return mode === 'new' && isManagedProviderInstalled(provider);
     }
   };
 
@@ -1500,6 +1376,53 @@ export function createAgentsService(options: AgentsServiceOptions) {
       // Best-effort cleanup of stale provider MCP artifacts must not fail lifecycle operations.
     }
   };
+
+  // History IDs are opaque to clients. A row is a candidate only if the local adapter
+  // can still open that exact native session, in the directory the PTY will use.
+  const resumeCandidates = async (
+    agent: WorkbenchAgentDbRecord,
+    provider: string,
+    selection: { historyId?: string; listAll?: boolean } = {},
+  ) => {
+    const results: Array<{ row: AgentSessionHistoryDbRecord; preview: string | null }> = [];
+    const adapter = getProviderAdapter(provider);
+    if (!adapter || agent.nodeId !== nodeId || agent.status !== 'active' || agent.provider === provider) return results;
+    const cwd = agent.launchCwd || agent.workspaceDir;
+    const seen = new Set<string>();
+    for (const row of agentsRepository.listResumeCandidates(agent.id, nodeId, provider)) {
+      const sid = validateSafeSessionId(row.sessionId);
+      if (!sid || sid !== row.sessionId) continue;
+      const key = provider === 'codex' ? sid.toLowerCase() : sid;
+      if (seen.has(key)) continue;
+      // Rows are newest first. A stale selection must never revive a superseded archive.
+      seen.add(key);
+      if (selection.historyId !== undefined && String(row.id) !== selection.historyId) continue;
+      if (!row.transcriptPath || agentsRepository.getAgentBySession(provider, sid, nodeId)) continue;
+      try {
+        const resolved = await adapter.resolveTranscriptPath(sid, cwd);
+        if (!resolved || path.resolve(resolved) !== path.resolve(row.transcriptPath)) continue;
+        if (provider === 'pi' && resolved !== resolvePiSessionFilePath(sid, cwd)) continue;
+        if (provider === 'claude' && !resolveClaudeProjectDirs(cwd).includes(path.dirname(resolved))) continue;
+        if (selection.listAll) {
+          results.push({ row, preview: await readSessionPreview(provider, sid, resolved) });
+        } else {
+          await readHandoffSource(provider, sid, resolved);
+          results.push({ row, preview: null });
+          break;
+        }
+      } catch {
+        // A missing, corrupt or inaccessible record cannot be offered for resume.
+      }
+    }
+    return results;
+  };
+
+  const findResumeCandidate = async (agent: WorkbenchAgentDbRecord, provider: string, historyId?: string) =>
+    (await resumeCandidates(agent, provider, { historyId }))[0]?.row ?? null;
+
+  const resumeUnavailable = () => new AppError('所选历史会话已失效或无法恢复，请刷新后重新选择', {
+    code: 'AGENT_RESUME_UNAVAILABLE', statusCode: 422,
+  });
 
   const toPublicSessionHistoryItem = (row: AgentSessionHistoryDbRecord): AgentSessionHistoryItem => ({
     id: String(row.id),
@@ -1739,7 +1662,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const buildAgentsMdContentFromDb = (input: {
     id: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     workspaceDir: string;
     avatarPokemonId?: number | null;
     agentsMdOverride?: string;
@@ -1755,23 +1678,21 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
     try {
       const globalTemplate = agentsRepository.getGlobalTemplate();
-      const roleTemplate = agentsRepository.getRoleTemplateByName(input.role);
       return assembleAgentAgentsMdFromTemplates({
         id: input.id,
         name: input.name,
-        role: input.role,
+        isCoordinator: input.isCoordinator,
         workbenchRoot,
         workspaceDir: input.workspaceDir,
         avatarPokemonId: input.avatarPokemonId,
         globalContent: globalTemplate.content,
-        roleContent: roleTemplate?.content ?? ROLE_RESPONSIBILITY_HINTS[input.role] ?? null,
         extraInstructions: input.extraInstructions,
       });
     } catch {
       return buildAgentAgentsMdTemplate({
         id: input.id,
         name: input.name,
-        role: input.role,
+        isCoordinator: input.isCoordinator,
         workbenchRoot,
         workspaceDir: input.workspaceDir,
         avatarPokemonId: input.avatarPokemonId,
@@ -1782,7 +1703,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const ensureAgentWorkspaceFiles = async (input: {
     id: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     workspaceDir: string;
     avatarPokemonId?: number | null;
     agentsMdOverride?: string;
@@ -1807,7 +1728,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     } catch {
       await fs.writeFile(
         memoryMdPath,
-        buildAgentMemoryTemplate({ id: input.id, name: input.name, role: input.role }),
+        buildAgentMemoryTemplate({ id: input.id, name: input.name }),
         'utf8',
       );
       createdFiles.push(memoryMdPath);
@@ -1820,14 +1741,22 @@ export function createAgentsService(options: AgentsServiceOptions) {
     workspaceDir: string,
     avatarPokemonId: number | null | undefined,
     syncOptions: { insertIfMissing?: boolean } = {},
+    profile?: Pick<WorkbenchAgentDbRecord, 'id' | 'isCoordinator'>,
   ): Promise<boolean> => {
-    if (avatarPokemonId == null) return false;
     const agentsMdPath = path.join(workspaceDir, 'AGENTS.md');
     try {
+      if (profile && path.resolve(workspaceDir) !== path.resolve(agentsRoot, profile.id)) return false;
+      for (const dir of [agentsRoot, workspaceDir]) {
+        if (!(await fs.lstat(dir)).isDirectory()) return false;
+      }
+      const stat = await fs.lstat(agentsMdPath);
+      if (!stat.isFile() || stat.nlink > 1) return false;
       const current = await fs.readFile(agentsMdPath, 'utf8');
-      const next = upsertPokemonPersonaInAgentsMd(current, avatarPokemonId, syncOptions);
+      const migrated = profile ? migrateGeneratedProfile(current, profile.id, profile.isCoordinator) : current;
+      const next = upsertPokemonPersonaInAgentsMd(migrated, avatarPokemonId, syncOptions);
       if (next !== current) {
         await fs.writeFile(agentsMdPath, next, 'utf8');
+        await refreshManagedRulesMirrors(workspaceDir).catch(() => undefined);
         return true;
       }
     } catch {
@@ -1838,17 +1767,16 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
   /**
    * Idempotently backfills or refreshes the marker-delimited Pokémon persona section in `AGENTS.md`
-   * for all active local agents that already have a bound `avatarPokemonId`, strictly preserving
+   * and cleans generated profile metadata for local employees, strictly preserving
    * every hand-written section and never touching `memory.md`.
    */
   const syncExistingAgentsPokemonPersonas = async (): Promise<{ syncedAgentIds: string[] }> => {
-    const activeAgents = agentsRepository.listAgents({ nodeId, includeArchived: false });
+    const localAgents = agentsRepository.listAgents({ nodeId, includeArchived: true });
     const syncedAgentIds: string[] = [];
-    for (const agent of activeAgents) {
-      if (agent.avatarPokemonId == null || !agent.workspaceDir) continue;
-      const changed = await syncAgentPokemonPersonaFile(agent.workspaceDir, agent.avatarPokemonId, {
-        insertIfMissing: true,
-      });
+    for (const agent of localAgents) {
+      if (!agent.workspaceDir) continue;
+      const avatar = agent.status === 'active' ? agent.avatarPokemonId : null;
+      const changed = await syncAgentPokemonPersonaFile(agent.workspaceDir, avatar, { insertIfMissing: true }, agent);
       if (changed) {
         syncedAgentIds.push(agent.id);
       }
@@ -1870,7 +1798,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
-   * Idempotently ensures THIS machine has at least one active local coordinator (`role: '总控'`)
+   * Idempotently ensures THIS machine has at least one active local coordinator (`isCoordinator`)
    * in `workbench_agents` so fresh Windows/Linux/Mac nodes participate as peer-equal nodes out of the box
    * without duplicating an existing coordinator (e.g. `friday-high`).
    */
@@ -1881,7 +1809,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   }> => {
     agentsRepository.ensureDefaultTemplatesSeeded();
     const existingActive = agentsRepository.listAgents({ nodeId, includeArchived: false });
-    const existingCoord = existingActive.find((a) => a.role.trim() === '总控');
+    const existingCoord = existingActive.find((a) => a.isCoordinator);
     if (existingCoord) {
       return { agent: existingCoord, created: false, createdWorkspaceFiles: [] };
     }
@@ -1901,14 +1829,14 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const createdWorkspaceFiles = await ensureAgentWorkspaceFiles({
       id: coordinatorId,
       name: '星期五',
-      role: '总控',
+      isCoordinator: true,
       workspaceDir,
     });
     const agent = agentsRepository.createAgent({
       id: coordinatorId,
       nodeId,
       name: '星期五',
-      role: '总控',
+      isCoordinator: true,
       provider: detectedProvider,
       sessionId: null,
       avatarPokemonId: null,
@@ -1958,7 +1886,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const migratedAgentIds: string[] = [];
 
     for (const agent of activeAgents) {
-      if (agent.role.trim() !== '总控') continue;
+      if (!agent.isCoordinator) continue;
       const oldLaunchCwd = agent.launchCwd?.trim() || '';
       const workspaceDir = agent.workspaceDir?.trim() || '';
       if (!workspaceDir) continue;
@@ -2104,13 +2032,17 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
   /**
    * Startup bootstrap (v2.6.0 SSOT): ensures this node has at least one active local coordinator
-   * (`role: '总控'`), idempotently migrates legacy `tasks/_friday` coordinator `launchCwd`s into
+   * (`isCoordinator`), idempotently migrates legacy `tasks/_friday` coordinator `launchCwd`s into
    * their personal `workspaceDir`, and backfills Pokémon persona sections in `AGENTS.md`.
    */
   const ensureStartupCoordinator = async (): Promise<StartupCoordinatorResult> => {
     const ensuredCoordinator = await ensureLocalCoordinatorAgent();
     const migration = await migrateLegacyCoordinatorLaunchCwds();
     const personaSync = await syncExistingAgentsPokemonPersonas();
+    // Refresh installed content on upgrade even if a user has not reopened the terminal.
+    for (const agent of agentsRepository.listAgents({ nodeId, includeArchived: false })) {
+      syncAgentLocalSkills(workbenchRoot, agent, agent.provider);
+    }
     return {
       createdAgentIds: ensuredCoordinator.created ? [ensuredCoordinator.agent.id] : [],
       createdWorkspaceFiles: ensuredCoordinator.createdWorkspaceFiles,
@@ -2211,7 +2143,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const localRows = agentsRepository.listAgents({
       nodeId,
       includeArchived: queryOptions.includeArchived,
-      role: queryOptions.role,
       query: queryOptions.query,
     });
     const refreshedLocalRows = await Promise.all(localRows.map((row) => syncAgentSessionTokens(row)));
@@ -2275,7 +2206,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
         }
       }
 
-      const roleFilter = queryOptions.role?.trim().toLowerCase() || '';
       const textQuery = queryOptions.query?.trim().toLowerCase() || '';
 
       // Read ALL paired + active 2-hop relayed nodes 100% locally from `replicated_agents` (zero HTTP fan-out).
@@ -2288,12 +2218,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
       const byPeer = new Map<string, ReplicatedAgentRecord[]>();
       for (const rep of remoteAgentsAll) {
-        if (roleFilter && rep.role.toLowerCase() !== roleFilter) continue;
         if (
           textQuery
           && !rep.name.toLowerCase().includes(textQuery)
           && !rep.agentId.toLowerCase().includes(textQuery)
-          && !rep.role.toLowerCase().includes(textQuery)
         ) {
           continue;
         }
@@ -2531,7 +2459,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       throw new AppError('Agent name is required', { code: 'INVALID_AGENT_NAME', statusCode: 400 });
     }
 
-    const role = input.role?.trim() || '工程全栈';
+    const isCoordinator = input.isCoordinator === true;
     const provider = normalizeProvider(input.provider, 'agy');
     const model = normalizeAgentModelInput(input.model);
     const reasoningEffort = normalizeAgentReasoningEffortInput(input.reasoningEffort);
@@ -2558,7 +2486,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const explicitPokemon = normalizePokemonId(input.avatarPokemonId);
     const avatarPokemonId = explicitPokemon !== undefined
       ? explicitPokemon
-      : (role === '总控'
+      : (isCoordinator
           ? null
           : resolveDeterministicBaseFormPokemonId({ nodeId, sessionId, agentId: id }));
     const workspaceDir = path.join(agentsRoot, id);
@@ -2567,7 +2495,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     await ensureAgentWorkspaceFiles({
       id,
       name,
-      role,
+      isCoordinator,
       workspaceDir,
       avatarPokemonId,
       agentsMdOverride: input.agentsMdOverride,
@@ -2575,6 +2503,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       extraInstructions: input.extraInstructions,
     });
 
+    syncAgentLocalSkills(workbenchRoot, { id, workspaceDir }, provider);
     try {
       await syncWorkspaceRulesFile(workspaceDir, provider);
     } catch {
@@ -2596,7 +2525,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       id,
       nodeId,
       name,
-      role,
+      isCoordinator,
       provider,
       model,
       reasoningEffort,
@@ -2721,14 +2650,15 @@ export function createAgentsService(options: AgentsServiceOptions) {
         ? path.resolve(patch.launchCwd.trim() || existing.workspaceDir)
         : existing.launchCwd;
 
-    const nextRole = patch.role !== undefined ? (patch.role.trim() || '工程全栈') : existing.role;
 
     const effectivePokemonId = nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId;
     const pokemonChanged = effectivePokemonId !== existing.avatarPokemonId;
+    if (existing.nodeId === nodeId && nextStatus === 'active' && (providerChanged || existing.status === 'archived')) {
+      syncAgentLocalSkills(workbenchRoot, existing, nextProvider);
+    }
 
     agentsRepository.updateAgent(safeId, {
       name: nextName,
-      role: nextRole,
       provider: nextProvider,
       model: nextModel,
       reasoningEffort: nextReasoningEffort,
@@ -2742,18 +2672,16 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
     if (
       nextName !== existing.name
-      || nextRole !== existing.role
       || (pokemonChanged && effectivePokemonId != null)
     ) {
       const agentsMdPath = path.join(existing.workspaceDir, 'AGENTS.md');
       try {
         const currentAgentsMd = await fs.readFile(agentsMdPath, 'utf8');
         let nextAgentsMd = currentAgentsMd;
-        if (nextName !== existing.name || nextRole !== existing.role) {
+        if (nextName !== existing.name) {
           nextAgentsMd = syncAgentAgentsMdProfileHeader(nextAgentsMd, {
             id: safeId,
             name: nextName,
-            role: nextRole,
           });
         }
         if (effectivePokemonId != null) {
@@ -2912,7 +2840,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
    * stopping any live managed PTY and unbinding the old session from associated tasks while
    * preserving EXP, level, Pokémon partner, project memberships, and workspace files.
    */
-  const resetAgentSession = async (agentId: string): Promise<ResetAgentSessionResult> => {
+  const performSessionReset = async (agentId: string): Promise<ResetAgentSessionResult> => {
     const safeId = assertValidAgentId(agentId);
     const existing = agentsRepository.getAgent(safeId);
     if (!existing) {
@@ -2937,41 +2865,26 @@ export function createAgentsService(options: AgentsServiceOptions) {
     }
 
     const settledRow = await syncAgentSessionTokens(existing);
-    if (previousSessionId && typeof agentsRepository.insertAgentSessionHistory === 'function') {
-      try {
-        const transcriptPath = await resolveProviderTranscriptPath({
-          provider: existing.provider,
-          sessionId: previousSessionId,
-        });
-        const sessionExp = settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0;
-        agentsRepository.insertAgentSessionHistory({
-          agentId: safeId,
-          nodeId: existing.nodeId,
-          provider: existing.provider,
-          sessionId: previousSessionId,
-          transcriptPath,
-          handoffPath: null,
-          expTokens: sessionExp,
-          switchReason: 'manual_reset',
-          startedAt: existing.updatedAt || existing.createdAt || null,
-          endedAt: new Date().toISOString(),
-        });
-      } catch {
-        // Non-fatal: history logging must never block session reset.
-      }
-    }
-
-    agentsRepository.updateAgent(safeId, {
-      sessionId: null,
-      updatedAt: new Date().toISOString(),
+    const transcriptPath = previousSessionId
+      ? await resolveProviderTranscriptPath({ provider: existing.provider, sessionId: previousSessionId }).catch(() => null)
+      : null;
+    agentsRepository.commitAgentSwitch(() => {
+      agentsRepository.insertAgentSessionHistory({
+        agentId: safeId,
+        nodeId: existing.nodeId,
+        provider: existing.provider,
+        sessionId: previousSessionId ?? '',
+        transcriptPath,
+        handoffPath: null,
+        expTokens: previousSessionId ? settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0 : 0,
+        switchReason: 'manual_reset',
+        startedAt: existing.updatedAt || existing.createdAt || null,
+        endedAt: new Date().toISOString(),
+      });
+      agentsRepository.updateAgent(safeId, { sessionId: null, updatedAt: new Date().toISOString() });
+      agentsRepository.setPendingHandoff(safeId, null, 0);
     });
-    if (typeof agentsRepository.clearPendingHandoff === 'function') {
-      try {
-        agentsRepository.clearPendingHandoff(safeId);
-      } catch {
-        // Non-fatal.
-      }
-    }
+    latestSwitchBatchByAgent.delete(safeId);
 
     const updated = readAgent(safeId)!;
     const syncOp = emitAgentUpsertSyncOp(updated);
@@ -2985,11 +2898,23 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return { ok: true, agent: updated, ...(syncOp ? { syncOp } : {}) };
   };
 
+  const resetAgentSession = async (agentId: string) => {
+    const safeId = assertValidAgentId(agentId);
+    if (switchingAgentIds.has(safeId)) {
+      throw new AppError('正在切换或重置会话，请稍后重试', { code: 'AGENT_SWITCH_IN_PROGRESS', statusCode: 409 });
+    }
+    switchingAgentIds.add(safeId);
+    try {
+      return await performSessionReset(safeId);
+    } finally {
+      switchingAgentIds.delete(safeId);
+    }
+  };
+
   /**
-   * Switches a local active agent's underlying CLI engine with a strict 8-step state machine:
-   * stop PTYs -> flush & monotonically settle EXP -> extract deterministic handoff digest & archive
-   * session history -> sync rules mirror (no symlinks) -> cleanup old private MCP config & update DB
-   * -> emit local-isolated sync_ops -> optional silent handoff wake (or remain cold for lazy injection).
+   * Validate the target before stopping the old PTY. Flush EXP and read the outgoing conversation,
+   * then commit history, native binding and optional synchronous PTY admission together. Publish
+   * sync events only after the transaction has succeeded.
    */
   const switchAgentProvider = async (
     agentId: string,
@@ -3027,7 +2952,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
       const rawTarget = typeof input.targetProvider === 'string' ? input.targetProvider.trim().toLowerCase() : '';
       const targetSpec = SUPPORTED_PROVIDER_SPEC_MAP.get(rawTarget);
-      if (!targetSpec || !(await isProviderReadyForSwitch(targetSpec.id))) {
+      if (!targetSpec || !(await isProviderReadyForSwitch(targetSpec.id, input.resumeHistoryId !== undefined ? 'resume' : 'new'))) {
         throw new AppError(`目标引擎 "${rawTarget || input.targetProvider}" 未安装或不支持托管切换`, {
           code: 'PROVIDER_NOT_INSTALLED',
           statusCode: 400,
@@ -3041,6 +2966,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
           statusCode: 400,
         });
       }
+      const resume = input.resumeHistoryId !== undefined ? await findResumeCandidate(existing, targetProvider, input.resumeHistoryId) : null;
+      if (input.resumeHistoryId !== undefined && (!resume || String(resume.id) !== input.resumeHistoryId)) {
+        throw resumeUnavailable();
+      }
+      const resumeId = resume?.sessionId ?? null;
       // Validate requested target model/effort up front before stopping any live PTY.
       // When omitted on provider switch, always clear stale cross-engine model & reasoningEffort to null.
       const nextModel = input.model !== undefined ? normalizeAgentModelInput(input.model) : null;
@@ -3089,8 +3019,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
       const settledRow = await syncAgentSessionTokens(existing);
 
-      // Step 3 & 4: Deterministically extract & persist <= 12KB handoff digest (if enabled) and archive session history.
+      // Read the conversation independently of the optional 12 KB digest.
       const shouldGenerateHandoff = input.generateHandoff !== false;
+      let sourceBody: string | undefined;
       let persistedHandoffPath: string | null = null;
       let persistedHandoffFilename: string | null = null;
       let handoffByteLength = 0;
@@ -3098,13 +3029,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
       let handoffExtractionWarning: string | null = null;
       let flushedExpTokens = 0;
       let resolvedTranscriptPath: string | null = null;
-      let historyRecord: AgentSessionHistoryItem | null = null;
+      const archive: { record: AgentSessionHistoryItem | null } = { record: null };
 
       if (previousSessionId) {
         const previousAdapter = getProviderAdapter(previousProvider);
+        let markdown: string | undefined;
         if (shouldGenerateHandoff) {
           try {
-            let markdown: string;
             if (options.extractHandoff) {
               const digest = await extractHandoff({
                 agentId: safeId,
@@ -3159,14 +3090,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
                 `[WARN] Handoff digest extraction warning for agent "${safeId}" (${previousProvider} -> ${targetProvider}, session=${previousSessionId}): ${handoffExtractionWarning}`,
               );
             }
-            const persisted = await writeHandoffDigestFile({
-              workspaceDir,
-              fromProvider: previousProvider,
-              markdown,
-            });
-            persistedHandoffPath = persisted.handoffPath;
-            persistedHandoffFilename = persisted.filename;
-            handoffByteLength = persisted.byteLength;
           } catch (error) {
             const errMsg = error instanceof Error ? error.message : String(error);
             handoffExtractionWarning = `历史会话交接摘要提取异常（${errMsg}），请直接只读参考旧引擎原始会话文件末尾上下文。`;
@@ -3192,33 +3115,40 @@ export function createAgentsService(options: AgentsServiceOptions) {
             }).catch(() => null));
         }
 
-        const sessionExp = settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0;
-        flushedExpTokens = sessionExp;
-        if (typeof agentsRepository.insertAgentSessionHistory === 'function') {
-          const inserted = agentsRepository.insertAgentSessionHistory({
-            agentId: safeId,
-            nodeId: existing.nodeId,
-            provider: previousProvider,
-            sessionId: previousSessionId,
-            transcriptPath: resolvedTranscriptPath,
-            handoffPath: persistedHandoffPath,
-            expTokens: sessionExp,
-            switchReason: 'engine_switch',
-            startedAt: existing.updatedAt || existing.createdAt || null,
-            endedAt: new Date().toISOString(),
+        try {
+          sourceBody = await readHandoffSource(previousProvider, previousSessionId, resolvedTranscriptPath);
+        } catch {
+          throw new AppError('无法读取刚切出的会话正文，已保留原会话。请恢复原文后重试。', {
+            code: 'AGENT_HANDOFF_SOURCE_UNREADABLE', statusCode: 422,
           });
-          historyRecord = toPublicSessionHistoryItem(inserted);
         }
+        // Persist nothing derived from mismatched transcripts, even when the path looks valid.
+        if (markdown) {
+          try {
+            const persisted = await writeHandoffDigestFile({
+              workspaceDir,
+              fromProvider: previousProvider,
+              markdown,
+            });
+            persistedHandoffPath = persisted.handoffPath;
+            persistedHandoffFilename = persisted.filename;
+            handoffByteLength = persisted.byteLength;
+          } catch {
+            handoffExtractionWarning = '交接摘要写入失败，请直接只读查阅原会话正文。';
+          }
+        }
+        flushedExpTokens = settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0;
       }
 
-      // Step 5: Sync cross-platform rules mirror from canonical AGENTS.md (zero symlinks).
+      // Sync cross-platform rules mirror from canonical AGENTS.md (zero symlinks).
       await ensureAgentWorkspaceFiles({
         id: safeId,
         name: settledRow.name,
-        role: settledRow.role,
+        isCoordinator: settledRow.isCoordinator,
         workspaceDir,
         avatarPokemonId: settledRow.avatarPokemonId,
       });
+      syncAgentLocalSkills(workbenchRoot, existing, targetProvider);
       const rulesSyncResult = await syncWorkspaceRulesFile(workspaceDir, targetProvider);
       if (targetProvider === 'claude') {
         try {
@@ -3231,150 +3161,128 @@ export function createAgentsService(options: AgentsServiceOptions) {
         }
       }
 
-      // Step 6: Clean up old provider private MCP artifacts & atomically update DB.
-      await cleanupOldProviderMcpArtifacts(previousProvider, safeId);
-      const switchBatchId = crypto.randomUUID();
-      latestSwitchBatchByAgent.set(safeId, switchBatchId);
-      const nowIso = new Date().toISOString();
-      agentsRepository.updateAgent(safeId, {
-        provider: targetProvider,
-        model: nextModel,
-        reasoningEffort: nextReasoningEffort,
-        sessionId: null,
-        updatedAt: nowIso,
-      });
-      if (typeof agentsRepository.setPendingHandoff === 'function') {
-        agentsRepository.setPendingHandoff(safeId, persistedHandoffPath, 0);
+      // Recheck after asynchronous flush and mirror I/O, before taking ownership.
+      if (resume && (await findResumeCandidate(existing, targetProvider, input.resumeHistoryId))?.sessionId !== resumeId) {
+        throw resumeUnavailable();
       }
+      // With summaries disabled the local source path itself keys the pending history row.
+      const pendingPath = persistedHandoffPath ?? resolvedTranscriptPath;
+      const switchBatchId = crypto.randomUUID();
+      const oldBatch = latestSwitchBatchByAgent.get(safeId);
+      const onSessionBound = (boundId: string) => {
+        const sid = validateSafeSessionId(boundId);
+        if (!sid || resumeId || latestSwitchBatchByAgent.get(safeId) !== switchBatchId) return;
+        const current = agentsRepository.getAgent(safeId);
+        if (!current || current.nodeId !== nodeId || current.status !== 'active'
+          || current.provider !== targetProvider || current.sessionId) return;
+        if (targetProvider === 'codex'
+          ? agentsRepository.isKnownCodexSession(sid, nodeId)
+          : agentsRepository.getAgentBySession(targetProvider, sid, nodeId)) return;
+        agentsRepository.updateAgent(safeId, { sessionId: sid, updatedAt: new Date().toISOString() });
+        if (!committed) return;
+        const fresh = readAgent(safeId);
+        if (fresh) {
+          emitAgentUpsertSyncOp(fresh);
+          broadcast({ type: 'agents_updated', agentId: safeId });
+        }
+      };
+      let committed = false;
+      let wakeDispatched = false;
+      const applySwitch = () => {
+        const current = agentsRepository.getAgent(safeId);
+        if (!current || current.provider !== existing.provider || current.sessionId !== existing.sessionId
+          || current.status !== 'active' || current.nodeId !== nodeId) {
+          throw new AppError('会话已变更，请刷新后重试', { code: 'AGENT_SESSION_CHANGED', statusCode: 409 });
+        }
+        if (previousSessionId) {
+          const inserted = agentsRepository.insertAgentSessionHistory({
+            agentId: safeId,
+            nodeId: existing.nodeId,
+            provider: previousProvider,
+            sessionId: previousSessionId,
+            transcriptPath: resolvedTranscriptPath,
+            handoffPath: persistedHandoffPath,
+            expTokens: flushedExpTokens,
+            switchReason: 'engine_switch',
+            startedAt: existing.updatedAt || existing.createdAt || null,
+            endedAt: new Date().toISOString(),
+          });
+          archive.record = toPublicSessionHistoryItem(inserted);
+        }
+        agentsRepository.updateAgent(safeId, {
+          provider: targetProvider,
+          model: nextModel,
+          reasoningEffort: nextReasoningEffort,
+          sessionId: resumeId,
+          updatedAt: new Date().toISOString(),
+        });
+        agentsRepository.setPendingHandoff(safeId, pendingPath, 0);
+        if (!input.wakeForHandoff) return;
+        const projects = agentsRepository.listAgentProjectsMap({
+          agentNodeId: nodeId, includeArchivedProjects: false,
+        }).get(safeId);
+        const prompt = buildSilentHandoffPrompt({
+          agentName: settledRow.name,
+          fromProvider: previousProvider,
+          targetProvider,
+          handoffPath: persistedHandoffPath,
+          sourceTranscriptPath: resolvedTranscriptPath,
+          sourceSessionId: previousSessionId ?? undefined,
+          sourceBody,
+          extractionWarning: handoffExtractionWarning,
+          workspaceDir,
+        });
+        let restored = false;
+        const restore = () => {
+          if (restored || !pendingPath || latestSwitchBatchByAgent.get(safeId) !== switchBatchId) return;
+          const row = agentsRepository.getAgent(safeId);
+          const pending = agentsRepository.getPendingHandoff(safeId);
+          if (row?.status !== 'active' || row.provider !== targetProvider || row.nodeId !== nodeId
+            || pending.pendingHandoffPath || pending.pendingHandoffAttempts !== 1) return;
+          restored = true;
+          agentsRepository.setPendingHandoff(safeId, pendingPath, 0);
+        };
+        if (pendingPath && !agentsRepository.consumePendingHandoff(safeId, 1, pendingPath).consumed) return;
+        try {
+          const result = dispatchPty({
+            taskId: projects?.[0]?.projectId || safeId,
+            agentId: safeId,
+            provider: targetProvider,
+            ...(resumeId ? { sessionId: resumeId, requireResume: true } : {}),
+            cwd: launchCwd,
+            prompt,
+            bypassPermissions: true,
+            skipPendingHandoff: true,
+            onSessionBound,
+            onInjectionAborted: restore,
+          });
+          if (resumeId && (result.status === 'busy' || result.sessionId !== resumeId || result.provider !== targetProvider)) {
+            throw resumeUnavailable();
+          }
+          wakeDispatched = result.status !== 'busy';
+          if (wakeDispatched && result.sessionId) onSessionBound(result.sessionId);
+        } catch {
+          if (resumeId) throw resumeUnavailable();
+        }
+        if (!wakeDispatched) restore();
+      };
 
-      // Step 7: Emit cross-node sync op (strictly omitting local-only handoff paths) & notify clients.
+      latestSwitchBatchByAgent.set(safeId, switchBatchId);
+      try {
+        agentsRepository.commitAgentSwitch(applySwitch);
+        committed = true;
+      } catch (error) {
+        if (oldBatch) latestSwitchBatchByAgent.set(safeId, oldBatch);
+        else latestSwitchBatchByAgent.delete(safeId);
+        throw error;
+      }
+      await cleanupOldProviderMcpArtifacts(previousProvider, safeId);
       const updated = readAgent(safeId)!;
       const syncOp = emitAgentUpsertSyncOp(updated);
       broadcast({ type: 'agents_updated', agentId: safeId });
       broadcast({ type: 'tasks_updated' });
       options.getOnTasksMutated?.()?.({});
-      const onUpdated = options.getOnAgentUpdated?.();
-      if (onUpdated) {
-        await onUpdated(updated, settledRow);
-      }
-
-      // Step 8: Optional immediate silent handoff wake (default false = cold lazy injection).
-      // When `wakeForHandoff: true`, ALWAYS dispatch a controlled silent background turn even when
-      // there is no prior transcript digest (fallback instructs the new engine to read AGENTS.md + memory.md).
-      let wakeDispatched = false;
-      if (input.wakeForHandoff === true) {
-        let silentHandoffPath: string | null = null;
-        let shouldDispatchSilentWake = true;
-        if (persistedHandoffPath) {
-          const consumed = typeof agentsRepository.consumePendingHandoff === 'function'
-            ? agentsRepository.consumePendingHandoff(safeId, 1)
-            : { consumed: true, handoffPath: persistedHandoffPath, attempts: 1 };
-          if (consumed.consumed && consumed.handoffPath) {
-            silentHandoffPath = consumed.handoffPath;
-          } else {
-            shouldDispatchSilentWake = false;
-          }
-        }
-        if (shouldDispatchSilentWake) {
-          const activeProjects = agentsRepository
-            .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
-            .get(safeId) ?? [];
-          const dispatchTaskId = activeProjects[0]?.projectId || safeId;
-          const silentPrompt = buildSilentHandoffPrompt({
-            agentName: updated.name,
-            fromProvider: previousProvider,
-            targetProvider,
-            handoffPath: silentHandoffPath,
-            sourceTranscriptPath: resolvedTranscriptPath,
-            extractionWarning: handoffExtractionWarning,
-            workspaceDir,
-          });
-          let lastBoundSessionId: string | null = null;
-          const persistSilentBoundSession = (boundId: string): void => {
-            const cleanId = boundId.trim();
-            if (!cleanId || lastBoundSessionId === cleanId) return;
-            lastBoundSessionId = cleanId;
-            try {
-              const current = agentsRepository.getAgent(safeId);
-              if (!current || current.status !== 'active' || current.provider !== targetProvider) return;
-              if (current.sessionId?.trim() && current.sessionId.trim() !== cleanId) return;
-              agentsRepository.updateAgent(safeId, {
-                sessionId: cleanId,
-                updatedAt: new Date().toISOString(),
-              });
-              const fresh = readAgent(safeId);
-              if (fresh) {
-                emitAgentUpsertSyncOp(fresh);
-                broadcast({ type: 'agents_updated', agentId: safeId });
-              }
-            } catch {
-              // Best-effort session binding persistence.
-            }
-          };
-          let handoffRestored = false;
-          const restorePendingHandoffIfStillApplicable = (): void => {
-            if (handoffRestored || !silentHandoffPath || typeof agentsRepository.setPendingHandoff !== 'function') {
-              return;
-            }
-            if (latestSwitchBatchByAgent.get(safeId) !== switchBatchId) {
-              return;
-            }
-            try {
-              const current = agentsRepository.getAgent(safeId);
-              if (
-                !current
-                || current.status !== 'active'
-                || current.provider !== targetProvider
-                || current.sessionId?.trim()
-              ) {
-                return;
-              }
-              if (!existsSync(silentHandoffPath)) {
-                return;
-              }
-              const existingPending =
-                typeof agentsRepository.getPendingHandoff === 'function'
-                  ? agentsRepository.getPendingHandoff(safeId)
-                  : null;
-              if (existingPending?.pendingHandoffPath && existingPending.pendingHandoffPath !== silentHandoffPath) {
-                return;
-              }
-              if (existingPending?.pendingHandoffPath === null && existingPending.pendingHandoffAttempts === 0) {
-                return;
-              }
-              handoffRestored = true;
-              agentsRepository.setPendingHandoff(safeId, silentHandoffPath, 0);
-            } catch {
-              // Best-effort restore so an undelivered handoff stays retryable.
-            }
-          };
-          try {
-            const dispatchResult = dispatchPty({
-              taskId: dispatchTaskId,
-              agentId: safeId,
-              provider: targetProvider,
-              cwd: launchCwd,
-              prompt: silentPrompt,
-              bypassPermissions: true,
-              skipPendingHandoff: true,
-              onSessionBound: persistSilentBoundSession,
-              onInjectionAborted: restorePendingHandoffIfStillApplicable,
-            });
-            if (dispatchResult.sessionId?.trim()) {
-              persistSilentBoundSession(dispatchResult.sessionId);
-            }
-            wakeDispatched = dispatchResult.status !== 'busy';
-          } catch (error) {
-            console.warn(
-              `[WARN] Silent handoff wake failed for agent "${safeId}" (${targetProvider}):`,
-              error instanceof Error ? error.message : String(error),
-            );
-          }
-          if (!wakeDispatched) {
-            restorePendingHandoffIfStillApplicable();
-          }
-        }
-      }
+      await options.getOnAgentUpdated?.()?.(updated, settledRow);
 
       return {
         ok: true,
@@ -3388,7 +3296,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         sourceTranscriptPath: resolvedTranscriptPath,
         rulesMirrorFilename: rulesSyncResult.synced ? rulesSyncResult.mirrorFilename : null,
         rulesMirrorBackupFilename: rulesSyncResult.backupPath ? path.basename(rulesSyncResult.backupPath) : null,
-        historyRecord,
+        historyRecord: archive.record,
         wakeDispatched,
         switchResult: {
           fromProvider: previousProvider,
@@ -3401,7 +3309,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
           handoffExtractionWarning,
           sourceTranscriptPath: resolvedTranscriptPath,
           wakeDispatched,
-          historyId: historyRecord?.id ?? '',
+          historyId: archive.record?.id ?? '',
         },
         ...(syncOp ? { syncOp } : {}),
       };
@@ -3411,10 +3319,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /** Lists recent historical sessions for an agent (sanitizing absolute local disk paths to filenames). */
-  const listAgentSessionHistory = (
+  const listAgentSessionHistory = async (
     agentId: string,
-    queryOptions: { limit?: number } = {},
-  ): { agentId: string; history: AgentSessionHistoryItem[] } => {
+    queryOptions: { limit?: number; provider?: string } = {},
+  ): Promise<{ agentId: string; history: AgentSessionHistoryItem[] }> => {
     const safeId = assertValidAgentId(agentId);
     const existing = agentsRepository.getAgent(safeId);
     if (!existing) {
@@ -3423,6 +3331,17 @@ export function createAgentsService(options: AgentsServiceOptions) {
         statusCode: 404,
       });
     }
+    if (queryOptions.provider !== undefined) {
+      const spec = SUPPORTED_PROVIDER_SPEC_MAP.get(queryOptions.provider.trim().toLowerCase());
+      if (!spec) throw new AppError('不支持的目标引擎', { code: 'INVALID_PROVIDER', statusCode: 400 });
+      const candidates = await isProviderReadyForSwitch(spec.id, 'history')
+        ? await resumeCandidates(existing, spec.id, { listAll: true })
+        : [];
+      return {
+        agentId: safeId,
+        history: candidates.map(({ row, preview }) => ({ ...toPublicSessionHistoryItem(row), canResume: true, preview })),
+      };
+    }
     const rows = typeof agentsRepository.listAgentSessionHistory === 'function'
       ? agentsRepository.listAgentSessionHistory({
           agentId: safeId,
@@ -3430,9 +3349,21 @@ export function createAgentsService(options: AgentsServiceOptions) {
           limit: queryOptions.limit ?? 20,
         })
       : [];
+    const eligible = new Set<number>();
+    // Preserve unfiltered archive pagination and the latest resume hint for legacy clients.
+    const candidates = await Promise.all(SUPPORTED_PROVIDER_SPECS.map(async (spec) => {
+      if (queryOptions.limit !== undefined && !rows.some((row) => row.provider === spec.id)) return null;
+      const candidate = await findResumeCandidate(existing, spec.id);
+      return candidate && await isProviderReadyForSwitch(spec.id, 'resume') ? candidate : null;
+    }));
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      eligible.add(candidate.id);
+      if (queryOptions.limit === undefined && !rows.some((row) => row.id === candidate.id)) rows.push(candidate);
+    }
     return {
       agentId: safeId,
-      history: rows.map(toPublicSessionHistoryItem),
+      history: rows.map((row) => ({ ...toPublicSessionHistoryItem(row), canResume: eligible.has(row.id) })),
     };
   };
 
@@ -3514,7 +3445,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     await ensureAgentWorkspaceFiles({
       id: agent.id,
       name: agent.name,
-      role: agent.role,
+      isCoordinator: agent.isCoordinator,
       workspaceDir,
       avatarPokemonId: agent.avatarPokemonId,
     });
@@ -3602,85 +3533,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return { template };
   };
 
-  const createRoleTemplate = (input: CreateRoleTemplateInput): { template: AgentTemplateRecord } => {
-    const roleName = input.roleName?.trim() || '';
-    if (!roleName) {
-      throw new AppError('roleName is required', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
-    }
-    if (agentsRepository.getRoleTemplateByName(roleName)) {
-      throw new AppError(`Role template "${roleName}" already exists`, {
-        code: 'ROLE_TEMPLATE_ALREADY_EXISTS',
-        statusCode: 409,
-      });
-    }
-    const template = agentsRepository.createRoleTemplate({
-      roleName,
-      content: typeof input.content === 'string' ? input.content : '',
-      sortOrder: input.sortOrder,
-    });
-    broadcast({ type: 'agent_templates_updated' });
-    return { template };
-  };
-
-  const updateRoleTemplate = (
-    roleName: string,
-    patch: UpdateRoleTemplateInput,
-  ): { template: AgentTemplateRecord } => {
-    const cleanRoleName = roleName.trim();
-    if (!cleanRoleName) {
-      throw new AppError('roleName is required', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
-    }
-    const existing = agentsRepository.getRoleTemplateByName(cleanRoleName);
-    if (!existing) {
-      throw new AppError(`Role template "${cleanRoleName}" not found`, {
-        code: 'ROLE_TEMPLATE_NOT_FOUND',
-        statusCode: 404,
-      });
-    }
-
-    if (patch.newRoleName !== undefined) {
-      const nextRoleName = patch.newRoleName.trim();
-      if (!nextRoleName) {
-        throw new AppError('newRoleName cannot be empty', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
-      }
-      if (nextRoleName !== existing.roleName && agentsRepository.getRoleTemplateByName(nextRoleName)) {
-        throw new AppError(`Role template "${nextRoleName}" already exists`, {
-          code: 'ROLE_TEMPLATE_ALREADY_EXISTS',
-          statusCode: 409,
-        });
-      }
-    }
-
-    const updated = agentsRepository.updateRoleTemplate(cleanRoleName, patch);
-    if (!updated) {
-      throw new AppError(`Role template "${cleanRoleName}" not found`, {
-        code: 'ROLE_TEMPLATE_NOT_FOUND',
-        statusCode: 404,
-      });
-    }
-    broadcast({ type: 'agent_templates_updated' });
-    if (patch.newRoleName && patch.newRoleName.trim() !== cleanRoleName && patch.syncExistingAgents !== false) {
-      broadcast({ type: 'agents_updated' });
-    }
-    return { template: updated };
-  };
-
-  const deleteRoleTemplate = (roleName: string): { ok: true } => {
-    const cleanRoleName = roleName.trim();
-    if (!cleanRoleName) {
-      throw new AppError('roleName is required', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
-    }
-    const deleted = agentsRepository.deleteRoleTemplate(cleanRoleName);
-    if (!deleted) {
-      throw new AppError(`Role template "${cleanRoleName}" not found`, {
-        code: 'ROLE_TEMPLATE_NOT_FOUND',
-        statusCode: 404,
-      });
-    }
-    broadcast({ type: 'agent_templates_updated' });
-    return { ok: true };
-  };
-
   return {
     nodeId,
     agentsRoot,
@@ -3708,9 +3560,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
     writeAgentFile,
     listTemplates,
     updateGlobalTemplate,
-    createRoleTemplate,
-    updateRoleTemplate,
-    deleteRoleTemplate,
   };
 }
 

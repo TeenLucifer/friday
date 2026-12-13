@@ -18,6 +18,7 @@ export type PrepareEditorSyncInput = {
 
 export type PrepareEditorSyncResult = {
   available: boolean;
+  supportsJumpAck?: boolean;
   editor: EditorKind;
   command?: string;
   ipcAddress?: string;
@@ -36,6 +37,7 @@ export type EditorSyncSessionRecord = {
 export type EditorSyncClientMessage =
   | { type: 'attach'; syncSessionId: string; filePath?: string }
   | { type: 'jump'; filePath: string; line: number; origin?: 'preview'; rev?: string | number }
+  | { type: 'refresh'; filePath: string }
   | { type: 'detach' };
 
 export type EditorSyncServerMessage =
@@ -65,4 +67,5 @@ export type EditorSyncServerMessage =
       fileRev: string | null;
       seq: number;
     }
-  | { type: 'error'; code: string; message: string };
+  | { type: 'jumped'; rev: number | string; filePath: string; line: number }
+  | { type: 'error'; code: string; message: string; rev?: number | string };

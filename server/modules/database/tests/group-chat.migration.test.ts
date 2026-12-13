@@ -231,10 +231,10 @@ describe('group-chat SQLite migration from legacy schema', () => {
       // Seed local agents in `workbench_agents`
       db.prepare(`
         INSERT INTO workbench_agents (
-          id, node_id, name, role, provider, session_id, avatar_pokemon_id, status
+          id, node_id, name, is_coordinator, provider, session_id, avatar_pokemon_id, status
         ) VALUES
-          ('friday-high', 'local', '阿尔宙斯', '总控', 'agy', 'sid-friday-new', 493, 'active'),
-          ('worker-1', 'local', '工程 1 号', '后端', 'agy', 'sid-worker-1', 7, 'active')
+          ('friday-high', 'local', '阿尔宙斯', 1, 'agy', 'sid-friday-new', 493, 'active'),
+          ('worker-1', 'local', '工程 1 号', 0, 'agy', 'sid-worker-1', 7, 'active')
       `).run();
 
       // 1. Two historical session-keyed DMs for the SAME coordinator (`friday-high`) with user:local
@@ -378,9 +378,9 @@ describe('group-chat SQLite migration from legacy schema', () => {
       // Seed local coordinator (`win-friday`, role `总控`, node_id='local')
       db.prepare(`
         INSERT INTO workbench_agents (
-          id, node_id, name, role, provider, session_id, avatar_pokemon_id, status
+          id, node_id, name, is_coordinator, provider, session_id, avatar_pokemon_id, status
         ) VALUES
-          ('win-friday', 'local', '固拉多', '总控', 'agy', 'sid-win-coord', 383, 'active')
+          ('win-friday', 'local', '固拉多', 1, 'agy', 'sid-win-coord', 383, 'active')
       `).run();
 
       // 1. Misattributed legacy DM claiming `session:local:_friday:...` whose messages ALL came from remote node `node-mac`

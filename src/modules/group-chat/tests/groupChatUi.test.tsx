@@ -5552,7 +5552,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
       nodeId: 'local',
       name: 'mac 端 adas 算法',
       sessionId: '7d39597b',
-      role: '算法全栈',
+      isCoordinator: false,
       avatarPokemonId: 25,
     },
     {
@@ -5560,7 +5560,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
       nodeId: 'local',
       name: 'ADAS PM',
       sessionId: null,
-      role: '项目经理',
+      isCoordinator: false,
       avatarPokemonId: 384,
     },
     {
@@ -5568,7 +5568,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
       nodeId: 'node-win',
       name: 'YOLO 车道线训练',
       sessionId: 'sess-win-yolo',
-      role: '算法全栈',
+      isCoordinator: false,
       avatarPokemonId: 626,
     },
   ];
@@ -5849,7 +5849,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
             nodeId: 'local',
             name: localAlgoName,
             sessionId: 'sess-mac-algo',
-            role: '算法全栈',
+            isCoordinator: false,
             avatarPokemonId: 25,
           },
           {
@@ -5857,7 +5857,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
             nodeId: 'node-win',
             name: winAlgoName,
             sessionId: 'sess-win-algo',
-            role: '算法全栈',
+            isCoordinator: false,
             avatarPokemonId: 626,
           },
         ],
@@ -6034,7 +6034,7 @@ test('composer busyStatus prefers authoritative latest agent name from /api/agen
             nodeId: 'local',
             name: 'mac 端 adas 算法',
             sessionId: '7d39597b',
-            role: '算法全栈',
+            isCoordinator: false,
             avatarPokemonId: 25,
           },
         ],
@@ -6245,7 +6245,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: '星期五 · high',
       sessionId: 'sess-fri',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       status: 'active',
       alive: true,
@@ -6259,7 +6259,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: 'mac 端 adas 算法',
       sessionId: 'sess-adas-1',
-      role: '算法全栈',
+      isCoordinator: false,
       provider: 'agy',
       status: 'active',
       alive: false,
@@ -6273,7 +6273,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: 'ADAS PM',
       sessionId: 'sess-adas-2',
-      role: '项目经理',
+      isCoordinator: false,
       provider: 'claude',
       status: 'active',
       alive: false,
@@ -6287,7 +6287,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: '工程 1 号',
       sessionId: 'sess-eng-1',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       status: 'active',
       alive: true,
@@ -6301,7 +6301,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: '工程 2 号',
       sessionId: 'sess-eng-2',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       status: 'active',
       alive: false,
@@ -6315,7 +6315,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: '新人前端',
       sessionId: null,
-      role: '前端设计',
+      isCoordinator: false,
       provider: 'agy',
       status: 'active',
       alive: false,
@@ -6329,7 +6329,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: 'Win工作机',
       name: 'Win 训练专家',
       sessionId: null,
-      role: '算法全栈',
+      isCoordinator: false,
       provider: 'codex',
       status: 'active',
       alive: true,
@@ -6343,7 +6343,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
       nodeName: '本机',
       name: '已归档老员工',
       sessionId: null,
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'claude',
       status: 'archived',
       alive: false,
@@ -6529,9 +6529,9 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
   assert.ok(candidateButtons[2].textContent?.includes('Win 训练专家'));
   assert.equal(candidateButtons[2].getAttribute('data-candidate-status'), 'idle');
 
-  // 4. Filter by role (`前端设计`) finds unbound agent and clicking starts agent-keyed DM cleanly.
+  // 4. Filter by name finds unbound agent and clicking starts agent-keyed DM cleanly.
   const filterInput = within(popover).getByLabelText('筛选单聊成员');
-  fireEvent.change(filterInput, { target: { value: '前端设计' } });
+  fireEvent.change(filterInput, { target: { value: '新人前端' } });
   const unboundBtn = within(popover).getByTestId('chat-dm-candidate-local-unbound-new-dev-task');
   fireEvent.click(unboundBtn);
   await waitFor(() => {
@@ -6559,7 +6559,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
             nodeId: 'local',
             name: '宠物项圈PM',
             sessionId: 'sess-pet-pm',
-            role: '项目经理',
+            isCoordinator: false,
             workspaceDir: '/workbench/agents/pet-collar-pm',
             avatarPokemonId: 189,
             status: 'active',
@@ -6569,7 +6569,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
             nodeId: 'node-win',
             name: 'Win 算法 1 号',
             sessionId: 'sess-win-dev',
-            role: '算法全栈',
+            isCoordinator: false,
             workspaceDir: 'D:/workbench/agents/win-dev-1',
             avatarPokemonId: 445,
             status: 'active',
@@ -6811,7 +6811,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   });
 });
 
-test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 号 appears and custom-named coordinator is recognized', async () => {
+test('DM picker uses isCoordinator instead of friday- prefix so Win 工程 4 号 appears and custom-named coordinator is recognized', async () => {
   const agentIndex = buildAgentAvatarIndex([
     {
       id: 'chief-orchestrator',
@@ -6819,7 +6819,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
       nodeName: '本机',
       name: '大管家',
       sessionId: 'sess-chief',
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       status: 'active',
       alive: true,
@@ -6833,7 +6833,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
       nodeName: 'Win工作机',
       name: 'Win 工程 4 号',
       sessionId: 'sess-win-eng4',
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'codex',
       status: 'active',
       alive: true,
@@ -6847,7 +6847,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
       nodeName: '本机',
       name: 'friday 工程 3 号',
       sessionId: null,
-      role: '工程全栈',
+      isCoordinator: false,
       provider: 'agy',
       status: 'active',
       alive: false,
@@ -6861,7 +6861,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
       nodeName: 'Win工作机',
       name: '远端总控幽灵',
       sessionId: null,
-      role: '总控',
+      isCoordinator: true,
       provider: 'agy',
       status: 'active',
       alive: false,
@@ -6878,7 +6878,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
   const localEng3 = roster.dmCandidates.find((c) => c.agentId === 'friday-group-chat-a06f1a');
   const remoteGhost = roster.dmCandidates.find((c) => c.agentId === 'win-coord-ghost');
 
-  assert.ok(chief, 'custom-named local role === 总控 agent must appear');
+  assert.ok(chief, 'custom-named local isCoordinator agent must appear');
   assert.equal(chief.isOwner, true);
   assert.equal(chief.displayName, '大管家');
 
@@ -6890,7 +6890,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
   assert.ok(localEng3, 'local friday-* non-coordinator must appear with isOwner === false');
   assert.equal(localEng3.isOwner, false);
 
-  assert.ok(remoteGhost, 'remote peer role === 总控 agent must now appear in DM picker candidates');
+  assert.ok(remoteGhost, 'remote peer isCoordinator agent must now appear in DM picker candidates');
   assert.equal(remoteGhost.isOwner, true);
   assert.equal(remoteGhost.nodeId, 'node-win');
 
@@ -8683,7 +8683,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
       id: 'friday-high',
       nodeId: 'local',
       name: '星期五 · high',
-      role: '总控',
+      isCoordinator: true,
       status: 'active',
       sessionId: 'sess-friday-high',
       avatarPokemonId: 493,
@@ -8693,7 +8693,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
       id: 'eng-active',
       nodeId: 'local',
       name: '在职工程师',
-      role: '工程师',
+      isCoordinator: false,
       status: 'active',
       sessionId: 'sess-eng-active',
       avatarPokemonId: 7,
@@ -8703,7 +8703,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
       id: 'eng-archived',
       nodeId: 'local',
       name: '已归档前员工',
-      role: '工程师',
+      isCoordinator: false,
       status: 'archived',
       sessionId: 'sess-eng-archived',
       avatarPokemonId: 143,

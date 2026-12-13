@@ -178,9 +178,30 @@ test('real Neovim E2E: bidirectional jump, CursorMoved, edit->u->redo->:w BufMod
     assert.equal(savedEvt.type, 'saved');
     assert.ok(savedEvt.fileRev);
 
+    // Watch refresh: ordinary write, atomic replacement, wrong file, and no cursor movement.
+    const external = (label: string) => initialLines.map((line) => label + line).join('\n') + '\n';
+    fs.writeFileSync(fileA, external('external-'));
+    assert.equal(await bridge.refresh(syncSessionId, fileB), false);
+    assert.equal(await bridge.refresh(syncSessionId, outsideFile), false);
+    assert.equal(await bridge.refresh(syncSessionId, fileA), true);
+    assert.match(String(await helperRpc.request('nvim_get_current_line')), /^external-Line 11/);
+    fs.writeFileSync(fileA + '.tmp', external('atomic-'));
+    fs.renameSync(fileA + '.tmp', fileA);
+    ws.emit('message', JSON.stringify({ type: 'refresh', filePath: fileA }));
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (String(await helperRpc.request('nvim_get_current_line')).startsWith('atomic-')) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.match(String(await helperRpc.request('nvim_get_current_line')), /^atomic-Line 11/);
+
     // 4. Dirty buffer protection when switching to a Chinese + spaces path via jump
     await helperRpc.request('nvim_input', ['rZ']);
     await waitForMessage(ws, (m) => m.type === 'modified' && m.filePath === fileA && m.modified === true);
+
+    fs.writeFileSync(fileA, external('newer-'));
+    assert.equal(await bridge.refresh(syncSessionId, fileA), false);
+    assert.match(String(await helperRpc.request('nvim_get_current_line')), /^Ztomic-Line 11/);
+    assert.equal(fs.readFileSync(fileA, 'utf8'), external('newer-'));
 
     ws.messages.length = 0;
     ws.emit('message', JSON.stringify({ type: 'jump', filePath: fileB, line: 3, origin: 'preview', rev: 'r2' }));
@@ -194,6 +215,20 @@ test('real Neovim E2E: bidirectional jump, CursorMoved, edit->u->redo->:w BufMod
       [fileA],
     ]);
     assert.equal(fileABufModified, true, 'dirty buffer must be preserved via hidden=true when jumping to another file');
+
+    // Tree navigation without an explicit line must restore both cursor and edits.
+    ws.messages.length = 0;
+    ws.emit('message', JSON.stringify({ type: 'jump', filePath: fileA, line: 0, rev: 3 }));
+    const restored = await waitForMessage(ws, (m) => m.type === 'jumped' && m.rev === 3);
+    assert.deepEqual(restored, { type: 'jumped', rev: 3, filePath: fileA, line: 11 });
+    assert.equal(await helperRpc.request('nvim_eval', ['&modified']), 1);
+    assert.match(String(await helperRpc.request('nvim_get_current_line')), /^Z/);
+
+    ws.emit('message', JSON.stringify({ type: 'jump', filePath: fileB, line: 2, rev: 4 }));
+    ws.emit('message', JSON.stringify({ type: 'jump', filePath: fileA, line: 99, rev: 5 }));
+    await waitForMessage(ws, (m) => m.type === 'jumped' && m.rev === 5);
+    assert.deepEqual(ws.messages.filter((m) => m.type === 'jumped').map((m) => m.line), [11, 2, 15]);
+    assert.equal(await helperRpc.request('nvim_eval', ['&modified']), 1);
 
     // 5. Security: out-of-root file opened inside Neovim is silently ignored (never leaked to WS),
     //    and browser jump to out-of-root file returns PATH_OUTSIDE_ROOT error.

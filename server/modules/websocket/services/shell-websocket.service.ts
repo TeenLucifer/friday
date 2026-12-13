@@ -5,11 +5,10 @@ import path from 'node:path';
 import type { IPty } from 'node-pty';
 import { WebSocket } from 'ws';
 
-import { buildSilentHandoffPrompt } from '@/modules/agents/index.js';
 import { workbenchAgentsDb } from '@/modules/database/index.js';
 import { getProviderAdapter, readAgyConversationSummary } from '@/modules/providers/index.js';
 import { DEC_SYNC_QUERY } from '@/modules/websocket/services/dec2026-sync.service.js';
-import { schedulePromptInjectionWhenReady } from '@/modules/websocket/services/pty-dispatch.service.js';
+import { schedulePendingHandoff } from '@/modules/websocket/services/pty-dispatch.service.js';
 import {
   applyBrowserUserInputState,
   bindIndexedCodexShellSession,
@@ -253,45 +252,14 @@ export function maybeScheduleInteractivePendingHandoff(options: {
   }
   const repo = options.agentsRepository ?? workbenchAgentsDb;
   try {
-    const pending = repo.getPendingHandoff(cleanAgentId);
-    if (!pending.pendingHandoffPath || pending.pendingHandoffAttempts >= 1) {
-      return false;
-    }
-    if (!fs.existsSync(pending.pendingHandoffPath)) {
-      repo.clearPendingHandoff(cleanAgentId);
-      return false;
-    }
+    if (!schedulePendingHandoff(options.sessionEntry, cleanAgentId, options.provider, repo, options.timing)) return false;
     if (options.ws.readyState === WebSocket.OPEN) {
-      options.ws.send(
-        JSON.stringify({
-          type: 'output',
-          data: `\x1b[36m[FRIDAY] 检测到引擎切换交接摘要（${path.basename(pending.pendingHandoffPath)}），终端就绪后将自动加载上下文...\x1b[0m\r\n`,
-        }),
-      );
+      options.ws.send(JSON.stringify({
+        type: 'output',
+        data: '\x1b[36m[FRIDAY] 检测到引擎切换交接摘要，终端就绪后将读取原会话正文。\x1b[0m\r\n',
+      }));
     }
     options.sessionEntry.lastDispatchedAt = Date.now();
-    // Defer `consumePendingHandoff` into the readiness resolver so pre-delivery aborts (exit,
-    // hibernate, external lock, forceRestart) or active typing pauses never swallow the handoff.
-    schedulePromptInjectionWhenReady(
-      options.sessionEntry,
-      () => {
-        const consumed = repo.consumePendingHandoff(cleanAgentId, 1);
-        if (!consumed.consumed || !consumed.handoffPath || !fs.existsSync(consumed.handoffPath)) {
-          return null;
-        }
-        const agentRow = repo.getAgent(cleanAgentId);
-        const filenameMatch = path.basename(consumed.handoffPath).match(/^handoff-\d+-([a-z0-9_-]+)\.md$/i);
-        const fromProvider = filenameMatch?.[1] || 'previous-engine';
-        return buildSilentHandoffPrompt({
-          agentName: agentRow?.name || cleanAgentId,
-          fromProvider,
-          targetProvider: options.provider,
-          handoffPath: consumed.handoffPath,
-          workspaceDir: agentRow?.workspaceDir ?? null,
-        });
-      },
-      options.timing,
-    );
     return true;
   } catch {
     // Best-effort: isolated tests without initialized DB skip pending handoff cleanly.
@@ -416,19 +384,11 @@ export function handleShellConnection(
               ? verifiedAgent.sessionId
               : null;
 
-          if (!sessionId) {
-            if (authoritativeSid) {
-              effectiveSessionId = authoritativeSid;
-              effectiveHasSession = true;
-              effectiveMessage = {
-                ...data,
-                sessionId: authoritativeSid,
-                hasSession: true,
-                trackNewSession: false,
-              };
-              effectiveResumeSessionId = resolveResumeSessionId(effectiveMessage, dependencies);
-            }
-          } else if (authoritativeSid) {
+          if (verifiedAgent.sessionId && !authoritativeSid) {
+            ws.send(JSON.stringify({ type: 'error', code: 'AGENT_RESUME_UNAVAILABLE', message: '原会话 ID 无效' }));
+            return;
+          }
+          if (sessionId && authoritativeSid) {
             const matchesAuthoritative =
               authoritativeSid.toLowerCase() === sessionId.toLowerCase()
               || (Boolean(resumeSessionId) && authoritativeSid.toLowerCase() === resumeSessionId.toLowerCase());
@@ -446,7 +406,7 @@ export function handleShellConnection(
               );
               return;
             }
-          } else {
+          } else if (sessionId) {
             // DB sessionId is still null: accept an explicit sessionId ONLY if a live PTY owned by
             // this verified agent already carries that exact sessionId in memory (narrow bind window).
             verifiedLivePtyMatch = findManagedPtyByVerifiedAgent({
@@ -470,6 +430,13 @@ export function handleShellConnection(
               );
               return;
             }
+          }
+          if (authoritativeSid) {
+            // Native IDs (including non-UUID OpenCode IDs) need not be in the session index yet.
+            effectiveSessionId = authoritativeSid;
+            effectiveResumeSessionId = authoritativeSid;
+            effectiveHasSession = true;
+            effectiveMessage = { ...data, sessionId: authoritativeSid, hasSession: true, trackNewSession: false };
           }
         }
 
@@ -686,7 +653,7 @@ export function handleShellConnection(
             ? {
                 peerId: verifiedAgent.nodeId,
                 agentId: verifiedAgent.id,
-                role: verifiedAgent.role,
+                isCoordinator: verifiedAgent.isCoordinator,
                 provider: verifiedAgent.provider,
                 model: verifiedAgent.model,
                 reasoningEffort: verifiedAgent.reasoningEffort,

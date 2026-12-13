@@ -7,13 +7,15 @@ import { parseIncomingJsonObject } from '@/shared/utils.js';
 
 /**
  * Handles an authenticated `/editor-sync` WebSocket connection (local or proxied from a peer node).
- * Supports `attach`, `jump`, and `detach` client frames and streams `status`, `cursor`, `modified`,
+ * Supports `attach`, `jump`, `refresh`, and `detach` client frames and streams `status`, `cursor`, `modified`,
  * `saved`, and `error` server frames.
  */
 export function handleEditorSyncWebSocketConnection(
   ws: WebSocket,
   bridge: EditorSyncBridge,
 ): void {
+  // Await each jump in wire order, including asynchronous path validation.
+  let jumps = Promise.resolve();
   let activeSessionId: string | null = null;
   let detachCurrent: (() => void) | null = null;
 
@@ -62,6 +64,14 @@ export function handleEditorSyncWebSocketConnection(
       return;
     }
 
+    if (data.type === 'refresh') {
+      if (activeSessionId && typeof data.filePath === 'string') {
+        // Best effort only. A watch race must not disconnect a usable terminal.
+        await bridge.refresh(activeSessionId, data.filePath).catch(() => false);
+      }
+      return;
+    }
+
     if (data.type === 'jump') {
       if (!activeSessionId) {
         send({ type: 'error', code: 'SESSION_NOT_ATTACHED', message: 'Attach an editor sync session first' });
@@ -70,15 +80,20 @@ export function handleEditorSyncWebSocketConnection(
       const filePath = typeof data.filePath === 'string' ? data.filePath : '';
       const line = typeof data.line === 'number' && Number.isFinite(data.line) ? data.line : 1;
       const rev = typeof data.rev === 'string' || typeof data.rev === 'number' ? data.rev : undefined;
-      const result = await bridge.jump(activeSessionId, {
-        filePath,
-        line,
-        origin: 'preview',
-        rev,
+      const id = activeSessionId;
+      const attachment = detachCurrent;
+      jumps = jumps.then(async () => {
+        if (!attachment || attachment !== detachCurrent) return;
+        const result = await bridge.jump(id, { filePath, line, origin: 'preview', rev });
+        if (attachment !== detachCurrent) return;
+        if (!result.ok) {
+          send({ type: 'error', code: result.code, message: result.message, rev });
+        } else if (rev !== undefined) {
+          send({ type: 'jumped', filePath: result.filePath, line: result.line, rev });
+        }
+      }).catch(() => {
+        if (attachment === detachCurrent) send({ type: 'error', code: 'JUMP_FAILED', message: '文件跳转失败', rev });
       });
-      if (!result.ok) {
-        send({ type: 'error', code: result.code, message: result.message });
-      }
       return;
     }
 

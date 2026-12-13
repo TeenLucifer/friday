@@ -160,6 +160,14 @@ test('dispatchManagedPtySession pre-trusts Claude cwd and falls back from missin
     const staleId = 'aaaaaaaa-1111-2222-3333-444444444444';
     assert.equal(hasClaudeSessionTranscript(workspaceDir, staleId, { claudeConfigDir }), false);
 
+    // An explicit history selection must never be downgraded to --session-id.
+    assert.throws(() => dispatchManagedPtySession({
+      taskId: 'strict-resume', provider: 'claude', sessionId: staleId, requireResume: true,
+      prompt: 'resume', cwd: workspaceDir,
+    }, { ...baseDeps, resolveProviderSessionId: () => 'different-id' }), /原会话不可读/);
+    assert.equal(spawned.length, 0);
+    trustedDirs.length = 0;
+
     // Missing JSONL -> MUST NOT launch `--resume`; falls back to fresh `--session-id`.
     const fallbackResult = dispatchManagedPtySession(
       {
@@ -188,13 +196,14 @@ test('dispatchManagedPtySession pre-trusts Claude cwd and falls back from missin
     const resumedResult = dispatchManagedPtySession(
       {
         taskId: 'claude-resume-task',
+        requireResume: true,
         provider: 'claude',
         sessionId: validId,
         prompt: 'hello resumed',
         cwd: workspaceDir,
         timing: { submitDelayMs: 0, readySettleMs: 0, idleSettleMs: 5000, maxWaitMs: 5000, busyGraceMs: 0 },
       },
-      baseDeps,
+      { ...baseDeps, resolveProviderSessionId: () => 'wrong-id' },
     );
     assert.equal(resumedResult.status, 'created');
     assert.equal(resumedResult.sessionId, validId);

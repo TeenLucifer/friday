@@ -55,35 +55,6 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(service.updateGlobalTemplate(body.content));
   }));
 
-  router.post('/templates/roles', asyncHandler(async (request, response) => {
-    const body = readBody(request);
-    const result = service.createRoleTemplate({
-      roleName: typeof body.roleName === 'string' ? body.roleName : '',
-      content: typeof body.content === 'string' ? body.content : '',
-      sortOrder: typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
-        ? Math.floor(body.sortOrder)
-        : undefined,
-    });
-    response.status(201).json(result);
-  }));
-
-  router.put('/templates/roles/:roleName', asyncHandler(async (request, response) => {
-    const body = readBody(request);
-    const result = service.updateRoleTemplate(String(request.params.roleName), {
-      newRoleName: typeof body.newRoleName === 'string' ? body.newRoleName : undefined,
-      content: typeof body.content === 'string' ? body.content : undefined,
-      sortOrder: typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
-        ? Math.floor(body.sortOrder)
-        : undefined,
-      syncExistingAgents: typeof body.syncExistingAgents === 'boolean' ? body.syncExistingAgents : undefined,
-    });
-    response.json(result);
-  }));
-
-  router.delete('/templates/roles/:roleName', asyncHandler(async (request, response) => {
-    response.json(service.deleteRoleTemplate(String(request.params.roleName)));
-  }));
-
   router.get('/', asyncHandler(async (request, response) => {
     const queryOptions: ListAgentsQueryOptions = {};
     const scopeRaw = typeof request.query.scope === 'string' ? request.query.scope.trim().toLowerCase() : '';
@@ -93,9 +64,6 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     const includeArchivedRaw = request.query.includeArchived;
     if (includeArchivedRaw === '1' || includeArchivedRaw === 'true') {
       queryOptions.includeArchived = true;
-    }
-    if (typeof request.query.role === 'string' && request.query.role.trim()) {
-      queryOptions.role = request.query.role.trim();
     }
     if (typeof request.query.query === 'string' && request.query.query.trim()) {
       queryOptions.query = request.query.query.trim();
@@ -108,7 +76,6 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     const input: CreateAgentInput = {
       id: typeof body.id === 'string' ? body.id : undefined,
       name: typeof body.name === 'string' ? body.name : '',
-      role: typeof body.role === 'string' ? body.role : undefined,
       provider: typeof body.provider === 'string' ? body.provider : undefined,
       model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
       reasoningEffort:
@@ -153,7 +120,6 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     const body = readBody(request);
     const patch: UpdateAgentInput = {
       name: typeof body.name === 'string' ? body.name : undefined,
-      role: typeof body.role === 'string' ? body.role : undefined,
       provider: typeof body.provider === 'string' ? body.provider : undefined,
       model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
       reasoningEffort:
@@ -206,7 +172,12 @@ export function createAgentsRouter(service: AgentsService): express.Router {
         statusCode: 400,
       });
     }
+    const resumeHistoryId = body.resumeHistoryId;
+    if (resumeHistoryId !== undefined && (typeof resumeHistoryId !== 'string' || !/^[1-9]\d*$/.test(resumeHistoryId))) {
+      throw new AppError('无效的历史会话记录，请重新选择', { code: 'INVALID_RESUME_HISTORY_ID', statusCode: 400 });
+    }
     const result = await service.switchAgentProvider(String(request.params.agentId), {
+      resumeHistoryId,
       targetProvider,
       model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
       reasoningEffort:
@@ -223,7 +194,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
   router.get('/:agentId/session-history', asyncHandler(async (request, response) => {
     const rawLimit = typeof request.query.limit === 'string' ? Number.parseInt(request.query.limit, 10) : undefined;
     const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined;
-    const result = service.listAgentSessionHistory(String(request.params.agentId), { limit });
+    const provider = request.query.provider;
+    if (provider !== undefined && typeof provider !== 'string') {
+      throw new AppError('请选择一个目标引擎', { code: 'INVALID_PROVIDER', statusCode: 400 });
+    }
+    const result = await service.listAgentSessionHistory(String(request.params.agentId), { limit, provider });
     response.json(result);
   }));
 

@@ -78,7 +78,6 @@ export type AgentsContextValue = {
   isLoading: boolean;
   error: string | null;
   globalTemplate: AgentTemplateRecord | null;
-  roleTemplates: AgentTemplateRecord[];
   isLoadingTemplates: boolean;
   refreshTemplates: () => Promise<AgentTemplatesResponse | null>;
   membersByProjectKey: Record<string, ProjectMemberRecord[]>;
@@ -99,7 +98,6 @@ export type AgentsContextValue = {
     targetPokemonId?: number,
     nodeId?: string,
   ) => Promise<EvolveAgentResult>;
-  renameRoleGroup: (oldRole: string, newRole: string) => Promise<void>;
   refreshProjectMembers: (projectId: string, projectNodeId?: string) => Promise<ProjectMemberRecord[]>;
   addProjectMember: (
     projectId: string,
@@ -145,7 +143,7 @@ function deriveMembersMapFromAgents(agents: AgentRecord[]): Record<string, Proje
           id: agent.id,
           nodeId: normalizePeerId(agent.nodeId),
           name: agent.name,
-          role: agent.role,
+          isCoordinator: agent.isCoordinator,
           provider: agent.provider,
           sessionId: agent.sessionId,
           avatarPokemonId: agent.avatarPokemonId,
@@ -181,7 +179,7 @@ function hydrateMemberWithLiveAgent(
       id: liveAgent.id,
       nodeId: normalizePeerId(liveAgent.nodeId),
       name: liveAgent.name,
-      role: liveAgent.role,
+      isCoordinator: liveAgent.isCoordinator,
       provider: liveAgent.provider,
       sessionId: liveAgent.sessionId,
       avatarPokemonId: liveAgent.avatarPokemonId,
@@ -234,7 +232,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     rawAgentsRef.current = rawAgents;
   }, [rawAgents]);
   const [globalTemplate, setGlobalTemplate] = useState<AgentTemplateRecord | null>(null);
-  const [roleTemplates, setRoleTemplates] = useState<AgentTemplateRecord[]>([]);
   const [isLoadingTemplates, setIsLoadingTemplates] = useState(false);
   const [explicitMembersByKey, setExplicitMembersByKey] = useState<Record<string, ProjectMemberRecord[]>>({});
   const [isLoading, setIsLoading] = useState(false);
@@ -378,7 +375,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (response.status === 404 || response.status === 501) {
         if (mountedRef.current) {
           setGlobalTemplate(null);
-          setRoleTemplates([]);
         }
         return null;
       }
@@ -386,24 +382,16 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (contentType && !contentType.includes('json')) {
         if (mountedRef.current) {
           setGlobalTemplate(null);
-          setRoleTemplates([]);
         }
         return null;
       }
       const payload = await readApiJson<Partial<AgentTemplatesResponse>>(response);
       const nextGlobal = payload.globalTemplate ?? null;
-      const nextRoles = Array.isArray(payload.roleTemplates)
-        ? [...payload.roleTemplates].sort((a, b) => {
-            if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-            return a.roleName.localeCompare(b.roleName, 'zh-CN');
-          })
-        : [];
       if (mountedRef.current) {
         setGlobalTemplate(nextGlobal);
-        setRoleTemplates(nextRoles);
       }
       return nextGlobal
-        ? { globalTemplate: nextGlobal, roleTemplates: nextRoles }
+        ? { globalTemplate: nextGlobal }
         : null;
     } catch {
       return null;
@@ -1081,48 +1069,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     membersByProjectKeyRef.current = membersByProjectKey;
   }, [membersByProjectKey]);
 
-  const renameRoleGroup = useCallback(
-    async (oldRole: string, newRole: string): Promise<void> => {
-      const trimmedOld = oldRole.trim();
-      const trimmedNew = newRole.trim();
-      if (!trimmedOld || !trimmedNew || trimmedOld === trimmedNew) return;
-      const isTargetNodeOffline = (nodeId: string): boolean =>
-        offlineRemoteNodeIds.has(nodeId) || Boolean(nodesContext?.isNodeOffline?.(nodeId));
-      const targets = rawAgentsRef.current.filter((agent) => {
-        if ((agent.role.trim() || '其他') !== trimmedOld) return false;
-        const targetNode = normalizePeerId(agent.nodeId, selfPeerId);
-        return !isTargetNodeOffline(targetNode);
-      });
-      if (targets.length === 0) return;
-
-      const updatedTargetKeys = new Set(
-        targets.map((agent) => `${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`),
-      );
-
-      await Promise.allSettled(
-        targets.map((agent) => {
-          const targetNode = normalizePeerId(agent.nodeId, selfPeerId);
-          return api.agents.update(
-            agent.id,
-            { role: trimmedNew },
-            isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
-          );
-        }),
-      );
-      if (mountedRef.current) {
-        setRawAgents((prev) =>
-          prev.map((agent) => {
-            const key = `${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`;
-            return updatedTargetKeys.has(key) ? { ...agent, role: trimmedNew } : agent;
-          }),
-        );
-      }
-      await refreshAgents();
-      void refreshTemplates();
-    },
-    [nodesContext, offlineRemoteNodeIds, refreshAgents, refreshTemplates, selfPeerId],
-  );
-
   const refreshProjectMembers = useCallback(
     async (projectId: string, projectNodeId?: string): Promise<ProjectMemberRecord[]> => {
       const targetNode = normalizePeerId(projectNodeId, selfPeerId);
@@ -1269,7 +1215,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       isLoading,
       error,
       globalTemplate,
-      roleTemplates,
       isLoadingTemplates,
       refreshTemplates,
       membersByProjectKey,
@@ -1282,7 +1227,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       deleteAgent,
       toggleEverstone,
       evolveAgent,
-      renameRoleGroup,
       refreshProjectMembers,
       addProjectMember,
       removeProjectMember,
@@ -1305,9 +1249,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       refreshProjectMembers,
       refreshTemplates,
       removeProjectMember,
-      renameRoleGroup,
       resetAgentSession,
-      roleTemplates,
       switchAgentProvider,
       toggleEverstone,
       updateAgent,

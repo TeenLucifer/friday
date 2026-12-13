@@ -15,9 +15,27 @@ vi.mock('@/shared/utils', async (importOriginal) => {
   };
 });
 
-function setup(selection = 'selected terminal text', readOnly = false, sessionKey = 'sess-1') {
+function setup(
+  selection = 'selected terminal text',
+  readOnly = false,
+  sessionKey = 'sess-1',
+  pasteMode?: { bracketedPasteMode?: boolean; ignoreBracketedPasteMode?: boolean },
+) {
   const containerRef = createRef<HTMLDivElement>();
-  const terminal = { getSelection: () => selection, paste: vi.fn(), selectAll: vi.fn(), clear: vi.fn(), focus: vi.fn(), options: { disableStdin: readOnly } };
+  const terminal = {
+    getSelection: () => selection,
+    paste: vi.fn(),
+    selectAll: vi.fn(),
+    clear: vi.fn(),
+    focus: vi.fn(),
+    modes: { bracketedPasteMode: Boolean(pasteMode?.bracketedPasteMode) },
+    options: {
+      disableStdin: readOnly,
+      ...(pasteMode?.ignoreBracketedPasteMode !== undefined
+        ? { ignoreBracketedPasteMode: pasteMode.ignoreBracketedPasteMode }
+        : {}),
+    },
+  };
   const terminalRef = { current: terminal as unknown as Terminal | null };
   const app = render(
     <>
@@ -202,4 +220,142 @@ test('171 native paste event intercepts multiline text before xterm writes, lets
   fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
   expect(terminal.paste).toHaveBeenCalledTimes(1);
   expect(terminal.paste).toHaveBeenCalledWith('cmd-1\r\ncmd-2');
+});
+
+test('bracketedPasteMode bypasses confirmation for normal multiline paste on keyboard & right-click without adding Enter, while preserving image/read-only/session checks', async () => {
+  const { open, terminal, containerRef, rerender, terminalRef } = setup('', false, 'sess-bp-1', {
+    bracketedPasteMode: true,
+  });
+
+  const dispatchPaste = (text: string, files: File[] = []) => {
+    const evt = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(evt, 'clipboardData', {
+      value: {
+        files,
+        items: files.map((f) => ({ kind: 'file', type: f.type, getAsFile: () => f })),
+        getData: (type: string) => (type === 'text/plain' ? text : ''),
+      },
+    });
+    act(() => {
+      containerRef.current!.dispatchEvent(evt);
+    });
+    return evt;
+  };
+
+  // 1. Native keyboard paste of normal multiline text (with tabs & Chinese) -> single terminal.paste, no dialog, no extra Enter
+  const payload = '第一行\n\t第二行\r\n第三行';
+  const evt = dispatchPaste(payload);
+  expect(evt.defaultPrevented).toBe(true);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(terminal.paste).toHaveBeenCalledTimes(1);
+  expect(terminal.paste).toHaveBeenCalledWith(payload);
+
+  // 2. Right-click paste of normal multiline text -> single terminal.paste, no dialog, no extra Enter
+  navigator.clipboard.readText = vi.fn(async () => 'alpha\nbeta');
+  open();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
+  });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(terminal.paste).toHaveBeenCalledTimes(2);
+  expect(terminal.paste).toHaveBeenLastCalledWith('alpha\nbeta');
+
+  // 3. Image paste still passes through untouched even under bracketedPasteMode
+  const imgFile = new File(['png'], 'shot.png', { type: 'image/png' });
+  const imgEvt = dispatchPaste('img\ncaption', [imgFile]);
+  expect(imgEvt.defaultPrevented).toBe(false);
+  expect(terminal.paste).toHaveBeenCalledTimes(2);
+
+  // 4. Session change during async right-click clipboard read still discards paste
+  let resolveClipboard!: (value: string) => void;
+  navigator.clipboard.readText = () => new Promise((resolve) => { resolveClipboard = resolve; });
+  open();
+  fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
+  rerender(
+    <>
+      <div ref={containerRef} />
+      <ShellContextMenu containerRef={containerRef} terminalRef={terminalRef} sessionKey="sess-bp-2" />
+    </>,
+  );
+  await act(async () => { resolveClipboard('stale\nmultiline'); });
+  expect(terminal.paste).toHaveBeenCalledTimes(2);
+
+  // 5. Read-only terminal blocks both keyboard and right-click paste even under bracketedPasteMode
+  terminal.options.disableStdin = true;
+  const roEvt = dispatchPaste('ro-1\nro-2');
+  expect(roEvt.defaultPrevented).toBe(false);
+  expect(terminal.paste).toHaveBeenCalledTimes(2);
+});
+
+test('bracketedPasteMode still requires confirmation when text contains unsafe control chars or ignoreBracketedPasteMode is enabled', async () => {
+  const { open, terminal, containerRef } = setup('', false, 'sess-ctrl', {
+    bracketedPasteMode: true,
+  });
+
+  const dispatchPaste = (text: string) => {
+    const evt = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(evt, 'clipboardData', {
+      value: {
+        files: [],
+        items: [],
+        getData: (type: string) => (type === 'text/plain' ? text : ''),
+      },
+    });
+    act(() => {
+      containerRef.current!.dispatchEvent(evt);
+    });
+    return evt;
+  };
+
+  // ESC bracket-escape sequence (\x1b[201~), 8-bit CSI (\x9b), and single-line ESC must ALL require confirmation
+  // and strip unsafe control chars on confirm so xterm's bracketed paste wrapper can never be closed early.
+  const controlCases: Array<[string, string]> = [
+    ['safe\x1b[201~\nrm -rf /', 'safe\nrm -rf /'],
+    ['safe\x9b201~\necho pwn', 'safe\necho pwn'],
+    ['\x1b[20\x1b[201~1~nested\x1b[200~\nnext', 'nested\nnext'],
+    ['single\x1b[201~echo pwn', 'singleecho pwn'],
+  ];
+  for (const [payload, expectedSanitized] of controlCases) {
+    terminal.paste.mockClear();
+    const evt = dispatchPaste(payload);
+    expect(evt.defaultPrevented).toBe(true);
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(screen.getByTestId('shell-multiline-paste-confirm')).toBeTruthy();
+    expect(screen.getByTestId('shell-multiline-paste-preview').textContent).toBe(expectedSanitized);
+    fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
+    expect(terminal.paste).toHaveBeenCalledTimes(1);
+    expect(terminal.paste).toHaveBeenCalledWith(expectedSanitized);
+    expect(expectedSanitized).not.toMatch(/\x1b|\x9b/);
+    expect(screen.queryByTestId('shell-multiline-paste-confirm')).toBeNull();
+  }
+
+  // Control-char-only payload writes nothing even if user clicks confirm
+  terminal.paste.mockClear();
+  dispatchPaste('\x1b[201~\x03');
+  fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
+  expect(terminal.paste).not.toHaveBeenCalled();
+
+  // Right-click paste with ESC control char also requires confirmation and strips controls on confirm
+  terminal.paste.mockClear();
+  navigator.clipboard.readText = vi.fn(async () => 'line1\x1b[201~\nline2');
+  open();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
+  });
+  expect(terminal.paste).not.toHaveBeenCalled();
+  expect(screen.getByTestId('shell-multiline-paste-confirm')).toBeTruthy();
+  fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
+  expect(terminal.paste).toHaveBeenCalledTimes(1);
+  expect(terminal.paste).toHaveBeenCalledWith('line1\nline2');
+
+  // ignoreBracketedPasteMode: true forces confirmation even for normal multiline text
+  terminal.paste.mockClear();
+  terminal.options.ignoreBracketedPasteMode = true;
+  const ignoredEvt = dispatchPaste('plain-1\nplain-2');
+  expect(ignoredEvt.defaultPrevented).toBe(true);
+  expect(terminal.paste).not.toHaveBeenCalled();
+  expect(screen.getByTestId('shell-multiline-paste-confirm')).toBeTruthy();
+  fireEvent.click(screen.getByTestId('shell-multiline-paste-confirm-confirm'));
+  expect(terminal.paste).toHaveBeenCalledTimes(1);
+  expect(terminal.paste).toHaveBeenCalledWith('plain-1\nplain-2');
 });

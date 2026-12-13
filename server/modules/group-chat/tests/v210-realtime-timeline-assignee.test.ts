@@ -125,7 +125,7 @@ describe('v3.0.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02/B25/B27)
       const created = await agentsService.createAgent({
         id: 'agent-b04',
         name: '小火龙',
-        role: '工程全栈',
+        isCoordinator: false,
         skipSessionBootstrap: true,
       });
       await agentsService.updateAgent(created.id, { name: '火恐龙' });
@@ -161,14 +161,14 @@ describe('v3.0.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02/B25/B27)
       await agentsService.createAgent({
         id: 'eng-active',
         name: '工程 1 号',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'claude',
         skipSessionBootstrap: true,
       });
       await agentsService.createAgent({
         id: 'eng-to-archive',
         name: '临时工',
-        role: '工程全栈',
+        isCoordinator: false,
         provider: 'codex',
         sessionId: 'sess-temp-1',
         skipSessionBootstrap: true,
@@ -482,7 +482,7 @@ describe('v3.0.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02/B25/B27)
       await agentsService.createAgent({
         id: '_friday',
         name: '节点C星期五',
-        role: '总控',
+        isCoordinator: true,
         skipSessionBootstrap: true,
       });
 
@@ -824,7 +824,7 @@ describe('v3.0.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02/B25/B27)
               ownerPeerId: 'peer-xiaoxin',
               agentId: '_friday',
               name: '骑拉帝纳',
-              role: '总控',
+              isCoordinator: true,
               provider: 'claude',
               sessionId: 'sess-giratina',
               avatarPokemonId: 487,
@@ -845,7 +845,7 @@ describe('v3.0.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02/B25/B27)
               ownerPeerId: 'peer-xiaoxin',
               agentId: 'win-dev',
               name: '固拉多',
-              role: '工程全栈',
+              isCoordinator: false,
               provider: 'codex',
               sessionId: 'sess-groudon',
               avatarPokemonId: 383,

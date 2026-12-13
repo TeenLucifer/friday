@@ -42,7 +42,7 @@ import {
   type TaskCloseMode,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { authenticatedFetch, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
+import { api, authenticatedFetch, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
   isCoordinatorTaskId,
@@ -377,7 +377,7 @@ export default function TaskDetailDrawer({
     const collected: Array<{
       id: string;
       name: string;
-      role: string;
+      isCoordinator: boolean;
       nodeId: string;
       nodeName?: string;
       sessionId: string | null;
@@ -396,7 +396,7 @@ export default function TaskDetailDrawer({
       collected.push({
         id: member.agentId,
         name: fromPool?.name ?? sameNodeEmbedded?.name ?? member.agentId,
-        role: fromPool?.role?.trim() || sameNodeEmbedded?.role?.trim() || '成员',
+        isCoordinator: fromPool?.isCoordinator ?? sameNodeEmbedded?.isCoordinator ?? false,
         nodeId: normalizedMemberNode,
         nodeName: fromPool?.nodeName ?? nodeNameById.get(normalizedMemberNode),
         sessionId: fromPool?.sessionId ?? sameNodeEmbedded?.sessionId ?? null,
@@ -487,7 +487,7 @@ export default function TaskDetailDrawer({
             resolvedNodeName,
             platformByNodeId.get(normalizedOptNode),
           ),
-          badge: opt.role || undefined,
+          badge: opt.isCoordinator ? '总控' : undefined,
         };
       }),
     [assigneeOptions, duplicateAssigneeNames, nodeNameById, platformByNodeId, resolveAgentNodeLabel, selfPeerId],
@@ -527,7 +527,7 @@ export default function TaskDetailDrawer({
             resolvedNodeName,
             platformByNodeId.get(normalizedAgentNode),
           ),
-          badge: agent.role?.trim() || '成员',
+          badge: agent.isCoordinator ? '总控' : undefined,
         };
       }),
     [formatAgentOptionLabel, nodeNameById, platformByNodeId, selfPeerId, unboundAgents],
@@ -886,10 +886,34 @@ export default function TaskDetailDrawer({
     };
   }, [activeMembers, agentByCompositeKey, resolveSameNodeEmbeddedAgent, selfPeerId]);
 
+  // Replicated summaries omit filesystem paths. Fetch only the open drawer's owner, never every peer.
+  const needsRemoteDocs = isTopLevelProject && !isFriday && !task.taskDir
+    && isRemoteNode(taskNodeId, selfPeerId) && !isNodeOffline && !hidden;
+  // Retain only the owner's document metadata, without overwriting live task fields with a late response.
+  const [remoteDocs, setRemoteDocs] = useState<Pick<ExtendedWorkbenchTask, 'id' | 'nodeId' | 'taskDir' | 'files'> | null>(null);
+  useEffect(() => {
+    if (!needsRemoteDocs) return;
+    let cancelled = false;
+    void api.tasks.get(task.id, taskNodeId)
+      .then((response) => readApiJson<{ task: ExtendedWorkbenchTask }>(response))
+      .then(({ task: owner }) => {
+        if (cancelled || owner?.id !== task.id || owner.nodeId !== taskNodeId || owner.parentId
+          || !owner.taskDir || !Array.isArray(owner.files)) return;
+        setRemoteDocs({ id: owner.id, nodeId: owner.nodeId, taskDir: owner.taskDir, files: owner.files });
+      })
+      .catch(() => {
+        // The peer may have disconnected. Never guess a local path for a remote document.
+        if (!cancelled) setRemoteDocs(null);
+      });
+    return () => { cancelled = true; };
+  }, [needsRemoteDocs, task.id, taskNodeId]);
+
+  const documents = needsRemoteDocs && remoteDocs?.id === task.id && remoteDocs.nodeId === taskNodeId
+    ? remoteDocs : task;
   const rootDocFiles = useMemo(() => {
     const isCoordinator = isCoordinatorTaskId(task.id);
     const seenPaths = new Set<string>();
-    const filtered = (task.files ?? []).filter((file) => {
+    const filtered = (documents.files ?? []).filter((file) => {
       const normalizedRel = (file.relativePath || file.name || '')
         .replace(/\\/g, '/')
         .replace(/^\/+/, '');
@@ -897,7 +921,7 @@ export default function TaskDetailDrawer({
       const lowerName = (file.name || normalizedRel).toLowerCase();
       if (lowerName === 'task.yaml') return false;
       if (!isCoordinator && lowerName === 'agents.md') return false;
-      const pathKey = normalizePathKey(file.path);
+      const pathKey = /^[a-z]:[\\/]/i.test(file.path) ? normalizePathKey(file.path) : file.path;
       if (!pathKey || seenPaths.has(pathKey)) return false;
       seenPaths.add(pathKey);
       return true;
@@ -905,11 +929,12 @@ export default function TaskDetailDrawer({
     const getRank = (name: string) => {
       const lower = name.toLowerCase();
       if (lower === 'readme.md') return 0;
-      if (lower === 'summary.md') return 1;
-      return 2;
+      if (name === 'memory.md') return 1;
+      if (lower === 'summary.md') return 2;
+      return 3;
     };
     return filtered.sort((a, b) => getRank(a.name) - getRank(b.name) || a.name.localeCompare(b.name, 'zh-CN'));
-  }, [task.files, task.id]);
+  }, [documents.files, task.id]);
 
   const subtaskTerminalTarget = useMemo(() => {
     if (isTopLevelProject) return null;
@@ -1606,7 +1631,8 @@ export default function TaskDetailDrawer({
                             <button
                               key={file.path}
                               type="button"
-                              title={file.relativePath || file.name}
+                              disabled={isNodeOffline}
+                              title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : file.relativePath || file.name}
                               onClick={() => workspaceActions.openTaskFile(file.path, taskNodeId)}
                               className="flex min-h-[49px] w-full items-center justify-between gap-3 px-1.5 text-left text-[14.5px] text-foreground transition-colors hover:bg-[var(--surface-hover)]"
                             >
@@ -1656,7 +1682,8 @@ export default function TaskDetailDrawer({
                 {/* Tab 3: 产物 */}
                 {effectiveActiveTab === 'artifacts' && (
                   <TaskArtifactsSection
-                    task={task}
+                    task={documents === task ? task : { ...task, taskDir: documents.taskDir }}
+                    rootDocFiles={rootDocFiles}
                     taskNodeId={taskNodeId}
                     isTopLevelProject={isTopLevelProject}
                     availableRepos={availableRepos}

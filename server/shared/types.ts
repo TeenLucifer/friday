@@ -1456,17 +1456,10 @@ export type AgentAssignedTaskSummary = {
   updatedAt: string;
 };
 
-/** Kind of persisted Agent prompt template (`workbench_agent_templates.kind`). */
-export type AgentTemplateKind = 'global' | 'role';
-
-/** Two-layer Agent `AGENTS.md` template stored in `workbench_agent_templates`. */
+/** Single editable employee template. */
 export type AgentTemplateRecord = {
   id: string;
-  kind: AgentTemplateKind;
-  roleName: string;
   content: string;
-  sortOrder: number;
-  agentCount?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -1474,7 +1467,6 @@ export type AgentTemplateRecord = {
 /** Response returned by `GET /api/agents/templates`. */
 export type AgentTemplatesPayload = {
   globalTemplate: AgentTemplateRecord;
-  roleTemplates: AgentTemplateRecord[];
 };
 
 /** Canonical evolution trigger category normalized from official Pokémon evolution chains. */
@@ -1492,7 +1484,7 @@ export type WorkbenchAgentDbRecord = {
   id: string;
   nodeId: string;
   name: string;
-  role: string;
+  isCoordinator: boolean;
   provider: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -1539,7 +1531,7 @@ export type ProjectMemberRecord = {
     id: string;
     nodeId: string;
     name: string;
-    role: string;
+    isCoordinator: boolean;
     provider: string;
     sessionId: string | null;
     avatarPokemonId: number | null;

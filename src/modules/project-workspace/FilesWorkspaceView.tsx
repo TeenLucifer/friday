@@ -12,10 +12,6 @@ import {
   type OpenWorkspaceFileRequest,
   type WorkspaceFileReturnTarget,
 } from '@/modules/project-workspace/filesWorkspaceNav';
-import {
-  useEditorTerminalSync,
-  type EditorSyncState,
-} from '@/modules/project-workspace/hooks/useEditorTerminalSync';
 import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 
 function extractFileName(filePath: string): string {
@@ -47,16 +43,13 @@ function remapWorkspaceFilePath(
   return null;
 }
 
-export type FilesWorkspaceViewProps = {
+type FilesWorkspaceViewProps = {
+  isActive?: boolean;
   onReturnToSource?: (target: WorkspaceFileReturnTarget) => void;
 };
 
-/**
- * Unified read-only Files page (`FRIDAY v3.5.0`):
- * Hosts `FileReadOnlyViewer`, independent single-file `useNodeFileTreeWatch` (works even when the left tree is collapsed),
- * and bidirectional Neovim / Vim fallback sync via `useEditorTerminalSync`.
- */
-function FilesWorkspaceView({ onReturnToSource }: FilesWorkspaceViewProps) {
+/* The Files dock keeps this viewer mounted across panel switches and owns tree navigation. */
+function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspaceViewProps) {
   const { nodes, activeNodeId, selfPeerId, getNodeLabel } = useNodes();
   // StrictMode-safe initialization: only pure `peek` during render; consume after commit by requestId in useEffect.
   const [activeRequest, setActiveRequest] = useState<OpenWorkspaceFileRequest | null>(
@@ -152,7 +145,7 @@ function FilesWorkspaceView({ onReturnToSource }: FilesWorkspaceViewProps) {
       if (!nextPath || nextPath === activeFilePath) return;
       setActiveRequest((prev) =>
         prev
-          ? { ...prev, filePath: nextPath, fileName: extractFileName(nextPath) }
+          ? { ...prev, filePath: nextPath, fileName: extractFileName(nextPath), line: undefined }
           : prev,
       );
     };
@@ -164,7 +157,7 @@ function FilesWorkspaceView({ onReturnToSource }: FilesWorkspaceViewProps) {
     };
   }, [activeFilePath, resolvedNodeId, selfPeerId]);
 
-  const handleRequestReload = useCallback(() => {
+  const handleFileWatchChanged = useCallback(() => {
     setReloadToken((prev) => prev + 1);
   }, []);
 
@@ -184,34 +177,11 @@ function FilesWorkspaceView({ onReturnToSource }: FilesWorkspaceViewProps) {
     [],
   );
 
-  const {
-    syncState,
-    openInTerminal,
-    toggleFollow,
-    notifyFileLoaded,
-    shouldSuppressWatchReload,
-  } = useEditorTerminalSync({
-    nodeId: resolvedNodeId,
-    selfPeerId,
-    activeFilePath,
-    onRequestReload: handleRequestReload,
-    onEditorFileChanged: handleEditorFileChanged,
-  });
-
   // Independent single-file watcher: stays active even when the left sidebar file tree is collapsed (`paths: []`).
   const watchedFiles = useMemo(
     () => (activeFilePath ? [activeFilePath] : []),
     [activeFilePath],
   );
-  const handleFileWatchChanged = useCallback(
-    (changedPaths: string[]) => {
-      if (!activeFilePath) return;
-      if (shouldSuppressWatchReload(changedPaths, activeFilePath)) return;
-      setReloadToken((prev) => prev + 1);
-    },
-    [activeFilePath, shouldSuppressWatchReload],
-  );
-
   useNodeFileTreeWatch({
     nodeId: resolvedNodeId,
     selfPeerId,
@@ -220,30 +190,12 @@ function FilesWorkspaceView({ onReturnToSource }: FilesWorkspaceViewProps) {
     onChange: handleFileWatchChanged,
   });
 
-  const handleLoaded = useCallback(
-    (info: { filePath: string; fileRev: string | null; lineCount: number }) => {
-      notifyFileLoaded({ filePath: info.filePath, fileRev: info.fileRev });
-    },
-    [notifyFileLoaded],
-  );
-
   const handleBack = useCallback(() => {
     if (!returnTarget) return;
     const target = returnTarget;
     setReturnTarget(null);
     onReturnToSource?.(target);
   }, [onReturnToSource, returnTarget]);
-
-  const effectiveSyncState = useMemo<EditorSyncState>(() => {
-    if (syncState.activeLine !== null || !activeRequest?.line) {
-      return syncState;
-    }
-    return {
-      ...syncState,
-      activeLine: activeRequest.line,
-      activeFilePath: activeRequest.filePath,
-    };
-  }, [activeRequest?.filePath, activeRequest?.line, syncState]);
 
   const viewerFile = useMemo(() => {
     if (!activeRequest?.filePath) return null;
@@ -297,10 +249,11 @@ function FilesWorkspaceView({ onReturnToSource }: FilesWorkspaceViewProps) {
         backLabel={returnTarget?.label ?? null}
         onBack={returnTarget ? handleBack : undefined}
         reloadToken={reloadToken}
-        onLoaded={handleLoaded}
-        syncState={effectiveSyncState}
-        onToggleFollow={toggleFollow}
-        onOpenInTerminal={openInTerminal}
+        primaryEditor
+        isActive={isActive}
+        requestId={activeRequest?.requestId}
+        targetLine={activeRequest?.fromEditorSync ? undefined : activeRequest?.line}
+        onEditorFileChanged={handleEditorFileChanged}
       />
     </div>
   );

@@ -11,6 +11,7 @@ import {
   COORDINATOR_TASK_ID,
   PTY_BUFFER_LIMIT_BYTES,
 } from '@shared/protocol.js';
+import { syncAgentLocalSkills } from '@/modules/agents/index.js';
 import {
   FRIDAY_ACTOR_TOKEN_ENV,
   getOrCreateLocalDispatchToken,
@@ -31,6 +32,7 @@ import {
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
 import {
+  hasClaudeSessionTranscript,
   startClaudeSessionDriftTracker,
 } from '@/modules/websocket/services/claude-project-trust.js';
 import {
@@ -66,7 +68,7 @@ import {
   type ShellWebSocketDependencies,
 } from '@/modules/websocket/services/shell-command-builder.js';
 import { buildAugmentedCliEnv, getPathEnvKey } from '@/shared/cli-paths.js';
-import { stripAnsiSequences } from '@/shared/utils.js';
+import { findApplicationRoot, getModuleDirectory, stripAnsiSequences } from '@/shared/utils.js';
 import { registerShellBusySessionReaders } from '@/shared/websocket-bridge.js';
 
 export const BRACKETED_PASTE_START = '\x1b[200~';
@@ -111,6 +113,9 @@ export type PtySessionEntry = {
   providerSessionId: string | null;
   pendingClaudeSessionId: string | null;
   sessionIdPrefix: string | null;
+  codexLaunchDirectory?: string;
+  requiresCodexTitle?: boolean;
+  canBindFreshCodexId?: (id: string) => boolean;
   resolveCodexSessionIdPrefix?: (prefix: string) => string | null;
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   readPiSessionBusy?: ReadPiSessionBusyFn;
@@ -436,6 +441,7 @@ export function bindProviderSession(
   options?: { allowRebind?: boolean },
 ): void {
   if (session.providerSessionId === nativeId) return;
+  if (!session.providerSessionId && session.canBindFreshCodexId && !session.canBindFreshCodexId(nativeId)) return;
   if (session.providerSessionId && session.agentId && !options?.allowRebind) {
     // Single-session invariant for agent-owned PTYs: once first-bound, late or spurious
     // session IDs must not silently rebind the live PTY unless explicitly permitted (e.g.
@@ -537,6 +543,7 @@ export function bindIndexedCodexShellSession(nativeId: string): void {
   for (const session of ptySessionsMap.values()) {
     if (
       session.provider === 'codex'
+      && !session.canBindFreshCodexId
       && session.sessionIdPrefix
       && nativeId.startsWith(session.sessionIdPrefix)
       && (session.sessionIdPrefix === nativeId
@@ -594,7 +601,7 @@ function normalizeComparableProvider(raw: string | null | undefined): string {
 export type VerifiedShellAgent = {
   id: string;
   nodeId: string;
-  role: string;
+  isCoordinator: boolean;
   provider: string;
   sessionId: string | null;
   workspaceDir: string | null;
@@ -616,6 +623,14 @@ export type VerifyShellAgentResult =
         | 'provider_mismatch'
         | 'cwd_mismatch';
     };
+
+function lookupAgent(id: string, getAgentById: ShellWebSocketDependencies['getAgentById']) {
+  try {
+    return getAgentById ? getAgentById(id) : workbenchAgentsDb.getAgent(id);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Verifies an explicit `/shell` `init` agent identity against the local node's authoritative
@@ -650,15 +665,7 @@ export function verifyAgentIdentityForShellInit(options: {
     return { status: 'rejected', reason: 'node_mismatch' };
   }
 
-  let agentRecord: ReturnType<NonNullable<ShellWebSocketDependencies['getAgentById']>> = null;
-  try {
-    agentRecord = options.getAgentById
-      ? options.getAgentById(cleanAgentId)
-      : workbenchAgentsDb.getAgent(cleanAgentId);
-  } catch {
-    agentRecord = null;
-  }
-
+  const agentRecord = lookupAgent(cleanAgentId, options.getAgentById);
   if (!agentRecord || !agentRecord.id?.trim()) {
     return { status: 'rejected', reason: 'not_found' };
   }
@@ -711,7 +718,7 @@ export function verifyAgentIdentityForShellInit(options: {
     agent: {
       id: agentRecord.id.trim(),
       nodeId: agentNodeId === 'local' ? localNodeId : agentNodeId,
-      role: agentRecord.role?.trim() || (agentRecord.id.trim() === COORDINATOR_TASK_ID ? '总控' : 'member'),
+      isCoordinator: agentRecord.isCoordinator ?? (agentRecord.id.trim() === COORDINATOR_TASK_ID),
       provider: agentProvider || requestedProvider,
       sessionId: normalizedSessionId,
       workspaceDir: agentRecord.workspaceDir?.trim() || null,
@@ -1093,7 +1100,7 @@ export function resolveAuthoritativeAgentForShell(options: {
 }): {
   peerId: string;
   agentId: string;
-  role: string;
+  isCoordinator: boolean;
   provider?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -1117,7 +1124,7 @@ export function resolveAuthoritativeAgentForShell(options: {
         return {
           peerId: custom.nodeId?.trim() && custom.nodeId !== 'local' ? custom.nodeId.trim() : peerId,
           agentId: custom.id.trim(),
-          role: custom.role?.trim() || (custom.id.trim() === COORDINATOR_TASK_ID ? '总控' : 'member'),
+          isCoordinator: custom.isCoordinator ?? (custom.id.trim() === COORDINATOR_TASK_ID),
           provider: custom.provider ?? null,
           model: custom.model ?? null,
           reasoningEffort: custom.reasoningEffort ?? null,
@@ -1137,7 +1144,7 @@ export function resolveAuthoritativeAgentForShell(options: {
           return {
             peerId: bySession.nodeId?.trim() && bySession.nodeId !== 'local' ? bySession.nodeId.trim() : peerId,
             agentId: bySession.id,
-            role: bySession.role || 'member',
+            isCoordinator: bySession.isCoordinator,
           };
         }
       }
@@ -1158,7 +1165,7 @@ export function resolveAuthoritativeAgentForShell(options: {
         return {
           peerId: matchedBySid.nodeId?.trim() && matchedBySid.nodeId !== 'local' ? matchedBySid.nodeId.trim() : peerId,
           agentId: matchedBySid.id,
-          role: matchedBySid.role || 'member',
+          isCoordinator: matchedBySid.isCoordinator,
         };
       }
     }
@@ -1174,7 +1181,7 @@ export function resolveAuthoritativeAgentForShell(options: {
         return {
           peerId: byWorkspace.nodeId?.trim() && byWorkspace.nodeId !== 'local' ? byWorkspace.nodeId.trim() : peerId,
           agentId: byWorkspace.id,
-          role: byWorkspace.role || 'member',
+          isCoordinator: byWorkspace.isCoordinator,
         };
       }
       const launchCwdMatches = activeLocal.filter(
@@ -1185,7 +1192,7 @@ export function resolveAuthoritativeAgentForShell(options: {
         return {
           peerId: only.nodeId?.trim() && only.nodeId !== 'local' ? only.nodeId.trim() : peerId,
           agentId: only.id,
-          role: only.role || 'member',
+          isCoordinator: only.isCoordinator,
         };
       }
       if (launchCwdMatches.length > 1 && candidateProvider) {
@@ -1197,7 +1204,7 @@ export function resolveAuthoritativeAgentForShell(options: {
           return {
             peerId: only.nodeId?.trim() && only.nodeId !== 'local' ? only.nodeId.trim() : peerId,
             agentId: only.id,
-            role: only.role || 'member',
+            isCoordinator: only.isCoordinator,
           };
         }
       }
@@ -1220,7 +1227,7 @@ function resolveActorIdentityForManagedPty(options: {
 }): {
   peerId: string;
   agentId: string;
-  role: string;
+  isCoordinator: boolean;
   provider?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -1241,13 +1248,13 @@ function resolveActorIdentityForManagedPty(options: {
         return {
           peerId: found.nodeId?.trim() && found.nodeId !== 'local' ? found.nodeId.trim() : peerId,
           agentId: found.id,
-          role: found.role || 'member',
+          isCoordinator: found.isCoordinator,
         };
       }
       return {
         peerId,
         agentId: explicitAgentId,
-        role: explicitAgentId === COORDINATOR_TASK_ID ? '总控' : 'member',
+        isCoordinator: explicitAgentId === COORDINATOR_TASK_ID,
       };
     }
 
@@ -1268,22 +1275,22 @@ function resolveActorIdentityForManagedPty(options: {
         return {
           peerId: direct.nodeId?.trim() && direct.nodeId !== 'local' ? direct.nodeId.trim() : peerId,
           agentId: direct.id,
-          role: direct.role || 'member',
+          isCoordinator: direct.isCoordinator,
         };
       }
       if (candidateTaskId === COORDINATOR_TASK_ID) {
         const localAgents = workbenchAgentsDb.listAgents({ includeArchived: false });
-        const coord = localAgents.find((a) => a.role === '总控' || a.id === COORDINATOR_TASK_ID);
+        const coord = localAgents.find((a) => a.isCoordinator);
         if (coord) {
           return {
             peerId: coord.nodeId?.trim() && coord.nodeId !== 'local' ? coord.nodeId.trim() : peerId,
             agentId: coord.id,
-            role: coord.role || '总控',
+            isCoordinator: coord.isCoordinator,
           };
         }
-        return { peerId, agentId: COORDINATOR_TASK_ID, role: '总控' };
+        return { peerId, agentId: COORDINATOR_TASK_ID, isCoordinator: true };
       }
-      return { peerId, agentId: candidateTaskId, role: 'member', isSyntheticTaskFallback: true };
+      return { peerId, agentId: candidateTaskId, isCoordinator: false, isSyntheticTaskFallback: true };
     }
   } catch {
     if (explicitAgentId || candidateTaskId) {
@@ -1291,7 +1298,7 @@ function resolveActorIdentityForManagedPty(options: {
       return {
         peerId,
         agentId: id,
-        role: id === COORDINATOR_TASK_ID ? '总控' : 'member',
+        isCoordinator: id === COORDINATOR_TASK_ID,
         isSyntheticTaskFallback: !explicitAgentId && id !== COORDINATOR_TASK_ID,
       };
     }
@@ -1323,6 +1330,31 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   } = options;
 
   const isPlainShellProvider = readBoolean(message.isPlainShell) || provider === 'plain-shell';
+  if (agentId && resumeSessionId && !isPlainShellProvider && !options.isLoginCommand) {
+    const record = workbenchAgentsDb.getBoundResumeRecord(agentId, provider);
+    if (record && (record.sessionId !== resumeSessionId || !record.transcriptPath
+      || !fs.existsSync(record.transcriptPath) || fs.statSync(record.transcriptPath).size === 0
+      || (provider === 'claude' && !hasClaudeSessionTranscript(resolvedProjectPath, resumeSessionId, {
+        claudeConfigDir: dependencies.claudeConfigDir,
+      })))) {
+      throw new Error('上次会话不可读，请重试或选择新建会话');
+    }
+    if (provider === 'pi') {
+      const sessionFile = resolvePiSessionFilePath(resumeSessionId, resolvedProjectPath);
+      if (!fs.existsSync(sessionFile) || !fs.statSync(sessionFile).size) throw new Error('Pi 原会话不存在');
+    }
+  }
+  // Never install on behalf of inferred task/cwd identities. Interactive shells
+  // must have requested the verified agent explicitly, headless dispatch supplies its ID.
+  if (agentId && !isPlainShellProvider && !options.isLoginCommand && (!ws || (typeof message.agentId === 'string' && message.agentId.trim() === agentId))) {
+    const localNode = dependencies.getLocalNodeId?.() || resolveLocalSelfPeerIdForPty();
+    const agent = lookupAgent(agentId, dependencies.getAgentById);
+    if (agent?.id === agentId && agent.status === 'active' && agent.provider === provider
+      && (agent.nodeId === localNode || agent.nodeId === 'local') && agent.workspaceDir) {
+      const workbenchRoot = process.env.WORKBENCH_ROOT || path.resolve(findApplicationRoot(getModuleDirectory(import.meta.url)), '..');
+      syncAgentLocalSkills(workbenchRoot, { id: agentId, workspaceDir: agent.workspaceDir }, provider);
+    }
+  }
   let actorToken: string | undefined;
   // Server-generated only; NEVER read from external WS `message` payload (v3.1.0 P0-2 / v3.3.0 CR-1).
   let adapterEnv: Record<string, string> = {};
@@ -1385,7 +1417,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
               : (resumeSessionId || sessionId || null);
           const injection = adapter.prepareMcpInjection({
             agentId: actorIdentity.agentId,
-            agentRole: actorIdentity.role,
+            isCoordinator: actorIdentity.isCoordinator,
             actorToken,
             dispatchToken: dispatchSecret,
             serverPort,
@@ -1409,7 +1441,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
             if (effectivePiSessionId) {
               const piSessionFile = resolvePiSessionFilePath(effectivePiSessionId, resolvedProjectPath);
               try {
-                ensurePiSessionFileInitialized(piSessionFile, effectivePiSessionId, resolvedProjectPath);
+                if (!resumeSessionId) ensurePiSessionFileInitialized(piSessionFile, effectivePiSessionId, resolvedProjectPath);
               } catch {
                 // Best-effort Pi v3 session header initialization.
               }
@@ -1453,7 +1485,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     agyLogFile,
   } = buildShellCommand(
     message,
-    dependencies,
+    agentId && resumeSessionId ? { ...dependencies, resolveProviderSessionId: () => resumeSessionId } : dependencies,
     resolvedProjectPath,
     hasInternalBuildOptions ? internalBuildOptions : undefined,
   );
@@ -1466,7 +1498,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       || (piInitSessionId ? resolvePiSessionFilePath(piInitSessionId, resolvedProjectPath) : null);
     if (piInitSessionId && piInitFilePath) {
       try {
-        ensurePiSessionFileInitialized(piInitFilePath, piInitSessionId, resolvedProjectPath);
+        if (!resumeSessionId) ensurePiSessionFileInitialized(piInitFilePath, piInitSessionId, resolvedProjectPath);
       } catch {
         // Best-effort Pi v3 session header initialization.
       }
@@ -1509,6 +1541,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   const termCols = clampTerminalDimension(message.cols, 80, 10, 500);
   const termRows = clampTerminalDimension(message.rows, 24, 4, 200);
 
+  // The CLI can create its rollout before spawn returns.
+  const spawnedAt = Date.now();
   const shellProcess = (dependencies.spawnPty ?? pty.spawn)(shell, shellArgs, {
     useConptyDll: os.platform() === 'win32',
     name: 'xterm-256color',
@@ -1545,7 +1579,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     provider,
     taskId: effectiveTaskId,
     agentId: effectiveAgentId?.trim() || null,
-    createdAt: Date.now(),
+    createdAt: spawnedAt,
     lastOutputAt: null,
     lastDispatchedAt: null,
     lastInjectionCompletedAt: null,
@@ -1640,7 +1674,39 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       }
       return excluded;
     };
+    if (targetProvider === 'codex') {
+      sessionEntry.codexLaunchDirectory = normalizePathForAgentLookup(resolvedProjectPath);
+      // A peer can exit before the first poll and leave its rollout behind. Require a
+      // title on both launches even after that peer is no longer in the pool.
+      for (const other of ptySessionsMap.values()) {
+        if (other.provider !== 'codex' || other.exited || other.providerSessionId) continue;
+        if (other.codexLaunchDirectory !== sessionEntry.codexLaunchDirectory) continue;
+        other.requiresCodexTitle = true;
+        sessionEntry.requiresCodexTitle = true;
+      }
+      if (sessionEntry.agentId) {
+        const nodeId = dependencies.getLocalNodeId?.() || resolveLocalSelfPeerIdForPty();
+        sessionEntry.canBindFreshCodexId = (id) => {
+          const prefix = sessionEntry.sessionIdPrefix;
+          if (!prefix && sessionEntry.requiresCodexTitle) return false;
+          const key = id.toLowerCase();
+          if (prefix && !key.startsWith(prefix)) return false;
+          for (const other of ptySessionsMap.values()) {
+            if (other === sessionEntry || other.provider !== 'codex') continue;
+            if (other.providerSessionId?.toLowerCase() === key || other.sessionId?.toLowerCase() === key) return false;
+            if (!other.providerSessionId && other.sessionIdPrefix && key.startsWith(other.sessionIdPrefix)) return false;
+          }
+          try {
+            return !workbenchAgentsDb.isKnownCodexSession(id, nodeId);
+          } catch {
+            // Keep polling if ownership cannot be verified yet.
+            return false;
+          }
+        };
+      }
+    }
     const trackerOptions = {
+      acceptFreshCodexSession: sessionEntry.canBindFreshCodexId,
       getExcludedSessionIds: collectOtherProviderSessionIds,
       isAlreadyBound: () => Boolean(sessionEntry.providerSessionId),
       pollIntervalMs: dependencies.sessionDiscoveryPollIntervalMs,
@@ -1700,13 +1766,17 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       for (const match of session.activityBuffer.matchAll(frames)) {
         if (match[1]) {
           const prefix = match[1].replace(/[.…]+$/u, '');
-          session.sessionIdPrefix = prefix;
-          const nativeId = prefix.length === 36 ? prefix : dependencies.resolveCodexSessionIdPrefix?.(prefix);
-          if (nativeId) bindProviderSession(session, nativeId);
-          else if (!session.agentId && session.providerSessionId && !session.providerSessionId.startsWith(prefix)) {
-            session.providerSessionId = null;
-            session.sessionId = null;
-            session.busyStartedAt = null;
+          // A title (even a full UUID) or its global index may refer to an archived
+          // thread. Only let the fresh rollout tracker commit the first agent binding.
+          session.sessionIdPrefix = session.canBindFreshCodexId ? prefix.toLowerCase() : prefix;
+          if (!session.canBindFreshCodexId) {
+            const nativeId = prefix.length === 36 ? prefix : dependencies.resolveCodexSessionIdPrefix?.(prefix);
+            if (nativeId) bindProviderSession(session, nativeId);
+            else if (!session.agentId && session.providerSessionId && !session.providerSessionId.startsWith(prefix)) {
+              session.providerSessionId = null;
+              session.sessionId = null;
+              session.busyStartedAt = null;
+            }
           }
         } else if (match[2]) {
           const wasBusy = session.busyStartedAt !== null;

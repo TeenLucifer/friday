@@ -309,3 +309,22 @@ test.each([['data.json', '_json'], ['notes.md', '_markdown'], ['photo.png', '_im
   expect(element.textContent).toHaveLength(1);
   expect(element.textContent!.codePointAt(0)).toBeGreaterThan(0xe000);
 });
+
+test('POSIX tree highlights only the exact filename after a case-only buffer switch', async () => {
+  const repo = project('linux', '/lab');
+  vi.mocked(api.browseFilesystem).mockImplementation(async () => Response.json({
+    suggestions: ['Main.ts', 'main.ts'].map((name) => ({ name, path: '/lab/' + name, type: 'file' })),
+  }));
+  const tree = (activeFilePath: string) => (
+    <SidebarProjectTree projects={[repo]} selectedProject={repo} revealMatches={false} expandRootsByDefault
+      activeFilePath={activeFilePath} renderProject={row} t={t} />
+  );
+  const { rerender } = render(tree('/lab/Main.ts'));
+  const first = (await screen.findByRole('button', { name: 'Main.ts' })).closest('[data-directory-path]');
+  const second = (await screen.findByRole('button', { name: 'main.ts' })).closest('[data-directory-path]');
+  expect(first?.getAttribute('data-active-file')).toBe('true');
+  expect(second?.getAttribute('data-active-file')).toBeNull();
+  rerender(tree('/lab/main.ts'));
+  await waitFor(() => expect(second?.getAttribute('data-active-file')).toBe('true'));
+  expect(first?.getAttribute('data-active-file')).toBeNull();
+});

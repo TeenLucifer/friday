@@ -105,7 +105,7 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     nodeId: 'local',
     nodeName: 'MacBook Air',
     name: '工程 1 号',
-    role: '工程全栈',
+    isCoordinator: false,
     provider: 'agy',
     sessionId: 'sess-squirtle',
     avatarPokemonId: 7, // #7 杰尼龟 -> #8 卡咪龟 @ Lv.16
@@ -158,7 +158,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
 
   mocks.agentsListTemplates.mockImplementation(async () =>
-    jsonResponse({ globalTemplate: null, roleTemplates: [] }),
+    jsonResponse({ globalTemplate: null }),
   );
   mocks.listChannels.mockImplementation(async () =>
     jsonResponse({

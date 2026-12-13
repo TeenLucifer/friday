@@ -257,6 +257,11 @@ export function useShellConnection({
         return;
       }
 
+      // A text buffer can literally contain the process-exit sentence. Only the
+      // PTY service's standalone exit frame may retire a primary editor pane.
+      if (terminalIdRef?.current?.startsWith('ed-') && !/^\r\n\x1b\[33mProcess exited with code \d+(?: \(\d+\))?\x1b\[0m\r\n$/.test(output)) {
+        return;
+      }
       const sanitizedOutput = output.replace(ANSI_ESCAPE_REGEX, '');
       const cleanOutput = sanitizedOutput;
       if (cleanOutput.includes('Process exited with code 0')) {
@@ -274,7 +279,7 @@ export function useShellConnection({
         onProcessCompleteRef.current(exitCode);
       }
     },
-    [isPlainShellRef, onProcessCompleteRef],
+    [isPlainShellRef, onProcessCompleteRef, terminalIdRef],
   );
 
   const handleSocketMessage = useCallback(

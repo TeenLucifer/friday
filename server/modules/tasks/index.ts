@@ -27,6 +27,8 @@ import {
   PINNED_FRIDAY_TASK_ID,
   type OnProjectMemberNewlyBoundFn,
   type OnProjectMemberNewlyBoundPayload,
+  type OnProjectMemberUnboundFn,
+  type OnProjectMemberUnboundPayload,
   type SyncProjectGroupChannelFn,
 } from '@/modules/tasks/tasks.service.js';
 
@@ -69,6 +71,8 @@ export type {
   ListTasksQueryOptions,
   OnProjectMemberNewlyBoundFn,
   OnProjectMemberNewlyBoundPayload,
+  OnProjectMemberUnboundFn,
+  OnProjectMemberUnboundPayload,
   ProjectGroupChannelMemberInput,
   RenameTaskSessionResult,
   SyncProjectGroupChannelFn,
@@ -98,6 +102,7 @@ export function createTasksModule(
 ) {
   let ensureProjectGroupChannelHandler: EnsureProjectGroupChannelHandler | null = null;
   let syncProjectGroupChannelHandler: SyncProjectGroupChannelFn | null = null;
+  let onProjectMemberUnboundHandler: OnProjectMemberUnboundFn | null = null;
   let onProjectMemberNewlyBoundHandler: OnProjectMemberNewlyBoundFn | null = null;
   let onTasksMutatedHandler: ((event: { taskId?: string }) => void) | null = null;
   let findProjectChannelIdHandler: ((projectNodeId: string, projectId: string) => string | null) | null = null;
@@ -111,6 +116,7 @@ export function createTasksModule(
     syncService: options?.syncService,
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
     getSyncProjectGroupChannel: () => syncProjectGroupChannelHandler,
+    getOnProjectMemberUnbound: () => onProjectMemberUnboundHandler,
     getOnProjectMemberNewlyBound: () => onProjectMemberNewlyBoundHandler,
     getOnTasksMutated: () => onTasksMutatedHandler,
     getFindProjectChannelId: () => findProjectChannelIdHandler,
@@ -134,6 +140,9 @@ export function createTasksModule(
     },
     setSyncProjectGroupChannel: (handler: SyncProjectGroupChannelFn | null) => {
       syncProjectGroupChannelHandler = handler;
+    },
+    setOnProjectMemberUnbound: (handler: OnProjectMemberUnboundFn | null) => {
+      onProjectMemberUnboundHandler = handler;
     },
     setOnProjectMemberNewlyBound: (handler: OnProjectMemberNewlyBoundFn | null) => {
       onProjectMemberNewlyBoundHandler = handler;

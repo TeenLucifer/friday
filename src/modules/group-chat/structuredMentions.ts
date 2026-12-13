@@ -445,7 +445,7 @@ export function resolveStructuredMentionBadge(
     || ((parsed.kind === 'session' || parsed.kind === 'task') && parsed.taskId === COORDINATOR_TASK_ID)
     || matchedMember?.role === 'owner'
     || matchedParticipant?.kind === 'owner'
-    || authMeta?.role === '总控',
+    || authMeta?.isCoordinator,
   );
 
   const authoritativeName = authMeta?.name?.trim() || null;

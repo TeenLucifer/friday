@@ -67,7 +67,7 @@ export function MobileNewDmDrawer({
         name: agent.name?.trim() || agent.id,
         avatarPokemonId: agent.avatarPokemonId ?? null,
         nodeId,
-        taskId: agent.role?.trim() === '总控' ? COORDINATOR_TASK_ID : agent.id,
+        taskId: agent.isCoordinator ? COORDINATOR_TASK_ID : agent.id,
         sessionId: agent.sessionId ?? null,
         target: {
           toAgentId: agent.id,

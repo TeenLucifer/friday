@@ -5,6 +5,12 @@ import { useTranslation } from 'react-i18next';
 import { ClipboardPaste, Copy, Eraser, TextSelect } from 'lucide-react';
 import type { Terminal } from '@xterm/xterm';
 
+import {
+  hasUnsafePasteControlChars,
+  isMultilinePasteText,
+  sanitizeTerminalPasteText,
+  shouldConfirmTerminalPaste,
+} from '@/modules/shell/utils/terminalPasteGuard';
 import { ConfirmDialog } from '@/shared/ui';
 import { copyTextToClipboard } from '@/shared/utils';
 
@@ -18,17 +24,13 @@ type ShellContextMenuProps = {
 type PendingMultilinePaste = {
   text: string;
   lineCount: number;
+  hasUnsafeControls: boolean;
   terminal: Terminal;
   sessionKey: string;
 };
 
-const MULTILINE_RE = /\r|\n/;
 const PREVIEW_MAX_LINES = 8;
 const PREVIEW_MAX_CHARS = 500;
-
-function isMultilineText(text: string): boolean {
-  return MULTILINE_RE.test(text);
-}
 
 function countLines(text: string): number {
   return text.replace(/\r\n?/g, '\n').split('\n').length;
@@ -89,14 +91,23 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
       if (!terminal || terminal.options.disableStdin) return;
       if (hasClipboardImageFiles(event.clipboardData)) return;
       const text = event.clipboardData?.getData('text/plain') ?? '';
-      if (!text || !isMultilineText(text)) return;
-      // 171: Intercept multiline native paste (Cmd+V / Ctrl+V) before xterm writes anything.
+      if (!text) return;
+      const requiresConfirm = shouldConfirmTerminalPaste(terminal, text);
+      const directProtectedMultiline = !requiresConfirm && isMultilinePasteText(text);
+      if (!requiresConfirm && !directProtectedMultiline) return;
+      // Intercept multiline or control-char native paste before xterm writes anything.
       event.preventDefault();
       event.stopImmediatePropagation();
       setMenu(null);
+      if (directProtectedMultiline) {
+        // Active bracketedPasteMode safely wraps normal multiline text in a single paste without appending Enter.
+        terminal.paste(text);
+        return;
+      }
       setPendingPaste({
         text,
         lineCount: countLines(text),
+        hasUnsafeControls: hasUnsafePasteControlChars(text),
         terminal,
         sessionKey: sessionKeyRef.current,
       });
@@ -172,12 +183,13 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
         return;
       }
       if (text) {
-        if (isMultilineText(text)) {
-          // 171: Never write multiline clipboard content before explicit user confirmation.
+        if (shouldConfirmTerminalPaste(terminal, text)) {
+          // Never write unprotected multiline or control-char clipboard content before explicit user confirmation.
           setMenu(null);
           setPendingPaste({
             text,
             lineCount: countLines(text),
+            hasUnsafeControls: hasUnsafePasteControlChars(text),
             terminal,
             sessionKey: capturedSessionKey,
           });
@@ -205,7 +217,10 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
     ) {
       return;
     }
-    pending.terminal.paste(pending.text);
+    const safeText = sanitizeTerminalPasteText(pending.text);
+    if (safeText) {
+      pending.terminal.paste(safeText);
+    }
     pending.terminal.focus();
   };
 
@@ -214,7 +229,8 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
     terminalRef.current?.focus();
   };
 
-  const previewInfo = pendingPaste ? buildPastePreview(pendingPaste.text) : null;
+  const sanitizedPendingText = pendingPaste ? sanitizeTerminalPasteText(pendingPaste.text) : '';
+  const previewInfo = pendingPaste ? buildPastePreview(sanitizedPendingText) : null;
   const entryClass =
     'flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-[var(--gba-cta)] focus:bg-[var(--gba-cta)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-45';
 
@@ -310,10 +326,14 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
         onOpenChange={(nextOpen) => {
           if (!nextOpen) handleCancelMultilinePaste();
         }}
-        title="确认粘贴多行内容"
+        title={pendingPaste && pendingPaste.lineCount === 1 && pendingPaste.hasUnsafeControls ? '确认粘贴包含控制字符的内容' : '确认粘贴多行内容'}
         description={
           pendingPaste
-            ? `包含 ${pendingPaste.lineCount} 行文本，直接粘贴到终端可能会立即逐行执行命令。确认粘贴？`
+            ? pendingPaste.hasUnsafeControls
+              ? sanitizedPendingText
+                ? '检测到危险控制字符，确认粘贴将自动去除控制字符后再写入（防止提前结束整段粘贴保护）。'
+                : '剪贴板仅包含危险控制字符，去除后无可粘贴文本，确认后不会写入终端。'
+              : `包含 ${pendingPaste.lineCount} 行文本，直接粘贴到终端可能会立即逐行执行命令。确认粘贴？`
             : undefined
         }
         confirmLabel="确认粘贴"

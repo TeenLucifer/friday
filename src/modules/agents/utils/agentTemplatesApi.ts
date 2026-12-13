@@ -1,35 +1,12 @@
-import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
+import type { AgentRecord, AgentTemplateRecord, AgentTemplatesResponse, ProjectMemberRecord } from '@/modules/agents/types';
 import { api, readApiJson } from '@/shared/api';
 import {
   isRemoteNode,
   normalizePeerId,
 } from '@/shared/nodeRouting';
 
-/** Custom window event dispatched whenever global or role templates are created, updated, or deleted. */
+/** Notifies the roster and employee preview when a node template changes. */
 export const AGENT_TEMPLATES_CHANGED_EVENT = 'friday:agent-templates-changed';
-
-/** Default curated role template names shown in the role template manager alongside custom roles. */
-export const DEFAULT_ROLE_TEMPLATE_NAMES = ['工程全栈', '算法全栈', '项目验收'] as const;
-
-export type AgentTemplateKind = 'global' | 'role';
-
-/** Mirror of backend `AgentTemplateRecord` (stored in SQLite `workbench_agent_templates`). */
-export type AgentTemplateRecord = {
-  id: string;
-  kind: AgentTemplateKind;
-  roleName: string;
-  content: string;
-  sortOrder: number;
-  agentCount?: number;
-  updatedAt?: string;
-  createdAt?: string;
-};
-
-/** Response envelope from `GET /api/agents/templates`. */
-export type AgentTemplatesResponse = {
-  globalTemplate: AgentTemplateRecord;
-  roleTemplates: AgentTemplateRecord[];
-};
 
 /** Mirror of `AgentArchivedProjectSummary` returned inside `GET /api/agents/:id`. */
 export type AgentArchivedProjectSummary = {
@@ -58,19 +35,6 @@ export type AgentAssignedTaskSummary = {
 export type AgentFullProfileRecord = AgentRecord;
 
 export type AgentDocumentFilename = 'AGENTS.md' | 'memory.md';
-
-export type CreateRoleTemplateInput = {
-  roleName: string;
-  content: string;
-  sortOrder?: number;
-};
-
-export type UpdateRoleTemplateInput = {
-  newRoleName?: string;
-  content?: string;
-  sortOrder?: number;
-  syncExistingAgents?: boolean;
-};
 
 /** Narrowing helper that views an `AgentRecord` as an `AgentFullProfileRecord`. */
 export function asFullAgentProfile(agent: AgentRecord): AgentFullProfileRecord {
@@ -133,24 +97,12 @@ function resolveRemoteNodeParam(nodeId?: string | null): string | undefined {
   return isRemoteNode(normalized) ? normalized : undefined;
 }
 
-/** Fetches both the global template and all role templates (`GET /api/agents/templates`). */
+/** Loads the selected node’s shared employee template for the preview and editor. */
 export async function fetchAgentTemplates(nodeId?: string | null): Promise<AgentTemplatesResponse> {
   const response = await api.agents.listTemplates(resolveRemoteNodeParam(nodeId));
-  const data = await readApiJson<{
-    globalTemplate?: AgentTemplateRecord;
-    roleTemplates?: AgentTemplateRecord[];
-  }>(response);
-  return {
-    globalTemplate: data.globalTemplate ?? {
-      id: 'global',
-      kind: 'global',
-      roleName: '',
-      content: '',
-      sortOrder: 0,
-      updatedAt: '',
-    },
-    roleTemplates: Array.isArray(data.roleTemplates) ? data.roleTemplates : [],
-  };
+  const data = await readApiJson<AgentTemplatesResponse>(response);
+  if (typeof data.globalTemplate?.content !== 'string') throw new Error('人员模板数据无效');
+  return data;
 }
 
 /** Updates the global agent template (`PUT /api/agents/templates/global`). */
@@ -161,36 +113,6 @@ export async function saveGlobalAgentTemplate(
   const response = await api.agents.updateGlobalTemplate(content, resolveRemoteNodeParam(nodeId));
   const data = await readApiJson<{ template: AgentTemplateRecord }>(response);
   return data.template;
-}
-
-/** Creates a new role template (`POST /api/agents/templates/roles`). */
-export async function createRoleAgentTemplate(
-  input: CreateRoleTemplateInput,
-  nodeId?: string | null,
-): Promise<AgentTemplateRecord> {
-  const response = await api.agents.createRoleTemplate(input, resolveRemoteNodeParam(nodeId));
-  const data = await readApiJson<{ template: AgentTemplateRecord }>(response);
-  return data.template;
-}
-
-/** Updates or renames an existing role template (`PUT /api/agents/templates/roles/:roleName`). */
-export async function updateRoleAgentTemplate(
-  roleName: string,
-  input: UpdateRoleTemplateInput,
-  nodeId?: string | null,
-): Promise<AgentTemplateRecord> {
-  const response = await api.agents.updateRoleTemplate(roleName, input, resolveRemoteNodeParam(nodeId));
-  const data = await readApiJson<{ template: AgentTemplateRecord }>(response);
-  return data.template;
-}
-
-/** Deletes a role template (`DELETE /api/agents/templates/roles/:roleName`). */
-export async function deleteRoleAgentTemplate(
-  roleName: string,
-  nodeId?: string | null,
-): Promise<{ ok: boolean }> {
-  const response = await api.agents.deleteRoleTemplate(roleName, resolveRemoteNodeParam(nodeId));
-  return readApiJson<{ ok: boolean }>(response);
 }
 
 /** Fetches the full profile for an agent including `projects`, `archivedProjects`, and `assignedTasks` (`GET /api/agents/:id`). */
