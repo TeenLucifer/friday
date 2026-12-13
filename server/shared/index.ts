@@ -78,6 +78,7 @@ export {
   calcExpForLevel,
   calcExpFromTokens,
   calcLevelFromExp,
+  EXP_CURVE_FACTOR,
   getPokemonEvolutions,
   isBaseFormPokemon,
   MAX_POKEMON_EXP,

@@ -771,7 +771,22 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
       const resolvedPath = await resolveReadablePath(projectRoot, filePath);
       try {
         const content = await fileSystem.readTextFile(resolvedPath);
-        return { content, path: resolvedPath };
+        let fileRev: string | undefined;
+        try {
+          const stats = await fileSystem.stat(resolvedPath);
+          const mtimeMs =
+            typeof stats.mtimeMs === 'number' && Number.isFinite(stats.mtimeMs)
+              ? stats.mtimeMs
+              : stats.mtime instanceof Date && Number.isFinite(stats.mtime.getTime())
+                ? stats.mtime.getTime()
+                : null;
+          if (mtimeMs !== null && typeof stats.size === 'number' && Number.isFinite(stats.size)) {
+            fileRev = `${Math.trunc(mtimeMs)}-${stats.size}`;
+          }
+        } catch {
+          // Minimal unit test fakes that only stub readTextFile (without stat) still succeed cleanly.
+        }
+        return fileRev ? { content, path: resolvedPath, fileRev } : { content, path: resolvedPath };
       } catch (error) {
         mapFileSystemError(error, {
           ENOENT: { message: 'File not found', statusCode: 404 },

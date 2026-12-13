@@ -102,6 +102,8 @@ type TaskDetailDrawerProps = {
   }) => Promise<unknown>;
   onRefreshTasks: () => Promise<void>;
   onTaskClosed?: (result: CloseTaskResult) => void;
+  /** When true (host Workbench tab inactive), hides the fixed full-page drawer without closing or clearing state. */
+  hidden?: boolean;
 };
 
 const PRIORITY_OPTIONS: ReadonlyArray<{ value: WorkbenchTaskPriority; label: string; dotClass: string }> = [
@@ -118,6 +120,7 @@ function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
 /** Right-side 460px ticket/project detail drawer styled with FRIDAY pixel dark aesthetics. */
 export default function TaskDetailDrawer({
   task,
+  hidden = false,
   parentTask = null,
   subtasks,
   availableAgents,
@@ -200,6 +203,7 @@ export default function TaskDetailDrawer({
 
   // Close drawer on Escape key (yield to open FridaySelect menus, overflow menu, or nested avatar picker modal).
   useEffect(() => {
+    if (hidden) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (document.querySelector('[data-escape-layer="friday-select"]')) return;
@@ -215,7 +219,7 @@ export default function TaskDetailDrawer({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [avatarPickerOpen, moreMenuOpen, onClose]);
+  }, [avatarPickerOpen, hidden, moreMenuOpen, onClose]);
 
   // Close overflow menu on outside pointer click.
   useEffect(() => {
@@ -959,6 +963,10 @@ export default function TaskDetailDrawer({
   }, [task.description]);
 
   const projectGroupTargetId = isTopLevelProject ? task.id : (parentTask?.id ?? task.id);
+
+  if (hidden) {
+    return null;
+  }
 
   return (
     <div

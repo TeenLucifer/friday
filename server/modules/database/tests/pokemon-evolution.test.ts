@@ -14,6 +14,7 @@ import {
   calcExpForLevel,
   calcExpFromTokens,
   calcLevelFromExp,
+  EXP_CURVE_FACTOR,
   getPokemonEvolutions,
   isBaseFormPokemon,
   MAX_POKEMON_EXP,
@@ -23,8 +24,10 @@ import {
 } from '@/shared/index.js';
 
 describe('Pokémon agent progression, offline 1..1025 evolution catalog, and workbench_agents DB persistence', () => {
-  it('computes Medium-Fast L^3 level curve accurately across all 1..100 level boundaries', () => {
+  it('computes smooth quadratic 18 * L^2 level curve accurately across all 1..100 level boundaries', () => {
     assert.equal(TOKENS_PER_EXP, 2_000);
+    assert.equal(EXP_CURVE_FACTOR, 18);
+    assert.equal(MAX_POKEMON_EXP, 180_000);
     assert.equal(calcExpFromTokens(-50_000), 0);
     assert.equal(calcExpFromTokens(0), 0);
     assert.equal(calcExpFromTokens(1_999), 0);
@@ -32,18 +35,20 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
     assert.equal(calcExpFromTokens(5_394_000), 2_697);
     assert.equal(calcExpFromTokens(Number.NaN), 0);
 
-    // Lv.1 starts at 0 EXP, Lv.2 starts at 8 EXP, Lv.100 caps at 1,000,000 EXP
+    // Lv.1 starts at 0 EXP, Lv.2 starts at 72 EXP, Lv.16 at 4,608 EXP (~9.2M tokens), Lv.100 caps at 180,000 EXP (360M tokens)
     assert.equal(calcExpForLevel(1), 0);
-    assert.equal(calcExpForLevel(2), 8);
-    assert.equal(calcExpForLevel(16), 4_096);
-    assert.equal(calcExpForLevel(100), 1_000_000);
+    assert.equal(calcExpForLevel(2), 72);
+    assert.equal(calcExpForLevel(16), 4_608);
+    assert.equal(calcExpForLevel(36), 23_328);
+    assert.equal(calcExpForLevel(55), 54_450);
+    assert.equal(calcExpForLevel(100), 180_000);
 
     assert.equal(calcLevelFromExp(-10), 1);
     assert.equal(calcLevelFromExp(0), 1);
-    assert.equal(calcLevelFromExp(7), 1);
+    assert.equal(calcLevelFromExp(71), 1);
 
     for (let level = 2; level <= MAX_POKEMON_LEVEL; level += 1) {
-      const threshold = level ** 3;
+      const threshold = EXP_CURVE_FACTOR * level ** 2;
       assert.equal(calcLevelFromExp(threshold - 1), level - 1, `threshold-1 for Lv.${level}`);
       assert.equal(calcLevelFromExp(threshold), level, `exact threshold for Lv.${level}`);
     }
@@ -122,19 +127,19 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
   });
 
   it('calcAgentProgression handles unlocking evolutions, Eevee staged unlocks, everstone locking, and Lv.100 cap', () => {
-    // Squirtle (#7) at 5.394M tokens -> 2,697 EXP -> Lv.13 (below 16 -> not ready to evolve)
-    const lv13 = calcAgentProgression(5_394_000, 7, false);
-    assert.equal(lv13.expTokens, 5_394_000);
-    assert.equal(lv13.exp, 2_697);
-    assert.equal(lv13.level, 13);
-    assert.equal(lv13.currentLevelExp, 2_197);
-    assert.equal(lv13.nextLevelExp, 2_744);
-    assert.equal(lv13.isMaxLevel, false);
-    assert.equal(lv13.everstone, false);
-    assert.deepEqual(lv13.availableEvolutions, []);
+    // Squirtle (#7) at 5.394M tokens -> 2,697 EXP -> Lv.12 (18*12^2=2,592 .. 18*13^2=3,042; below 16 -> not ready to evolve)
+    const lv12 = calcAgentProgression(5_394_000, 7, false);
+    assert.equal(lv12.expTokens, 5_394_000);
+    assert.equal(lv12.exp, 2_697);
+    assert.equal(lv12.level, 12);
+    assert.equal(lv12.currentLevelExp, 2_592);
+    assert.equal(lv12.nextLevelExp, 3_042);
+    assert.equal(lv12.isMaxLevel, false);
+    assert.equal(lv12.everstone, false);
+    assert.deepEqual(lv12.availableEvolutions, []);
 
-    // Squirtle (#7) at 8.192M tokens -> 4,096 EXP -> Lv.16 -> unlocks Wartortle (#8)
-    const lv16 = calcAgentProgression(8_192_000, 7, false);
+    // Squirtle (#7) at 9.216M tokens -> 4,608 EXP (18*16^2) -> Lv.16 -> unlocks Wartortle (#8)
+    const lv16 = calcAgentProgression(9_216_000, 7, false);
     assert.equal(lv16.level, 16);
     assert.deepEqual(lv16.availableEvolutions, [{ to: 8, minLevel: 16, trigger: 'level-up' }]);
 
@@ -143,21 +148,21 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
     assert.equal(locked.everstone, true);
     assert.deepEqual(locked.availableEvolutions, []);
 
-    // Eevee (#133) at Lv.20 unlocks only the 3 happiness branches; at Lv.32 unlocks all 8
-    const eeveeLv20 = calcAgentProgression(8_000 * TOKENS_PER_EXP, 133, false);
+    // Eevee (#133) at Lv.20 (7,200 EXP) unlocks only the 3 happiness branches; at Lv.32 (18,432 EXP) unlocks all 8
+    const eeveeLv20 = calcAgentProgression(EXP_CURVE_FACTOR * 20 ** 2 * TOKENS_PER_EXP, 133, false);
     assert.equal(eeveeLv20.level, 20);
     assert.equal(eeveeLv20.availableEvolutions.length, 3);
-    const eeveeLv32 = calcAgentProgression(32 ** 3 * TOKENS_PER_EXP, 133, false);
+    const eeveeLv32 = calcAgentProgression(EXP_CURVE_FACTOR * 32 ** 2 * TOKENS_PER_EXP, 133, false);
     assert.equal(eeveeLv32.level, 32);
     assert.equal(eeveeLv32.availableEvolutions.length, 8);
 
-    // Lv.100 cap
-    const maxProg = calcAgentProgression(12_000_000_000, 9, false);
+    // Lv.100 cap (360M tokens = 180,000 EXP)
+    const maxProg = calcAgentProgression(400_000_000, 9, false);
     assert.equal(maxProg.level, 100);
     assert.equal(maxProg.isMaxLevel, true);
     assert.equal(maxProg.progressPct, 100);
-    assert.equal(maxProg.currentLevelExp, 1_000_000);
-    assert.equal(maxProg.nextLevelExp, 1_000_000);
+    assert.equal(maxProg.currentLevelExp, 180_000);
+    assert.equal(maxProg.nextLevelExp, 180_000);
     assert.deepEqual(maxProg.availableEvolutions, []);
   });
 
@@ -285,7 +290,7 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
            owner_peer_id, agent_id, name, role, avatar_pokemon_id,
            level, exp, total_tokens, everstone, status, rev, updated_hlc
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run('peer-remote', 'remote-squirtle', '远端杰尼龟', '工程全栈', 7, 9, 819, 8_192_000, 0, 'active', 7, 'hlc-7');
+      ).run('peer-remote', 'remote-squirtle', '远端杰尼龟', '工程全栈', 7, 9, 819, 9_216_000, 0, 'active', 7, 'hlc-7');
 
       db.prepare(
         `INSERT INTO replicated_agents (
@@ -301,9 +306,9 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
       const sq = db
         .prepare('SELECT level, exp, total_tokens, rev, updated_hlc FROM replicated_agents WHERE agent_id = ?')
         .get('remote-squirtle') as { level: number; exp: number; total_tokens: number; rev: number; updated_hlc: string };
-      assert.equal(sq.exp, 4_096);
+      assert.equal(sq.exp, 4_608);
       assert.equal(sq.level, 16);
-      assert.equal(sq.total_tokens, 8_192_000);
+      assert.equal(sq.total_tokens, 9_216_000);
       assert.equal(sq.rev, 7);
       assert.equal(sq.updated_hlc, 'hlc-7');
 

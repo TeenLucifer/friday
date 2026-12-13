@@ -3,8 +3,11 @@ import type { WebSocket } from 'ws';
 import type { SyncOpRecord } from '@shared/sync-contract.js';
 import { createLanDiscoveryService } from '@/modules/nodes/nodes.discovery.js';
 import {
+  buildUpstreamNodeWsUrl,
   createNodeHttpProxyRouter,
   handleNodeShellProxyConnection,
+  handleNodeWsProxyConnection,
+  type NodeWsProxyTargetPath,
 } from '@/modules/nodes/nodes.proxy.js';
 import { createNodesRouter } from '@/modules/nodes/nodes.routes.js';
 import { createNodesService } from '@/modules/nodes/nodes.service.js';
@@ -26,8 +29,11 @@ export type {
 } from '@/modules/nodes/nodes.discovery.js';
 export {
   buildProxyTargetUrl,
+  buildUpstreamNodeWsUrl,
   createNodeHttpProxyRouter,
   handleNodeShellProxyConnection,
+  handleNodeWsProxyConnection,
+  type NodeWsProxyTargetPath,
 } from '@/modules/nodes/nodes.proxy.js';
 export { createNodesRouter, type NodesRouterOptions } from '@/modules/nodes/nodes.routes.js';
 export {
@@ -83,5 +89,7 @@ export function createNodesModule(options: { serverPort?: number } = {}) {
     },
     handleShellProxy: (ws: WebSocket, nodeId: string, search: string) =>
       handleNodeShellProxyConnection(ws, nodeId, search, service),
+    handleWsProxy: (ws: WebSocket, nodeId: string, targetPath: NodeWsProxyTargetPath, search: string) =>
+      handleNodeWsProxyConnection(ws, nodeId, targetPath, search, service),
   };
 }

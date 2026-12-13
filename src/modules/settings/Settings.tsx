@@ -116,7 +116,6 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
                 onCodeEditorWordWrapChange={(value) => updateCodeEditorSetting('wordWrap', value)}
                 onCodeEditorLineNumbersChange={(value) => updateCodeEditorSetting('lineNumbers', value)}
                 onCodeEditorFontSizeChange={(value) => updateCodeEditorSetting('fontSize', value)}
-                onCodeEditorVimModeChange={(value) => updateCodeEditorSetting('vimMode', value)}
                 claudeSkipPermissions={claudeSkipPermissions}
                 onClaudeSkipPermissionsChange={setClaudeSkipPermissions}
               />

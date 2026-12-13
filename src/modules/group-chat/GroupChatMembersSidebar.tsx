@@ -1281,37 +1281,22 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           </span>
 
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center justify-between gap-1.5">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={`min-w-0 truncate text-[13px] leading-tight ${
+                  isOffline
+                    ? 'font-normal text-muted-foreground'
+                    : 'font-medium text-foreground'
+                }`}
+              >
+                {session.displayName}
+              </span>
+              {easterEggTitle && (
                 <span
-                  className={`min-w-0 truncate text-[13px] leading-tight ${
-                    isOffline
-                      ? 'font-normal text-muted-foreground'
-                      : 'font-medium text-foreground'
-                  }`}
+                  data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                  className="shrink-0 text-[10px] font-medium leading-none text-[var(--gba-gold-text,#975800)]"
                 >
-                  {session.displayName}
-                </span>
-                {easterEggTitle && (
-                  <span
-                    data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                    className="shrink-0 text-[10px] font-medium leading-none text-[var(--gba-gold-text,#975800)]"
-                  >
-                    {easterEggTitle}
-                  </span>
-                )}
-              </div>
-              {level !== null && (
-                <span
-                  data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                  data-max-level={isMaxLevel ? 'true' : 'false'}
-                  className={`shrink-0 text-[11px] tabular-nums leading-none ${
-                    isMaxLevel
-                      ? 'font-semibold text-[var(--gba-gold-text,#975800)]'
-                      : 'font-normal text-muted-foreground'
-                  }`}
-                >
-                  Lv.{level}
+                  {easterEggTitle}
                 </span>
               )}
             </div>
@@ -1329,6 +1314,19 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               </div>
             )}
           </div>
+          {level !== null && (
+            <span
+              data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+              data-max-level={isMaxLevel ? 'true' : 'false'}
+              className={`inline-flex shrink-0 items-center text-[11px] tabular-nums leading-none ${
+                isMaxLevel
+                  ? 'font-semibold text-[var(--gba-gold-text,#975800)]'
+                  : 'font-normal text-muted-foreground'
+              }`}
+            >
+              Lv.{level}
+            </span>
+          )}
         </button>
 
         <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
@@ -1474,37 +1472,22 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         </span>
 
         <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center justify-between gap-1.5">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span
+              className={`min-w-0 truncate text-[13px] leading-tight ${
+                isArchivedProjectGroup || isOffline
+                  ? 'font-normal text-muted-foreground'
+                  : 'font-medium text-foreground'
+              }`}
+            >
+              {session.displayName}
+            </span>
+            {easterEggTitle && (
               <span
-                className={`min-w-0 truncate text-[13px] leading-tight ${
-                  isArchivedProjectGroup || isOffline
-                    ? 'font-normal text-muted-foreground'
-                    : 'font-medium text-foreground'
-                }`}
+                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                className="shrink-0 text-[10px] font-medium leading-none text-[var(--gba-gold-text,#975800)]"
               >
-                {session.displayName}
-              </span>
-              {easterEggTitle && (
-                <span
-                  data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                  className="shrink-0 text-[10px] font-medium leading-none text-[var(--gba-gold-text,#975800)]"
-                >
-                  {easterEggTitle}
-                </span>
-              )}
-            </div>
-            {level !== null && (
-              <span
-                data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                data-max-level={isMaxLevel ? 'true' : 'false'}
-                className={`shrink-0 text-[11px] tabular-nums leading-none ${
-                  isMaxLevel
-                    ? 'font-semibold text-[var(--gba-gold-text,#975800)]'
-                    : 'font-normal text-muted-foreground'
-                }`}
-              >
-                Lv.{level}
+                {easterEggTitle}
               </span>
             )}
           </div>
@@ -1532,6 +1515,19 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             </div>
           )}
         </div>
+        {level !== null && (
+          <span
+            data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+            data-max-level={isMaxLevel ? 'true' : 'false'}
+            className={`inline-flex shrink-0 items-center text-[11px] tabular-nums leading-none ${
+              isMaxLevel
+                ? 'font-semibold text-[var(--gba-gold-text,#975800)]'
+                : 'font-normal text-muted-foreground'
+            }`}
+          >
+            Lv.{level}
+          </span>
+        )}
       </>
     );
 

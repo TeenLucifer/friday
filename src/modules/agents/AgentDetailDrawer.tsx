@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   ChevronDown,
@@ -41,6 +42,10 @@ import * as sharedApi from '@/shared/api';
 import { api } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
+  ACTIVE_DOCK_PANEL_EVENT,
+  parseActiveDockPanelEvent,
+} from '@/shared/hooks/useActiveDockPanel';
+import {
   formatPlatformBadge,
   FRIDAY_SYNC_DELTA_EVENT,
   isLocalNode,
@@ -67,11 +72,13 @@ export type AgentDetailDrawerProps = {
   onOpenFile?: (agent: AgentRecord, filename: AgentDocumentFilename) => void;
   onSelectProject?: (projectId: string, projectNodeId: string) => void;
   onEditAgent?: (agent: AgentRecord) => void;
+  /** When true (host Workbench tab inactive), hides the portaled full-page drawer without closing or clearing state. */
+  hidden?: boolean;
 };
 
-const DOC_TABS: ReadonlyArray<{ filename: AgentDocumentFilename; label: string; description: string }> = [
-  { filename: 'AGENTS.md', label: 'AGENTS.md', description: '职责与指令' },
-  { filename: 'memory.md', label: 'memory.md', description: '长期记忆' },
+const DOC_TABS: ReadonlyArray<{ filename: AgentDocumentFilename; label: string }> = [
+  { filename: 'AGENTS.md', label: 'AGENTS.md' },
+  { filename: 'memory.md', label: 'memory.md' },
 ];
 
 function cleanRoleParagraph(raw: string): string {
@@ -232,10 +239,12 @@ function mergeRemoteProjectLists<T extends { projectId: string; projectNodeId: s
 
 type AgentDetailDrawerContentProps = Omit<AgentDetailDrawerProps, 'agent' | 'open'> & {
   agent: AgentRecord;
+  hidden?: boolean;
 };
 
 function AgentDetailDrawerContent({
   agent,
+  hidden = false,
   onClose,
   onOpenTerminal,
   onOpenDm,
@@ -273,13 +282,17 @@ function AgentDetailDrawerContent({
   const [agentsMdResponsibility, setAgentsMdResponsibility] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const lastOpenedDocRef = useRef<AgentDocumentFilename | null>(null);
+  const wasHiddenRef = useRef<boolean>(hidden);
   const [heroMaxCardHeight, setHeroMaxCardHeight] = useState<number>(MAX_HERO_CARD_HEIGHT);
   const [isCompactScrollViewport, setIsCompactScrollViewport] = useState(false);
 
   useLayoutEffect(() => {
+    if (hidden) return undefined;
     const el = scrollViewportRef.current;
-    if (!el) return;
+    if (!el) return undefined;
     const syncMaxHeight = () => {
       const viewportH = el.clientHeight;
       if (viewportH <= 0) return;
@@ -290,11 +303,11 @@ function AgentDetailDrawerContent({
       setHeroMaxCardHeight((prev) => (prev === nextCap ? prev : nextCap));
     };
     syncMaxHeight();
-    if (typeof ResizeObserver === 'undefined') return;
+    if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(syncMaxHeight);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [hidden]);
 
   const [evolutionModal, setEvolutionModal] = useState<{
     evolutions: readonly PokemonEvolutionEdge[];
@@ -320,9 +333,79 @@ function AgentDetailDrawerContent({
     }
   }, [agentsCtx, liveAgentFromContext, onClose]);
 
-  // Close on Escape key (yield to open FridaySelect menus, overflow menu, or nested modals).
+  // Restore focus to the original personal document button only when returning from a document view
+  // (skip if the user intentionally focused the left rail or companion terminal).
+  useLayoutEffect(() => {
+    const wasHidden = wasHiddenRef.current;
+    wasHiddenRef.current = hidden;
+    if (!wasHidden || hidden) return undefined;
+
+    const docToRestore = lastOpenedDocRef.current;
+    lastOpenedDocRef.current = null;
+    if (!docToRestore) return undefined;
+
+    const focusDocButton = (onlyIfBodyFocus: boolean) => {
+      const drawerEl = drawerRef.current;
+      if (!drawerEl) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (active) {
+        if (drawerEl.contains(active)) return;
+        if (active.closest('[data-testid^="rail-"], [data-testid="companion-terminal-dock"], .xterm')) {
+          return;
+        }
+        if (onlyIfBodyFocus && active !== document.body && active !== document.documentElement) {
+          return;
+        }
+      }
+      const target = drawerEl.querySelector<HTMLElement>(
+        `[data-testid="agent-drawer-doc-open-${docToRestore}"]`,
+      );
+      if (target && !target.hasAttribute('disabled')) {
+        target.focus();
+      }
+    };
+
+    focusDocButton(false);
+    const rafId = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame(() => focusDocButton(true))
+      : null;
+    return () => {
+      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [hidden]);
+
+  // Close on Escape key & keep Tab cycling inside the modal dialog (leaving Left Rail & Companion Terminal unaffected).
   useEffect(() => {
+    if (hidden) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Tab' && !event.defaultPrevented && !evolutionModal && !pokemonPickerOpen && !switchProviderOpen) {
+        const drawerEl = drawerRef.current;
+        const active = document.activeElement as HTMLElement | null;
+        if (drawerEl && active && drawerEl.contains(active)) {
+          const focusables = Array.from(
+            drawerEl.querySelectorAll<HTMLElement>(
+              'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => !el.closest('[hidden], .hidden'));
+          if (focusables.length > 0) {
+            const first = focusables[0]!;
+            const last = focusables[focusables.length - 1]!;
+            if (!event.shiftKey && active === last) {
+              event.preventDefault();
+              first.focus();
+              return;
+            }
+            if (event.shiftKey && active === first) {
+              event.preventDefault();
+              last.focus();
+              return;
+            }
+          }
+        }
+        return;
+      }
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (document.querySelector('[data-escape-layer="friday-select"]')) return;
       if (moreMenuOpen) {
@@ -337,7 +420,7 @@ function AgentDetailDrawerContent({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [evolutionModal, moreMenuOpen, onClose, pokemonPickerOpen, switchProviderOpen]);
+  }, [evolutionModal, hidden, moreMenuOpen, onClose, pokemonPickerOpen, switchProviderOpen]);
 
   useEffect(() => {
     if (!moreMenuOpen) return undefined;
@@ -618,7 +701,11 @@ function AgentDetailDrawerContent({
     return null;
   }, [agentsMdResponsibility, matchedRoleTemplate?.content]);
 
-  return (
+  if (hidden) {
+    return null;
+  }
+
+  const overlay = (
     <div
       data-escape-layer
       data-testid="agent-detail-drawer-backdrop"
@@ -626,9 +713,10 @@ function AgentDetailDrawerContent({
         bottom: 'var(--friday-companion-inset-bottom, 0px)',
         right: 'var(--friday-companion-inset-right, 0px)',
       }}
-      className="friday-gba-page-enter fixed left-0 top-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
+      className="fixed left-0 top-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
     >
       <div
+        ref={drawerRef}
         role="dialog"
         aria-modal="true"
         aria-label={`人员档案：${displayAgent.name}`}
@@ -858,14 +946,14 @@ function AgentDetailDrawerContent({
                           data-testid={`agent-drawer-doc-open-${tab.filename}`}
                           disabled={agentNodeOffline}
                           title={agentNodeOffline ? '所属节点离线，无法读取远端文档' : `打开 ${tab.label}`}
-                          onClick={() => onOpenFile?.(displayAgent, tab.filename)}
+                          onClick={() => {
+                            lastOpenedDocRef.current = tab.filename;
+                            onOpenFile?.(displayAgent, tab.filename);
+                          }}
                           className="flex min-h-[49px] w-full items-center justify-between gap-3 px-1.5 text-left text-[14.5px] text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                         >
                           <span className="truncate font-mono">{tab.label}</span>
-                          <span className="inline-flex shrink-0 items-center gap-1 text-[13px] text-muted-foreground">
-                            <span>{tab.description}</span>
-                            <ChevronRight className="h-4 w-4" />
-                          </span>
+                          <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
                         </button>
                       ))}
                     </div>
@@ -1196,6 +1284,134 @@ function AgentDetailDrawerContent({
       )}
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(overlay, document.body);
+  }
+  return overlay;
+}
+
+function isHostAnchorVisible(anchor: HTMLElement | null): boolean {
+  if (!anchor || !anchor.isConnected) return true;
+  let current: HTMLElement | null = anchor.parentElement;
+  while (current && current !== document.body && current !== document.documentElement) {
+    if (
+      current.hidden
+      || current.getAttribute('data-active') === 'false'
+      || current.classList.contains('hidden')
+      || current.style.display === 'none'
+      || current.style.visibility === 'hidden'
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const computed = window.getComputedStyle(current);
+      if (computed.display === 'none' || computed.visibility === 'hidden') {
+        return false;
+      }
+    }
+    current = current.parentElement;
+  }
+  return true;
+}
+
+function AgentDetailDrawerPortalHost({
+  agent,
+  hidden = false,
+  ...rest
+}: Omit<AgentDetailDrawerProps, 'agent' | 'open'> & { agent: AgentRecord }) {
+  const hostAnchorRef = useRef<HTMLSpanElement | null>(null);
+  const [hostVisible, setHostVisible] = useState(true);
+
+  useLayoutEffect(() => {
+    const anchor = hostAnchorRef.current;
+    if (!anchor || typeof document === 'undefined') return undefined;
+
+    const inWorkbenchDock = Boolean(anchor.closest('[data-testid="workbench-dock-panel"]'));
+    let activeDockComponent: string | null = null;
+
+    const recomputeVisibility = () => {
+      const ancestorsVisible = isHostAnchorVisible(anchor);
+      const dockActive = !inWorkbenchDock || !activeDockComponent || activeDockComponent === 'kanban';
+      const nextVisible = ancestorsVisible && dockActive;
+      setHostVisible((prev) => (prev === nextVisible ? prev : nextVisible));
+    };
+
+    recomputeVisibility();
+
+    const observers: MutationObserver[] = [];
+    if (typeof MutationObserver !== 'undefined') {
+      let current: HTMLElement | null = anchor.parentElement;
+      while (current && current !== document.body && current !== document.documentElement) {
+        const observer = new MutationObserver(recomputeVisibility);
+        observer.observe(current, {
+          attributes: true,
+          attributeFilter: ['style', 'class', 'hidden', 'data-active'],
+        });
+        observers.push(observer);
+        current = current.parentElement;
+      }
+    }
+
+    const handleActiveDockPanel = (event: Event) => {
+      const parsed = parseActiveDockPanelEvent(event);
+      if (!parsed) return;
+      activeDockComponent = parsed.component;
+      recomputeVisibility();
+    };
+    if (inWorkbenchDock && typeof window !== 'undefined') {
+      window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+    }
+
+    return () => {
+      observers.forEach((observer) => observer.disconnect());
+      if (inWorkbenchDock && typeof window !== 'undefined') {
+        window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+      }
+    };
+  }, []);
+
+  const effectiveHidden = hidden || !hostVisible;
+
+  // Mark only the obscured Workbench panel `inert` while the portaled full-page drawer is visible
+  // so obscured background controls exit Tab order while Left Rail & Companion Terminal remain fully usable.
+  useEffect(() => {
+    const anchor = hostAnchorRef.current;
+    if (!anchor || effectiveHidden) return undefined;
+    const workbenchPanel = anchor.closest<HTMLElement>('[data-testid="workbench-dock-panel"]');
+    if (!workbenchPanel) return undefined;
+    const hadInert = workbenchPanel.hasAttribute('inert');
+    const prevAriaHidden = workbenchPanel.getAttribute('aria-hidden');
+    workbenchPanel.setAttribute('inert', '');
+    workbenchPanel.setAttribute('aria-hidden', 'true');
+    return () => {
+      if (!hadInert) {
+        workbenchPanel.removeAttribute('inert');
+      }
+      if (prevAriaHidden === null) {
+        workbenchPanel.removeAttribute('aria-hidden');
+      } else {
+        workbenchPanel.setAttribute('aria-hidden', prevAriaHidden);
+      }
+    };
+  }, [effectiveHidden]);
+
+  return (
+    <>
+      <span
+        ref={hostAnchorRef}
+        aria-hidden="true"
+        data-testid="agent-detail-drawer-host-anchor"
+        className="pointer-events-none block h-0 w-0 overflow-hidden"
+      />
+      <AgentDetailDrawerContent
+        key={`${normalizePeerId(agent.nodeId)}:${agent.id}`}
+        agent={agent}
+        hidden={effectiveHidden}
+        {...rest}
+      />
+    </>
+  );
 }
 
 /** Right-side slide-over drawer displaying an Agent's full profile, active/archived projects, assigned tasks, and editable AGENTS.md / memory.md documents. */
@@ -1205,11 +1421,5 @@ export default function AgentDetailDrawer({
   ...rest
 }: AgentDetailDrawerProps) {
   if (!open || !agent) return null;
-  return (
-    <AgentDetailDrawerContent
-      key={`${normalizePeerId(agent.nodeId)}:${agent.id}`}
-      agent={agent}
-      {...rest}
-    />
-  );
+  return <AgentDetailDrawerPortalHost agent={agent} {...rest} />;
 }

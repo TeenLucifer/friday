@@ -985,11 +985,9 @@ export function GroupChatMentionMenu({
           );
           const compactSubtitle = candidate.isAll || candidate.isNodeOffline
             ? null
-            : candidate.status === 'busy'
-              ? '输入中…'
-              : candidate.isOwner && !candidate.sessionId && isLocalCandidate
-                ? '总管'
-                : null;
+            : candidate.isOwner && !candidate.sessionId && isLocalCandidate
+              ? '总管'
+              : null;
 
           return (
             <button
@@ -1075,13 +1073,7 @@ export function GroupChatMentionMenu({
                   )}
                 </div>
                 {compactSubtitle && (
-                  <div
-                    className={`truncate text-[10px] ${
-                      candidate.status === 'busy'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-muted-foreground'
-                    }`}
-                  >
+                  <div className="truncate text-[10px] text-muted-foreground">
                     {compactSubtitle}
                   </div>
                 )}

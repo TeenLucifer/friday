@@ -1,0 +1,867 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  Ellipsis,
+  ExternalLink,
+  FileText,
+  Link2,
+  Link2Off,
+  ListTree,
+  RefreshCw,
+  Terminal,
+} from 'lucide-react';
+
+import { CodeReadOnlyBody } from '@/modules/code-editor/components/CodeReadOnlyBody';
+import { DiffReadOnlyBody } from '@/modules/code-editor/components/DiffReadOnlyBody';
+import { MarkdownReadOnlyBody } from '@/modules/code-editor/components/MarkdownReadOnlyBody';
+import type { FileReadOnlyViewerProps, ReadOnlyFileKind } from '@/modules/code-editor/types';
+import {
+  buildBreadcrumbSegments,
+  countTextLines,
+  detectReadOnlyFileKind,
+  extractMarkdownOutline,
+  isEditableInTerminalKind,
+  pathsMatch,
+  resolveProjectIdForNodeFile,
+} from '@/modules/code-editor/utils/fileReader';
+import '@/modules/code-editor/viewer.css';
+import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
+import { getCurrentSelfPeerId, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
+import { ImageLightboxModal, PixelBusyMatrix } from '@/shared/ui';
+
+type ReadOnlyLoadState = {
+  kind: ReadOnlyFileKind;
+  loadedPath: string;
+  loadedNodeId: string;
+  content: string;
+  mediaUrl: string;
+  fileRev: string | null;
+  projectId: string | null;
+  loading: boolean;
+  error: string;
+  notFound: boolean;
+};
+
+/**
+ * Pure read-only document/code/media/diff viewer (`FRIDAY v3.5.0`).
+ * Supports Markdown (GFM + KaTeX + highlight.js + lazy Mermaid + outline), highlighted code,
+ * read-only unified diff, image lightbox, PDF, video/audio, and Neovim/Vim terminal sync state.
+ */
+export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
+  file,
+  nodeId,
+  nodeName,
+  remoteNode,
+  backLabel,
+  onBack,
+  reloadToken = 0,
+  onLoaded,
+  syncState,
+  onToggleFollow,
+  onOpenInTerminal,
+  isStandalone = false,
+  hideHeader = false,
+  wrapCodeLines = false,
+}: FileReadOnlyViewerProps) {
+  const selfPeerId = getCurrentSelfPeerId();
+  const effectiveNodeId = normalizePeerId(
+    remoteNode?.id ?? nodeId ?? file.nodeId,
+    selfPeerId,
+  );
+  const isRemote = isRemoteNode(effectiveNodeId, selfPeerId);
+  const remoteNodeLabel = remoteNode?.name || nodeName || file.nodeName || effectiveNodeId;
+  const activePath = file.path;
+  const activeName = file.name || activePath.replace(/\\/g, '/').split('/').pop() || activePath;
+
+  const initialKind = useMemo(
+    () => detectReadOnlyFileKind(activeName, activePath, file.diffInfo),
+    [activeName, activePath, file.diffInfo],
+  );
+
+  const [state, setState] = useState<ReadOnlyLoadState>({
+    kind: initialKind,
+    loadedPath: initialKind === 'diff' ? activePath : '',
+    loadedNodeId: initialKind === 'diff' ? effectiveNodeId : '',
+    content: '',
+    mediaUrl: '',
+    fileRev: null,
+    projectId: file.projectName?.trim() || null,
+    loading: initialKind !== 'diff',
+    error: '',
+    notFound: false,
+  });
+
+  const [showOutline, setShowOutline] = useState(true);
+  const [markdownSourceView, setMarkdownSourceView] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [manualReloadNonce, setManualReloadNonce] = useState(0);
+
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const generationRef = useRef(0);
+  const prevTargetKeyRef = useRef<string>('');
+  const onLoadedRef = useRef(onLoaded);
+  useEffect(() => {
+    onLoadedRef.current = onLoaded;
+  }, [onLoaded]);
+
+  useEffect(() => {
+    setMarkdownSourceView(false);
+    setImageLightboxOpen(false);
+    setMoreMenuOpen(false);
+  }, [activePath, effectiveNodeId]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return undefined;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [moreMenuOpen]);
+
+  const loadDocument = useCallback(
+    async (background: boolean) => {
+      const requestId = ++generationRef.current;
+      const targetKind = detectReadOnlyFileKind(activeName, activePath, file.diffInfo);
+
+      if (targetKind === 'diff') {
+        const diffSample =
+          file.diffInfo?.newContent ?? file.diffInfo?.new_string ?? file.diffInfo?.oldContent ?? '';
+        setState((prev) => ({
+          ...prev,
+          kind: 'diff',
+          loadedPath: activePath,
+          loadedNodeId: effectiveNodeId,
+          content: diffSample,
+          fileRev: null,
+          loading: false,
+          error: '',
+          notFound: false,
+        }));
+        onLoadedRef.current?.({
+          filePath: activePath,
+          fileRev: null,
+          lineCount: countTextLines(diffSample),
+        });
+        return;
+      }
+
+      if (!background) {
+        setState((prev) => {
+          if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
+          return {
+            ...prev,
+            kind: targetKind,
+            loadedPath: '',
+            loadedNodeId: '',
+            content: '',
+            mediaUrl: '',
+            loading: true,
+            error: '',
+            notFound: false,
+          };
+        });
+      }
+
+      try {
+        const resolvedProjectId = await resolveProjectIdForNodeFile(
+          activePath,
+          file.projectName,
+          effectiveNodeId,
+          selfPeerId,
+        );
+        if (requestId !== generationRef.current) return;
+
+        if (!resolvedProjectId) {
+          setState((prev) => ({
+            ...prev,
+            kind: targetKind,
+            loadedPath: activePath,
+            loadedNodeId: effectiveNodeId,
+            loading: false,
+            error: '无法解析文件所属工作区，请稍后重试',
+            notFound: false,
+          }));
+          return;
+        }
+
+        if (targetKind === 'markdown' || targetKind === 'code') {
+          const response = isRemote
+            ? await api.readFile(resolvedProjectId, activePath, effectiveNodeId)
+            : await api.readFile(resolvedProjectId, activePath);
+          if (requestId !== generationRef.current) return;
+
+          if (!response.ok) {
+            const payload = await response.json().catch(() => null);
+            const is404 = response.status === 404;
+            const message = is404
+              ? '文件不存在或已被移除'
+              : response.status === 403
+                ? '无权读取该文件'
+                : readApiErrorMessage(payload) || '读取文件失败';
+            setState((prev) => ({
+              ...prev,
+              kind: targetKind,
+              loadedPath: activePath,
+              loadedNodeId: effectiveNodeId,
+              projectId: resolvedProjectId,
+              loading: false,
+              error: message,
+              notFound: is404,
+            }));
+            return;
+          }
+
+          const data = await readApiJson<{ content?: string; fileRev?: string | null }>(response);
+          if (requestId !== generationRef.current) return;
+          const text = typeof data?.content === 'string' ? data.content : '';
+          const fileRev = typeof data?.fileRev === 'string' ? data.fileRev : null;
+
+          if (text.includes('\0')) {
+            setState((prev) => ({
+              ...prev,
+              kind: 'binary',
+              loadedPath: activePath,
+              loadedNodeId: effectiveNodeId,
+              content: '',
+              fileRev,
+              projectId: resolvedProjectId,
+              loading: false,
+              error: '',
+              notFound: false,
+            }));
+            onLoadedRef.current?.({ filePath: activePath, fileRev, lineCount: 0 });
+            return;
+          }
+
+          setState((prev) => ({
+            ...prev,
+            kind: targetKind,
+            loadedPath: activePath,
+            loadedNodeId: effectiveNodeId,
+            content: text,
+            fileRev,
+            projectId: resolvedProjectId,
+            loading: false,
+            error: '',
+            notFound: false,
+          }));
+          onLoadedRef.current?.({
+            filePath: activePath,
+            fileRev,
+            lineCount: countTextLines(text),
+          });
+          return;
+        }
+
+        if (targetKind === 'binary') {
+          setState((prev) => ({
+            ...prev,
+            kind: 'binary',
+            loadedPath: activePath,
+            loadedNodeId: effectiveNodeId,
+            content: '',
+            mediaUrl: '',
+            fileRev: null,
+            projectId: resolvedProjectId,
+            loading: false,
+            error: '',
+            notFound: false,
+          }));
+          onLoadedRef.current?.({ filePath: activePath, fileRev: null, lineCount: 0 });
+          return;
+        }
+
+        // Image / PDF / Video / Audio binary blob fetch
+        const response = isRemote
+          ? await api.readFileBlob(resolvedProjectId, activePath, {}, effectiveNodeId)
+          : await api.readFileBlob(resolvedProjectId, activePath);
+        if (requestId !== generationRef.current) return;
+
+        if (!response.ok) {
+          setState((prev) => ({
+            ...prev,
+            kind: targetKind,
+            loadedPath: activePath,
+            loadedNodeId: effectiveNodeId,
+            projectId: resolvedProjectId,
+            loading: false,
+            error: response.status === 404 ? '文件不存在或已被移除' : '无法预览该媒体文件',
+            notFound: response.status === 404,
+          }));
+          return;
+        }
+
+        const blob = await response.blob();
+        if (requestId !== generationRef.current) return;
+        const nextUrl = URL.createObjectURL(blob);
+        setState((prev) => {
+          if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
+          return {
+            ...prev,
+            kind: targetKind,
+            loadedPath: activePath,
+            loadedNodeId: effectiveNodeId,
+            mediaUrl: nextUrl,
+            projectId: resolvedProjectId,
+            loading: false,
+            error: '',
+            notFound: false,
+          };
+        });
+        onLoadedRef.current?.({ filePath: activePath, fileRev: null, lineCount: 0 });
+      } catch (err) {
+        if (requestId !== generationRef.current) return;
+        setState((prev) => ({
+          ...prev,
+          kind: targetKind,
+          loadedPath: activePath,
+          loadedNodeId: effectiveNodeId,
+          loading: false,
+          error: err instanceof Error ? err.message : '读取文件失败',
+          notFound: false,
+        }));
+      }
+    },
+    [activeName, activePath, effectiveNodeId, file.diffInfo, file.projectName, isRemote, selfPeerId],
+  );
+
+  useEffect(() => {
+    const targetKey = `${effectiveNodeId}::${activePath}::${file.projectName ?? ''}::${initialKind}`;
+    const isSameFile = prevTargetKeyRef.current === targetKey;
+    prevTargetKeyRef.current = targetKey;
+    void loadDocument(isSameFile);
+  }, [activePath, effectiveNodeId, file.projectName, initialKind, loadDocument, manualReloadNonce, reloadToken]);
+
+  useEffect(() => () => {
+    generationRef.current += 1;
+  }, []);
+
+  useEffect(() => () => {
+    if (state.mediaUrl) URL.revokeObjectURL(state.mediaUrl);
+  }, [state.mediaUrl]);
+
+  const breadcrumbSegments = useMemo(
+    () => buildBreadcrumbSegments(activePath, activeName),
+    [activeName, activePath],
+  );
+  const isStaleDocument =
+    state.loadedPath !== activePath || state.loadedNodeId !== effectiveNodeId;
+  const showLoading = state.loading || isStaleDocument;
+  const hasHeadings = useMemo(
+    () => !isStaleDocument && state.kind === 'markdown' && extractMarkdownOutline(state.content).length > 0,
+    [isStaleDocument, state.content, state.kind],
+  );
+
+  const syncMatchesFile = Boolean(
+    syncState
+      && (!syncState.activeFilePath || pathsMatch(syncState.activeFilePath, activePath)),
+  );
+  const syncedActiveLine =
+    syncMatchesFile && syncState && !syncState.modified ? syncState.activeLine : null;
+  const followEnabled = Boolean(syncState?.followEnabled);
+  const isModifiedWaiting = Boolean(syncMatchesFile && syncState?.modified);
+  const canOpenInTerminal = isEditableInTerminalKind(state.kind) && Boolean(onOpenInTerminal);
+
+  const handleDownload = async () => {
+    setMoreMenuOpen(false);
+    let url = state.mediaUrl;
+    let transient = false;
+    if (!url) {
+      if (state.kind === 'markdown' || state.kind === 'code' || state.kind === 'diff') {
+        url = URL.createObjectURL(new Blob([state.content], { type: 'text/plain;charset=utf-8' }));
+        transient = true;
+      } else if (state.projectId) {
+        const res = isRemote
+          ? await api.readFileBlob(state.projectId, activePath, {}, effectiveNodeId)
+          : await api.readFileBlob(state.projectId, activePath);
+        if (!res.ok) return;
+        url = URL.createObjectURL(await res.blob());
+        transient = true;
+      }
+    }
+    if (!url) return;
+    const anchor = window.document.createElement('a');
+    anchor.href = url;
+    anchor.download = activeName;
+    anchor.click();
+    if (transient) {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
+
+  const handleCopyPath = async () => {
+    setMoreMenuOpen(false);
+    if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(activePath);
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1500);
+    } catch {
+      // Ignore clipboard denials in non-secure contexts.
+    }
+  };
+
+  const handleOpenStandaloneTab = () => {
+    setMoreMenuOpen(false);
+    const url = new URL('/editor', window.location.origin);
+    url.searchParams.set('path', activePath);
+    if (state.projectId) url.searchParams.set('projectId', state.projectId);
+    if (isRemote) url.searchParams.set('nodeId', effectiveNodeId);
+    if (syncedActiveLine && syncedActiveLine > 0) url.searchParams.set('line', String(syncedActiveLine));
+    window.open(url.href, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleTerminalButtonClick = () => {
+    if (!onOpenInTerminal) return;
+    onOpenInTerminal({
+      filePath: activePath,
+      line: syncedActiveLine && syncedActiveLine > 0 ? syncedActiveLine : 1,
+      source: 'button',
+    });
+  };
+
+  return (
+    <div
+      data-testid="file-readonly-viewer"
+      data-file-kind={state.kind}
+      data-file-path={activePath}
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-chat)] text-foreground"
+    >
+      {/* Minimal single-row header matching DESIGN.md (r2-read.png / r2-nvim.png) */}
+      {!hideHeader && (
+      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4">
+        {/* Left: Back button + single-line breadcrumb path + remote node pill */}
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {onBack && (
+            <>
+              <button
+                type="button"
+                data-testid="file-viewer-back-btn"
+                title={backLabel ? `返回 ${backLabel}` : '返回'}
+                aria-label={backLabel ? `返回 ${backLabel}` : '返回'}
+                onClick={onBack}
+                className="inline-flex h-7 shrink-0 items-center gap-1 px-1.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                {backLabel && <span className="hidden max-w-[110px] truncate sm:inline">{backLabel}</span>}
+              </button>
+              <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-[var(--surface-divider)]" />
+            </>
+          )}
+
+          <nav
+            aria-label="文件路径"
+            data-testid="file-viewer-breadcrumb"
+            title={activePath}
+            className="flex min-w-0 items-center gap-1 overflow-hidden text-[12.5px]"
+          >
+            {breadcrumbSegments.map((segment, index) => {
+              const isLast = index === breadcrumbSegments.length - 1;
+              return (
+                <span
+                  key={`${segment}-${index}`}
+                  className={`inline-flex min-w-0 items-center gap-1 ${isLast ? 'shrink-0' : 'truncate'}`}
+                >
+                  {index > 0 && (
+                    <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground/50" />
+                  )}
+                  <span
+                    className={
+                      isLast
+                        ? 'font-semibold text-foreground'
+                        : 'truncate text-muted-foreground'
+                    }
+                  >
+                    {segment}
+                  </span>
+                </span>
+              );
+            })}
+          </nav>
+
+          {isRemote && (
+            <span
+              data-testid="file-viewer-remote-node-badge"
+              className="shrink-0 bg-[var(--gba-warm)] px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-[var(--gba-gold-text)]"
+            >
+              {remoteNodeLabel}
+            </span>
+          )}
+        </div>
+
+        {/* Right: Outline toggle + Sync status / Follow cursor + Terminal Edit button + Overflow menu */}
+        <div className="flex shrink-0 items-center gap-2">
+          {state.kind === 'markdown' && !markdownSourceView && hasHeadings && (
+            <button
+              type="button"
+              data-testid="file-viewer-outline-toggle"
+              aria-pressed={showOutline}
+              title={showOutline ? '收起本页目录' : '显示本页目录'}
+              onClick={() => setShowOutline((prev) => !prev)}
+              className={`hidden h-7 items-center gap-1 px-2 text-xs transition-colors xl:inline-flex ${
+                showOutline
+                  ? 'bg-[var(--surface-bubble)] font-medium text-foreground'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+              }`}
+            >
+              <ListTree className="h-3.5 w-3.5" />
+              <span>大纲</span>
+            </button>
+          )}
+
+          {/* Sync status pill: modified waiting / Vim fallback / missing editor hint / connecting */}
+          {isModifiedWaiting ? (
+            <span
+              data-testid="file-viewer-sync-status"
+              data-sync-state="modified"
+              title="终端编辑器存在未保存修改，保存（:w）或撤销（u）至已保存版本后自动恢复同步"
+              className="inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2 text-[11.5px] font-medium text-[var(--gba-gold-text)]"
+            >
+              等待保存
+            </span>
+          ) : syncState?.status === 'connecting' ? (
+            <span
+              data-testid="file-viewer-sync-status"
+              data-sync-state="connecting"
+              className="inline-flex h-7 items-center gap-1.5 bg-[var(--surface-bubble)] px-2 text-[11.5px] text-muted-foreground"
+            >
+              <PixelBusyMatrix className="h-2.5 w-2.5" />
+              <span>同步中</span>
+            </span>
+          ) : syncState?.editor === 'vim' && syncState.status === 'connected' ? (
+            <span
+              data-testid="file-viewer-sync-status"
+              data-sync-state="vim"
+              className="inline-flex h-7 items-center bg-[var(--surface-bubble)] px-2 text-[11.5px] text-muted-foreground"
+            >
+              Vim · 保存刷新
+            </span>
+          ) : (syncState?.editor === 'none' || syncState?.hint) ? (
+            <span
+              data-testid="file-viewer-sync-hint"
+              className="inline-flex h-7 max-w-[220px] items-center truncate bg-[var(--gba-warm)] px-2 text-[11.5px] text-[var(--gba-gold-text)]"
+              title={syncState.hint || '当前节点未检测到 Neovim 或 Vim，保持只读预览'}
+            >
+              {syncState.hint || '未检测到 Neovim / Vim'}
+            </span>
+          ) : null}
+
+          {/* Follow cursor toggle (when Neovim RPC is connected) */}
+          {syncState?.editor === 'nvim' && syncState.status === 'connected' && onToggleFollow && (
+            <button
+              type="button"
+              data-testid="file-viewer-follow-toggle"
+              aria-pressed={followEnabled}
+              title={followEnabled ? '已开启跟随光标，点击暂停' : '已暂停跟随光标，点击恢复'}
+              onClick={onToggleFollow}
+              className={`inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium transition-colors ${
+                followEnabled
+                  ? 'bg-primary/15 text-primary hover:bg-primary/20'
+                  : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+              }`}
+            >
+              {followEnabled ? (
+                <Link2 className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Link2Off className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{followEnabled ? '跟随光标' : '暂停跟随'}</span>
+            </button>
+          )}
+
+          {/* Terminal Edit CTA (strictly omitted for Image / PDF / Video / Audio / Binary) */}
+          {canOpenInTerminal && !(syncState?.editor === 'nvim' && syncState.status === 'connected') && (
+            <button
+              type="button"
+              data-testid="file-viewer-open-terminal-btn"
+              onClick={handleTerminalButtonClick}
+              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium text-primary"
+            >
+              <Terminal className="h-3.5 w-3.5 shrink-0" />
+              <span>终端编辑</span>
+            </button>
+          )}
+
+          {/* Overflow actions menu (`⋯`) */}
+          <div ref={moreMenuRef} className="relative">
+            <button
+              type="button"
+              data-testid="file-viewer-more-btn"
+              aria-label="更多文件操作"
+              aria-expanded={moreMenuOpen}
+              onClick={() => setMoreMenuOpen((prev) => !prev)}
+              className="inline-flex h-7 w-7 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+            >
+              <Ellipsis className="h-4 w-4" />
+            </button>
+
+            {moreMenuOpen && (
+              <div
+                data-testid="file-viewer-more-menu"
+                className="friday-gba-menu absolute right-0 top-full z-30 mt-1 min-w-[152px] bg-[var(--surface-card)] p-1 shadow-lg"
+              >
+                {canOpenInTerminal && syncState?.editor === 'nvim' && syncState.status === 'connected' && (
+                  <button
+                    type="button"
+                    data-testid="file-viewer-open-terminal-btn"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      handleTerminalButtonClick();
+                    }}
+                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                  >
+                    <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>终端定位</span>
+                  </button>
+                )}
+                {state.kind === 'markdown' && (
+                  <button
+                    type="button"
+                    data-testid="file-viewer-toggle-raw-md"
+                    onClick={() => {
+                      setMarkdownSourceView((prev) => !prev);
+                      setMoreMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                  >
+                    {markdownSourceView ? (
+                      <>
+                        <FileText className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>返回阅读排版</span>
+                      </>
+                    ) : (
+                      <>
+                        <Code2 className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>查看只读源码</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="file-viewer-reload-btn"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setManualReloadNonce((prev) => prev + 1);
+                  }}
+                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 text-muted-foreground" />
+                  <span>重新读取</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="file-viewer-copy-path-btn"
+                  onClick={() => void handleCopyPath()}
+                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                >
+                  <Copy className="h-3.5 w-3.5 text-muted-foreground" />
+                  <span>{copiedPath ? '已复制路径' : '复制路径'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="file-viewer-download-btn"
+                  onClick={() => void handleDownload()}
+                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                >
+                  <Download className="h-3.5 w-3.5 text-muted-foreground" />
+                  <span>下载文件</span>
+                </button>
+                {!isStandalone && (
+                  <button
+                    type="button"
+                    data-testid="file-viewer-standalone-btn"
+                    onClick={handleOpenStandaloneTab}
+                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>新标签只读打开</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+      )}
+
+      {/* Main Scrollable Content Region */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {showLoading ? (
+          <div
+            role="status"
+            data-testid="file-viewer-loading"
+            className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground"
+          >
+            <PixelBusyMatrix className="h-3 w-3" />
+            <span>正在读取 {activeName}…</span>
+          </div>
+        ) : state.error ? (
+          <div
+            role="alert"
+            data-testid="file-viewer-error"
+            className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
+          >
+            <p className="text-sm font-medium text-foreground">{state.error}</p>
+            <p className="max-w-lg break-all font-mono text-xs text-muted-foreground">{activePath}</p>
+            <button
+              type="button"
+              onClick={() => setManualReloadNonce((prev) => prev + 1)}
+              className="friday-gba-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>重试读取</span>
+            </button>
+          </div>
+        ) : state.kind === 'diff' && file.diffInfo ? (
+          <DiffReadOnlyBody
+            key={`${state.loadedNodeId}::${state.loadedPath}`}
+            filePath={state.loadedPath}
+            diffInfo={file.diffInfo}
+            fallbackContent={state.content}
+            onOpenInTerminal={onOpenInTerminal}
+          />
+        ) : state.kind === 'markdown' && !markdownSourceView ? (
+          <MarkdownReadOnlyBody
+            key={`${state.loadedNodeId}::${state.loadedPath}`}
+            filePath={state.loadedPath}
+            projectId={state.projectId}
+            remoteNodeId={isRemote ? effectiveNodeId : undefined}
+            content={state.content}
+            showOutline={showOutline}
+            activeLine={syncedActiveLine}
+            followEnabled={followEnabled}
+            modified={isModifiedWaiting}
+            onOpenInTerminal={onOpenInTerminal}
+          />
+        ) : state.kind === 'markdown' || state.kind === 'code' ? (
+          <CodeReadOnlyBody
+            key={`${state.loadedNodeId}::${state.loadedPath}`}
+            filePath={state.loadedPath}
+            fileName={activeName}
+            content={state.content}
+            activeLine={syncedActiveLine}
+            followEnabled={followEnabled}
+            modified={isModifiedWaiting}
+            wrapLines={wrapCodeLines}
+            onOpenInTerminal={onOpenInTerminal}
+          />
+        ) : state.kind === 'image' ? (
+          state.mediaUrl ? (
+            <div
+              data-testid="file-viewer-image-body"
+              className="flex h-full w-full flex-col items-center justify-center bg-[var(--surface-chat)] p-6"
+            >
+              <button
+                type="button"
+                onClick={() => setImageLightboxOpen(true)}
+                aria-label={`全屏预览 ${activeName}`}
+                className="group relative max-h-full max-w-full cursor-zoom-in overflow-hidden border border-[var(--surface-hairline)] bg-[var(--surface-card)] p-2 shadow-sm transition-colors hover:border-primary/50"
+                style={{ clipPath: 'var(--gba-cut)' }}
+              >
+                <img
+                  key={state.mediaUrl}
+                  src={state.mediaUrl}
+                  alt={activeName}
+                  className="max-h-[78vh] max-w-full object-contain"
+                />
+              </button>
+              {imageLightboxOpen && (
+                <ImageLightboxModal
+                  src={state.mediaUrl}
+                  filename={activeName}
+                  onClose={() => setImageLightboxOpen(false)}
+                />
+              )}
+            </div>
+          ) : (
+            <div className="grid h-full place-items-center text-xs text-muted-foreground">
+              无法预览图片文件
+            </div>
+          )
+        ) : state.kind === 'pdf' ? (
+          state.mediaUrl ? (
+            <iframe
+              data-testid="file-viewer-pdf-body"
+              title={activeName}
+              src={state.mediaUrl}
+              className="h-full w-full border-0 bg-[var(--surface-chat)]"
+            />
+          ) : (
+            <div className="grid h-full place-items-center text-xs text-muted-foreground">
+              无法预览 PDF 文件
+            </div>
+          )
+        ) : state.kind === 'video' ? (
+          state.mediaUrl ? (
+            <div data-testid="file-viewer-video-body" className="flex h-full w-full items-center justify-center p-6">
+              <video className="max-h-full max-w-full" src={state.mediaUrl} controls />
+            </div>
+          ) : (
+            <div className="grid h-full place-items-center text-xs text-muted-foreground">
+              无法播放视频文件
+            </div>
+          )
+        ) : state.kind === 'audio' ? (
+          state.mediaUrl ? (
+            <div data-testid="file-viewer-audio-body" className="grid h-full place-items-center p-6">
+              <audio src={state.mediaUrl} controls />
+            </div>
+          ) : (
+            <div className="grid h-full place-items-center text-xs text-muted-foreground">
+              无法播放音频文件
+            </div>
+          )
+        ) : (
+          <div
+            data-testid="file-viewer-binary-body"
+            className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
+          >
+            <p className="text-sm font-medium text-foreground">该文件为二进制格式，暂不支持文本预览</p>
+            <p className="font-mono text-xs text-muted-foreground">
+              {activeName}
+              {(() => {
+                const ext = activeName.includes('.') ? activeName.split('.').pop()?.toUpperCase() : null;
+                const sizeMatch = state.fileRev?.match(/-(\d+)$/);
+                const bytes = sizeMatch ? Number(sizeMatch[1]) : null;
+                const parts: string[] = [];
+                if (ext) parts.push(`${ext} 文件`);
+                if (bytes !== null && Number.isFinite(bytes)) {
+                  const formatted =
+                    bytes < 1024
+                      ? `${bytes} B`
+                      : bytes < 1024 * 1024
+                        ? `${(bytes / 1024).toFixed(1)} KB`
+                        : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+                  parts.push(formatted);
+                }
+                return parts.length > 0 ? ` · ${parts.join(' · ')}` : '';
+              })()}
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleDownload()}
+              className="friday-gba-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下载到本地</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+export default FileReadOnlyViewer;

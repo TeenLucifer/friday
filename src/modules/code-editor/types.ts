@@ -1,0 +1,79 @@
+export type EditorSyncState = {
+  editor: 'nvim' | 'vim' | 'none' | null;
+  status: 'idle' | 'connecting' | 'connected' | 'disconnected' | 'exited';
+  followEnabled: boolean;
+  modified: boolean;
+  activeLine: number | null;
+  activeFilePath: string | null;
+  fileRev: string | null;
+  hint?: string | null;
+};
+
+export type FileReadOnlyDiffInfo = {
+  old_string?: string;
+  new_string?: string;
+  oldContent?: string;
+  newContent?: string;
+};
+
+export type FileReadOnlyTarget = {
+  name: string;
+  path: string;
+  projectName?: string;
+  nodeId?: string;
+  nodeName?: string;
+  diffInfo?: FileReadOnlyDiffInfo;
+};
+
+export type FileReadOnlyViewerProps = {
+  file: FileReadOnlyTarget;
+  nodeId?: string;
+  nodeName?: string;
+  remoteNode?: { id: string; name?: string; baseUrl?: string } | null;
+  backLabel?: string | null;
+  onBack?: () => void;
+  reloadToken?: number;
+  onLoaded?: (info: { filePath: string; fileRev: string | null; lineCount: number }) => void;
+  syncState?: EditorSyncState;
+  onToggleFollow?: () => void;
+  onOpenInTerminal?: (target: {
+    filePath: string;
+    line: number;
+    source: 'button' | 'dblclick' | 'line-number';
+  }) => void;
+  isStandalone?: boolean;
+  /** Optional mobile/embedded flag: omit the desktop 44px breadcrumb header when the caller supplies its own topbar. */
+  hideHeader?: boolean;
+  /** Optional code soft-wrap toggle (used by mobile viewer for narrow viewports). */
+  wrapCodeLines?: boolean;
+};
+
+export type ReadOnlyFileKind =
+  | 'markdown'
+  | 'code'
+  | 'diff'
+  | 'image'
+  | 'pdf'
+  | 'video'
+  | 'audio'
+  | 'binary';
+
+export type MarkdownHeadingItem = {
+  id: string;
+  level: number;
+  text: string;
+  line: number;
+};
+
+export type UnifiedDiffLine = {
+  kind: 'context' | 'add' | 'remove';
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+};
+
+export type LegacyEditorDraft = {
+  storageKey: string;
+  preview: string;
+  content: string;
+};

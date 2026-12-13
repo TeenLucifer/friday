@@ -11,12 +11,14 @@ import {
 } from 'dockview-react';
 
 import { PokedexPanel, TeamBoard } from '@/modules/agents';
-import { CodeEditor } from '@/modules/code-editor';
+import { FileReadOnlyViewer } from '@/modules/code-editor';
 import { GroupChatPanel, useGroupChatOptional } from '@/modules/group-chat';
 import { NodePillSwitcher, useNodes } from '@/modules/nodes';
 import { QuotaBoardPanel } from '@/modules/sidebar';
 import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
+import FilesWorkspaceView from '@/modules/project-workspace/FilesWorkspaceView';
+import type { WorkspaceFileReturnTarget } from '@/modules/project-workspace/filesWorkspaceNav';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
 import {
@@ -25,6 +27,10 @@ import {
   parseWorkbenchDetailNavEvent,
   registerWorkbenchHostMount,
 } from '@/modules/project-workspace/workbenchDetailNav';
+import {
+  ACTIVE_DOCK_PANEL_EVENT,
+  parseActiveDockPanelEvent,
+} from '@/shared/hooks/useActiveDockPanel';
 import { formatPlatformBadge, isLocalNode, isRemoteNode, KANBAN_PANEL_ID, normalizePeerId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
@@ -68,6 +74,11 @@ export type FileDockParams = {
 export const GROUP_CHAT_PANEL_ID = 'group-chat';
 export const QUOTA_BOARD_PANEL_ID = 'quota-board';
 export const POKEDEX_BOARD_PANEL_ID = 'pokedex-board';
+export const FILES_WORKSPACE_PANEL_ID = 'files-workspace';
+
+export type FilesWorkspaceDockParams = {
+  onReturnToSource?: (target: WorkspaceFileReturnTarget) => void;
+};
 
 export type DockActions = {
   isMobile?: boolean;
@@ -110,12 +121,40 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
   const { activeNodeId, selfPeerId, setActiveNodeId } = useNodes();
   const [activePage, setActivePage] = useState<WorkbenchSubPage>('projects');
   const [searchQuery, setSearchQuery] = useState('');
+  const [isWorkbenchVisible, setIsWorkbenchVisible] = useState(() => {
+    if (api && typeof api.isActive === 'boolean' && typeof api.isVisible === 'boolean') {
+      return api.isActive && api.isVisible;
+    }
+    return true;
+  });
   const projectsScrollRef = useRef<HTMLDivElement | null>(null);
   const teamScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollPositionsRef = useRef<Record<WorkbenchSubPage, number>>({
     projects: 0,
     team: 0,
   });
+
+  useEffect(() => {
+    const syncFromApi = () => {
+      if (api && typeof api.isActive === 'boolean' && typeof api.isVisible === 'boolean') {
+        setIsWorkbenchVisible(api.isActive && api.isVisible);
+      }
+    };
+    syncFromApi();
+    const d1 = api?.onDidActiveChange?.(syncFromApi);
+    const d2 = api?.onDidVisibilityChange?.(syncFromApi);
+    const handleActiveDockPanel = (event: Event) => {
+      const parsed = parseActiveDockPanelEvent(event);
+      if (!parsed?.component) return;
+      setIsWorkbenchVisible(parsed.component === 'kanban');
+    };
+    window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+    return () => {
+      d1?.dispose?.();
+      d2?.dispose?.();
+      window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+    };
+  }, [api]);
 
   const normalizedActiveNodeId = normalizePeerId(activeNodeId, selfPeerId);
   const activeNodeFilterIds = useMemo(
@@ -287,6 +326,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             embedded
             externalSearchQuery={searchQuery}
             externalSelectedNodeIds={activeNodeFilterIds}
+            hostHidden={!isWorkbenchVisible}
           />
         </WorkspaceErrorBoundary>
       </div>
@@ -981,14 +1021,23 @@ function remapDockFilePath(
   return null;
 }
 
-/** Dockview content renderer for text, Markdown, image and media previews. */
+/** Singleton Dockview content renderer for the unified read-only Files workspace (`FRIDAY v3.5.0`). */
+export function FilesWorkspaceDockPanel({ params }: IDockviewPanelProps<FilesWorkspaceDockParams>) {
+  return (
+    <div data-testid="files-workspace-dock-panel" className="h-full w-full overflow-hidden bg-[var(--surface-chat)]">
+      <WorkspaceErrorBoundary showDetails>
+        <FilesWorkspaceView onReturnToSource={params?.onReturnToSource} />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/** Legacy compatibility shim for any persisted `component: 'file'` Dockview panel (stripped on startup in v3.5.0). */
 export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParams>) {
-  // Bumps when the owning repository switches Git branches so clean open previews reload from disk.
   const [reloadVersion, setReloadVersion] = useState(0);
   const [activeFile, setActiveFile] = useState<CodeEditorFile>(params.file);
   const activeFileRef = useRef<CodeEditorFile>(params.file);
   const baseTitleRef = useRef(params.baseTitle || params.file.name);
-  const isDirtyRef = useRef(false);
 
   useEffect(() => {
     activeFileRef.current = params.file;
@@ -1002,7 +1051,6 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
   useEffect(() => {
     const normalizedFilePath = (activeFile.path || '').replace(/\\/g, '/').toLowerCase();
     const handleBranchChanged = (event: Event) => {
-      if (isDirtyRef.current) return;
       const detail = (event as CustomEvent<{ rootPath?: string }>).detail;
       const root = (detail?.rootPath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
       if (!root || !normalizedFilePath) return;
@@ -1044,7 +1092,7 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
       activeFileRef.current = nextFile;
       baseTitleRef.current = nextBaseTitle;
       setActiveFile(nextFile);
-      api.setTitle(isDirtyRef.current ? `${nextBaseTitle} ●` : nextBaseTitle);
+      api.setTitle(nextBaseTitle);
       api.updateParameters?.({
         ...params,
         file: nextFile,
@@ -1055,18 +1103,6 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
     return () => window.removeEventListener('workbench:file-renamed', handleFileRenamed);
   }, [api, params]);
 
-  const handleDirtyChange = useCallback(
-    (dirty: boolean) => {
-      isDirtyRef.current = dirty;
-      api.setTitle(dirty ? `${baseTitleRef.current} ●` : baseTitleRef.current);
-    },
-    [api],
-  );
-
-  const handleClose = useCallback(() => {
-    api.close();
-  }, [api]);
-
   return (
     <div
       className="h-full w-full overflow-hidden bg-background"
@@ -1076,13 +1112,16 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
       }}
     >
       <WorkspaceErrorBoundary showDetails>
-        <CodeEditor
-          key={reloadVersion}
-          file={activeFile}
-          projectPath={params.projectPath}
-          isSidebar
-          onDirtyChange={handleDirtyChange}
-          onClose={handleClose}
+        <FileReadOnlyViewer
+          file={{
+            name: activeFile.name,
+            path: activeFile.path,
+            projectName: activeFile.projectId,
+            nodeId: activeFile.nodeId ?? params.nodeId,
+            ...(activeFile.diffInfo ? { diffInfo: activeFile.diffInfo } : {}),
+          }}
+          nodeId={activeFile.nodeId ?? params.nodeId}
+          reloadToken={reloadVersion}
         />
       </WorkspaceErrorBoundary>
     </div>
@@ -1094,6 +1133,7 @@ const NON_SPLITTABLE_SINGLETON_IDS = new Set<string>([
   KANBAN_PANEL_ID,
   QUOTA_BOARD_PANEL_ID,
   POKEDEX_BOARD_PANEL_ID,
+  FILES_WORKSPACE_PANEL_ID,
 ]);
 
 const NON_SPLITTABLE_SINGLETON_COMPONENTS = new Set<string>([
@@ -1101,6 +1141,7 @@ const NON_SPLITTABLE_SINGLETON_COMPONENTS = new Set<string>([
   'kanban',
   'quota-board',
   'pokedex-board',
+  'files',
 ]);
 
 /** Per-group header actions: split right/down on terminal & file tabs, and dynamic maximize/restore only when split or maximized. */

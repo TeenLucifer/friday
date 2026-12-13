@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, test, vi } from 'vitest';
 
 import type { CodeEditorFile } from '@/shared/types';
@@ -11,12 +11,8 @@ vi.mock('@/modules/agents', () => ({
 }));
 
 vi.mock('@/modules/code-editor', () => ({
-  CodeEditor: (props: { file: CodeEditorFile; onDirtyChange?: (dirty: boolean) => void }) => (
-    <div data-testid="mock-code-editor" data-file-path={props.file.path} data-file-name={props.file.name}>
-      <button type="button" data-testid="mark-editor-dirty" onClick={() => props.onDirtyChange?.(true)}>
-        dirty
-      </button>
-    </div>
+  FileReadOnlyViewer: (props: { file: { path: string; name: string } }) => (
+    <div data-testid="mock-code-editor" data-file-path={props.file.path} data-file-name={props.file.name} />
   ),
 }));
 
@@ -53,7 +49,7 @@ afterEach(() => {
   cleanup();
 });
 
-test('B23: FileDockPanel updates open tab title, dirty marker, and panel params on workbench:file-renamed', () => {
+test('B23: FileDockPanel updates open read-only title and panel params on workbench:file-renamed', () => {
   const initialFile: CodeEditorFile = {
     name: 'old-note.txt',
     path: 'D:\\wb\\repo\\old-note.txt',
@@ -86,9 +82,6 @@ test('B23: FileDockPanel updates open tab title, dirty marker, and panel params 
     />,
   );
 
-  fireEvent.click(screen.getByTestId('mark-editor-dirty'));
-  assert.equal(setTitle.mock.calls.at(-1)?.[0], '[Node B] old-note.txt ●');
-
   act(() => {
     window.dispatchEvent(
       new CustomEvent('workbench:file-renamed', {
@@ -106,7 +99,7 @@ test('B23: FileDockPanel updates open tab title, dirty marker, and panel params 
   const editor = screen.getByTestId('mock-code-editor');
   assert.equal(editor.getAttribute('data-file-path'), 'D:\\wb\\repo\\renamed-note.txt');
   assert.equal(editor.getAttribute('data-file-name'), 'renamed-note.txt');
-  assert.equal(setTitle.mock.calls.at(-1)?.[0], '[Node B] renamed-note.txt ●');
+  assert.equal(setTitle.mock.calls.at(-1)?.[0], '[Node B] renamed-note.txt');
   assert.equal(updateParameters.mock.calls.length, 1);
   assert.equal(updateParameters.mock.calls[0]![0].file.path, 'D:\\wb\\repo\\renamed-note.txt');
 });

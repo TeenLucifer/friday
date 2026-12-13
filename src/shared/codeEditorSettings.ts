@@ -3,15 +3,8 @@ import type { CodeEditorSettingsState } from '@/shared/types';
 import { readUserPreference, writeUserPreference } from '@/shared/userSettings';
 
 /**
- * Shared reader and writer for code-editor display settings and Vim keybindings.
- *
- * The settings dialog writes them and the code editor reads them, and each
- * module used to decode the same four keys with its own helper — which had
- * already drifted on the fontSize default. One reader, one writer, one place to
- * change a key.
- *
- * They are stored as one blob in `auth.db` now, so the editor looks the same on
- * every device the user opens it from.
+ * Shared reader and writer for read-only code display settings (word wrap, minimap, line numbers,
+ * and font size). Stored as one blob in `auth.db` so preferences follow the user across devices.
  */
 
 type StoredCodeEditorSettings = Partial<Record<keyof CodeEditorSettingsState, unknown>>;
@@ -42,14 +35,13 @@ export const readCodeEditorSettings = (): CodeEditorSettingsState => {
     showMinimap: readStoredBoolean(stored.showMinimap, CODE_EDITOR_DEFAULTS.showMinimap),
     lineNumbers: readStoredBoolean(stored.lineNumbers, CODE_EDITOR_DEFAULTS.lineNumbers),
     fontSize: typeof stored.fontSize === 'string' ? stored.fontSize : CODE_EDITOR_DEFAULTS.fontSize,
-    ...(stored.vimMode === undefined ? {} : { vimMode: readStoredBoolean(stored.vimMode, true) }),
   };
 };
 
 /**
- * Writes editor settings. The preference store notifies its subscribers
- * synchronously, including in the writing tab, so the editor re-reads without
- * a separate same-tab event. Called only from a user edit.
+ * Writes display settings. The preference store notifies its subscribers
+ * synchronously so active viewers re-read without a separate same-tab event.
+ * Called only from a user edit.
  */
 export const writeCodeEditorSettings = (settings: CodeEditorSettingsState) => {
   writeUserPreference('codeEditorSettings', {
@@ -57,6 +49,5 @@ export const writeCodeEditorSettings = (settings: CodeEditorSettingsState) => {
     showMinimap: settings.showMinimap,
     lineNumbers: settings.lineNumbers,
     fontSize: settings.fontSize,
-    ...(settings.vimMode === undefined ? {} : { vimMode: settings.vimMode }),
   });
 };

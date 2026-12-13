@@ -45,6 +45,7 @@ const mockGroupChatState = vi.hoisted(() => ({
 const mockApi = vi.hoisted(() => ({
   projects: vi.fn(),
   readFile: vi.fn(),
+  readFileBlob: vi.fn(),
   assets: {
     uploadImages: vi.fn(),
     image: vi.fn(),
@@ -77,6 +78,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
       ...actual.api,
       projects: (...args: unknown[]) => mockApi.projects(...args),
       readFile: (...args: unknown[]) => mockApi.readFile(...args),
+      readFileBlob: (...args: unknown[]) => mockApi.readFileBlob(...args),
       assets: {
         ...actual.api.assets,
         uploadImages: (...args: unknown[]) => mockApi.assets.uploadImages(...args),
@@ -1352,6 +1354,21 @@ describe('MobileChatSearchView', () => {
 });
 
 describe('MobileFilePreviewView', () => {
+  const originalCreateObjectUrl = URL.createObjectURL;
+  const originalRevokeObjectUrl = URL.revokeObjectURL;
+
+  beforeEach(() => {
+    clearMobileFilePreviewProjectCache();
+    mockApi.readFileBlob.mockReset();
+    URL.createObjectURL = vi.fn(() => 'blob:http://127.0.0.1:3001/mobile-preview-blob');
+    URL.revokeObjectURL = vi.fn();
+  });
+
+  afterEach(() => {
+    URL.createObjectURL = originalCreateObjectUrl;
+    URL.revokeObjectURL = originalRevokeObjectUrl;
+  });
+
   test('M-P1-8: enforces / prefix boundary, external links target=_blank, specific error on missing workspace, and handles 404', async () => {
     mockApi.projects.mockResolvedValueOnce({
       ok: true,
@@ -1360,27 +1377,33 @@ describe('MobileFilePreviewView', () => {
         { name: 'app-v2', path: '/a/app-v2' },
       ],
     });
+    const onBack = vi.fn();
 
     const { rerender } = render(
       <MobileFilePreviewView
         filePath="/a/app-v2/SPEC.md"
         nodeId="local"
         title="SPEC.md"
-        onBack={vi.fn()}
+        onBack={onBack}
       />,
     );
 
     await waitFor(() => {
-      assert.ok(screen.getByTestId('mobile-file-preview-markdown'));
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-markdown-body')), true);
     });
-    // Must match `/a/app-v2` (not falsely prefix-match `/a/app`)
+    // Must match `/a/app-v2` (not falsely prefix-match `/a/app`) and never show desktop Terminal Edit button.
     assert.equal(mockApi.readFile.mock.calls[0][0], 'app-v2');
+    assert.equal(Boolean(screen.queryByTestId('file-viewer-open-terminal-btn')), false);
     assert.ok(screen.getByTestId('group-chat-markdown-table-wrap').className.includes('overflow-x-auto'));
 
-    // External Markdown link opens in new tab so PWA is never hijacked
+    // External Markdown link opens in new tab so PWA is never hijacked.
     const link = screen.getByRole('link', { name: 'External' });
     assert.equal(link.getAttribute('target'), '_blank');
     assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
+
+    // Mobile back button invokes onBack.
+    fireEvent.click(screen.getByTestId('mobile-file-preview-back'));
+    assert.equal(onBack.mock.calls.length, 1);
 
     // 404 error
     mockApi.readFile.mockResolvedValueOnce({
@@ -1393,14 +1416,15 @@ describe('MobileFilePreviewView', () => {
         filePath="/a/app-v2/MISSING.txt"
         nodeId="local"
         title="MISSING.txt"
-        onBack={vi.fn()}
+        onBack={onBack}
       />,
     );
     await waitFor(() => {
-      assert.ok(screen.getByTestId('mobile-file-preview-error').textContent?.includes('文件不存在'));
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-error')), true);
     });
+    assert.ok(screen.getByTestId('file-viewer-error').textContent?.includes('文件不存在'));
 
-    // Failed project discovery shows specific workspace error instead of fake 404
+    // Failed project discovery shows specific workspace error instead of fake 404.
     clearMobileFilePreviewProjectCache();
     mockApi.projects.mockResolvedValueOnce({ ok: false, json: async () => null });
     rerender(
@@ -1408,11 +1432,127 @@ describe('MobileFilePreviewView', () => {
         filePath="/a/app-v2/OTHER.txt"
         nodeId="local"
         title="OTHER.txt"
+        onBack={onBack}
+      />,
+    );
+    await waitFor(() => {
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-error')), true);
+    });
+    assert.ok(screen.getByTestId('file-viewer-error').textContent?.includes('工作区'));
+  });
+
+  test('v3.5.0 unified mobile preview: supports code wrap toggle, image lightbox, PDF, video, audio, and binary without calling readFile for non-text types', async () => {
+    mockApi.projects.mockResolvedValue({
+      ok: true,
+      json: async () => [{ name: 'wb-1', path: '/Users/dev/workbench' }],
+    });
+    mockApi.readFile.mockResolvedValue({
+      ok: true,
+      json: async () => ({ content: 'export const x = 42;\n', fileRev: '100-21' }),
+    });
+    mockApi.readFileBlob.mockImplementation(
+      async () => new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46]), { status: 200 }),
+    );
+
+    // 1. Code file: syntax highlight + wrap toggle + zero Terminal Edit button.
+    const { rerender } = render(
+      <MobileFilePreviewView
+        filePath="/Users/dev/workbench/index.ts"
+        nodeId="local"
+        title="index.ts"
         onBack={vi.fn()}
       />,
     );
     await waitFor(() => {
-      assert.ok(screen.getByTestId('mobile-file-preview-error').textContent?.includes('工作区'));
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-code-body')), true);
     });
+    assert.equal(screen.getByTestId('file-viewer-code-body').getAttribute('data-wrap-lines'), 'true');
+    fireEvent.click(screen.getByTestId('mobile-file-preview-wrap-toggle'));
+    assert.equal(screen.getByTestId('file-viewer-code-body').getAttribute('data-wrap-lines'), 'false');
+    assert.equal(Boolean(screen.queryByTestId('file-viewer-open-terminal-btn')), false);
+
+    mockApi.readFile.mockClear();
+    mockApi.readFileBlob.mockClear();
+
+    // 2. Image: uses readFileBlob (NOT readFile) and opens ImageLightboxModal on tap.
+    rerender(
+      <MobileFilePreviewView
+        filePath="/Users/dev/workbench/photo.png"
+        nodeId="local"
+        title="photo.png"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-image-body')), true);
+    });
+    assert.equal(mockApi.readFile.mock.calls.length, 0);
+    assert.equal(mockApi.readFileBlob.mock.calls.length, 1);
+    assert.equal(Boolean(screen.queryByTestId('mobile-file-preview-wrap-toggle')), false);
+    fireEvent.click(screen.getByRole('button', { name: '全屏预览 photo.png' }));
+    assert.equal(Boolean(screen.queryByTestId('group-chat-image-lightbox')), true);
+    assert.equal(Boolean(screen.queryByTestId('file-viewer-open-terminal-btn')), false);
+
+    // 3. PDF: uses readFileBlob (NOT readFile) and renders iframe.
+    rerender(
+      <MobileFilePreviewView
+        filePath="/Users/dev/workbench/spec.pdf"
+        nodeId="local"
+        title="spec.pdf"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-pdf-body')), true);
+    });
+    assert.equal(mockApi.readFile.mock.calls.length, 0);
+    assert.equal(Boolean(screen.queryByTestId('file-viewer-open-terminal-btn')), false);
+
+    // 4. Video: uses readFileBlob (NOT readFile) and renders native <video controls>.
+    rerender(
+      <MobileFilePreviewView
+        filePath="/Users/dev/workbench/demo.mp4"
+        nodeId="local"
+        title="demo.mp4"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-video-body')), true);
+    });
+    assert.equal(Boolean(screen.getByTestId('file-viewer-video-body').querySelector('video[controls]')), true);
+    assert.equal(mockApi.readFile.mock.calls.length, 0);
+
+    // 5. Audio: uses readFileBlob (NOT readFile) and renders native <audio controls>.
+    rerender(
+      <MobileFilePreviewView
+        filePath="/Users/dev/workbench/voice.mp3"
+        nodeId="local"
+        title="voice.mp3"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-audio-body')), true);
+    });
+    assert.equal(Boolean(screen.getByTestId('file-viewer-audio-body').querySelector('audio[controls]')), true);
+    assert.equal(mockApi.readFile.mock.calls.length, 0);
+
+    // 6. Unknown binary (.zip): renders binary fallback with download CTA and NEVER calls readFile.
+    rerender(
+      <MobileFilePreviewView
+        filePath="/Users/dev/workbench/bundle.zip"
+        nodeId="local"
+        title="bundle.zip"
+        onBack={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      assert.equal(Boolean(screen.queryByTestId('file-viewer-binary-body')), true);
+    });
+    assert.ok(screen.getByTestId('file-viewer-binary-body').textContent?.includes('ZIP 文件'));
+    assert.ok(screen.getByTestId('file-viewer-binary-body').textContent?.includes('下载到本地'));
+    assert.equal(mockApi.readFile.mock.calls.length, 0);
+    assert.equal(Boolean(screen.queryByTestId('file-viewer-open-terminal-btn')), false);
   });
 });

@@ -8,6 +8,11 @@ import {
   FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
   type OpenCompanionTerminalDetail,
 } from '@/modules/project-workspace/CompanionTerminalDockHost';
+import {
+  __resetFilesWorkspaceNavForTests,
+  FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT,
+  type OpenWorkspaceFileRequest,
+} from '@/modules/project-workspace/filesWorkspaceNav';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
@@ -18,6 +23,7 @@ const state = vi.hoisted(() => ({
   activeNodeId: 'local',
   addPanelCalls: [] as Array<{ id: string; component: string; title?: string; params?: Record<string, unknown> }>,
   companionOpenCalls: [] as OpenCompanionTerminalDetail[],
+  fileOpenCalls: [] as OpenWorkspaceFileRequest[],
   listTasksMock: vi.fn(),
   refreshTasksMock: vi.fn(),
   remoteSnapshotLoaded: false,
@@ -77,11 +83,18 @@ const handleCompanionOpenEvent = (event: Event) => {
   const detail = (event as CustomEvent<OpenCompanionTerminalDetail | undefined>).detail;
   if (detail) state.companionOpenCalls.push(detail);
 };
+const handleFileOpenEvent = (event: Event) => {
+  const detail = (event as CustomEvent<OpenWorkspaceFileRequest | undefined>).detail;
+  if (detail) state.fileOpenCalls.push(detail);
+};
 
 beforeEach(() => {
   setCurrentSelfPeerId('local');
+  __resetFilesWorkspaceNavForTests();
   state.companionOpenCalls.length = 0;
+  state.fileOpenCalls.length = 0;
   window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleCompanionOpenEvent);
+  window.addEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleFileOpenEvent);
 });
 
 vi.mock('@/modules/tasks', async (importOriginal) => {
@@ -171,8 +184,8 @@ vi.mock('@/modules/project-workspace/WorkspaceErrorBoundary', () => ({
 }));
 
 vi.mock('@/modules/code-editor', () => ({
-  CodeEditor: ({ file }: { file: CodeEditorFile }) => (
-    <div data-testid="editor" data-project={file.projectId} data-node={file.nodeId}>
+  FileReadOnlyViewer: ({ file }: { file: { path: string; projectName?: string; nodeId?: string } }) => (
+    <div data-testid="editor" data-project={file.projectName ?? ''} data-node={file.nodeId ?? ''}>
       {file.path}
     </div>
   ),
@@ -282,9 +295,12 @@ const MAC_WORKBENCH_PROJECT: Project = {
 
 afterEach(() => {
   window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleCompanionOpenEvent);
+  window.removeEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleFileOpenEvent);
+  __resetFilesWorkspaceNavForTests();
   state.activeNodeId = 'local';
   state.addPanelCalls.length = 0;
   state.companionOpenCalls.length = 0;
+  state.fileOpenCalls.length = 0;
   state.listTasksMock.mockReset();
   state.refreshTasksMock.mockReset();
   state.remoteSnapshotLoaded = false;
@@ -338,20 +354,20 @@ test('lazily resolves remote workbench metadata for openTaskFile instead of leak
   });
 
   await waitFor(() => {
-    const filePanel = state.addPanelCalls.find((call) => call.component === 'file');
-    expect(filePanel).toBeDefined();
+    expect(state.fileOpenCalls.length).toBeGreaterThanOrEqual(1);
   });
 
+  expect(state.addPanelCalls.filter((call) => call.component === 'file')).toHaveLength(0);
+  expect(state.addPanelCalls.filter((call) => call.component === 'files')).toHaveLength(1);
   expect(state.listTasksMock).toHaveBeenCalledWith('node-win');
-  const filePanel = state.addPanelCalls.find((call) => call.component === 'file');
-  const fileParam = (filePanel?.params as { file?: CodeEditorFile } | undefined)?.file;
-  expect(fileParam?.projectId).toBe('win-wb-id');
-  expect(fileParam?.nodeId).toBe('node-win');
-  expect(fileParam?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.md');
-  expect(filePanel?.title).toBe('[Win工作机] r3_dip_frames_diag.md');
+  const fileReq = state.fileOpenCalls[0];
+  expect(fileReq.projectId).toBe('win-wb-id');
+  expect(fileReq.nodeId).toBe('node-win');
+  expect(fileReq.filePath).toBe('D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.md');
+  expect(fileReq.fileName).toBe('r3_dip_frames_diag.md');
 });
 
-test('still opens a remote file tab with fallback workbench root when remote metadata fetch fails, and resolves local relative repo paths', async () => {
+test('still opens a remote file in unified files workspace with fallback workbench root when remote metadata fetch fails, and resolves local relative repo paths', async () => {
   state.listTasksMock.mockRejectedValue(new Error('Remote node offline'));
 
   renderWorkspace();
@@ -368,22 +384,21 @@ test('still opens a remote file tab with fallback workbench root when remote met
   });
 
   await waitFor(() => {
-    const filePanels = state.addPanelCalls.filter((call) => call.component === 'file');
-    expect(filePanels.length).toBe(2);
+    expect(state.fileOpenCalls.length).toBe(2);
   });
 
-  const filePanels = state.addPanelCalls.filter((call) => call.component === 'file');
-  const localFile = (filePanels[0].params as { file?: CodeEditorFile } | undefined)?.file;
-  const remoteFallbackFile = (filePanels[1].params as { file?: CodeEditorFile } | undefined)?.file;
+  expect(state.addPanelCalls.filter((call) => call.component === 'file')).toHaveLength(0);
+  const localFile = state.fileOpenCalls[0];
+  const remoteFallbackFile = state.fileOpenCalls[1];
 
-  expect(localFile?.projectId).toBe('mac-wb-id');
-  expect(localFile?.nodeId).toBe('local');
-  expect(localFile?.path).toBe('/Users/dev/workbench/claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx');
+  expect(localFile.projectId).toBe('mac-wb-id');
+  expect(localFile.nodeId).toBe('local');
+  expect(localFile.filePath).toBe('/Users/dev/workbench/claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx');
 
-  expect(remoteFallbackFile?.projectId).toBe('workbench:node-win');
-  expect(remoteFallbackFile?.nodeId).toBe('node-win');
-  expect(remoteFallbackFile?.projectPath).toBe('D:/workbench');
-  expect(remoteFallbackFile?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/offline.md');
+  expect(remoteFallbackFile.projectId).toBe('workbench:node-win');
+  expect(remoteFallbackFile.nodeId).toBe('node-win');
+  expect(remoteFallbackFile.projectPath).toBe('D:/workbench');
+  expect(remoteFallbackFile.filePath).toBe('D:/workbench/tasks/ego-speed-train/sandbox/offline.md');
 });
 
 test('lazily resolves remote workbench metadata for openTaskSession on cold start instead of silently dropping clicks', async () => {
@@ -673,28 +688,25 @@ test('when activeNodeId is remote with selectedProject D:\\workbench, local open
     );
   });
 
-  // Verify direct openNewTerminal & openFilePanel use Mac /Users/dev/workbench, never D:\workbench
-  const directFile = directCalls.find((call) => call.component === 'file');
-  expect(directCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
-  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  // Verify direct openNewTerminal & openFilePanel use Mac /Users/dev/workbench, never D:\workbench (zero legacy Dockview terminal/file tabs)
+  expect(directCalls.filter((call) => call.component === 'terminal' || call.component === 'file')).toHaveLength(0);
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal' || call.component === 'file')).toHaveLength(0);
   expect(state.companionOpenCalls).toHaveLength(4);
   expect(state.companionOpenCalls[0].project?.fullPath).toBe('/Users/dev/workbench');
   expect(state.companionOpenCalls[0].nodeId).toBe('local');
-  expect((directFile?.params.file as CodeEditorFile | undefined)?.projectPath).toBe('/Users/dev/workbench');
-  expect((directFile?.params.file as CodeEditorFile | undefined)?.nodeId).toBe('local');
+  expect(state.fileOpenCalls).toHaveLength(2);
+  expect(state.fileOpenCalls[0].projectPath).toBe('/Users/dev/workbench');
+  expect(state.fileOpenCalls[0].nodeId).toBe('local');
 
   // Verify WorkspaceMain launchTaskTerminal / openTaskFile / openTaskSession all resolve Mac /Users/... paths
-  const workspaceFiles = state.addPanelCalls.filter((call) => call.component === 'file');
-  expect(workspaceFiles).toHaveLength(1);
-
   expect(state.companionOpenCalls[1].project?.fullPath).toBe('/Users/dev/workbench/tasks/_friday');
   expect(state.companionOpenCalls[2].project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
   expect(state.companionOpenCalls[3].project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
-  expect((workspaceFiles[0].params?.file as CodeEditorFile | undefined)?.projectPath).toBe('/Users/dev/workbench');
-  expect((workspaceFiles[0].params?.file as CodeEditorFile | undefined)?.path).toBe('/Users/dev/workbench/claudecodeui/README.md');
+  expect(state.fileOpenCalls[1].projectPath).toBe('/Users/dev/workbench');
+  expect(state.fileOpenCalls[1].filePath).toBe('/Users/dev/workbench/claudecodeui/README.md');
 
-  for (const call of [...directCalls, ...state.addPanelCalls]) {
-    const projectPath = (call.params?.file as CodeEditorFile | undefined)?.projectPath ?? '';
+  for (const fileReq of state.fileOpenCalls) {
+    const projectPath = fileReq.projectPath ?? '';
     expect(projectPath.startsWith('D:')).toBe(false);
     expect(projectPath.startsWith('/Users/dev/workbench')).toBe(true);
   }

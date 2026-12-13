@@ -306,7 +306,7 @@ vi.mock('@/modules/project-workspace/WorkspaceErrorBoundary', () => ({
 }));
 
 vi.mock('@/modules/code-editor', () => ({
-  CodeEditor: () => <div data-testid="editor" />,
+  FileReadOnlyViewer: () => <div data-testid="editor" />,
 }));
 
 vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => {

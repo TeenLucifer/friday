@@ -3,17 +3,22 @@ import type { DockviewApi, DockviewReadyEvent } from 'dockview-react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import { FRIDAY_RENAME_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
+import {
+  requestOpenWorkspaceFile,
+  type WorkspaceFileReturnTarget,
+} from '@/modules/project-workspace/filesWorkspaceNav';
 import { useNodes } from '@/modules/nodes';
 import {
+  FILES_WORKSPACE_PANEL_ID,
   GROUP_CHAT_PANEL_ID,
   POKEDEX_BOARD_PANEL_ID,
   QUOTA_BOARD_PANEL_ID,
   type FileDockParams,
+  type FilesWorkspaceDockParams,
   type TerminalDockParams,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import {
   deriveFallbackProjectRoot,
-  filePanelId,
   findBestMatchingLocalProject,
   findMatchingFileInTree,
   notifyActiveDockPanel,
@@ -25,39 +30,6 @@ import type { TerminalFileLinkTarget } from '@/modules/shell';
 import { useTasks } from '@/modules/tasks';
 import { api as cloudcliApi } from '@/shared/api';
 import type { ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
-import type { LightboxImageItem } from '@/shared/ui';
-
-const LIGHTBOX_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
-
-function collectSiblingImageFiles(
-  entries: WorkspaceFileTreeEntry[],
-  targetPath: string,
-): Array<{ name: string; path: string }> {
-  const normTarget = targetPath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const slash = normTarget.lastIndexOf('/');
-  const targetDir = slash >= 0 ? normTarget.slice(0, slash) : '';
-  const results: Array<{ name: string; path: string }> = [];
-
-  const walk = (list: WorkspaceFileTreeEntry[]) => {
-    for (const item of list) {
-      if (item.type === 'directory' && Array.isArray(item.children)) {
-        walk(item.children);
-        continue;
-      }
-      if (item.type !== 'file' || !item.path) continue;
-      const norm = item.path.replace(/\\/g, '/').replace(/\/+$/, '');
-      const idx = norm.lastIndexOf('/');
-      const dir = idx >= 0 ? norm.slice(0, idx) : '';
-      const name = item.name || norm.slice(idx + 1);
-      if (dir === targetDir && LIGHTBOX_IMAGE_EXT_RE.test(name)) {
-        results.push({ name, path: item.path });
-      }
-    }
-  };
-
-  walk(entries);
-  return results;
-}
 import {
   isLocalNode,
   isRemoteNode,
@@ -74,7 +46,7 @@ import type {
 } from '@/shared/types';
 import { resolveSessionProvider } from '@/shared/utils';
 
-export type SingletonDockPanelKey = 'kanban' | 'quota-board' | 'pokedex-board' | 'groupChat';
+export type SingletonDockPanelKey = 'kanban' | 'quota-board' | 'pokedex-board' | 'groupChat' | 'files';
 
 type SingletonDockPanelSpec = {
   id: string;
@@ -103,6 +75,11 @@ export const SINGLETON_DOCK_PANELS: Record<SingletonDockPanelKey, SingletonDockP
     component: 'groupChat',
     title: '聊天',
     positionIndex: 0,
+  },
+  files: {
+    id: FILES_WORKSPACE_PANEL_ID,
+    component: 'files',
+    title: '文件',
   },
 };
 
@@ -768,41 +745,71 @@ export function useDockviewPanelManager({
   const registerOpenGroupChatPanel = groupChat?.registerOpenGroupChatPanel;
   const pendingSingletonPanelRef = useRef<SingletonDockPanelKey | null>(null);
 
-  const openSingletonPanel = useCallback((key: SingletonDockPanelKey) => {
-    const spec = SINGLETON_DOCK_PANELS[key];
-    const api = dockApiRef.current;
-    if (!api) {
-      pendingSingletonPanelRef.current = key;
-      return;
-    }
+  const openSingletonPanel = useCallback(
+    (key: SingletonDockPanelKey, params?: Record<string, unknown>) => {
+      const spec = SINGLETON_DOCK_PANELS[key];
+      const api = dockApiRef.current;
+      if (!api) {
+        pendingSingletonPanelRef.current = key;
+        return;
+      }
 
-    const existing = api.getPanel(spec.id);
-    if (existing) {
-      existing.api.setActive();
+      const existing = api.getPanel(spec.id);
+      if (existing) {
+        if (params) {
+          existing.api.updateParameters?.(params);
+        }
+        existing.api.setActive();
+        notifyActiveDockPanel({ component: spec.component, panelId: spec.id, sessionId: null, nodeId: null });
+        return;
+      }
+
+      const referenceGroup = api.activeGroup ?? api.groups[0];
+      api.addPanel({
+        id: spec.id,
+        component: spec.component,
+        ...(spec.tabComponent ? { tabComponent: spec.tabComponent } : {}),
+        title: spec.title,
+        ...(params ? { params } : {}),
+        position: referenceGroup
+          ? {
+              referenceGroup: referenceGroup.id,
+              ...(spec.positionIndex !== undefined ? { index: spec.positionIndex } : {}),
+            }
+          : undefined,
+      });
       notifyActiveDockPanel({ component: spec.component, panelId: spec.id, sessionId: null, nodeId: null });
-      return;
-    }
-
-    const referenceGroup = api.activeGroup ?? api.groups[0];
-    api.addPanel({
-      id: spec.id,
-      component: spec.component,
-      ...(spec.tabComponent ? { tabComponent: spec.tabComponent } : {}),
-      title: spec.title,
-      position: referenceGroup
-        ? {
-            referenceGroup: referenceGroup.id,
-            ...(spec.positionIndex !== undefined ? { index: spec.positionIndex } : {}),
-          }
-        : undefined,
-    });
-    notifyActiveDockPanel({ component: spec.component, panelId: spec.id, sessionId: null, nodeId: null });
-  }, []);
+    },
+    [],
+  );
 
   const openKanban = useCallback(() => openSingletonPanel('kanban'), [openSingletonPanel]);
   const openQuotaBoard = useCallback(() => openSingletonPanel('quota-board'), [openSingletonPanel]);
   const openPokedexBoard = useCallback(() => openSingletonPanel('pokedex-board'), [openSingletonPanel]);
   const openGroupChat = useCallback(() => openSingletonPanel('groupChat'), [openSingletonPanel]);
+
+  const handleReturnFromFiles = useCallback(
+    (target: WorkspaceFileReturnTarget) => {
+      if (target.panel === 'groupChat') {
+        openGroupChat();
+      } else if (target.panel === 'kanban') {
+        openKanban();
+      } else if (target.panel === 'quota-board') {
+        openQuotaBoard();
+      } else if (target.panel === 'pokedex-board') {
+        openPokedexBoard();
+      } else if (target.panel === 'home' && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('friday:return-home'));
+      }
+    },
+    [openGroupChat, openKanban, openPokedexBoard, openQuotaBoard],
+  );
+
+  const openFilesWorkspace = useCallback(() => {
+    openSingletonPanel('files', {
+      onReturnToSource: handleReturnFromFiles,
+    } satisfies FilesWorkspaceDockParams);
+  }, [handleReturnFromFiles, openSingletonPanel]);
 
   useEffect(() => {
     if (!registerOpenGroupChatPanel) return undefined;
@@ -862,197 +869,52 @@ export function useDockviewPanelManager({
 
       const normalizedPath = filePath.replace(/\\/g, '/');
       const fileName = normalizedPath.split('/').pop() || filePath;
-      const tabTitle = formatNodeTabTitle(fileName, normalizedNode);
       const projectId = owner.projectId;
       const projectPath = owner.fullPath || owner.path;
 
-      // Unified fullscreen image lightbox for repository / file-tree images (with sibling directory gallery).
-      if (!diffInfo && LIGHTBOX_IMAGE_EXT_RE.test(fileName) && typeof window !== 'undefined') {
-        const remoteNode = isRemoteNode(normalizedNode, selfPeerIdRef.current) ? normalizedNode : undefined;
-        const requestId = activeGalleryRequestIdRef.current + 1;
-        activeGalleryRequestIdRef.current = requestId;
-        const isStale = () => activeGalleryRequestIdRef.current !== requestId;
-
-        void (async () => {
-          const lateUrlsToRevoke: string[] = [];
-          const cleanupLateUrls = () => {
-            while (lateUrlsToRevoke.length > 0) {
-              const url = lateUrlsToRevoke.pop();
-              if (url) revokeBlobUrlSafe(url);
-            }
-          };
-
-          try {
-            const primaryResp = await cloudcliApi.readFileBlob(projectId, filePath, {}, remoteNode);
-            if (!primaryResp.ok || isStale()) return;
-            const primaryBlob = await primaryResp.blob();
-            if (isStale()) return;
-
-            const primaryUrl = URL.createObjectURL(primaryBlob);
-            const revokeUrls = [primaryUrl];
-            const initialItems: LightboxImageItem[] = [{ src: primaryUrl, filename: fileName }];
-
-            window.dispatchEvent(
-              new CustomEvent('friday:open-image-lightbox', {
-                detail: { items: initialItems, initialIndex: 0, revokeUrls, requestId },
-              }),
-            );
-
-            // Hydrate sibling images in the same directory asynchronously for prev/next browsing.
-            try {
-              const treeResp = await cloudcliApi.getFiles(projectId, {}, remoteNode);
-              if (isStale()) return;
-              const treeJson = treeResp.ok ? ((await treeResp.json()) as unknown) : null;
-              if (isStale()) return;
-
-              const treeEntries = Array.isArray(treeJson)
-                ? (treeJson as WorkspaceFileTreeEntry[])
-                : [];
-              const siblings = collectSiblingImageFiles(treeEntries, filePath);
-              if (siblings.length > 1) {
-                const targetKey = normalizePathKey(filePath);
-                const windowedSiblings = selectGalleryWindow(siblings, targetKey, MAX_GALLERY_ITEMS);
-                const resolvedItems: LightboxImageItem[] = [];
-                let initialIdx = -1;
-
-                for (const sib of windowedSiblings) {
-                  if (isStale()) {
-                    cleanupLateUrls();
-                    return;
-                  }
-                  if (normalizePathKey(sib.path) === targetKey) {
-                    initialIdx = resolvedItems.length;
-                    resolvedItems.push({ src: primaryUrl, filename: sib.name });
-                    continue;
-                  }
-                  try {
-                    const sibResp = await cloudcliApi.readFileBlob(projectId, sib.path, {}, remoteNode);
-                    if (isStale()) {
-                      cleanupLateUrls();
-                      return;
-                    }
-                    if (!sibResp.ok) continue;
-                    const blob = await sibResp.blob();
-                    if (isStale()) {
-                      cleanupLateUrls();
-                      return;
-                    }
-                    const url = URL.createObjectURL(blob);
-                    lateUrlsToRevoke.push(url);
-                    revokeUrls.push(url);
-                    resolvedItems.push({ src: url, filename: sib.name });
-                  } catch {
-                    // Skip unreadable sibling image cleanly.
-                  }
-                }
-
-                if (isStale()) {
-                  cleanupLateUrls();
-                  return;
-                }
-
-                // Always guarantee the clicked primary image remains selected even if absent from tree.
-                if (initialIdx < 0) {
-                  initialIdx = 0;
-                  resolvedItems.unshift({ src: primaryUrl, filename: fileName });
-                }
-
-                if (resolvedItems.length > 1) {
-                  lateUrlsToRevoke.length = 0;
-                  window.dispatchEvent(
-                    new CustomEvent('friday:open-image-lightbox', {
-                      detail: { items: resolvedItems, initialIndex: initialIdx, revokeUrls, requestId },
-                    }),
-                  );
-                } else {
-                  cleanupLateUrls();
-                }
-              }
-            } catch {
-              cleanupLateUrls();
-              // Single-image lightbox already displayed cleanly.
-            }
-          } catch {
-            cleanupLateUrls();
-            // Ignore transient image fetch error.
-          }
-        })();
-        return true;
+      // Capture source return target when entering the unified Files workspace from another panel.
+      const currentActiveComp = api.activePanel?.api?.component ?? null;
+      let returnTo: WorkspaceFileReturnTarget | null = null;
+      if (currentActiveComp === 'groupChat') {
+        returnTo = { label: '返回聊天', panel: 'groupChat' };
+      } else if (currentActiveComp === 'kanban') {
+        returnTo = { label: '返回工作台', panel: 'kanban' };
+      } else if (currentActiveComp === 'quota-board') {
+        returnTo = { label: '返回额度', panel: 'quota-board' };
+      } else if (currentActiveComp === 'pokedex-board') {
+        returnTo = { label: '返回图鉴', panel: 'pokedex-board' };
+      } else if (!currentActiveComp || currentActiveComp === 'home') {
+        returnTo = { label: '返回首页', panel: 'home' };
       }
 
-      const id = filePanelId(projectId, filePath, normalizedNode);
-
-      const fileData = {
-        name: fileName,
-        path: filePath,
+      // FRIDAY v3.5.0: Route ALL file entries (Markdown, code, diff, image, PDF) into the unified Files page
+      // with zero legacy top Dockview `component: 'file'` tabs.
+      requestOpenWorkspaceFile({
+        filePath,
+        fileName,
         projectId,
         projectPath,
         nodeId: normalizedNode,
-        diffInfo,
-        line,
-      };
-
-      const targetPathKey = normalizePathKey(filePath);
-      const existing =
-        api.getPanel(id)
-        ?? api.panels.find((panel) => {
-          if (panel.api.component !== 'file') return false;
-          const panelParams = panel.params as Partial<FileDockParams> | undefined;
-          const panelFile = panelParams?.file;
-          if (!panelFile?.path) return false;
-          return (
-            normalizePeerId(panelFile.nodeId ?? panelParams?.nodeId, selfPeerIdRef.current) === normalizedNode
-            && panelFile.projectId === projectId
-            && normalizePathKey(panelFile.path) === targetPathKey
-          );
-        });
-      if (existing) {
-        existing.api.updateParameters({
-          kind: 'file',
-          file: fileData,
-          projectPath,
-          nodeId: normalizedNode,
-          baseTitle: tabTitle,
-          onPanelFocus: handlePanelFocus,
-        } satisfies FileDockParams);
-        existing.api.setActive();
-        notifyActiveDockPanel({ component: 'file', panelId: existing.id, sessionId: null, nodeId: normalizedNode });
-        syncSelectedTaskForPanel(existing);
-        return true;
-      }
-
-      const referenceGroup = api.activeGroup ?? api.groups[0];
-      // Always open files and images as a new tab inside the currently focused pane without auto-splitting.
-      const position = referenceGroup ? { referenceGroup: referenceGroup.id } : undefined;
-
-      api.addPanel({
-        id,
-        component: 'file',
-        title: tabTitle,
+        ...(line !== null && line !== undefined ? { line } : {}),
+        ...(diffInfo ? { diffInfo } : {}),
+        ...(returnTo ? { returnTo } : {}),
+      });
+      openFilesWorkspace();
+      syncSelectedTaskForPanel({
+        id: FILES_WORKSPACE_PANEL_ID,
+        api: { component: 'file' },
         params: {
           kind: 'file',
-          file: fileData,
+          file: { name: fileName, path: filePath, projectId, projectPath, nodeId: normalizedNode },
           projectPath,
           nodeId: normalizedNode,
-          baseTitle: tabTitle,
-          onPanelFocus: handlePanelFocus,
-        } satisfies FileDockParams,
-        position,
-      });
-      reconcileDuplicateFileTabTitles();
-      notifyActiveDockPanel({ component: 'file', panelId: id, sessionId: null, nodeId: normalizedNode });
-      syncSelectedTaskForPanel({
-        id,
-        api: { component: 'file' },
-        params: { kind: 'file', file: fileData, projectPath, nodeId: normalizedNode },
+        },
       });
       return true;
     },
     [
       canReadLocalProjectsCache,
-      formatNodeTabTitle,
-      handlePanelFocus,
-      reconcileDuplicateFileTabTitles,
+      openFilesWorkspace,
       resolveWorkbenchProject,
       syncSelectedTaskForPanel,
     ],
@@ -1338,10 +1200,10 @@ export function useDockviewPanelManager({
     ) => {
       dockApiRef.current = event.api;
 
-      // FRIDAY v3.4.5 (#3): Strip any stale restored legacy top Dockview `terminal` panels on startup.
+      // FRIDAY v3.4.5 (#3) & v3.5.0: Strip any stale restored legacy top Dockview `terminal` or `file` panels on startup.
       const initialPanels = Array.isArray(event.api.panels) ? [...event.api.panels] : [];
       for (const panel of initialPanels) {
-        if (panel?.api?.component === 'terminal') {
+        if (panel?.api?.component === 'terminal' || panel?.api?.component === 'file') {
           try {
             panel.api.close?.();
           } catch {
@@ -1411,6 +1273,7 @@ export function useDockviewPanelManager({
     openQuotaBoard,
     openPokedexBoard,
     openGroupChat,
+    openFilesWorkspace,
     openFilePanel,
     openTaskFile,
     syncSessionTabTitle,

@@ -466,7 +466,8 @@ test('Mobile SidebarContent renders compact 2-tab [ 聊天 | 工作台 ] switche
   const switcherTabs = within(switcher).getAllByRole('tab');
   assert.equal(switcherTabs[0]?.getAttribute('data-testid'), 'sidebar-mode-chat');
   assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
-  assert.equal(switcherTabs.length, 2);
+  assert.equal(switcherTabs[2]?.getAttribute('data-testid'), 'sidebar-mode-files');
+  assert.equal(switcherTabs.length, 3);
   assert.equal(screen.queryByTestId('sidebar-mode-agents'), null);
   assert.equal(screen.getByTestId('sidebar-chat-unread-badge').textContent, '5');
   assert.ok(screen.getByTestId('node-switcher-trigger'));
@@ -501,6 +502,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   assert.equal(normalizeSidebarMode('projects'), 'tasks');
   assert.equal(normalizeSidebarMode('agents'), 'tasks');
   assert.equal(normalizeSidebarMode('chat'), 'chat');
+  assert.equal(normalizeSidebarMode('files'), 'files');
 
   const { rerender } = render(
     <SidebarActivityRail
@@ -532,7 +534,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
   assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify unified v3.4.2 5-icon order: Top Brand+NodeSwitcher -> Chat -> Workbench (Bag) -> Quota -> Pokédex -> Terminal -> Bottom Settings only.
+  // Verify unified v3.5.0 icon order: Top Brand+NodeSwitcher -> Chat -> Workbench (Bag) -> Files -> Quota -> Pokédex -> Terminal -> Bottom Settings only.
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
@@ -540,6 +542,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
     'node-switcher-trigger',
     'rail-mode-chat',
     'rail-mode-tasks',
+    'rail-mode-files',
     'rail-mode-quota',
     'rail-open-pokedex',
     'rail-new-terminal',

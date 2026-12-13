@@ -371,7 +371,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       if (!el) return false;
       const tag = el.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-      return Boolean(el.closest?.('.xterm, [role="dialog"], .cm-editor'));
+      return Boolean(el.closest?.('.xterm, [role="dialog"]'));
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;

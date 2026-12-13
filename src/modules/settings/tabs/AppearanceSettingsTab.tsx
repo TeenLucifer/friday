@@ -15,18 +15,16 @@ type AppearanceSettingsTabProps = {
   onCodeEditorWordWrapChange: (value: boolean) => void;
   onCodeEditorLineNumbersChange: (value: boolean) => void;
   onCodeEditorFontSizeChange: (value: string) => void;
-  onCodeEditorVimModeChange: (value: boolean) => void;
   claudeSkipPermissions: boolean;
   onClaudeSkipPermissionsChange: (value: boolean) => void;
 };
 
-/** Rendered by Settings for the "appearance" tab, covering theme, reduced motion, language, editor and terminal preferences. */
+/** Rendered by Settings for the "appearance" tab, covering theme, reduced motion, language, code viewer and terminal preferences. */
 export default function AppearanceSettingsTab({
   codeEditorSettings,
   onCodeEditorWordWrapChange,
   onCodeEditorLineNumbersChange,
   onCodeEditorFontSizeChange,
-  onCodeEditorVimModeChange,
   claudeSkipPermissions,
   onClaudeSkipPermissionsChange,
 }: AppearanceSettingsTabProps) {
@@ -111,16 +109,6 @@ export default function AppearanceSettingsTab({
               checked={codeEditorSettings.lineNumbers}
               onChange={onCodeEditorLineNumbersChange}
               ariaLabel={t('appearanceSettings.codeEditor.lineNumbers.label')}
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            label={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim 快捷键' })}
-          >
-            <SettingsToggle
-              checked={codeEditorSettings.vimMode ?? true}
-              onChange={onCodeEditorVimModeChange}
-              ariaLabel={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim 快捷键' })}
             />
           </SettingsRow>
 

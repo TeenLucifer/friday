@@ -416,6 +416,8 @@ export type KanbanBoardProps = {
   externalSearchQuery?: string;
   /** External node filter list controlled by the unified Workbench topbar (empty = current/all). */
   externalSelectedNodeIds?: string[];
+  /** True when the hosting Workbench Dockview panel is hidden (e.g. navigated to Files/Chat); hides full-page detail drawer while preserving context. */
+  hostHidden?: boolean;
 };
 
 /** Compact flat project capsule grid with full-page TaskDetailDrawer and collapsible archived section. */
@@ -424,6 +426,7 @@ export default function KanbanBoard({
   hideEmbeddedHeader = false,
   externalSearchQuery,
   externalSelectedNodeIds,
+  hostHidden = false,
 }: KanbanBoardProps = {}) {
   const {
     tasks,
@@ -1314,6 +1317,7 @@ export default function KanbanBoard({
         <TaskDetailDrawer
           key={`${drawerTaskNodeId}:${drawerTask.id}`}
           task={drawerTask}
+          hidden={hostHidden}
           parentTask={drawerParentTask}
           subtasks={drawerSubtasks}
           availableAgents={availableAgents}

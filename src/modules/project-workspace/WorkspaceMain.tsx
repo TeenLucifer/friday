@@ -23,6 +23,10 @@ import CompanionTerminalDockHost, {
   FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT,
   FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
 } from '@/modules/project-workspace/CompanionTerminalDockHost';
+import {
+  FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT,
+  FRIDAY_OPEN_FILES_WORKSPACE_EVENT,
+} from '@/modules/project-workspace/filesWorkspaceNav';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import {
@@ -30,6 +34,7 @@ import {
   DockActionsProvider,
   DockHeaderActions,
   FileDockPanel,
+  FilesWorkspaceDockPanel,
   GroupChatDockPanel,
   KanbanDockPanel,
   PokedexBoardDockPanel,
@@ -67,6 +72,7 @@ import { AppContextMenu, useContextMenu } from '@/shared/ui';
 const PRIMARY_DOCK_VIEW_COMPONENTS = new Set([
   'groupChat',
   'kanban',
+  'files',
   'quota-board',
   'pokedex-board',
 ]);
@@ -108,6 +114,7 @@ type WorkspaceMainProps = {
 
 const DOCK_COMPONENTS = {
   kanban: KanbanDockPanel,
+  files: FilesWorkspaceDockPanel,
   'quota-board': QuotaBoardDockPanel,
   'pokedex-board': PokedexBoardDockPanel,
   groupChat: GroupChatDockPanel,
@@ -158,6 +165,7 @@ function WorkspaceMain({
     openQuotaBoard,
     openPokedexBoard,
     openGroupChat,
+    openFilesWorkspace,
   } = manager;
 
   const [hideTabBar, setHideTabBar] = useState(false);
@@ -430,6 +438,13 @@ function WorkspaceMain({
     const handleOpenCompanionTerminal = () => {
       setIsHomeOverlayOpen(false);
     };
+    const handleOpenFilesWorkspace = () => {
+      setIsHomeOverlayOpen(false);
+      openFilesWorkspace?.();
+    };
+    const handleOpenFileInWorkspace = () => {
+      setIsHomeOverlayOpen(false);
+    };
     const handleReturnHome = () => {
       // Non-destructive return home: NEVER close live Dockview panels (preserves active terminals & unsaved code editor drafts).
       const api = chromeDockApiRef.current;
@@ -449,6 +464,8 @@ function WorkspaceMain({
     window.addEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
     window.addEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
     window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpenCompanionTerminal);
+    window.addEventListener(FRIDAY_OPEN_FILES_WORKSPACE_EVENT, handleOpenFilesWorkspace);
+    window.addEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleOpenFileInWorkspace);
     window.addEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     return () => {
       window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
@@ -456,9 +473,11 @@ function WorkspaceMain({
       window.removeEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
       window.removeEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
       window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpenCompanionTerminal);
+      window.removeEventListener(FRIDAY_OPEN_FILES_WORKSPACE_EVENT, handleOpenFilesWorkspace);
+      window.removeEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleOpenFileInWorkspace);
       window.removeEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     };
-  }, [openGroupChat, openKanban, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
+  }, [openFilesWorkspace, openGroupChat, openKanban, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
 
   // StrictMode-safe subscription lifecycle: dockview-react preserves its instance across React 18's
   // simulated unmount/remount without re-firing `onReady`, so Mount 2 re-attaches listeners to the

@@ -8,15 +8,19 @@ import { handleFileTreeConnection } from '@/modules/websocket/services/file-tree
 import { connectedClients } from '@/modules/websocket/services/websocket-state.service.js';
 import type { AuthenticatedWebSocketRequest } from '@/shared/types.js';
 
+type NodeWsProxyTargetPath = '/shell' | '/editor-sync' | '/file-tree';
+
 type WebSocketServerDependencies = {
   verifyClient: Parameters<typeof verifyWebSocketClient>[1];
   shell: Parameters<typeof handleShellConnection>[1];
+  editorSync?: (ws: WebSocket) => void;
   nodeShellProxy?: (ws: WebSocket, nodeId: string, search: string) => void;
+  nodeWsProxy?: (ws: WebSocket, nodeId: string, targetPath: NodeWsProxyTargetPath, search: string) => void;
   groupChat?: (ws: WebSocket) => void;
   groupChatSync?: (ws: WebSocket) => void;
 };
 
-const NODE_SHELL_PROXY_PATH_REGEX = /^\/ws\/nodes\/([^/]+)\/shell$/;
+const NODE_WS_PROXY_PATH_REGEX = /^\/ws\/nodes\/([^/]+)\/(shell|editor-sync|file-tree)$/;
 
 /**
  * Registers a passive `/ws` broadcast client so project, task, agent, and
@@ -130,17 +134,29 @@ export function createWebSocketServer(
       return;
     }
 
-    const nodeShellMatch = NODE_SHELL_PROXY_PATH_REGEX.exec(pathname);
-    if (nodeShellMatch && dependencies.nodeShellProxy) {
+    if (pathname === '/editor-sync' && dependencies.editorSync) {
+      dependencies.editorSync(ws);
+      return;
+    }
+
+    const nodeProxyMatch = NODE_WS_PROXY_PATH_REGEX.exec(pathname);
+    if (nodeProxyMatch) {
       let nodeId: string;
       try {
-        nodeId = decodeURIComponent(nodeShellMatch[1]);
+        nodeId = decodeURIComponent(nodeProxyMatch[1]);
       } catch {
         ws.close(1008, 'Invalid nodeId');
         return;
       }
-      dependencies.nodeShellProxy(ws, nodeId, parsedUrl.search);
-      return;
+      const targetPath = `/${nodeProxyMatch[2]}` as NodeWsProxyTargetPath;
+      if (dependencies.nodeWsProxy) {
+        dependencies.nodeWsProxy(ws, nodeId, targetPath, parsedUrl.search);
+        return;
+      }
+      if (targetPath === '/shell' && dependencies.nodeShellProxy) {
+        dependencies.nodeShellProxy(ws, nodeId, parsedUrl.search);
+        return;
+      }
     }
 
     if (pathname === '/file-tree') {

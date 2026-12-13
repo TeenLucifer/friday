@@ -859,6 +859,7 @@ export type FileTreeDirectoryEntry = {
 export type FileTreeStats = {
   size: number;
   mtime: Date;
+  mtimeMs?: number;
   mode: number;
   isDirectory(): boolean;
   isSymbolicLink(): boolean;
@@ -970,7 +971,7 @@ export type FileTreeServices = {
     suggestions: Array<{ path: string; name: string; type: 'directory' | 'file'; isGitRepository?: true; modified?: string }>;
   }>;
   createWorkspaceFolder(folderPath: string): Promise<{ success: true; path: string }>;
-  readTextFile(projectId: string, filePath: string): Promise<{ content: string; path: string }>;
+  readTextFile(projectId: string, filePath: string): Promise<{ content: string; path: string; fileRev?: string }>;
   openFile(projectId: string, filePath: string): Promise<{ contentType: string; stream: Readable }>;
   saveTextFile(projectId: string, filePath: string, content: string): Promise<{
     success: true;

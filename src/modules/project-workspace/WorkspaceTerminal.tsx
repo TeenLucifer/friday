@@ -18,6 +18,8 @@ type WorkspaceTerminalProps = {
   nodeId?: string;
   initialProvider?: LLMProvider;
   isPlainShell?: boolean;
+  command?: string | null;
+  onComplete?: ((exitCode: number) => void) | null;
   onSessionIdentified?: (sessionId: string, provider: string) => void;
   onRegisterKill?: (kill: () => void) => () => void;
   onOpenFile?: (target: TerminalFileLinkTarget) => void;
@@ -34,6 +36,8 @@ export default function WorkspaceTerminal({
   nodeId,
   initialProvider,
   isPlainShell = false,
+  command = null,
+  onComplete = null,
   onSessionIdentified,
   onRegisterKill,
   onOpenFile,
@@ -90,7 +94,9 @@ export default function WorkspaceTerminal({
           terminalId={terminalId}
           nodeId={nodeId}
           provider={isPlainShell ? undefined : (resolvedSessionProvider ?? provider)}
+          command={command}
           isPlainShell={isPlainShell}
+          onComplete={onComplete}
           onSessionIdentified={onSessionIdentified}
           onRegisterKill={onRegisterKill}
           onOpenFile={onOpenFile}

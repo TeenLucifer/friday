@@ -190,7 +190,7 @@ vi.mock('@/modules/project-workspace/WorkspaceErrorBoundary', () => ({
 }));
 
 vi.mock('@/modules/code-editor', () => ({
-  CodeEditor: () => <div data-testid="editor" />,
+  FileReadOnlyViewer: () => <div data-testid="editor" />,
 }));
 
 vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
@@ -329,11 +329,12 @@ describe('FRIDAY v3.4.5 Track 2 (#3 Companion Unification, #5 Sync ResizeObserve
     setCurrentSelfPeerId('');
   });
 
-  test('#3 startup sanitization strips stale legacy Dockview terminal panels while preserving chat/kanban/file panels', () => {
+  test('#3 & v3.5.0 startup sanitization strips stale legacy Dockview terminal and file panels while preserving chat/files panels', () => {
     const chatClose = vi.fn();
     const staleTerm1Close = vi.fn();
     const staleTerm2Close = vi.fn();
-    const fileClose = vi.fn();
+    const staleFileClose = vi.fn();
+    const filesWorkspaceClose = vi.fn();
 
     harness.initialPanels = [
       {
@@ -354,7 +355,12 @@ describe('FRIDAY v3.4.5 Track 2 (#3 Companion Unification, #5 Sync ResizeObserve
       {
         id: 'file:readme',
         component: 'file',
-        api: { id: 'file:readme', component: 'file', close: fileClose, setActive: vi.fn() },
+        api: { id: 'file:readme', component: 'file', close: staleFileClose, setActive: vi.fn() },
+      },
+      {
+        id: 'files-workspace',
+        component: 'files',
+        api: { id: 'files-workspace', component: 'files', close: filesWorkspaceClose, setActive: vi.fn() },
       },
     ];
 
@@ -378,8 +384,9 @@ describe('FRIDAY v3.4.5 Track 2 (#3 Companion Unification, #5 Sync ResizeObserve
 
     expect(staleTerm1Close).toHaveBeenCalledTimes(1);
     expect(staleTerm2Close).toHaveBeenCalledTimes(1);
+    expect(staleFileClose).toHaveBeenCalledTimes(1);
     expect(chatClose).not.toHaveBeenCalled();
-    expect(fileClose).not.toHaveBeenCalled();
+    expect(filesWorkspaceClose).not.toHaveBeenCalled();
   });
 
   test('#3 cold-start agent bind keeps live terminal mounted without remounting and reuses bound capsule on subsequent opens', async () => {

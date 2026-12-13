@@ -8,7 +8,16 @@ import type { Project } from '@/shared/types';
 import { api } from '@/shared/api';
 
 const watch = vi.hoisted(() => ({ paths: [] as string[], changed: (_paths: string[]) => {} }));
-vi.mock('@/shared/hooks/useFileSystemWatch', () => ({ useFileSystemWatch: (paths: string[], changed: (paths: string[]) => void) => { watch.paths = paths; watch.changed = changed; } }));
+vi.mock('@/modules/file-tree', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useNodeFileTreeWatch: ({ paths = [], onChange }: { paths?: string[]; onChange: (paths: string[]) => void }) => {
+      watch.paths = paths;
+      watch.changed = onChange;
+    },
+  };
+});
 
 vi.mock('@/shared/api', () => ({ api: { browseFilesystem: vi.fn(), uploadFilesUrl: (id: string) => `/uploads/${id}`, git: { status: vi.fn(async () => ({ ok: true, json: async () => ({ notGitRepository: true, error: 'Not a git repository' }) })) } } }));
 const t = ((_key: string, options?: { defaultValue?: string }) => options?.defaultValue || _key) as TFunction;
@@ -257,6 +266,40 @@ test('externalGitSnapshots decorate flatSingleRoot files and folders without dup
   expect(untracked.closest('[data-directory-path]')?.getAttribute('data-git-status')).toBe('U');
   expect(srcFolder.closest('[data-directory-path]')?.getAttribute('data-git-status')).toBe('M');
   expect(api.git.status).not.toHaveBeenCalled();
+});
+
+test('auto-expands ancestors and marks data-active-file when macOS browseFilesystem returns /private/tmp for /tmp activeFilePath', async () => {
+  const wbRoot = '/tmp/friday-gate2-mac-wb';
+  const wbReal = '/private/tmp/friday-gate2-mac-wb';
+  const wbProject = project('workbench:local', wbRoot);
+  vi.mocked(api.browseFilesystem).mockImplementation(async (dirPath) => {
+    const suggestions = dirPath === wbRoot
+      ? [{ name: 'v350-deoxys', path: `${wbReal}/v350-deoxys`, type: 'directory' }]
+      : dirPath === `${wbReal}/v350-deoxys`
+        ? [{ name: 'docs', path: `${wbReal}/v350-deoxys/docs`, type: 'directory' }]
+        : dirPath === `${wbReal}/v350-deoxys/docs`
+          ? [{ name: 'sample.ts', path: `${wbReal}/v350-deoxys/docs/sample.ts`, type: 'file' }]
+          : [];
+    return {
+      ok: true,
+      json: async () => ({ suggestions }),
+    } as Response;
+  });
+
+  render(
+    <SidebarProjectTree
+      projects={[wbProject]}
+      selectedProject={wbProject}
+      revealMatches={false}
+      expandRootsByDefault
+      activeFilePath={`${wbRoot}/v350-deoxys/docs/sample.ts`}
+      renderProject={row}
+      t={t}
+    />,
+  );
+
+  const sampleBtn = await screen.findByRole('button', { name: /^sample\.ts/ });
+  expect(sampleBtn.closest('[data-directory-path]')?.getAttribute('data-active-file')).toBe('true');
 });
 
 test.each([['data.json', '_json'], ['notes.md', '_markdown'], ['photo.png', '_image'], ['photo.jpg', '_image'], ['app.ts', '_typescript'], ['train.py', '_python'], ['README.md', '_info']])('VS Code maps %s to its original Seti glyph', (name, icon) => {

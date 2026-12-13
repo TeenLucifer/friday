@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronsUpDown, FolderOpen, MessageSquare, Pencil, Terminal, Zap } from 'lucide-react';
+import { ArrowLeftRight, FolderOpen, MessageSquare, Pencil, Zap } from 'lucide-react';
 import type { PokemonDexMeta } from '@shared/pokemonDexData';
 import { getPokemonEasterEggTitle, type PokemonAvatarSpec } from '@/modules/group-chat';
 import { PixelBusyMatrix, PixelExpBar } from '@/shared/ui';
@@ -237,7 +237,6 @@ export function AgentHeroCard({
   onSwitchProvider,
   onOpenProfile,
   onOpenDm,
-  onOpenTerminal,
   onOpenWorkspace,
   onEditAgent,
 }: AgentHeroCardProps) {
@@ -584,19 +583,6 @@ export function AgentHeroCard({
                     {modelSummary}
                   </span>
                 )}
-                {!isArchived && onSwitchProvider && (
-                  <button
-                    type="button"
-                    data-testid={`${testIdPrefix}-switch-provider-btn`}
-                    disabled={isNodeOffline}
-                    aria-label="切换底层引擎"
-                    title={isNodeOffline ? '节点离线不可切换' : '切换底层 CLI 引擎'}
-                    onClick={onSwitchProvider}
-                    className="inline-flex shrink-0 items-center text-muted-foreground transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <ChevronsUpDown className="h-3.5 w-3.5" />
-                  </button>
-                )}
               </div>
             </div>
           </div>
@@ -655,7 +641,7 @@ export function AgentHeroCard({
             </span>
           </div>
 
-          {/* Row 5: Single-row 4 × 32px Compact Actions (单聊 / 终端 / 目录 / 编辑) */}
+          {/* Row 5: Single-row 4 × 32px Compact Actions (单聊 / 换引擎 / 目录 / 编辑) */}
           <div className="grid grid-cols-4 gap-2">
             {onOpenDm && (
               <button
@@ -669,21 +655,26 @@ export function AgentHeroCard({
                 <span>{isNodeOffline ? '历史' : '单聊'}</span>
               </button>
             )}
-            {onOpenTerminal && (
-              <button
-                type="button"
-                data-testid={`${testIdPrefix}-action-terminal`}
-                disabled={isNodeOffline}
-                title={isNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
-                onClick={onOpenTerminal}
-                className={`${
-                  onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary'
-                } inline-flex h-8 items-center justify-center gap-1.5 px-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45`}
-              >
-                <Terminal className="h-3.5 w-3.5 shrink-0" />
-                <span>终端</span>
-              </button>
-            )}
+            <button
+              type="button"
+              data-testid={`${testIdPrefix}-switch-provider-btn`}
+              disabled={isNodeOffline || isArchived || !onSwitchProvider}
+              aria-label="切换底层引擎"
+              title={
+                isNodeOffline
+                  ? '节点离线不可切换'
+                  : isArchived
+                    ? '已归档成员不可切换引擎'
+                    : '切换底层 CLI 引擎'
+              }
+              onClick={onSwitchProvider}
+              className={`${
+                onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary'
+              } inline-flex h-8 items-center justify-center gap-1.5 px-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+              <span>换引擎</span>
+            </button>
             {onOpenWorkspace && (
               <button
                 type="button"

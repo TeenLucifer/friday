@@ -117,11 +117,17 @@ export function buildProxyTargetUrl(nodeBaseUrl: string, reqUrl: string): URL {
   return targetUrl;
 }
 
-function buildUpstreamShellWsUrl(nodeBaseUrl: string, incomingSearch: string): string {
+export type NodeWsProxyTargetPath = '/shell' | '/editor-sync' | '/file-tree';
+
+export function buildUpstreamNodeWsUrl(
+  nodeBaseUrl: string,
+  targetPath: NodeWsProxyTargetPath,
+  incomingSearch: string,
+): string {
   const base = new URL(nodeBaseUrl);
   base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   const cleanBasePath = base.pathname.replace(/\/+$/, '');
-  const target = new URL(`${cleanBasePath}/shell`, base.origin);
+  const target = new URL(`${cleanBasePath}${targetPath}`, base.origin);
 
   const incomingParams = new URLSearchParams(incomingSearch);
   for (const [key, value] of incomingParams.entries()) {
@@ -376,12 +382,14 @@ export function createNodeHttpProxyRouter(
 }
 
 /**
- * Transparently relays a browser /ws/nodes/:nodeId/shell WebSocket to the remote node's /shell
- * endpoint, attaching X-Node-Token server-side and buffering early init frames until upstream opens.
+ * Transparently relays a browser `/ws/nodes/:nodeId/(shell|editor-sync|file-tree)` WebSocket
+ * to the corresponding remote node endpoint, attaching `X-Node-Token` server-side and buffering
+ * early client frames until upstream opens.
  */
-export function handleNodeShellProxyConnection(
+export function handleNodeWsProxyConnection(
   clientWs: WebSocket,
   nodeId: string,
+  targetPath: NodeWsProxyTargetPath,
   incomingSearch: string,
   service: NodesService,
 ): void {
@@ -399,7 +407,7 @@ export function handleNodeShellProxyConnection(
 
   let upstreamUrl: string;
   try {
-    upstreamUrl = buildUpstreamShellWsUrl(node.url, incomingSearch);
+    upstreamUrl = buildUpstreamNodeWsUrl(node.url, targetPath, incomingSearch);
   } catch (error) {
     if (clientWs.readyState === WebSocket.OPEN) {
       clientWs.send(JSON.stringify({
@@ -469,9 +477,15 @@ export function handleNodeShellProxyConnection(
     closed = true;
     if (clientWs.readyState === WebSocket.OPEN) {
       try {
+        const channelLabel =
+          targetPath === '/editor-sync'
+            ? '编辑器同步'
+            : targetPath === '/file-tree'
+              ? '文件监听'
+              : '终端';
         clientWs.send(JSON.stringify({
           type: 'error',
-          message: `远程节点「${node.name || node.id}」终端连接失败：${error.message || '网络不可达'}`,
+          message: `远程节点「${node.name || node.id}」${channelLabel}连接失败：${error.message || '网络不可达'}`,
         }));
       } catch {
         // Ignore send errors on closing socket.
@@ -501,4 +515,14 @@ export function handleNodeShellProxyConnection(
     closed = true;
     upstreamWs.terminate();
   });
+}
+
+/** Backwards-compatible wrapper relaying `/ws/nodes/:nodeId/shell` to the remote `/shell` WS endpoint. */
+export function handleNodeShellProxyConnection(
+  clientWs: WebSocket,
+  nodeId: string,
+  incomingSearch: string,
+  service: NodesService,
+): void {
+  handleNodeWsProxyConnection(clientWs, nodeId, '/shell', incomingSearch, service);
 }

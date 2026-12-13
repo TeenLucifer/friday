@@ -43,6 +43,7 @@ import { userRoutes } from './modules/user/index.js';
 import providerRoutes from './modules/providers/provider.routes.js';
 import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
+import { createEditorSyncModule } from './modules/editor-sync/index.js';
 import {
     bootstrapNewAgentSession,
     createAdapterHandoffDigestExtractor,
@@ -143,6 +144,9 @@ const imBridgeModule = createImBridgeModule({
 });
 const quotaModule = createQuotaModule({
     nodesService: nodesModule.service,
+});
+const editorSyncModule = createEditorSyncModule({
+    workbenchRoot: WORKBENCH_ROOT,
 });
 function wireCrossModuleHooks(modules: {
     nodesModule: ReturnType<typeof createNodesModule>;
@@ -332,7 +336,9 @@ const wss = createWebSocketServer(server, {
         resolveCodexSessionIdPrefix: (prefix) => sessionsDb.findCodexSessionByPrefix(prefix)?.provider_session_id ?? null,
         resolveProviderSessionId: resolveShellProviderSessionId,
     },
+    editorSync: editorSyncModule.handleWebSocketConnection,
     nodeShellProxy: nodesModule.handleShellProxy,
+    nodeWsProxy: nodesModule.handleWsProxy,
     groupChat: groupChatModule.handleWebSocketConnection,
     groupChatSync: groupChatModule.handleSyncConnection,
 });
@@ -400,6 +406,9 @@ app.use('/api/nodes', authenticateTokenOrLocalDispatch, parseAuthenticatedBody, 
 
 // File Tree API Routes (protected)
 app.use('/api/file-tree', authenticateToken, parseAuthenticatedBody, fileTreeRoutes);
+
+// Neovim / Vim bidirectional editor-sync API Routes (protected; proxied for remote nodes via /api/nodes/:nodeId/proxy)
+app.use('/api/editor-sync', authenticateToken, parseAuthenticatedBody, editorSyncModule.router);
 
 // Managed PTY task dispatch & status routes (JWT or loopback X-Dispatch-Token)
 app.use('/api/tasks/:taskId/dispatch', authenticateTokenOrLocalDispatch, parseAuthenticatedBody, tasksModule.dispatchRouter);
@@ -717,6 +726,11 @@ async function startServer() {
                     quotaModule.service.dispose();
                 } catch {
                     // Best-effort listener cleanup.
+                }
+                try {
+                    editorSyncModule.dispose();
+                } catch {
+                    // Best-effort editor-sync bridge cleanup.
                 }
                 try {
                     shutdownManagedPtys();

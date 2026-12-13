@@ -8,6 +8,11 @@ import {
   FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
   type OpenCompanionTerminalDetail,
 } from '@/modules/project-workspace/CompanionTerminalDockHost';
+import {
+  __resetFilesWorkspaceNavForTests,
+  FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT,
+  type OpenWorkspaceFileRequest,
+} from '@/modules/project-workspace/filesWorkspaceNav';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { api } from '@/shared/api';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
@@ -18,6 +23,7 @@ const lifecycle = vi.hoisted(() => ({
   unmount: vi.fn(),
   setSelectedTaskId: vi.fn(),
   companionOpenCalls: [] as OpenCompanionTerminalDetail[],
+  fileWorkspaceOpenCalls: [] as OpenWorkspaceFileRequest[],
   lastOnSessionIdentified: null as null | ((sessionId: string, provider: string) => void),
   tasks: [] as Array<{
     id: string;
@@ -131,7 +137,9 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
 });
 vi.mock('@/modules/project-workspace/WorkspaceErrorBoundary', () => ({ default: ({ children }: { children: ReactNode }) => children }));
 vi.mock('@/modules/code-editor', () => ({
-  CodeEditor: ({ file }: { file: CodeEditorFile }) => <div data-testid="editor" data-project={file.projectId}>{file.path}</div>,
+  FileReadOnlyViewer: ({ file }: { file: { path: string; projectName?: string } }) => (
+    <div data-testid="editor" data-project={file.projectName ?? ''}>{file.path}</div>
+  ),
 }));
 vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
   default: function Terminal({
@@ -263,16 +271,25 @@ const onCompanionOpen = (event: Event) => {
   const detail = (event as CustomEvent<OpenCompanionTerminalDetail | undefined>).detail;
   if (detail) lifecycle.companionOpenCalls.push(detail);
 };
+const onFileWorkspaceOpen = (event: Event) => {
+  const detail = (event as CustomEvent<OpenWorkspaceFileRequest | undefined>).detail;
+  if (detail) lifecycle.fileWorkspaceOpenCalls.push(detail);
+};
 
 beforeEach(() => {
   setCurrentSelfPeerId('local');
+  __resetFilesWorkspaceNavForTests();
   lifecycle.companionOpenCalls.length = 0;
+  lifecycle.fileWorkspaceOpenCalls.length = 0;
   lifecycle.lastOnSessionIdentified = null;
   window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, onCompanionOpen);
+  window.addEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, onFileWorkspaceOpen);
 });
 
 afterEach(() => {
   window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, onCompanionOpen);
+  window.removeEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, onFileWorkspaceOpen);
+  __resetFilesWorkspaceNavForTests();
   setCurrentSelfPeerId('');
 });
 
@@ -389,10 +406,14 @@ test('opening code files adds tabs inside active group while images route to lig
     lifecycle.registeredWorkspaceActions?.launchTaskTerminal({ taskId: 'demo', provider: 'codex' });
   });
 
-  // Image file (.png) is intercepted by ImageLightboxModal; sessions/terminals route to CompanionTerminalDockHost (zero Dockview terminal tabs).
+  // Code files and images both route into the single unified `files` workspace view (zero legacy Dockview `file` tabs);
+  // sessions/terminals route to CompanionTerminalDockHost (zero Dockview `terminal` tabs).
   expect(lifecycle.addPanelCalls).toHaveLength(1);
-  expect(lifecycle.addPanelCalls[0].component).toBe('file');
+  expect(lifecycle.addPanelCalls[0].component).toBe('files');
   expect(lifecycle.addPanelCalls[0].position).toEqual({ referenceGroup: 'group-focused' });
+  expect(lifecycle.fileWorkspaceOpenCalls).toHaveLength(2);
+  expect(lifecycle.fileWorkspaceOpenCalls[0].filePath).toBe('D:/projects/agent/script.ps1');
+  expect(lifecycle.fileWorkspaceOpenCalls[1].filePath).toBe('D:/workbench/tasks/demo/screenshot.png');
   expect(lifecycle.companionOpenCalls).toHaveLength(2);
   expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
   lifecycle.activeGroupId = undefined;
@@ -904,119 +925,39 @@ test('openKanban opens a single unified Workbench Dockview tab and focuses it on
   expect(lifecycle.panelSetActiveCalls).toContain('kanban');
 });
 
-test('image lightbox gallery cancels stale slow directory hydration, revokes late URLs on close, and retains 41st image', async () => {
-  const opened: Array<{ filename: string; count: number }> = [];
-  const revokedUrls: string[] = [];
-  let blobSeq = 0;
+test('images and markdown files share the single unified files workspace view without creating legacy Dockview file tabs', () => {
+  lifecycle.addPanelCalls.length = 0;
+  lifecycle.fileWorkspaceOpenCalls.length = 0;
 
-  const origCreate = URL.createObjectURL;
-  const origRevoke = URL.revokeObjectURL;
-  Object.defineProperty(URL, 'createObjectURL', {
-    configurable: true,
-    value: () => `blob:gallery-${++blobSeq}`,
+  render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[terminalProject]}
+        selectedProject={terminalProject}
+        selectedSession={null}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={async () => true}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  const dir = 'D:/workbench/tasks/demo/';
+  act(() => {
+    lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}a.png`);
+    lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}README.md`);
   });
-  Object.defineProperty(URL, 'revokeObjectURL', {
-    configurable: true,
-    value: (url: string) => {
-      revokedUrls.push(url);
-    },
-  });
 
-  const readBlobSpy = vi.spyOn(api, 'readFileBlob').mockImplementation(async () => new Response('img-bytes'));
-  const onOpen = (e: Event) => {
-    const detail = (e as CustomEvent<{ items: Array<{ filename: string }>; initialIndex: number }>).detail;
-    opened.push({
-      filename: detail.items[detail.initialIndex]?.filename ?? '',
-      count: detail.items.length,
-    });
-  };
-  window.addEventListener('friday:open-image-lightbox', onOpen);
-
-  try {
-    let releaseSlowA!: (resp: Response) => void;
-    const slowA = new Promise<Response>((resolve) => {
-      releaseSlowA = resolve;
-    });
-    const getFilesSpy = vi
-      .spyOn(api, 'getFiles')
-      .mockImplementationOnce(() => slowA)
-      .mockResolvedValueOnce(new Response('[]'));
-
-    render(
-      <PaletteOpsProvider>
-        <WorkspaceMain
-          projects={[terminalProject]}
-          selectedProject={terminalProject}
-          selectedSession={null}
-          isMobile={false}
-          onMenuClick={vi.fn()}
-          isLoading={false}
-          onShowSettings={vi.fn()}
-          newSessionTrigger={0}
-          onProjectSelect={vi.fn()}
-          onProjectsRefresh={vi.fn()}
-          onRenameSession={async () => true}
-        />
-      </PaletteOpsProvider>,
-    );
-
-    const dir = 'D:/workbench/tasks/demo/';
-    // 1. Open slow A, then immediately open B before A's directory list resolves.
-    act(() => {
-      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}a.png`);
-    });
-    await vi.waitFor(() => expect(opened.at(-1)?.filename).toBe('a.png'));
-
-    act(() => {
-      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}b.png`);
-    });
-    await vi.waitFor(() => expect(opened.at(-1)?.filename).toBe('b.png'));
-
-    releaseSlowA(
-      new Response(JSON.stringify(['a.png', 'c.png'].map((name) => ({ path: `${dir}${name}`, name, type: 'file' })))),
-    );
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(opened.at(-1)?.filename).toBe('b.png');
-
-    // 2. Opening 41st image in a 41-image directory retains '41.png' as selected after hydration.
-    const files41 = Array.from({ length: 41 }, (_, i) => `${i + 1}.png`);
-    getFilesSpy.mockResolvedValueOnce(
-      new Response(JSON.stringify(files41.map((name) => ({ path: `${dir}${name}`, name, type: 'file' })))),
-    );
-    act(() => {
-      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}41.png`);
-    });
-    await vi.waitFor(() => expect(opened.at(-1)).toEqual({ filename: '41.png', count: 40 }));
-
-    // 3. Closing the lightbox mid-hydration prevents reopening and revokes any late-created blob URLs.
-    let releaseClosingSib!: (resp: Response) => void;
-    const closingSibPromise = new Promise<Response>((resolve) => {
-      releaseClosingSib = resolve;
-    });
-    getFilesSpy.mockResolvedValueOnce(
-      new Response(JSON.stringify(['z1.png', 'z2.png'].map((name) => ({ path: `${dir}${name}`, name, type: 'file' })))),
-    );
-    readBlobSpy
-      .mockResolvedValueOnce(new Response('primary-z1'))
-      .mockImplementationOnce(() => closingSibPromise);
-
-    const countBeforeZ = opened.length;
-    act(() => {
-      lifecycle.registeredWorkspaceActions?.openTaskFile(`${dir}z1.png`);
-    });
-    await vi.waitFor(() => expect(opened.length).toBe(countBeforeZ + 1));
-    const eventsAfterPrimaryZ = opened.length;
-
-    window.dispatchEvent(new CustomEvent('friday:close-image-lightbox'));
-    releaseClosingSib(new Response('late-z2'));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(opened.length).toBe(eventsAfterPrimaryZ);
-    getFilesSpy.mockRestore();
-  } finally {
-    window.removeEventListener('friday:open-image-lightbox', onOpen);
-    readBlobSpy.mockRestore();
-    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: origCreate });
-    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: origRevoke });
-    expect(Array.isArray(revokedUrls)).toBe(true);
-  }
+  expect(lifecycle.addPanelCalls.filter((call) => call.component === 'file')).toHaveLength(0);
+  expect(lifecycle.addPanelCalls.filter((call) => call.component === 'files')).toHaveLength(1);
+  expect(lifecycle.fileWorkspaceOpenCalls.map((item) => item.filePath)).toEqual([
+    `${dir}a.png`,
+    `${dir}README.md`,
+  ]);
+  expect(screen.getByTestId('editor').textContent).toBe(`${dir}README.md`);
 });

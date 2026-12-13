@@ -1,17 +1,13 @@
 import { createRequire } from 'node:module'
-import { cpSync } from 'node:fs'
-import path from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
-import express from 'express'
 import { getConnectableHost, normalizeLoopbackHost } from './shared/networkHosts.js'
 
 // The client shows the installed package version so it can be compared against the
 // version the server process is actually running. Reading package.json here and
 // injecting it keeps the frontend free of imports that reach outside src/.
 const pkg = createRequire(import.meta.url)('./package.json')
-const vditorAssets = fileURLToPath(new URL('./node_modules/vditor/dist/', import.meta.url))
 
 export default defineConfig(({ mode }) => {
   // Load env file based on `mode` in the current working directory.
@@ -29,16 +25,7 @@ export default defineConfig(({ mode }) => {
   const serverPort = env.SERVER_PORT || process.env.SERVER_PORT || env.PORT || process.env.PORT || 3001
 
   return {
-    plugins: [react(), {
-      name: 'local-vditor-assets',
-      configureServer(server) {
-        server.middlewares.use('/vditor/dist', express.static(vditorAssets))
-      },
-      writeBundle(output) {
-        // Vditor loads its engine, formulas and diagrams on demand, entirely from this server.
-        cpSync(vditorAssets, path.resolve(output.dir || 'dist', 'vditor/dist'), { recursive: true })
-      },
-    }],
+    plugins: [react()],
     define: {
       __APP_VERSION__: JSON.stringify(pkg.version)
     },
@@ -64,6 +51,10 @@ export default defineConfig(({ mode }) => {
           ws: true
         },
         '/file-tree': {
+          target: `ws://${proxyHost}:${serverPort}`,
+          ws: true
+        },
+        '/editor-sync': {
           target: `ws://${proxyHost}:${serverPort}`,
           ws: true
         }
@@ -106,12 +97,6 @@ export default defineConfig(({ mode }) => {
               || normalized.includes('/node_modules/scheduler/')
             ) {
               return 'vendor-react'
-            }
-            if (
-              normalized.includes('/node_modules/@uiw/react-codemirror/')
-              || normalized.includes('/node_modules/@codemirror/')
-            ) {
-              return 'vendor-codemirror'
             }
             if (normalized.includes('/node_modules/@xterm/')) {
               return 'vendor-xterm'

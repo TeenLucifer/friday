@@ -223,7 +223,7 @@ export default function Shell({
         activeEl &&
         activeEl !== document.body &&
         !terminalContainerRef.current?.contains(activeEl) &&
-        Boolean(activeEl.closest('input, textarea, select, [contenteditable="true"], [role="dialog"], .cm-editor, .vditor'))
+        Boolean(activeEl.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]'))
       ) {
         return;
       }

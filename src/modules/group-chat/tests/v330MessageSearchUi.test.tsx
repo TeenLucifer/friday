@@ -423,9 +423,6 @@ describe('v3.3.0 Message History Search UI (Track C)', () => {
         <div className="xterm">
           <textarea data-testid="fake-xterm-input" />
         </div>
-        <div className="cm-editor">
-          <div tabIndex={0} data-testid="fake-cm-editor" />
-        </div>
         <div role="dialog">
           <button type="button" data-testid="fake-dialog-btn">dialog</button>
         </div>
@@ -434,8 +431,8 @@ describe('v3.3.0 Message History Search UI (Track C)', () => {
       </div>,
     );
 
-    // 1. Focus inside .xterm, .cm-editor, [role="dialog"], or <input> -> Cmd/Ctrl+F MUST NOT be hijacked!
-    for (const testId of ['fake-xterm-input', 'fake-cm-editor', 'fake-dialog-btn', 'fake-plain-input']) {
+    // 1. Focus inside .xterm, [role="dialog"], or <input> -> Cmd/Ctrl+F MUST NOT be hijacked!
+    for (const testId of ['fake-xterm-input', 'fake-dialog-btn', 'fake-plain-input']) {
       const el = screen.getByTestId(testId);
       el.focus();
       const blockedEvent = new KeyboardEvent('keydown', {

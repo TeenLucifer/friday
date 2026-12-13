@@ -1,0 +1,160 @@
+/* Read-only syntax highlighting & Markdown sync indicators (Light A「清蓝柔白」+ Dark aligned) */
+
+.friday-readonly-code .hljs-comment,
+.friday-readonly-code .hljs-quote,
+.friday-md-prose .hljs-comment,
+.friday-md-prose .hljs-quote {
+  color: #64748b;
+  font-style: italic;
+}
+
+.friday-readonly-code .hljs-keyword,
+.friday-readonly-code .hljs-selector-tag,
+.friday-readonly-code .hljs-subst,
+.friday-md-prose .hljs-keyword,
+.friday-md-prose .hljs-selector-tag,
+.friday-md-prose .hljs-subst {
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.friday-readonly-code .hljs-string,
+.friday-readonly-code .hljs-doctag,
+.friday-readonly-code .hljs-regexp,
+.friday-md-prose .hljs-string,
+.friday-md-prose .hljs-doctag,
+.friday-md-prose .hljs-regexp {
+  color: #047857;
+}
+
+.friday-readonly-code .hljs-number,
+.friday-readonly-code .hljs-literal,
+.friday-readonly-code .hljs-variable,
+.friday-readonly-code .hljs-template-variable,
+.friday-md-prose .hljs-number,
+.friday-md-prose .hljs-literal,
+.friday-md-prose .hljs-variable,
+.friday-md-prose .hljs-template-variable {
+  color: #975800;
+}
+
+.friday-readonly-code .hljs-title,
+.friday-readonly-code .hljs-section,
+.friday-readonly-code .hljs-function .hljs-title,
+.friday-md-prose .hljs-title,
+.friday-md-prose .hljs-section,
+.friday-md-prose .hljs-function .hljs-title {
+  color: #6d28d9;
+  font-weight: 600;
+}
+
+.friday-readonly-code .hljs-type,
+.friday-readonly-code .hljs-class .hljs-title,
+.friday-readonly-code .hljs-built_in,
+.friday-md-prose .hljs-type,
+.friday-md-prose .hljs-class .hljs-title,
+.friday-md-prose .hljs-built_in {
+  color: #0369a1;
+}
+
+.friday-readonly-code .hljs-attr,
+.friday-readonly-code .hljs-attribute,
+.friday-readonly-code .hljs-property,
+.friday-md-prose .hljs-attr,
+.friday-md-prose .hljs-attribute,
+.friday-md-prose .hljs-property {
+  color: #0f766e;
+}
+
+.friday-readonly-code .hljs-meta,
+.friday-readonly-code .hljs-symbol,
+.friday-md-prose .hljs-meta,
+.friday-md-prose .hljs-symbol {
+  color: #b45309;
+}
+
+.dark .friday-readonly-code .hljs-comment,
+.dark .friday-readonly-code .hljs-quote,
+.dark .friday-md-prose .hljs-comment,
+.dark .friday-md-prose .hljs-quote {
+  color: #8b949e;
+}
+
+.dark .friday-readonly-code .hljs-keyword,
+.dark .friday-readonly-code .hljs-selector-tag,
+.dark .friday-readonly-code .hljs-subst,
+.dark .friday-md-prose .hljs-keyword,
+.dark .friday-md-prose .hljs-selector-tag,
+.dark .friday-md-prose .hljs-subst {
+  color: #79c0ff;
+}
+
+.dark .friday-readonly-code .hljs-string,
+.dark .friday-readonly-code .hljs-doctag,
+.dark .friday-readonly-code .hljs-regexp,
+.dark .friday-md-prose .hljs-string,
+.dark .friday-md-prose .hljs-doctag,
+.dark .friday-md-prose .hljs-regexp {
+  color: #7ee787;
+}
+
+.dark .friday-readonly-code .hljs-number,
+.dark .friday-readonly-code .hljs-literal,
+.dark .friday-readonly-code .hljs-variable,
+.dark .friday-readonly-code .hljs-template-variable,
+.dark .friday-md-prose .hljs-number,
+.dark .friday-md-prose .hljs-literal,
+.dark .friday-md-prose .hljs-variable,
+.dark .friday-md-prose .hljs-template-variable {
+  color: #ffd16a;
+}
+
+.dark .friday-readonly-code .hljs-title,
+.dark .friday-readonly-code .hljs-section,
+.dark .friday-readonly-code .hljs-function .hljs-title,
+.dark .friday-md-prose .hljs-title,
+.dark .friday-md-prose .hljs-section,
+.dark .friday-md-prose .hljs-function .hljs-title {
+  color: #d2a8ff;
+}
+
+.dark .friday-readonly-code .hljs-type,
+.dark .friday-readonly-code .hljs-class .hljs-title,
+.dark .friday-readonly-code .hljs-built_in,
+.dark .friday-md-prose .hljs-type,
+.dark .friday-md-prose .hljs-class .hljs-title,
+.dark .friday-md-prose .hljs-built_in {
+  color: #7dd3fc;
+}
+
+.dark .friday-readonly-code .hljs-attr,
+.dark .friday-readonly-code .hljs-attribute,
+.dark .friday-readonly-code .hljs-property,
+.dark .friday-md-prose .hljs-attr,
+.dark .friday-md-prose .hljs-attribute,
+.dark .friday-md-prose .hljs-property {
+  color: #5eead4;
+}
+
+.dark .friday-readonly-code .hljs-meta,
+.dark .friday-readonly-code .hljs-symbol,
+.dark .friday-md-prose .hljs-meta,
+.dark .friday-md-prose .hljs-symbol {
+  color: #ffa657;
+}
+
+/* Active cursor sync block highlight (calm cobalt bar + subtle wash, matching r2-nvim.png) */
+.friday-md-prose [data-sync-active='true'] {
+  position: relative;
+  border-radius: 2px;
+  background-color: rgba(36, 101, 213, 0.08);
+  box-shadow: inset 3px 0 0 var(--gba-brand);
+  padding-left: 12px;
+  margin-left: -12px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.dark .friday-md-prose [data-sync-active='true'] {
+  background-color: rgba(37, 99, 235, 0.16);
+}

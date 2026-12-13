@@ -91,6 +91,7 @@ vi.mock('@/modules/project-workspace/WorkspaceDockPanels', () => ({
   DockHeaderActions: () => null,
   DockWatermark: () => null,
   FileDockPanel: () => null,
+  FilesWorkspaceDockPanel: () => null,
   GroupChatDockPanel: () => null,
   KanbanDockPanel: () => null,
   PokedexBoardDockPanel: () => null,

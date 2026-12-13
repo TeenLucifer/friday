@@ -125,11 +125,11 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     assignedTasks: [],
     alive: true,
     busy: false,
-    expTokens: 45_000_000, // 4,500 EXP -> Lv.16 (16^3 = 4096)
-    exp: 4500,
+    expTokens: 9_800_000, // 4,900 EXP -> Lv.16 (18 * 16^2 = 4,608, 18 * 17^2 = 5,202)
+    exp: 4900,
     level: 16,
-    currentLevelExp: 4096,
-    nextLevelExp: 4913,
+    currentLevelExp: 4608,
+    nextLevelExp: 5202,
     levelProgressPct: 49,
     isMaxLevel: false,
     everstone: false,
@@ -178,11 +178,11 @@ test('TeamBoard and SidebarAgentsPanel render Lv badges (including Lv.100 gold),
     name: '星期五',
     role: '总控',
     avatarPokemonId: 493,
-    expTokens: 10_000_000_000,
-    exp: 1_000_000,
+    expTokens: 400_000_000,
+    exp: 180_000,
     level: 100,
-    currentLevelExp: 1_000_000,
-    nextLevelExp: 1_000_000,
+    currentLevelExp: 180_000,
+    nextLevelExp: 180_000,
     levelProgressPct: 100,
     isMaxLevel: true,
     availableEvolutions: [],
@@ -245,12 +245,12 @@ test('AgentDetailDrawer locks partner avatar, hides evolution previews when belo
     id: 'agent-low',
     name: '新手杰尼',
     avatarPokemonId: 7,
-    expTokens: 1_500_000, // 150 EXP -> Lv.5
-    exp: 150,
+    expTokens: 1_000_000, // 500 EXP -> Lv.5 (18 * 5^2 = 450, 18 * 6^2 = 648)
+    exp: 500,
     level: 5,
-    currentLevelExp: 125,
-    nextLevelExp: 216,
-    levelProgressPct: 27,
+    currentLevelExp: 450,
+    nextLevelExp: 648,
+    levelProgressPct: 25,
     everstone: false,
     availableEvolutions: [],
   });
@@ -276,9 +276,9 @@ test('AgentDetailDrawer locks partner avatar, hides evolution previews when belo
   assert.equal(screen.getByTestId('agent-drawer-partner-name').textContent, '杰尼龟');
   assert.equal(progressionCard.textContent?.includes('伙伴养成'), false);
   assert.equal(screen.getByTestId('agent-drawer-level').textContent, 'LV.5');
-  assert.equal(screen.getByTestId('agent-drawer-exp-bar').getAttribute('aria-valuenow'), '27');
-  assert.ok(screen.getByTestId('agent-drawer-exp-summary').textContent?.includes('150 / 216 EXP'));
-  assert.ok(screen.getByTestId('agent-drawer-exp-tokens').textContent?.includes('1.50M'));
+  assert.equal(screen.getByTestId('agent-drawer-exp-bar').getAttribute('aria-valuenow'), '25');
+  assert.ok(screen.getByTestId('agent-drawer-exp-summary').textContent?.includes('500 / 648 EXP'));
+  assert.ok(screen.getByTestId('agent-drawer-exp-tokens').textContent?.includes('1.00M'));
   assert.equal(screen.queryByTestId('agent-drawer-evo-preview-8'), null);
   assert.equal(screen.queryByTestId('agent-drawer-preview-evolve-btn'), null);
   assert.equal(screen.queryByTestId('agent-drawer-everstone-toggle'), null);

@@ -87,7 +87,7 @@ vi.mock('@/modules/sidebar', () => ({
 }));
 
 vi.mock('@/modules/code-editor', () => ({
-  CodeEditor: () => <div data-testid="mock-code-editor" />,
+  FileReadOnlyViewer: () => <div data-testid="mock-code-editor" />,
 }));
 
 vi.mock('@/modules/project-workspace/CompanionTerminalDockHost', () => ({

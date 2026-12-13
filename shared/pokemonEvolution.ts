@@ -1,5 +1,5 @@
 /**
- * Offline National Pokédex (#1-#1025) evolution catalog & Medium-Fast (L^3) progression engine.
+ * Offline National Pokédex (#1-#1025) evolution catalog & smooth quadratic (18 * L^2) progression engine.
  *
  * Generated once offline from official PokeAPI evolution chains (540 chains, 1025/1025 species,
  * 458 evolving species, 540 base forms). Shared identically between server and client.
@@ -29,7 +29,9 @@ export type AgentProgression = {
 export const TOKENS_PER_EXP = 2_000;
 export const MIN_POKEMON_LEVEL = 1;
 export const MAX_POKEMON_LEVEL = 100;
-export const MAX_POKEMON_EXP = MAX_POKEMON_LEVEL ** 3; // 1,000,000 EXP
+/** Smooth quadratic progression factor (`18 * L^2`; Lv.100 = 180,000 EXP = 360M non-cached tokens). */
+export const EXP_CURVE_FACTOR = 18;
+export const MAX_POKEMON_EXP = EXP_CURVE_FACTOR * MAX_POKEMON_LEVEL ** 2; // 180,000 EXP
 
 const TRIGGER_BY_CODE: readonly PokemonEvolutionTrigger[] = [
   'level-up',
@@ -558,23 +560,23 @@ export function calcExpFromTokens(tokens: number): number {
   return Math.max(0, Math.floor(tokens / TOKENS_PER_EXP));
 }
 
-/** Returns total cumulative EXP required to reach a given level under the Medium-Fast L^3 curve. */
+/** Returns total cumulative EXP required to reach a given level under the smooth quadratic `18 * L^2` curve. */
 export function calcExpForLevel(level: number): number {
   const clamped = Math.max(MIN_POKEMON_LEVEL, Math.min(MAX_POKEMON_LEVEL, Math.floor(level)));
   if (clamped <= MIN_POKEMON_LEVEL) return 0;
-  return clamped ** 3;
+  return EXP_CURVE_FACTOR * clamped ** 2;
 }
 
-/** Computes level (1..100) from cumulative EXP under the official Medium-Fast L^3 curve. */
+/** Computes level (1..100) from cumulative EXP under the smooth quadratic `18 * L^2` curve. */
 export function calcLevelFromExp(exp: number): number {
-  if (!Number.isFinite(exp) || exp < 8) return MIN_POKEMON_LEVEL;
+  if (!Number.isFinite(exp) || exp < EXP_CURVE_FACTOR * 4) return MIN_POKEMON_LEVEL;
   if (exp >= MAX_POKEMON_EXP) return MAX_POKEMON_LEVEL;
 
-  let level = Math.floor(Math.cbrt(exp));
-  while (level < MAX_POKEMON_LEVEL && (level + 1) ** 3 <= exp) {
+  let level = Math.floor(Math.sqrt(exp / EXP_CURVE_FACTOR));
+  while (level < MAX_POKEMON_LEVEL && EXP_CURVE_FACTOR * (level + 1) ** 2 <= exp) {
     level += 1;
   }
-  while (level > MIN_POKEMON_LEVEL && level ** 3 > exp) {
+  while (level > MIN_POKEMON_LEVEL && EXP_CURVE_FACTOR * level ** 2 > exp) {
     level -= 1;
   }
   return Math.max(MIN_POKEMON_LEVEL, Math.min(MAX_POKEMON_LEVEL, level));

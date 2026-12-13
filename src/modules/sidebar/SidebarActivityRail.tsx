@@ -11,12 +11,13 @@ import {
   PixelRailTerminalIcon,
 } from '@/shared/ui';
 
-export type SidebarMode = 'chat' | 'tasks';
-export type ActiveRailItem = 'pokedex' | 'quota' | 'chat' | 'tasks' | null;
+export type SidebarMode = 'chat' | 'tasks' | 'files';
+export type ActiveRailItem = 'pokedex' | 'quota' | 'chat' | 'tasks' | 'files' | null;
 
-/** Normalizes any persisted/legacy Activity Rail tab value (`agents`, `kanban`, `projects`, etc.) onto the canonical 2-mode union (`chat` | `tasks`). */
+/** Normalizes any persisted/legacy Activity Rail tab value onto the canonical 3-mode union (`chat` | `tasks` | `files`). */
 export function normalizeSidebarMode(raw: unknown): SidebarMode {
   if (raw === 'chat') return 'chat';
+  if (raw === 'files') return 'files';
   return 'tasks';
 }
 
@@ -24,9 +25,9 @@ export function normalizeSidebarMode(raw: unknown): SidebarMode {
  * Resolves the single mutually-exclusive active icon on the left Activity Rail:
  * 1. Active `pokedex-board` Dockview tab exclusively highlights `pokedex`.
  * 2. Active `quota-board` Dockview tab exclusively highlights `quota`.
- * 3. Expanded drawer highlights its active drawer mode (`chat` / `tasks`).
- * 4. Collapsed drawer mirrors the active primary workspace panel (`groupChat` / `kanban`);
- *    on `terminal` / `file` / `home` / `null` with drawer collapsed, zero icons are highlighted.
+ * 3. Expanded drawer highlights its active drawer mode (`chat` / `tasks` / `files`).
+ * 4. Collapsed drawer mirrors the active primary workspace panel (`groupChat` / `kanban` / `files`);
+ *    on `terminal` / `home` / `null` with drawer collapsed, zero icons are highlighted.
  */
 export function resolveActiveRailItem({
   activeDockPanel,
@@ -49,6 +50,7 @@ export function resolveActiveRailItem({
 
   if (activeDockPanel === 'groupChat' && hasGroupChat) return 'chat';
   if (activeDockPanel === 'kanban') return 'tasks';
+  if (activeDockPanel === 'files') return 'files';
   return null;
 }
 
@@ -65,6 +67,9 @@ export function resolveSidebarSyncForDockPanel(
   }
   if (component === 'kanban') {
     return { mode: 'tasks', closeRepoDrawer: false };
+  }
+  if (component === 'files') {
+    return { mode: 'files', closeRepoDrawer: true };
   }
   return null;
 }
@@ -127,6 +132,26 @@ export type SidebarActivityRailProps = {
   onOpenSettings?: () => void;
 };
 
+function PixelRailFilesIcon({ className = 'h-6 w-6 shrink-0' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className={className}
+    >
+      {/* Crisp GBA pixel folder icon matching the 24px full-color rail icon set */}
+      <path d="M2 3h5v1h1v1h6v1h1v7h-1v1H2v-1H1V4h1V3z" fill="#1E2028" />
+      <path d="M2 4h4v1h1v1H2V4z" fill="#F2B84B" />
+      <path d="M2 6h12v1H2V6z" fill="#FFD978" />
+      <path d="M2 7h12v5H2V7z" fill="#E8A236" />
+      <path d="M2 12h12v1H2v-1z" fill="#B8741E" />
+      <rect x="3" y="8" width="2" height="1" fill="#FFE8A3" />
+    </svg>
+  );
+}
+
 function PixelSettingsIcon({ className = 'h-4 w-4 shrink-0' }: { className?: string }) {
   return (
     <svg
@@ -170,6 +195,7 @@ function SidebarActivityRail({
   });
   const isChatActive = activeRailItem === 'chat';
   const isTasksActive = activeRailItem === 'tasks';
+  const isFilesActive = activeRailItem === 'files';
   const isQuotaActive = activeRailItem === 'quota';
   const isPokedexActive = activeRailItem === 'pokedex';
 
@@ -217,6 +243,17 @@ function SidebarActivityRail({
           onClick={() => onSelectMode('tasks')}
         >
           <PixelRailBagIcon className="h-6 w-6" />
+        </RailIconButton>
+
+        <RailIconButton
+          testId="rail-mode-files"
+          label="文件"
+          title="文件（点当前图标或 ⌘B 收放文件树）"
+          active={isFilesActive}
+          activeBarTestId="rail-active-bar-files"
+          onClick={() => onSelectMode('files')}
+        >
+          <PixelRailFilesIcon className="h-6 w-6" />
         </RailIconButton>
 
         <RailIconButton

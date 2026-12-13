@@ -308,6 +308,8 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
 
   // Header metadata: name, live status (busy via busySessionIds), role, MAC, provider.
   const drawerBackdrop = screen.getByTestId('agent-detail-drawer-backdrop');
+  // v3.5.0: Top-level overlay portals to document.body so parent animation containing blocks cannot trap `position: fixed`.
+  assert.equal(drawerBackdrop.parentElement, document.body);
   assert.ok(drawerBackdrop.className.includes('top-0'));
   assert.equal(drawerBackdrop.className.includes('inset-y-0'), false);
   assert.equal(drawerBackdrop.className.includes('right-0'), false);
@@ -337,12 +339,14 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
       .querySelector('[data-pixel-exp-bar="true"]'),
   );
 
-  // Quick action buttons trigger locked callbacks.
-  fireEvent.click(screen.getByTestId('agent-drawer-action-terminal'));
+  // Quick action buttons trigger locked callbacks (单聊 / 换引擎 / 目录 / 编辑; no legacy 终端 button in hero card).
+  assert.equal(screen.queryByTestId('agent-drawer-action-terminal'), null);
+  const switchProviderBtn = screen.getByTestId('agent-drawer-switch-provider-btn') as HTMLButtonElement;
+  assert.equal(switchProviderBtn.disabled, false);
+  assert.ok(switchProviderBtn.textContent?.includes('换引擎'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-dm'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-workspace'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-edit'));
-  assert.equal(onOpenTerminal.mock.calls.length, 1);
   assert.equal(onOpenDm.mock.calls.length, 1);
   assert.equal(onOpenWorkspace.mock.calls.length, 1);
   assert.equal(onEditAgent.mock.calls.length, 1);
@@ -975,14 +979,15 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
   await screen.findByTestId('agent-drawer-project-win-native-proj');
   assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'WIN');
 
-  fireEvent.click(screen.getByTestId('agent-drawer-action-terminal'));
+  assert.equal(screen.queryByTestId('agent-drawer-action-terminal'), null);
+  assert.equal((screen.getByTestId('agent-drawer-switch-provider-btn') as HTMLButtonElement).disabled, false);
   fireEvent.click(screen.getByTestId('agent-drawer-action-dm'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-workspace'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-edit'));
   fireEvent.click(screen.getByTestId('agent-summary-tab-profile'));
   fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
 
-  for (const spy of [onOpenTerminal, onOpenDm, onOpenWorkspace, onEditAgent, onOpenFile]) {
+  for (const spy of [onOpenDm, onOpenWorkspace, onEditAgent, onOpenFile]) {
     assert.equal(spy.mock.calls.length, 1);
     const passedAgent = spy.mock.calls[0]![0] as AgentRecord;
     assert.equal(passedAgent.nodeId, 'node-win');
@@ -1185,10 +1190,16 @@ test('AgentDetailDrawer C05-C08 + C14: renders scanline stage, Pokémon-ID Easte
   assert.equal(screen.getByTestId('agent-drawer-partner-name').textContent, '代欧奇希斯');
   assert.ok(screen.getByTestId('agent-drawer-live-status').textContent?.includes('工作中'));
 
-  // C08: Empty responsibility explicitly displays 待补充 (never hardcoded fake copy), and personal docs show 职责与指令 / 长期记忆.
+  // C08 + v3.5.0 polish: Empty responsibility explicitly displays 待补充; personal docs keep clean filename + chevron without redundant subtitles;
+  // drawer backdrop stays opaque/stationary (no friday-gba-page-enter) so top bar never bleeds or jumps against「项目/人员」.
   assert.equal(screen.getByTestId('agent-drawer-responsibility-body').textContent, '待补充');
-  assert.ok(screen.getByTestId('agent-drawer-doc-open-AGENTS.md').textContent?.includes('职责与指令'));
-  assert.ok(screen.getByTestId('agent-drawer-doc-open-memory.md').textContent?.includes('长期记忆'));
+  assert.equal(screen.getByTestId('agent-detail-drawer-backdrop').className.includes('friday-gba-page-enter'), false);
+  const agentsDocBtn = screen.getByTestId('agent-drawer-doc-open-AGENTS.md');
+  const memoryDocBtn = screen.getByTestId('agent-drawer-doc-open-memory.md');
+  assert.equal(agentsDocBtn.textContent?.trim(), 'AGENTS.md');
+  assert.equal(memoryDocBtn.textContent?.trim(), 'memory.md');
+  assert.equal(agentsDocBtn.textContent?.includes('职责与指令'), false);
+  assert.equal(memoryDocBtn.textContent?.includes('长期记忆'), false);
 });
 
 test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to shorter viewports (1280x720), and keeps >= 60% visible height without stretching or clipping', () => {
@@ -1338,4 +1349,163 @@ test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to s
   );
   assert.equal(mobileMew.imgWidth, mobileMew.imgHeight);
   assert.ok(mobileMew.visibleWidth <= 345);
+});
+
+test('AgentDetailDrawer portal supports explicit hidden prop + automatic host visibility sync without closing or losing state', async () => {
+  const onClose = vi.fn();
+  const onOpenFile = vi.fn();
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ agent: makeAgent() }));
+
+  const renderTree = (hiddenProp = false) => (
+    <div data-testid="mock-dockview-panel">
+      <div data-testid="workbench-dock-panel">
+        <div data-testid="workbench-team-board-section" data-active="true">
+          <AgentDetailDrawer
+            agent={makeAgent()}
+            open
+            hidden={hiddenProp}
+            onClose={onClose}
+            onOpenTerminal={vi.fn()}
+            onOpenWorkspace={vi.fn()}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
+  const { rerender } = render(renderTree(false));
+
+  const dockPanel = screen.getByTestId('mock-dockview-panel');
+  const teamSection = screen.getByTestId('workbench-team-board-section');
+
+  // Mounted as direct portal under document.body and initially visible.
+  assert.equal(screen.getByTestId('agent-detail-drawer-backdrop').parentElement, document.body);
+
+  // Trigger AGENTS.md & memory.md open callbacks.
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-memory.md'));
+  assert.deepEqual(
+    onOpenFile.mock.calls.map((call) => call[1]),
+    ['AGENTS.md', 'memory.md'],
+  );
+
+  // Switch inner tab to 参与项目 so we can verify exact context restoration upon return.
+  fireEvent.click(screen.getByTestId('agent-summary-tab-projects'));
+  assert.equal(screen.getByTestId('agent-summary-tab-projects').getAttribute('aria-selected'), 'true');
+
+  // 1. Explicit `hidden={true}` returns null (no portal in body), ignores Escape, never calls onClose.
+  rerender(renderTree(true));
+  assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), false);
+  fireEvent.keyDown(window, { key: 'Escape' });
+  assert.equal(onClose.mock.calls.length, 0);
+
+  // Returning (`hidden={false}`) restores Portal immediately with preserved inner tab state.
+  rerender(renderTree(false));
+  assert.equal(screen.getByTestId('agent-detail-drawer-backdrop').parentElement === document.body, true);
+  assert.equal(screen.getByTestId('agent-summary-tab-projects').getAttribute('aria-selected'), 'true');
+
+  // 2. Leaving workbench via Dockview `style.display = 'none'` returns null & ignores Escape; restoring brings Portal back.
+  dockPanel.style.display = 'none';
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), false);
+  });
+  fireEvent.keyDown(window, { key: 'Escape' });
+  assert.equal(onClose.mock.calls.length, 0);
+
+  dockPanel.style.display = '';
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), true);
+  });
+  assert.equal(screen.getByTestId('agent-summary-tab-projects').getAttribute('aria-selected'), 'true');
+
+  // 3. Leaving workbench via `workbench:active-dock-panel` (files) returns null; returning to `kanban` restores Portal.
+  window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'files' } }));
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), false);
+  });
+  window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), true);
+  });
+
+  // 4. Switching workbench sub-tab from 人员 to 项目 hides Portal, returning to 人员 restores it with preserved tab.
+  teamSection.setAttribute('data-active', 'false');
+  teamSection.classList.add('hidden');
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), false);
+  });
+  teamSection.setAttribute('data-active', 'true');
+  teamSection.classList.remove('hidden');
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-detail-drawer-backdrop')), true);
+  });
+  assert.equal(screen.getByTestId('agent-summary-tab-projects').getAttribute('aria-selected'), 'true');
+});
+
+test('AgentDetailDrawer restores focus to opened doc button on return, marks obscured workbench panel inert, and wraps Tab inside dialog without affecting Left Rail', () => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ agent: makeAgent() }));
+  const onOpenFile = vi.fn();
+
+  const renderTree = (hiddenProp: boolean) => (
+    <div>
+      <button type="button" data-testid="rail-mode-tasks">
+        工作台
+      </button>
+      <div data-testid="workbench-dock-panel">
+        <button type="button" data-testid="obscured-bg-project-btn">
+          点击查看项目详情
+        </button>
+        <div data-testid="workbench-team-board-section" data-active="true">
+          <AgentDetailDrawer
+            agent={makeAgent()}
+            open
+            hidden={hiddenProp}
+            onClose={vi.fn()}
+            onOpenTerminal={vi.fn()}
+            onOpenWorkspace={vi.fn()}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      </div>
+    </div>
+  );
+
+  const { rerender } = render(renderTree(false));
+  const workbenchPanel = screen.getByTestId('workbench-dock-panel');
+  const railBtn = screen.getByTestId('rail-mode-tasks');
+
+  // While visible, obscured workbench panel is inert while Left Rail remains unaffected.
+  assert.equal(workbenchPanel.hasAttribute('inert'), true);
+  assert.equal(railBtn.hasAttribute('inert'), false);
+
+  // Open memory.md -> drawer hides (workbench panel loses inert) -> return -> focus restores to memory.md button.
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-memory.md'));
+  rerender(renderTree(true));
+  assert.equal(workbenchPanel.hasAttribute('inert'), false);
+  (document.activeElement as HTMLElement | null)?.blur?.();
+
+  rerender(renderTree(false));
+  assert.equal(workbenchPanel.hasAttribute('inert'), true);
+  assert.equal(
+    (document.activeElement as HTMLElement | null)?.getAttribute('data-testid'),
+    'agent-drawer-doc-open-memory.md',
+  );
+
+  // Pressing Tab from the last focusable button (`memory.md`) wraps cleanly to the first button (`agent-detail-back-btn`).
+  fireEvent.keyDown(window, { key: 'Tab' });
+  assert.equal(
+    (document.activeElement as HTMLElement | null)?.getAttribute('data-testid'),
+    'agent-detail-back-btn',
+  );
+
+  // Returning via Left Rail focus does not steal focus away from Left Rail.
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
+  rerender(renderTree(true));
+  railBtn.focus();
+  rerender(renderTree(false));
+  assert.equal(
+    (document.activeElement as HTMLElement | null)?.getAttribute('data-testid'),
+    'rail-mode-tasks',
+  );
 });

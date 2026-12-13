@@ -5,6 +5,7 @@ import {
   ArrowUpFromLine,
   ChevronRight,
   FileText,
+  FolderOpen,
   GitMerge,
   Home,
   MessageSquarePlus,
@@ -178,6 +179,22 @@ function CommandPalette({
                   <GbaRowCursor />
                   <Home className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">返回首页</span>
+                </CommandItem>
+                <CommandItem
+                  data-testid="command-palette-open-files"
+                  className={CMD_ITEM_CLASS}
+                  value="打开文件 文件浏览器 目录树 files workspace"
+                  onSelect={() => {
+                    run(() => {
+                      if (typeof window !== 'undefined') {
+                        window.dispatchEvent(new CustomEvent('friday:open-files-workspace'));
+                      }
+                    });
+                  }}
+                >
+                  <GbaRowCursor />
+                  <FolderOpen className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex-1">打开文件</span>
                 </CommandItem>
                 {selectedProject && (
                   <CommandItem

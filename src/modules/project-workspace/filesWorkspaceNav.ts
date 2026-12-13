@@ -1,0 +1,101 @@
+import type { CodeEditorDiffInfo } from '@/shared/types';
+
+export const FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT = 'friday:open-file-in-workspace';
+export const FRIDAY_OPEN_FILES_WORKSPACE_EVENT = 'friday:open-files-workspace';
+export const FRIDAY_ACTIVE_FILE_CHANGED_EVENT = 'friday:active-file-changed';
+
+export type WorkspaceFileReturnTarget = {
+  label: string;
+  panel?: 'groupChat' | 'kanban' | 'quota-board' | 'pokedex-board' | 'home';
+};
+
+export type OpenWorkspaceFileRequest = {
+  /** Monotonic identity assigned when buffered so StrictMode double-init never drops the first request. */
+  requestId?: number;
+  filePath: string;
+  fileName?: string;
+  projectId?: string;
+  projectPath?: string;
+  nodeId?: string;
+  line?: number;
+  diffInfo?: CodeEditorDiffInfo | null;
+  returnTo?: WorkspaceFileReturnTarget | null;
+  /** True when triggered from Neovim BufEnter — must NEVER steal terminal focus. */
+  fromEditorSync?: boolean;
+};
+
+export type ActiveWorkspaceFileSnapshot = {
+  filePath: string;
+  nodeId: string;
+};
+
+let requestSeq = 0;
+let pendingWorkspaceFileRequest: OpenWorkspaceFileRequest | null = null;
+let activeWorkspaceFile: ActiveWorkspaceFileSnapshot | null = null;
+
+function stampRequest(request: OpenWorkspaceFileRequest): OpenWorkspaceFileRequest {
+  if (typeof request.requestId === 'number' && request.requestId > 0) {
+    return request;
+  }
+  requestSeq += 1;
+  return { ...request, requestId: requestSeq };
+}
+
+export function bufferPendingWorkspaceFileRequest(request: OpenWorkspaceFileRequest): OpenWorkspaceFileRequest {
+  const stamped = stampRequest(request);
+  pendingWorkspaceFileRequest = stamped;
+  return stamped;
+}
+
+export function peekPendingWorkspaceFileRequest(): OpenWorkspaceFileRequest | null {
+  return pendingWorkspaceFileRequest;
+}
+
+export function consumePendingWorkspaceFileRequest(expectedRequestId?: number): OpenWorkspaceFileRequest | null {
+  const current = pendingWorkspaceFileRequest;
+  if (!current) return null;
+  if (expectedRequestId !== undefined && current.requestId !== expectedRequestId) {
+    return null;
+  }
+  pendingWorkspaceFileRequest = null;
+  return current;
+}
+
+export function getActiveWorkspaceFile(): ActiveWorkspaceFileSnapshot | null {
+  return activeWorkspaceFile;
+}
+
+export function publishActiveWorkspaceFile(snapshot: ActiveWorkspaceFileSnapshot | null): void {
+  activeWorkspaceFile = snapshot;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<ActiveWorkspaceFileSnapshot | null>(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, {
+        detail: snapshot,
+      }),
+    );
+  }
+}
+
+export function requestOpenWorkspaceFile(request: OpenWorkspaceFileRequest): void {
+  const stamped = stampRequest(request);
+  pendingWorkspaceFileRequest = stamped;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<OpenWorkspaceFileRequest>(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, {
+        detail: stamped,
+      }),
+    );
+  }
+}
+
+export function requestOpenFilesWorkspace(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(FRIDAY_OPEN_FILES_WORKSPACE_EVENT));
+  }
+}
+
+/** Test-only helper to reset buffered module state cleanly between tests. */
+export function __resetFilesWorkspaceNavForTests(): void {
+  pendingWorkspaceFileRequest = null;
+  activeWorkspaceFile = null;
+}

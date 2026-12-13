@@ -11,11 +11,15 @@ import type { TFunction } from 'i18next';
 
 import type { FileGitDecoration, Project, ProjectSortOrder, WorkspaceFileClipboard, WorkspaceFileMenuTarget, WorkspaceGitStatus } from '@/shared/types';
 import { api } from '@/shared/api';
-import { isRemoteNode } from '@/shared/nodeRouting';
 import SidebarFileIcon from '@/modules/sidebar/SidebarFileIcon';
 import { useSidebarGitDecorations } from '@/modules/sidebar/hooks/useSidebarGitDecorations';
-import { useFileSystemWatch } from '@/shared/hooks/useFileSystemWatch';
-import { FileTreeUploadProgress, useFileTreeUpload, WorkspaceFileMenu } from '@/modules/file-tree';
+import {
+  canonicalFilePathKey,
+  FileTreeUploadProgress,
+  useFileTreeUpload,
+  useNodeFileTreeWatch,
+  WorkspaceFileMenu,
+} from '@/modules/file-tree';
 
 type DirectoryNode = {
   key: string;
@@ -37,6 +41,8 @@ type SidebarProjectTreeProps = {
   revealMatches: boolean;
   expandRootsByDefault?: boolean;
   flatSingleRoot?: boolean;
+  activeFilePath?: string | null;
+  collapseAllNonce?: number;
   nodeId?: string;
   uploadRootPath?: string;
   externalGitSnapshots?: WorkspaceGitStatus[];
@@ -66,7 +72,10 @@ function directoryKey(path: string, windows: boolean) {
 }
 
 function isAncestorDirectory(key: string, selectedKey: string) {
-  return selectedKey !== key && selectedKey.startsWith(key.endsWith('/') ? key : `${key}/`);
+  const normKey = canonicalFilePathKey(key);
+  const normSelected = canonicalFilePathKey(selectedKey);
+  if (!normKey || !normSelected) return false;
+  return normSelected !== normKey && normSelected.startsWith(normKey.endsWith('/') ? normKey : `${normKey}/`);
 }
 
 function buildDirectoryTree(projects: Project[], sortOrder: ProjectSortOrder): DirectoryNode[] {
@@ -149,12 +158,12 @@ const GIT_STATUS_LABELS: Record<FileGitDecoration['status'], string> = {
 };
 
 /** Used by SidebarProjectList to display files using VS Code's virtualized, keyboard-accessible AsyncDataTree. */
-export default function SidebarProjectTree({ projects, sortOrder = 'name', directoryRefreshVersion = 0, selectedProject, revealMatches, expandRootsByDefault = false, flatSingleRoot = false, nodeId, uploadRootPath, externalGitSnapshots, onFilesystemChange, renderProject, onOpenFile, onDirectorySelect, onOpenSessions, onRenameProject, onRemoveProject, t }: SidebarProjectTreeProps) {
+export default function SidebarProjectTree({ projects, sortOrder = 'name', directoryRefreshVersion = 0, selectedProject, revealMatches, expandRootsByDefault = false, flatSingleRoot = false, activeFilePath = null, collapseAllNonce = 0, nodeId, uploadRootPath, externalGitSnapshots, onFilesystemChange, renderProject, onOpenFile, onDirectorySelect, onOpenSessions, onRenameProject, onRemoveProject, t }: SidebarProjectTreeProps) {
   const roots = useMemo(() => buildDirectoryTree(projects, sortOrder), [projects, sortOrder]);
   const host = useRef<HTMLDivElement>(null);
   const widget = useRef<NativeTree | null>(null);
-  const latest = useRef({ roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, nodeId, onDirectorySelect, onFilesystemChange });
-  useEffect(() => { latest.current = { roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, nodeId, onDirectorySelect, onFilesystemChange }; }, [roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, nodeId, onDirectorySelect, onFilesystemChange]);
+  const latest = useRef({ roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, nodeId, onDirectorySelect, onFilesystemChange });
+  useEffect(() => { latest.current = { roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, nodeId, onDirectorySelect, onFilesystemChange }; }, [roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, nodeId, onDirectorySelect, onFilesystemChange]);
   // React portals preserve application contexts while VS Code owns row virtualization and indentation.
   const [rows, setRows] = useState<RenderedDirectory[]>([]);
   // One context menu serves virtual rows, including folders not registered as projects.
@@ -180,11 +189,11 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
   const refresh = useRef<(rereadDisk?: boolean) => void>(() => {});
   const diskChanges = useRef<(paths: string[]) => void>(() => {});
   const invalidateDirectories = useCallback((paths: string[]) => diskChanges.current(paths), []);
-  const effectiveWatchPaths = useMemo(
-    () => (isRemoteNode(nodeId) ? [] : watchPaths),
-    [nodeId, watchPaths],
-  );
-  useFileSystemWatch(effectiveWatchPaths, invalidateDirectories);
+  useNodeFileTreeWatch({
+    nodeId,
+    paths: watchPaths,
+    onChange: invalidateDirectories,
+  });
   const upload = useFileTreeUpload({ selectedProject, nodeId, uploadRootPath,
     onRefresh: () => { refresh.current(true); setFilesystemVersion((version) => version + 1); onFilesystemChange?.(); },
     showToast: (message, type) => { if (type === 'error') setError(message); },
@@ -333,6 +342,35 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     const report = (reason: unknown) => { if (!disposed) setError(reason instanceof Error ? reason.message : String(reason)); };
     let updates = tree.setInput(input);
     let lastRevealed: string | null = null;
+    let lastRevealedActiveFile: string | null = null;
+    const revealActiveFileAncestors = async (targetPathRaw: string): Promise<boolean> => {
+      const targetNorm = canonicalFilePathKey(targetPathRaw);
+      if (!targetNorm) return false;
+      const walkTreeNode = async (parentTreeNode: TreeNode): Promise<boolean> => {
+        for (const child of parentTreeNode.children) {
+          if (disposed) return false;
+          const el = child.element;
+          if (!el) continue;
+          const elNorm = canonicalFilePathKey(el.path);
+          if (!elNorm) continue;
+          if (el.type === 'file') {
+            if (elNorm === targetNorm) return true;
+            continue;
+          }
+          if (targetNorm.startsWith(`${elNorm}/`)) {
+            if (child.collapsed) {
+              await tree.expand(el);
+              if (disposed) return false;
+            }
+            const refreshed = tree.getNode(el);
+            await walkTreeNode(refreshed);
+            return true;
+          }
+        }
+        return false;
+      };
+      return walkTreeNode(tree.getNode());
+    };
     const update = async () => {
       if (disposed) return;
       await tree._updateChildren(input, true);
@@ -350,6 +388,17 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
       const keys = (nodes: DirectoryNode[]): string => nodes.map((node) => `${node.key}:${keys(node.children)}`).join('|');
       const revealKey = `${latest.current.selectedProject?.projectId || ''}:${latest.current.revealMatches ? keys(latest.current.roots) : ''}`;
       if (!latest.current.flatSingleRoot && revealKey !== lastRevealed) { lastRevealed = revealKey; await reveal(latest.current.roots); }
+      const nextActiveFile = latest.current.activeFilePath?.trim() || null;
+      const rootsSig = latest.current.roots.map((r) => r.key).join('|');
+      const activeRevealKey = nextActiveFile
+        ? `${latest.current.nodeId || 'local'}:${rootsSig}:${canonicalFilePathKey(nextActiveFile)}`
+        : null;
+      if (nextActiveFile && activeRevealKey !== lastRevealedActiveFile) {
+        const revealed = await revealActiveFileAncestors(nextActiveFile);
+        if (revealed || latest.current.roots.length > 0) {
+          lastRevealedActiveFile = activeRevealKey;
+        }
+      }
       tree.rerender();
       tree.layout(container.clientHeight, container.clientWidth);
     };
@@ -370,7 +419,8 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
         let touchedOpenDirectory = false;
         for (const node of openDirectories()) {
           if (disposed) return;
-          if (!changedPaths.some((path) => directoryKey(path, node.windows) === node.key)) continue;
+          const nodeCanonical = canonicalFilePathKey(node.path);
+          if (!changedPaths.some((path) => directoryKey(path, node.windows) === node.key || canonicalFilePathKey(path) === nodeCanonical)) continue;
           touchedOpenDirectory = true;
           try {
             const entries = await readDirectory(node);
@@ -400,8 +450,21 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     };
   }, []);
 
-  useEffect(() => { refresh.current(); }, [roots, selectedProject?.projectId, revealMatches]);
+  useEffect(() => { refresh.current(); }, [roots, selectedProject?.projectId, revealMatches, activeFilePath]);
   useEffect(() => { if (directoryRefreshVersion) refresh.current(true); }, [directoryRefreshVersion]);
+  useEffect(() => {
+    if (!collapseAllNonce || !widget.current) return;
+    const collapseDescendants = (treeNode: TreeNode, isTopRoot: boolean) => {
+      for (const child of treeNode.children) {
+        if (child.element.type === 'file') continue;
+        collapseDescendants(child, false);
+        if (!isTopRoot && !child.collapsed) {
+          widget.current?.collapse(child.element);
+        }
+      }
+    };
+    collapseDescendants(widget.current.getNode(), true);
+  }, [collapseAllNonce]);
 
   const toggle = (node: DirectoryNode) => {
     const tree = widget.current;
@@ -410,9 +473,12 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     else tree.collapse(node);
   };
   const ownerOf = (path: string) => {
-    const normalize = (value: string) => directoryKey(value.replace(/\\/g, '/').replace(/\/$/, ''), /^[a-z]:|^\\\\/i.test(path));
+    const targetKey = canonicalFilePathKey(path);
     return [...projects, ...(selectedProject ? [selectedProject] : [])]
-      .filter((project) => normalize(path) === normalize(project.fullPath || project.path || '') || normalize(path).startsWith(`${normalize(project.fullPath || project.path || '')}/`))
+      .filter((project) => {
+        const projectKey = canonicalFilePathKey(project.fullPath || project.path || '');
+        return Boolean(projectKey) && (targetKey === projectKey || targetKey.startsWith(`${projectKey}/`));
+      })
       .sort((a, b) => (b.fullPath || b.path || '').length - (a.fullPath || a.path || '').length)[0] || null;
   };
   const dropDestination = (target: EventTarget) => {
@@ -462,10 +528,15 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     {rows.map(({ container, node, collapsed }) => {
       const displayPath = node.windows ? node.path.replace(/\//g, '\\') : node.path;
       const git = gitDecoration(displayPath, node.type !== 'file');
-      return createPortal(<div data-tree-key={node.key} data-directory-path={displayPath} data-node-type={node.type === 'file' ? 'file' : 'directory'} data-git-status={git?.status} data-drop-target={dragTarget === displayPath || dragTarget === node.path ? true : undefined} className="h-full min-w-0">
+      const isActiveFile = Boolean(
+        node.type === 'file'
+        && activeFilePath
+        && canonicalFilePathKey(displayPath) === canonicalFilePathKey(activeFilePath),
+      );
+      return createPortal(<div data-tree-key={node.key} data-directory-path={displayPath} data-node-type={node.type === 'file' ? 'file' : 'directory'} data-active-file={isActiveFile ? 'true' : undefined} data-git-status={git?.status} data-drop-target={dragTarget === displayPath || dragTarget === node.path ? true : undefined} className="h-full min-w-0">
         {/* oxlint-disable-next-line react/refs -- The renderer receives a click handler; it never reads the widget while rendering. */}
         {node.project ? renderProject(node.project, () => toggle(node), !collapsed, git) :
-          <button type="button" title={displayPath} className="flex h-full w-full min-w-0 items-center gap-1 text-left text-[13px]" onClick={() => node.type === 'file' ? onOpenFile?.(displayPath) : toggle(node)}>
+          <button type="button" title={displayPath} className={`flex h-full w-full min-w-0 items-center gap-1 rounded-[3px] px-1 text-left text-[13px] transition-colors ${isActiveFile ? 'bg-[var(--gba-blue)]/20 font-medium text-foreground' : ''}`} onClick={() => node.type === 'file' ? onOpenFile?.(displayPath) : toggle(node)}>
             {node.type === 'file' && <SidebarFileIcon name={node.name} />}
             <span className="min-w-0 flex-1 truncate">{node.name}</span>
             {git && (

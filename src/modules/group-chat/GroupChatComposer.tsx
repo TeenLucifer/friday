@@ -553,7 +553,7 @@ export function GroupChatComposer({
         && (target.tagName === 'INPUT'
           || target.tagName === 'TEXTAREA'
           || target.isContentEditable
-          || Boolean(target.closest('.xterm, .cm-editor, [contenteditable="true"]')))
+          || Boolean(target.closest('.xterm, [contenteditable="true"]')))
       ) {
         return;
       }

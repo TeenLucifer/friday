@@ -1033,19 +1033,19 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(sameRes.status, 200);
 
       // 4. Token collection & progression hydration on GET /api/agents and GET /api/agents/:id.
-      //    5.394M tokens -> 2,697 EXP -> Lv.13 (below Lv.16 -> cannot evolve yet).
+      //    5.394M tokens -> 2,697 EXP -> Lv.12 under 18*L^2 (below Lv.16 -> cannot evolve yet).
       tokenLedger.set('agy:sess-sq-1', 5_394_000);
       const listRes1 = await fetch(`${server.baseUrl}/api/agents`);
       assert.equal(listRes1.status, 200);
       const list1 = (await listRes1.json()) as { agents: AgentRecord[] };
-      const sqLv13 = list1.agents.find((a) => a.id === 'eng-squirtle')!;
-      assert.equal(sqLv13.expTokens, 5_394_000);
-      assert.equal(sqLv13.exp, 2_697);
-      assert.equal(sqLv13.level, 13);
-      assert.equal(sqLv13.currentLevelExp, 2_197);
-      assert.equal(sqLv13.nextLevelExp, 2_744);
-      assert.equal(sqLv13.isMaxLevel, false);
-      assert.deepEqual(sqLv13.availableEvolutions, []);
+      const sqLv12 = list1.agents.find((a) => a.id === 'eng-squirtle')!;
+      assert.equal(sqLv12.expTokens, 5_394_000);
+      assert.equal(sqLv12.exp, 2_697);
+      assert.equal(sqLv12.level, 12);
+      assert.equal(sqLv12.currentLevelExp, 2_592);
+      assert.equal(sqLv12.nextLevelExp, 3_042);
+      assert.equal(sqLv12.isMaxLevel, false);
+      assert.deepEqual(sqLv12.availableEvolutions, []);
 
       // Attempting to evolve before Lv.16 fails with 400 EVOLUTION_NOT_AVAILABLE.
       const earlyEvolveRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle/evolve`, {
@@ -1056,19 +1056,19 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(earlyEvolveRes.status, 400);
       assert.equal(((await earlyEvolveRes.json()) as { code: string }).code, 'EVOLUTION_NOT_AVAILABLE');
 
-      // 5. Tokens grow to 8.20M -> Lv.16 -> Squirtle unlocks Wartortle (#8)!
+      // 5. Tokens grow to 9.22M -> 4,610 EXP -> Lv.16 -> Squirtle unlocks Wartortle (#8)!
       //    Verify monotonic accumulation (re-reading same tokens never double-counts).
-      tokenLedger.set('agy:sess-sq-1', 8_200_000);
+      tokenLedger.set('agy:sess-sq-1', 9_220_000);
       const getRes1 = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`);
       assert.equal(getRes1.status, 200);
       const sqLv16 = ((await getRes1.json()) as { agent: AgentRecord }).agent;
-      assert.equal(sqLv16.expTokens, 8_200_000);
+      assert.equal(sqLv16.expTokens, 9_220_000);
       assert.equal(sqLv16.level, 16);
       assert.deepEqual(sqLv16.availableEvolutions, [{ to: 8, minLevel: 16, trigger: 'level-up' }]);
 
       // Re-reading does not double-count
       const getRes2 = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`);
-      assert.equal(((await getRes2.json()) as { agent: AgentRecord }).agent.expTokens, 8_200_000);
+      assert.equal(((await getRes2.json()) as { agent: AgentRecord }).agent.expTokens, 9_220_000);
 
       // 6. Equipping Everstone hides availableEvolutions and blocks POST /evolve.
       const equipRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`, {
@@ -1829,7 +1829,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-exp-sync-'));
     const { db, agentsRepository, tasksRepository } = createMemoryRepos();
     try {
-      let currentSessionTokens = 7_000_000; // 3,500 EXP -> Lv.15 (Squirtle evolves at Lv.16 = 4,096 EXP)
+      let currentSessionTokens = 8_200_000; // 4,100 EXP -> Lv.15 (Squirtle evolves at Lv.16 = 4,608 EXP under 18 * L^2)
       let tokenReads = 0;
       let shouldThrowOnRead = false;
 
@@ -1858,7 +1858,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         avatarPokemonId: 7,
       });
 
-      // Seed initial Lv.15 baseline (`7,000,000` non-cached tokens -> 3,500 EXP -> Lv.15, no evolutions yet)
+      // Seed initial Lv.15 baseline (`8,200,000` non-cached tokens -> 4,100 EXP -> Lv.15, no evolutions yet)
       const baseline = await service.syncAgentExpBySession('sess-squirtle-exp');
       assert.ok(baseline);
       assert.equal(baseline.agent.id, squirtle.id);
@@ -1875,8 +1875,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(noOp.leveledUp, false);
       assert.equal(noOp.evolutionUnlocked, false);
 
-      // Cross Lv.16 threshold (`8,200,000` tokens -> 4,100 EXP -> Lv.16 -> unlocks Wartortle #8!)
-      currentSessionTokens = 8_200_000;
+      // Cross Lv.16 threshold (`9,220,000` tokens -> 4,610 EXP -> Lv.16 -> unlocks Wartortle #8!)
+      currentSessionTokens = 9_220_000;
       const unlocked = await service.syncAgentExpBySession('SESS-SQUIRTLE-EXP');
       assert.ok(unlocked);
       assert.equal(unlocked.expChanged, true);
@@ -1887,7 +1887,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(unlocked.agent.availableEvolutions?.[0]?.to, 8);
 
       // Subsequent EXP gain within Lv.16: expChanged=true, leveledUp=false, evolutionUnlocked=false
-      currentSessionTokens = 8_400_000;
+      currentSessionTokens = 9_500_000;
       const midLevel = await service.syncAgentExpBySession('sess-squirtle-exp');
       assert.ok(midLevel);
       assert.equal(midLevel.expChanged, true);
@@ -1964,7 +1964,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         assert.equal(emitted.length, 0);
 
         // Local PTY `turn_idle` triggers immediate scan & emits `agent.progression_updated`
-        currentSessionTokens = 10_000_000; // Lv.17
+        currentSessionTokens = 10_500_000; // 5,250 EXP -> Lv.17 (18 * 17^2 = 5,202 EXP)
         listeners.pty?.({
           type: 'turn_idle',
           ptyKey: 'pty-agy-1',

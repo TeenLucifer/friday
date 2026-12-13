@@ -12,10 +12,11 @@ export function handleFileTreeConnection(ws: WebSocket) {
       const data = parseIncomingJsonObject(raw.toString());
       const validPaths = (value: unknown): value is string[] => Array.isArray(value)
         && value.every((entry) => typeof entry === 'string' && entry.length > 0 && entry.length <= 32768);
-      if (!data || data.type !== 'watch' || !validPaths(data.paths) || (data.files !== undefined && !validPaths(data.files))) {
+      const paths = data?.paths === undefined && data?.files !== undefined ? [] : data?.paths;
+      if (!data || data.type !== 'watch' || !validPaths(paths) || (data.files !== undefined && !validPaths(data.files))) {
         throw new Error('Invalid directory watch request');
       }
-      await subscription.update(data.paths, data.files as string[] | undefined);
+      await subscription.update(paths, data.files as string[] | undefined);
       send({ type: 'ready' });
     } catch (error) { send({ type: 'error', message: error instanceof Error ? error.message : String(error) }); }
   });

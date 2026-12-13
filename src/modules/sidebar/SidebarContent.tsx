@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronsDownUp, Folder, FolderPlus, RefreshCw } from 'lucide-react';
 
 import { SidebarAgentsPanel, useAgentsOptional } from '@/modules/agents';
 import {
@@ -28,6 +28,7 @@ import {
   resolveSidebarSyncForDockPanel,
   type SidebarMode,
 } from '@/modules/sidebar/SidebarActivityRail';
+import SidebarFilesPanel from '@/modules/sidebar/SidebarFilesPanel';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
@@ -156,6 +157,11 @@ export default function SidebarContent({
   };
   // Controlled chat channel filter driven by the unified drawer search input.
   const [chatSearchQuery, setChatSearchQuery] = useState('');
+  // Controlled files tree filename search query & toolbar action triggers.
+  const [filesSearchQuery, setFilesSearchQuery] = useState('');
+  const [filesRefreshNonce, setFilesRefreshNonce] = useState(0);
+  const [filesCollapseAllNonce, setFilesCollapseAllNonce] = useState(0);
+  const [filesCreateFolderNonce, setFilesCreateFolderNonce] = useState(0);
   // Coordinates "+ 发起单聊" button in the minimalist desktop Chat header with GroupChatChannelSidebar's popover.
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
   // Collapsible sections inside the unified Workbench drawer (both expanded by default, persisted in localStorage).
@@ -294,6 +300,8 @@ export default function SidebarContent({
     if (normalized === 'chat' && groupChat) {
       openRepoDrawer(null);
       groupChat.openGroupChat();
+    } else if (normalized === 'files') {
+      openRepoDrawer(null);
     }
   };
 
@@ -303,7 +311,7 @@ export default function SidebarContent({
       role="tablist"
       aria-label="侧边栏模式切换"
       data-testid="sidebar-mode-switcher"
-      className={`grid gap-1 rounded-md bg-muted/70 p-0.5 ${groupChat ? 'grid-cols-2' : 'grid-cols-1'}`}
+      className={`grid gap-1 rounded-md bg-muted/70 p-0.5 ${groupChat ? 'grid-cols-3' : 'grid-cols-2'}`}
     >
       {groupChat && (
         <button
@@ -346,10 +354,30 @@ export default function SidebarContent({
         <PixelTaskIcon className="h-3.5 w-3.5 shrink-0" />
         <span>工作台</span>
       </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveMode === 'files'}
+        data-testid="sidebar-mode-files"
+        onClick={() => handleSelectSidebarMode('files')}
+        className={`inline-flex h-7 items-center justify-center gap-1 rounded-[3px] text-xs font-medium transition-all ${
+          effectiveMode === 'files'
+            ? 'border border-border/75 border-b-primary/70 bg-background text-foreground shadow-sm'
+            : 'border border-transparent text-muted-foreground hover:text-foreground'
+        }`}
+      >
+        <Folder className="h-3.5 w-3.5 shrink-0" />
+        <span>文件</span>
+      </button>
     </div>
   ) : null;
 
-  const activeSearchValue = effectiveMode === 'chat' ? chatSearchQuery : searchFilter;
+  const activeSearchValue = effectiveMode === 'chat'
+    ? chatSearchQuery
+    : effectiveMode === 'files'
+      ? filesSearchQuery
+      : searchFilter;
   const hasActiveSearchQuery = activeSearchValue.trim().length > 0;
   const hasWorkbenchSearchQuery = effectiveMode === 'tasks' && searchFilter.trim().length > 0;
   const isProjectsOpen = projectsSectionExpanded || hasWorkbenchSearchQuery;
@@ -384,6 +412,8 @@ export default function SidebarContent({
   const handleActiveSearchChange = (value: string) => {
     if (effectiveMode === 'chat') {
       setChatSearchQuery(value);
+    } else if (effectiveMode === 'files') {
+      setFilesSearchQuery(value);
     } else {
       onSearchFilterChange(value);
     }
@@ -391,13 +421,16 @@ export default function SidebarContent({
   const handleActiveSearchClear = () => {
     if (effectiveMode === 'chat') {
       setChatSearchQuery('');
+    } else if (effectiveMode === 'files') {
+      setFilesSearchQuery('');
     } else {
       onClearSearchFilter();
     }
   };
 
-  // Minimalist desktop header right action: frameless "+" icon in Chat mode; Workbench keeps "+ 新建" on each section header.
+  // Minimalist desktop header right action: frameless "+" icon in Chat mode; compact folder/refresh/collapse icons in Files mode.
   const isDesktopChat = !isMobile && effectiveMode === 'chat';
+  const isDesktopFiles = !isMobile && effectiveMode === 'files';
   const headerRightSlot = isMobile ? (
     effectiveMode === 'tasks' ? (
       <SidebarNodeSwitcherMenu />
@@ -419,13 +452,55 @@ export default function SidebarContent({
     >
       <PixelPlusIcon className="h-3.5 w-3.5" />
     </button>
+  ) : effectiveMode === 'files' ? (
+    <div className="flex items-center gap-0.5">
+      <button
+        type="button"
+        data-testid="files-header-new-folder"
+        aria-label="新建文件夹"
+        title="新建文件夹"
+        onClick={() => setFilesCreateFolderNonce((n) => n + 1)}
+        className="flex h-7 w-7 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+        style={{ clipPath: 'var(--gba-cut-sm)' }}
+      >
+        <FolderPlus className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        data-testid="files-header-refresh"
+        aria-label="刷新目录"
+        title="刷新目录"
+        onClick={() => setFilesRefreshNonce((n) => n + 1)}
+        className="flex h-7 w-7 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+        style={{ clipPath: 'var(--gba-cut-sm)' }}
+      >
+        <RefreshCw className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        data-testid="files-header-collapse-all"
+        aria-label="全部折叠"
+        title="全部折叠"
+        onClick={() => setFilesCollapseAllNonce((n) => n + 1)}
+        className="flex h-7 w-7 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+        style={{ clipPath: 'var(--gba-cut-sm)' }}
+      >
+        <ChevronsDownUp className="h-3.5 w-3.5" />
+      </button>
+    </div>
   ) : null;
 
-  const drawerTitle = effectiveMode === 'chat' ? '消息' : '工作台';
+  const drawerTitle = effectiveMode === 'chat'
+    ? '消息'
+    : effectiveMode === 'files'
+      ? '文件'
+      : '工作台';
 
   const searchPlaceholder = effectiveMode === 'chat'
     ? '搜索…'
-    : '搜索项目或人员…';
+    : effectiveMode === 'files'
+      ? '查找文件…'
+      : '搜索项目或人员…';
 
   return (
     <div className="relative flex h-full flex-col bg-[var(--surface-sidebar)] md:w-full md:select-none">
@@ -441,8 +516,8 @@ export default function SidebarContent({
         headerRightSlot={headerRightSlot}
         modeSwitcher={modeSwitcher}
         drawerTitle={!isMobile ? drawerTitle : undefined}
-        showSearchToggleButton={!isDesktopChat}
-        alwaysShowSearchCapsule={isDesktopChat}
+        showSearchToggleButton={!isDesktopChat && !isDesktopFiles}
+        alwaysShowSearchCapsule={isDesktopChat || isDesktopFiles}
         hideTopBarBorder={!isMobile}
         disableGlobalSearchShortcut={Boolean(onSearchExpandedChange)}
         searchPlaceholder={searchPlaceholder}
@@ -452,7 +527,16 @@ export default function SidebarContent({
         t={t}
       />
 
-      {effectiveMode === 'chat' && groupChat ? (
+      {effectiveMode === 'files' ? (
+        <SidebarFilesPanel
+          projects={projects}
+          searchQuery={filesSearchQuery}
+          directoryRefreshVersion={filesRefreshNonce}
+          collapseAllNonce={filesCollapseAllNonce}
+          createFolderRequestNonce={filesCreateFolderNonce}
+          t={t}
+        />
+      ) : effectiveMode === 'chat' && groupChat ? (
         <div className="min-h-0 flex-1 overflow-hidden">
           <GroupChatChannelSidebar
             embedded
@@ -580,7 +664,7 @@ export default function SidebarContent({
         </div>
       )}
 
-      {!isMobile && activeRepoDrawer && effectiveMode !== 'chat' && (
+      {!isMobile && activeRepoDrawer && effectiveMode === 'tasks' && (
         <SidebarRepoFilesPanel
           target={activeRepoDrawer}
           projects={projects}

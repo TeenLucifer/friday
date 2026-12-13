@@ -9,8 +9,8 @@ import { WebSocketProvider } from '@/shared/context/WebSocketContext';
 import { ProjectWorkspaceRoute } from '@/modules/project-workspace';
 import { i18n } from '@/modules/i18n';
 
-const LazyStandaloneEditor = lazy(() =>
-  import('@/modules/code-editor').then((mod) => ({ default: mod.StandaloneEditor })),
+const LazyStandaloneFileViewer = lazy(() =>
+  import('@/modules/code-editor').then((mod) => ({ default: mod.StandaloneFileViewer })),
 );
 
 const DEPLOYMENT_ASSET_DIRECTORIES = new Set(['assets', 'static', 'icons', 'images']);
@@ -127,7 +127,7 @@ export default function App() {
                     path="/editor"
                     element={
                       <Suspense fallback={null}>
-                        <LazyStandaloneEditor />
+                        <LazyStandaloneFileViewer />
                       </Suspense>
                     }
                   />
