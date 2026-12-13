@@ -964,7 +964,11 @@ export default function TaskDetailDrawer({
     <div
       data-escape-layer
       data-testid="task-detail-drawer-backdrop"
-      className="friday-gba-page-enter fixed inset-y-0 left-0 right-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
+      className="friday-gba-page-enter fixed top-0 left-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
+      style={{
+        bottom: 'var(--friday-companion-inset-bottom, 0px)',
+        right: 'var(--friday-companion-inset-right, 0px)',
+      }}
     >
       <div
         role="dialog"

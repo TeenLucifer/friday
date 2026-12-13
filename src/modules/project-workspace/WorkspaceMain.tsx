@@ -20,6 +20,7 @@ import {
 
 import CompanionTerminalDockHost, {
   type CompanionDockMode,
+  FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT,
   FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
 } from '@/modules/project-workspace/CompanionTerminalDockHost';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
@@ -69,7 +70,6 @@ const PRIMARY_DOCK_VIEW_COMPONENTS = new Set([
   'quota-board',
   'pokedex-board',
 ]);
-const WORKSPACE_TERMINAL_COUNT_EVENT = 'workbench:terminal-count';
 const WORKSPACE_FOCUS_TERMINAL_EVENT = 'workbench:focus-existing-terminal';
 
 function readDockPanelComponent(panel: IDockviewPanel | null | undefined): string | null {
@@ -81,14 +81,6 @@ function readDockPanelComponent(panel: IDockviewPanel | null | undefined): strin
   return null;
 }
 
-function isTerminalDockPanel(panel: IDockviewPanel | null | undefined): boolean {
-  if (!panel) return false;
-  if (readDockPanelComponent(panel) === 'terminal') return true;
-  if (typeof panel.id === 'string' && panel.id.startsWith('terminal:')) return true;
-  const params = (panel as { params?: { kind?: string } }).params;
-  return params?.kind === 'terminal';
-}
-
 function shouldHideDockTabBar(
   groupsCount: number,
   activeComponent: string | null | undefined,
@@ -96,15 +88,6 @@ function shouldHideDockTabBar(
   if (groupsCount !== 1) return false;
   if (!activeComponent) return false;
   return PRIMARY_DOCK_VIEW_COMPONENTS.has(activeComponent);
-}
-
-function dispatchTerminalCount(count: number): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(
-    new CustomEvent<{ count: number }>(WORKSPACE_TERMINAL_COUNT_EVENT, {
-      detail: { count },
-    }),
-  );
 }
 
 type WorkspaceMainProps = {
@@ -191,9 +174,26 @@ function WorkspaceMain({
   const restoreFocusTargetRef = useRef<HTMLElement | null>(null);
   const shouldRestoreFocusOnCloseRef = useRef(false);
   const chromeDockApiRef = useRef<DockviewApi | null>(null);
+  const lastSyncedDockSizeRef = useRef<{ width: number; height: number } | null>(null);
   const chromeDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
-  const lastTerminalCountRef = useRef<number>(-1);
-  const lastFocusedTerminalPanelIdRef = useRef<string | null>(null);
+
+  /**
+   * FRIDAY v3.4.5 (#5): Synchronously layout Dockview inside ResizeObserver (with `disableAutoResizing`
+   * on `<DockviewReact>`) so sidebar toggle / ⌘B / drag-resize / companion dock transitions NEVER lag
+   * a frame behind flex layout (0 misaligned frames, zero stale rAF writebacks).
+   */
+  const syncDockLayoutNow = useCallback((explicitWidth?: number, explicitHeight?: number) => {
+    const api = chromeDockApiRef.current as (DockviewApi & { isDisposed?: boolean }) | null;
+    const container = dockSubtreeRef.current;
+    if (!api || api.isDisposed || !container || typeof api.layout !== 'function') return;
+    const width = Math.round(explicitWidth ?? container.clientWidth);
+    const height = Math.round(explicitHeight ?? container.clientHeight);
+    if (width <= 0 || height <= 0) return;
+    const prev = lastSyncedDockSizeRef.current;
+    if (prev && prev.width === width && prev.height === height) return;
+    lastSyncedDockSizeRef.current = { width, height };
+    api.layout(width, height);
+  }, []);
 
   const syncDockChromeState = useCallback((overrideActiveComponent?: string | null) => {
     const api = chromeDockApiRef.current;
@@ -206,26 +206,9 @@ function WorkspaceMain({
         : 0;
     const activePanel = api.activePanel ?? null;
     const activeComponent = overrideActiveComponent ?? readDockPanelComponent(activePanel);
-    if (activePanel && isTerminalDockPanel(activePanel)) {
-      lastFocusedTerminalPanelIdRef.current = activePanel.id;
-    }
-
-    const terminalPanels = panels.filter((panel) => isTerminalDockPanel(panel));
-    if (
-      lastFocusedTerminalPanelIdRef.current
-      && !terminalPanels.some((panel) => panel.id === lastFocusedTerminalPanelIdRef.current)
-    ) {
-      lastFocusedTerminalPanelIdRef.current = terminalPanels[terminalPanels.length - 1]?.id ?? null;
-    }
 
     const nextHide = shouldHideDockTabBar(groupsCount, activeComponent);
     setHideTabBar((prev) => (prev === nextHide ? prev : nextHide));
-
-    const nextTerminalCount = terminalPanels.length;
-    if (lastTerminalCountRef.current !== nextTerminalCount) {
-      lastTerminalCountRef.current = nextTerminalCount;
-      dispatchTerminalCount(nextTerminalCount);
-    }
   }, []);
 
   const bindChromeListeners = useCallback(
@@ -254,9 +237,6 @@ function WorkspaceMain({
           const panel = activeEvent?.panel ?? null;
           if (panel) {
             setIsHomeOverlayOpen(false);
-          }
-          if (panel && isTerminalDockPanel(panel)) {
-            lastFocusedTerminalPanelIdRef.current = panel.id;
           }
           syncDockChromeState(readDockPanelComponent(panel));
         }),
@@ -288,11 +268,36 @@ function WorkspaceMain({
   const handleWrappedDockReady = useCallback(
     (event: DockviewReadyEvent) => {
       chromeDockApiRef.current = event.api;
+      lastSyncedDockSizeRef.current = null;
       handleDockReady(event);
       bindChromeListeners(event.api);
+      syncDockLayoutNow();
     },
-    [bindChromeListeners, handleDockReady],
+    [bindChromeListeners, handleDockReady, syncDockLayoutNow],
   );
+
+  // Observe the Dockview outer wrapper and synchronously invoke `api.layout(w, h)` on non-zero size changes.
+  useEffect(() => {
+    const container = dockSubtreeRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const rect = entry?.contentRect;
+      const width = rect && rect.width > 0 ? rect.width : container.clientWidth;
+      const height = rect && rect.height > 0 ? rect.height : container.clientHeight;
+      syncDockLayoutNow(width, height);
+    });
+    observer.observe(container);
+    syncDockLayoutNow();
+    return () => {
+      observer.disconnect();
+    };
+  }, [syncDockLayoutNow]);
+
+  // Keep Dockview synchronously sized whenever the companion drawer opens, closes, changes side, or resizes.
+  useLayoutEffect(() => {
+    syncDockLayoutNow();
+  }, [companionBottomPct, companionDockMode, companionOpen, companionRightPx, syncDockLayoutNow]);
 
   const dismissHomeOverlay = useCallback((restoreFocus = false) => {
     shouldRestoreFocusOnCloseRef.current = restoreFocus;
@@ -394,24 +399,7 @@ function WorkspaceMain({
     };
     const handleFocusExistingTerminal = () => {
       setIsHomeOverlayOpen(false);
-      const api = chromeDockApiRef.current;
-      if (!api) {
-        openNewTerminal();
-        return;
-      }
-      const panels = Array.isArray(api.panels) ? api.panels : [];
-      const terminalPanels = panels.filter((panel) => isTerminalDockPanel(panel));
-      if (terminalPanels.length === 0) {
-        openNewTerminal();
-        return;
-      }
-      const preferred =
-        (lastFocusedTerminalPanelIdRef.current
-          ? terminalPanels.find((panel) => panel.id === lastFocusedTerminalPanelIdRef.current)
-          : undefined)
-        ?? terminalPanels[terminalPanels.length - 1];
-      preferred?.api?.setActive?.();
-      syncDockChromeState('terminal');
+      window.dispatchEvent(new CustomEvent(FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT));
     };
     const handleOpenWorkbenchDetail = (event: Event) => {
       setIsHomeOverlayOpen(false);
@@ -470,7 +458,7 @@ function WorkspaceMain({
       window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpenCompanionTerminal);
       window.removeEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     };
-  }, [openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
+  }, [openGroupChat, openKanban, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
 
   // StrictMode-safe subscription lifecycle: dockview-react preserves its instance across React 18's
   // simulated unmount/remount without re-firing `onReady`, so Mount 2 re-attaches listeners to the
@@ -491,10 +479,7 @@ function WorkspaceMain({
         || (chromeContainerRef.current !== null && !chromeContainerRef.current.isConnected);
       if (isReallyUnmounted) {
         chromeDockApiRef.current = null;
-        if (lastTerminalCountRef.current > 0) {
-          lastTerminalCountRef.current = 0;
-          dispatchTerminalCount(0);
-        }
+        lastSyncedDockSizeRef.current = null;
       }
     };
   }, [bindChromeListeners]);
@@ -561,6 +546,17 @@ function WorkspaceMain({
     );
   }, []);
 
+  const handleCompanionTabFocus = useCallback(
+    (taskId: string, nodeId: string) => {
+      if (manager.setFocusedTask) {
+        manager.setFocusedTask(taskId, nodeId);
+      } else {
+        manager.setSelectedTaskId(taskId);
+      }
+    },
+    [manager],
+  );
+
   return (
     <div
       data-testid="workspace-main-layout"
@@ -588,6 +584,7 @@ function WorkspaceMain({
               className="h-full w-full"
             >
               <DockviewReact
+                disableAutoResizing
                 theme={isDarkMode ? themeDracula : themeLight}
                 components={DOCK_COMPONENTS}
                 tabComponents={DOCK_TAB_COMPONENTS}
@@ -623,6 +620,7 @@ function WorkspaceMain({
         <CompanionTerminalDockHost
           projects={projects}
           selectedProject={selectedProject}
+          resolveNodeProject={manager.resolveWorkbenchProject}
           open={companionOpen}
           dockMode={companionDockMode}
           bottomHeightPct={companionBottomPct}
@@ -632,6 +630,7 @@ function WorkspaceMain({
           onBottomHeightPctChange={setCompanionBottomPct}
           onRightWidthPxChange={setCompanionRightPx}
           onOpenFile={manager.handleOpenTerminalFile}
+          onTabFocus={handleCompanionTabFocus}
         />
       )}
     </div>

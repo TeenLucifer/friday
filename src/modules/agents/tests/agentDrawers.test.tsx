@@ -307,6 +307,13 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   );
 
   // Header metadata: name, live status (busy via busySessionIds), role, MAC, provider.
+  const drawerBackdrop = screen.getByTestId('agent-detail-drawer-backdrop');
+  assert.ok(drawerBackdrop.className.includes('top-0'));
+  assert.equal(drawerBackdrop.className.includes('inset-y-0'), false);
+  assert.equal(drawerBackdrop.className.includes('right-0'), false);
+  assert.equal(drawerBackdrop.style.bottom, 'var(--friday-companion-inset-bottom, 0px)');
+  assert.equal(drawerBackdrop.style.right, 'var(--friday-companion-inset-right, 0px)');
+
   const drawer = screen.getByTestId('agent-detail-drawer');
   assert.ok(within(drawer).getByText('小火龙前端'));
   assert.equal(screen.getByTestId('agent-drawer-live-status').textContent, '工作中');
@@ -314,12 +321,12 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'MAC');
   assert.equal(screen.getByTestId('agent-drawer-provider-badge').textContent, 'claude');
 
-  // v3.4.4 Track 3 (043 handoff/people.png): 468×750px Hero Card with 530px stage, net-width-safe sprite,
+  // v3.4.5 #4: 468×678px Giratina-reference capped Hero Card (490px stage), net-width-safe sprite,
   // elliptical rounded-[50%] platform/shadow, original segmented PixelExpBar, and single-row 4 × 32px bottom actions.
   const heroCard = screen.getByTestId('agent-drawer-progression');
-  assert.ok(heroCard.className.includes('h-[750px]'));
+  assert.ok(heroCard.className.includes('h-[678px]'));
   const heroStage = within(heroCard).getByTestId('agent-drawer-sprite-stage');
-  assert.ok(heroStage.className.includes('h-[530px]'));
+  assert.ok(heroStage.className.includes('h-[490px]'));
   const heroSprite = heroStage.querySelector('img') as HTMLImageElement | null;
   assert.ok(heroSprite && Number.parseInt(heroSprite.style.width, 10) <= 452);
   assert.ok(within(heroStage).getByTestId('agent-drawer-stage-platform').className.includes('rounded-[50%]'));
@@ -1184,8 +1191,8 @@ test('AgentDetailDrawer C05-C08 + C14: renders scanline stage, Pokémon-ID Easte
   assert.ok(screen.getByTestId('agent-drawer-doc-open-memory.md').textContent?.includes('长期记忆'));
 });
 
-test('v3.4.4 043 computeHeroSpriteLayout: keeps >= 60% visible height for Deoxys, Mew, Bulbasaur, and Gengar without stretching or clipping', () => {
-  // #0386 Deoxys (79x79 canvas, 65x77 opaque): keeps standard 750px card / 530px stage (61.6%).
+test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to shorter viewports (1280x720), and keeps >= 60% visible height without stretching or clipping', () => {
+  // #0386 Deoxys & #0008 Wartortle at 1470x842 (cap=678): unified 678px card / 490px stage (64.3%, 62px bottom breathing room).
   const deoxys = computeHeroSpriteLayout({
     width: 79,
     height: 79,
@@ -1196,11 +1203,66 @@ test('v3.4.4 043 computeHeroSpriteLayout: keeps >= 60% visible height for Deoxys
     opaqueWidth: 65,
     opaqueHeight: 77,
   });
-  assert.equal(deoxys.cardHeight, 750);
-  assert.equal(deoxys.stageHeight, 530);
+  assert.equal(deoxys.cardHeight, 678);
+  assert.equal(deoxys.stageHeight, 490);
   assert.equal(deoxys.imgWidth, deoxys.imgHeight);
-  assert.ok(deoxys.heightRatio >= 0.61 && deoxys.heightRatio <= 0.62);
+  assert.ok(deoxys.heightRatio >= 0.64 && deoxys.heightRatio <= 0.65);
   assert.ok(deoxys.visibleWidth <= 452);
+
+  const wartortle = computeHeroSpriteLayout({
+    width: 59,
+    height: 59,
+    minX: 1,
+    minY: 1,
+    maxX: 56,
+    maxY: 57,
+    opaqueWidth: 56,
+    opaqueHeight: 57,
+  });
+  assert.equal(wartortle.cardHeight, 678);
+  assert.equal(wartortle.stageHeight, 490);
+  assert.equal(wartortle.imgWidth, wartortle.imgHeight);
+  assert.ok(wartortle.heightRatio >= 0.64);
+
+  // Shorter 1280x720 viewport (scroll net height 582px): dynamically caps card at 582px so all 4 buttons stay reachable on first screen with >= 60% sprite ratio.
+  const wartortle720 = computeHeroSpriteLayout(
+    {
+      width: 59,
+      height: 59,
+      minX: 1,
+      minY: 1,
+      maxX: 56,
+      maxY: 57,
+      opaqueWidth: 56,
+      opaqueHeight: 57,
+    },
+    464,
+    582,
+  );
+  assert.equal(wartortle720.cardHeight, 582);
+  assert.equal(wartortle720.isCompact, true);
+  assert.equal(wartortle720.imgWidth, wartortle720.imgHeight);
+  assert.ok(wartortle720.heightRatio >= 0.60, `Expected >= 60% at 1280x720, got ${(wartortle720.heightRatio * 100).toFixed(1)}%`);
+
+  // Compact 1280x600 viewport (scroll viewport 534px - 24px py-3 = 510px card cap): compresses non-sprite space <= 40% so sprite stays >= 60%.
+  const wartortle600 = computeHeroSpriteLayout(
+    {
+      width: 59,
+      height: 59,
+      minX: 1,
+      minY: 1,
+      maxX: 56,
+      maxY: 57,
+      opaqueWidth: 56,
+      opaqueHeight: 57,
+    },
+    464,
+    510,
+  );
+  assert.equal(wartortle600.cardHeight, 510);
+  assert.equal(wartortle600.isCompact, true);
+  assert.equal(wartortle600.imgWidth, wartortle600.imgHeight);
+  assert.ok(wartortle600.heightRatio >= 0.60, `Expected >= 60% at 1280x600, got ${(wartortle600.heightRatio * 100).toFixed(1)}%`);
 
   // #0151 Mew (52x52 canvas, 50x42 opaque): compresses empty stage whitespace instead of clipping tail or stretching.
   const mew = computeHeroSpriteLayout({
@@ -1213,7 +1275,7 @@ test('v3.4.4 043 computeHeroSpriteLayout: keeps >= 60% visible height for Deoxys
     opaqueWidth: 50,
     opaqueHeight: 42,
   });
-  assert.equal(mew.isCompact, true);
+  assert.equal(mew.cardHeight, 622);
   assert.equal(mew.imgWidth, mew.imgHeight);
   assert.ok(mew.visibleWidth <= 452, 'Mew must never clip horizontally in 464px stage');
   assert.ok(mew.heightRatio >= 0.60, `Expected Mew visible ratio >= 60%, got ${(mew.heightRatio * 100).toFixed(1)}%`);

@@ -4,6 +4,10 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { PaletteOpsProvider, usePaletteOps } from '@/modules/command-palette';
+import {
+  FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
+  type OpenCompanionTerminalDetail,
+} from '@/modules/project-workspace/CompanionTerminalDockHost';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { api } from '@/shared/api';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
@@ -13,6 +17,8 @@ const lifecycle = vi.hoisted(() => ({
   mount: vi.fn(),
   unmount: vi.fn(),
   setSelectedTaskId: vi.fn(),
+  companionOpenCalls: [] as OpenCompanionTerminalDetail[],
+  lastOnSessionIdentified: null as null | ((sessionId: string, provider: string) => void),
   tasks: [] as Array<{
     id: string;
     title: string;
@@ -128,7 +134,16 @@ vi.mock('@/modules/code-editor', () => ({
   CodeEditor: ({ file }: { file: CodeEditorFile }) => <div data-testid="editor" data-project={file.projectId}>{file.path}</div>,
 }));
 vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
-  default: function Terminal({ project, session }: { project: Project; session: ProjectSession | null }) {
+  default: function Terminal({
+    project,
+    session,
+    onSessionIdentified,
+  }: {
+    project: Project;
+    session: ProjectSession | null;
+    onSessionIdentified?: (sessionId: string, provider: string) => void;
+  }) {
+    lifecycle.lastOnSessionIdentified = onSessionIdentified ?? null;
     useEffect(() => { lifecycle.mount(); return lifecycle.unmount; }, []);
     return <div data-testid="terminal" data-project={project.projectId}>{session?.id ?? 'new'}</div>;
   },
@@ -244,11 +259,20 @@ vi.mock('dockview-react', () => {
 const terminalProject: Project = { projectId: 'workbench', path: 'D:/workbench', fullPath: 'D:/workbench', displayName: 'Workbench' };
 const fileProject: Project = { projectId: 'agent', path: 'D:/projects/agent', fullPath: 'D:/projects/agent', displayName: 'agent' };
 
+const onCompanionOpen = (event: Event) => {
+  const detail = (event as CustomEvent<OpenCompanionTerminalDetail | undefined>).detail;
+  if (detail) lifecycle.companionOpenCalls.push(detail);
+};
+
 beforeEach(() => {
   setCurrentSelfPeerId('local');
+  lifecycle.companionOpenCalls.length = 0;
+  lifecycle.lastOnSessionIdentified = null;
+  window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, onCompanionOpen);
 });
 
 afterEach(() => {
+  window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, onCompanionOpen);
   setCurrentSelfPeerId('');
 });
 
@@ -332,7 +356,7 @@ test('re-selecting the same session under a resolved provider focuses the existi
   expect(screen.getAllByTestId('terminal')).toHaveLength(1);
 });
 
-test('opening code files, sessions and new task terminals adds tabs inside active group while images route to unified lightbox', () => {
+test('opening code files adds tabs inside active group while images route to lightbox and sessions/terminals route to companion dock', () => {
   lifecycle.addPanelCalls.length = 0;
   lifecycle.activeGroupId = 'group-focused';
 
@@ -356,6 +380,7 @@ test('opening code files, sessions and new task terminals adds tabs inside activ
   );
 
   lifecycle.addPanelCalls.length = 0;
+  lifecycle.companionOpenCalls.length = 0;
 
   fireEvent.click(screen.getByRole('button', { name: 'Open other file' }));
   act(() => {
@@ -364,11 +389,12 @@ test('opening code files, sessions and new task terminals adds tabs inside activ
     lifecycle.registeredWorkspaceActions?.launchTaskTerminal({ taskId: 'demo', provider: 'codex' });
   });
 
-  // Image file (.png) is intercepted by the unified fullscreen ImageLightboxModal rather than opening a Dockview file tab.
-  expect(lifecycle.addPanelCalls).toHaveLength(3);
-  for (const call of lifecycle.addPanelCalls) {
-    expect(call.position).toEqual({ referenceGroup: 'group-focused' });
-  }
+  // Image file (.png) is intercepted by ImageLightboxModal; sessions/terminals route to CompanionTerminalDockHost (zero Dockview terminal tabs).
+  expect(lifecycle.addPanelCalls).toHaveLength(1);
+  expect(lifecycle.addPanelCalls[0].component).toBe('file');
+  expect(lifecycle.addPanelCalls[0].position).toEqual({ referenceGroup: 'group-focused' });
+  expect(lifecycle.companionOpenCalls).toHaveLength(2);
+  expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
   lifecycle.activeGroupId = undefined;
 });
 
@@ -440,7 +466,7 @@ test('focusing a bound session or task file panel automatically selects its owni
   lifecycle.tasks = [];
 });
 
-test('launching a terminal under the pinned _friday task starts in tasks/_friday inside the active group', () => {
+test('launching a terminal under the pinned _friday task starts in tasks/_friday inside companion dock', () => {
   lifecycle.addPanelCalls.length = 0;
   lifecycle.activeGroupId = 'group-focused';
 
@@ -463,15 +489,15 @@ test('launching a terminal under the pinned _friday task starts in tasks/_friday
   );
 
   lifecycle.addPanelCalls.length = 0;
+  lifecycle.companionOpenCalls.length = 0;
 
   act(() => {
     lifecycle.registeredWorkspaceActions?.launchTaskTerminal({ taskId: '_friday', provider: 'agy' });
   });
 
-  expect(lifecycle.addPanelCalls).toHaveLength(1);
-  expect(lifecycle.addPanelCalls[0].component).toBe('terminal');
-  expect(lifecycle.addPanelCalls[0].position).toEqual({ referenceGroup: 'group-focused' });
-  expect((lifecycle.addPanelCalls[0].params?.project as Project | undefined)?.fullPath).toBe('D:/workbench/tasks/_friday');
+  expect(lifecycle.addPanelCalls).toHaveLength(0);
+  expect(lifecycle.companionOpenCalls).toHaveLength(1);
+  expect(lifecycle.companionOpenCalls[0].project?.fullPath).toBe('D:/workbench/tasks/_friday');
   lifecycle.activeGroupId = undefined;
 });
 
@@ -514,6 +540,7 @@ test('launching a brand-new terminal for a regular task defaults cwd to task.tas
   );
 
   lifecycle.addPanelCalls.length = 0;
+  lifecycle.companionOpenCalls.length = 0;
 
   act(() => {
     lifecycle.registeredWorkspaceActions?.launchTaskTerminal({ taskId: 'task-alpha', provider: 'agy' });
@@ -524,11 +551,12 @@ test('launching a brand-new terminal for a regular task defaults cwd to task.tas
     );
   });
 
-  expect(lifecycle.addPanelCalls).toHaveLength(2);
+  expect(lifecycle.addPanelCalls).toHaveLength(0);
+  expect(lifecycle.companionOpenCalls).toHaveLength(2);
   // New session defaults cwd to task.taskDir so the CLI reads tasks/task-alpha/AGENTS.md.
-  expect((lifecycle.addPanelCalls[0].params?.project as Project | undefined)?.fullPath).toBe('D:/workbench/tasks/task-alpha');
+  expect(lifecycle.companionOpenCalls[0].project?.fullPath).toBe('D:/workbench/tasks/task-alpha');
   // Resuming an existing historical session keeps its original project cwd intact.
-  expect((lifecycle.addPanelCalls[1].params?.project as Project | undefined)?.fullPath).toBe(terminalProject.fullPath);
+  expect(lifecycle.companionOpenCalls[1].project?.fullPath).toBe(terminalProject.fullPath);
   lifecycle.tasks = [];
 });
 
@@ -563,6 +591,7 @@ test('openTaskSession preserves codex/claude provider when matched project.sessi
   );
 
   lifecycle.addPanelCalls.length = 0;
+  lifecycle.companionOpenCalls.length = 0;
 
   act(() => {
     lifecycle.registeredWorkspaceActions?.openTaskSession({
@@ -572,10 +601,11 @@ test('openTaskSession preserves codex/claude provider when matched project.sessi
     });
   });
 
-  expect(lifecycle.addPanelCalls).toHaveLength(1);
-  const codexPanelSession = lifecycle.addPanelCalls[0].params?.session as ProjectSession | undefined;
-  expect(codexPanelSession?.provider).toBe('codex');
-  expect(codexPanelSession?.__provider).toBe('codex');
+  expect(lifecycle.addPanelCalls).toHaveLength(0);
+  expect(lifecycle.companionOpenCalls).toHaveLength(1);
+  expect(lifecycle.companionOpenCalls[0].provider).toBe('codex');
+  expect(lifecycle.companionOpenCalls[0].session?.provider).toBe('codex');
+  expect(lifecycle.companionOpenCalls[0].session?.__provider).toBe('codex');
 
   act(() => {
     lifecycle.registeredWorkspaceActions?.openTaskSession({
@@ -585,13 +615,14 @@ test('openTaskSession preserves codex/claude provider when matched project.sessi
     });
   });
 
-  expect(lifecycle.addPanelCalls).toHaveLength(2);
-  const claudePanelSession = lifecycle.addPanelCalls[1].params?.session as ProjectSession | undefined;
-  expect(claudePanelSession?.provider).toBe('claude');
-  expect(claudePanelSession?.__provider).toBe('claude');
+  expect(lifecycle.addPanelCalls).toHaveLength(0);
+  expect(lifecycle.companionOpenCalls).toHaveLength(2);
+  expect(lifecycle.companionOpenCalls[1].provider).toBe('claude');
+  expect(lifecycle.companionOpenCalls[1].session?.provider).toBe('claude');
+  expect(lifecycle.companionOpenCalls[1].session?.__provider).toBe('claude');
 });
 
-test('syncSessionTabTitle updates open Dockview terminal tab titles for both local and remote nodes while preserving [机器名] prefix', () => {
+test('syncSessionTabTitle updates open companion terminal capsule titles for both local and remote nodes', () => {
   lifecycle.addPanelCalls.length = 0;
   lifecycle.panelSetTitleCalls.length = 0;
 
@@ -637,7 +668,9 @@ test('syncSessionTabTitle updates open Dockview terminal tab titles for both loc
     );
   });
 
-  lifecycle.panelSetTitleCalls.length = 0;
+  const tabsBar = screen.getByTestId('companion-terminal-tabs');
+  expect(tabsBar.textContent).toContain('旧本地会话');
+  expect(tabsBar.textContent).toContain('旧远程会话');
 
   act(() => {
     lifecycle.registeredWorkspaceActions?.syncSessionTabTitle?.({
@@ -654,10 +687,10 @@ test('syncSessionTabTitle updates open Dockview terminal tab titles for both loc
     });
   });
 
-  expect(lifecycle.panelSetTitleCalls).toEqual([
-    { id: 'session:sess-local-1', title: '新本地会话' },
-    { id: 'session:node-win:sess-remote-1', title: '[Win工作机] 新远程会话' },
-  ]);
+  expect(tabsBar.textContent).toContain('新本地会话');
+  expect(tabsBar.textContent).toContain('新远程会话');
+  expect(tabsBar.textContent).not.toContain('旧本地会话');
+  expect(tabsBar.textContent).not.toContain('旧远程会话');
 });
 
 test('opening a remote session does not snap back to local selectedSession on node refresh, prop rerender, or closing non-local tabs', () => {
@@ -714,7 +747,7 @@ test('opening a remote session does not snap back to local selectedSession on no
     );
   });
 
-  lifecycle.panelSetActiveCalls.length = 0;
+  lifecycle.companionOpenCalls.length = 0;
 
   // 1. Rerender with fresh project/session object references & rebuilt getNodeLabel/openSessionPanel.
   view.rerender(
@@ -724,7 +757,7 @@ test('opening a remote session does not snap back to local selectedSession on no
       0,
     ),
   );
-  expect(lifecycle.panelSetActiveCalls).toEqual([]);
+  expect(lifecycle.companionOpenCalls).toEqual([]);
 
   // 2. Close a file tab and a remote tab — neither should reset local lastOpenedSessionKeyRef.
   const latestRemoveListener = lifecycle.removePanelListeners.at(-1);
@@ -750,11 +783,12 @@ test('opening a remote session does not snap back to local selectedSession on no
       0,
     ),
   );
-  expect(lifecycle.panelSetActiveCalls).toEqual([]);
+  expect(lifecycle.companionOpenCalls).toEqual([]);
 
   // 3. Explicit sidebar re-click on the local Friday session (sessionSelectTrigger increments) still focuses it.
   view.rerender(renderWorkspace(baseProject, localFridaySession, 1));
-  expect(lifecycle.panelSetActiveCalls).toEqual(['session:friday-local-1']);
+  expect(lifecycle.companionOpenCalls).toHaveLength(1);
+  expect(lifecycle.companionOpenCalls[0].sessionId).toBe('friday-local-1');
 });
 
 test('launching a first-time agent terminal uses explicit cwd + label and writes back sessionId to api.agents.update on bind', async () => {
@@ -786,6 +820,7 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
     );
 
     lifecycle.addPanelCalls.length = 0;
+    lifecycle.companionOpenCalls.length = 0;
 
     act(() => {
       lifecycle.registeredWorkspaceActions?.launchTaskTerminal({
@@ -798,18 +833,14 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
       });
     });
 
-    expect(lifecycle.addPanelCalls).toHaveLength(1);
-    const launchParams = lifecycle.addPanelCalls[0].params as {
-      project?: Project;
-      initialProvider?: string;
-      onSessionBound?: (panelId: string, sessionId: string, provider: string) => void;
-    };
-    expect(launchParams.project?.fullPath).toBe('/Users/dev/workbench/claudecodeui');
-    expect(launchParams.initialProvider).toBe('codex');
-    expect(launchParams.onSessionBound).toBeTruthy();
+    expect(lifecycle.addPanelCalls).toHaveLength(0);
+    expect(lifecycle.companionOpenCalls).toHaveLength(1);
+    expect(lifecycle.companionOpenCalls[0].project?.fullPath).toBe('/Users/dev/workbench/claudecodeui');
+    expect(lifecycle.companionOpenCalls[0].provider).toBe('codex');
+    expect(lifecycle.lastOnSessionIdentified).toBeTruthy();
 
     await act(async () => {
-      launchParams.onSessionBound?.(lifecycle.addPanelCalls[0].id, 'sess-first-run-99', 'codex');
+      lifecycle.lastOnSessionIdentified?.('sess-first-run-99', 'codex');
       await Promise.resolve();
       await Promise.resolve();
     });

@@ -140,33 +140,17 @@ test('PokedexPanel renders full-height workspace panel without modal backdrop, l
   assert.ok(within(panel).getByTestId('pokedex-entry-172'));
   assert.ok(within(panel).getByTestId('pokedex-entry-493'));
 
-  // Clicking #8 卡咪龟 opens the detail bar with「查看员工」dispatching friday:open-workbench-detail and omits「未收录」on uncollected entries.
+  // v3.4.5 #6: Clicking #8 卡咪龟 opens the detail bar with evolution preview & stats, decoupled from employee「查看员工」button.
   fireEvent.click(within(panel).getByTestId('pokedex-entry-8'));
   const detail = within(panel).getByTestId('pokedex-detail-panel');
   assert.equal(Boolean(within(detail).queryByTestId('pokedex-detail-owners')), false);
+  assert.equal(within(detail).queryByTestId('pokedex-open-agent-detail-btn'), null);
+  assert.equal(within(detail).queryByText('查看员工'), null);
   assert.equal(
     within(detail).getByTestId('pokedex-detail-evolution').textContent,
     '杰尼龟 → Lv.16 卡咪龟 → Lv.36 水箭龟',
   );
   assert.ok(within(detail).getByTestId('pokedex-preview-evolve-btn'));
-  const dispatchedDetails: unknown[] = [];
-  const onOpenDetail = (event: Event) => {
-    dispatchedDetails.push((event as CustomEvent).detail);
-  };
-  window.addEventListener('friday:open-workbench-detail', onOpenDetail);
-  try {
-    fireEvent.click(within(detail).getByTestId('pokedex-open-agent-detail-btn'));
-    assert.deepEqual(dispatchedDetails, [
-      {
-        kind: 'agent',
-        id: 'task-management-ae6060',
-        nodeId: 'local',
-        returnTo: { panel: 'pokedex-board' },
-      },
-    ]);
-  } finally {
-    window.removeEventListener('friday:open-workbench-detail', onOpenDetail);
-  }
 
   // Uncollected Pokémon (#4 小火龙) must NOT show redundant「未收录」text badge.
   fireEvent.click(within(panel).getByTestId('pokedex-filter-all'));

@@ -230,26 +230,11 @@ export default function PokedexPanel() {
     return scored.map((item) => item.entry);
   }, [collectedIds, filterMode, query]);
 
-  const ownerAgentByPokemonId = useMemo(() => {
-    const map = new Map<number, AgentRecord>();
-    const agents = agentsCtx?.agents ?? [];
-    for (const agent of agents) {
-      if (agent.status === 'archived') continue;
-      const rawId = agent.avatarPokemonId;
-      if (typeof rawId !== 'number' || !Number.isInteger(rawId)) continue;
-      if (!map.has(rawId)) {
-        map.set(rawId, agent);
-      }
-    }
-    return map;
-  }, [agentsCtx?.agents]);
-
   const visibleEntries = filteredEntries.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredEntries.length - visibleEntries.length);
   const selectedEntry = selectedId !== null ? (getPokedexEntryById().get(selectedId) ?? null) : null;
   const selectedDexMeta = selectedEntry ? getPokemonDexMeta(selectedEntry.id) : null;
   const selectedCollected = selectedEntry ? collectedIds.has(selectedEntry.id) : false;
-  const selectedOwnerAgent = selectedEntry ? (ownerAgentByPokemonId.get(selectedEntry.id) ?? null) : null;
   const selectedEasterEggTitle = selectedEntry ? getPokemonEasterEggTitle(selectedEntry.id) : null;
   const selectedChain = selectedEntry ? formatPokedexEvolutionChain(selectedEntry.id) : '';
   const selectedEvolutions = selectedEntry ? (POKEMON_EVOLUTIONS[selectedEntry.id] ?? []) : [];
@@ -514,27 +499,6 @@ export default function PokedexPanel() {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2.5">
-                  {selectedOwnerAgent && (
-                    <button
-                      type="button"
-                      data-testid="pokedex-open-agent-detail-btn"
-                      onClick={() => {
-                        window.dispatchEvent(
-                          new CustomEvent('friday:open-workbench-detail', {
-                            detail: {
-                              kind: 'agent',
-                              id: selectedOwnerAgent.id,
-                              nodeId: selectedOwnerAgent.nodeId,
-                              returnTo: { panel: 'pokedex-board' },
-                            },
-                          }),
-                        );
-                      }}
-                      className="friday-gba-btn-primary inline-flex h-10 shrink-0 items-center justify-center px-4 text-[14px] font-medium"
-                    >
-                      查看员工
-                    </button>
-                  )}
                   {selectedEvolutions.length > 0 && (
                     <button
                       type="button"

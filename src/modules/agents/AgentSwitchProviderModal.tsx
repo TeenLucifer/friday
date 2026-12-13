@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, ArrowRight, ChevronDown, ChevronRight, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, WifiOff } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -89,6 +89,7 @@ export default function AgentSwitchProviderModal({
   const [targetModel, setTargetModel] = useState<string>('');
   const [targetReasoningEffort, setTargetReasoningEffort] = useState<string>('');
   const [unavailableExpanded, setUnavailableExpanded] = useState(false);
+  const [handoffExpanded, setHandoffExpanded] = useState(false);
   const [generateHandoff, setGenerateHandoff] = useState(true);
   const [wakeForHandoff, setWakeForHandoff] = useState(defaultWakeChecked);
   const [submitting, setSubmitting] = useState(false);
@@ -158,6 +159,7 @@ export default function AgentSwitchProviderModal({
     setBusyConfirmMessage(null);
     setErrorMessage(null);
     setUnavailableExpanded(false);
+    setHandoffExpanded(false);
     setTargetProvider(null);
     setTargetModel('');
     setTargetReasoningEffort('');
@@ -308,6 +310,12 @@ export default function AgentSwitchProviderModal({
 
   const currentLabel = getProviderDisplayLabel(currentProvider);
   const targetLabel = targetProvider ? getProviderDisplayLabel(targetProvider) : null;
+  const effectiveWake = generateHandoff && wakeForHandoff;
+  const handoffSummaryText = !generateHandoff
+    ? '仅归档旧会话并保等级，不生成交接单（省额度）'
+    : effectiveWake
+      ? '归档并生成交接单，静默整理记忆（消耗 1 次唤醒）'
+      : '归档并生成交接单，不额外唤醒（省额度，开工自动读）';
 
   const modalContent = (
     <div
@@ -333,26 +341,16 @@ export default function AgentSwitchProviderModal({
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-foreground">切换底层引擎</h2>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span className="max-w-[140px] truncate font-medium text-foreground">{agent.name}</span>
+              <span className="max-w-[160px] truncate font-medium text-foreground">{agent.name}</span>
+              <span aria-hidden="true">·</span>
+              <span>当前</span>
               <span
                 data-testid="switch-provider-current-badge"
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium text-foreground"
+                className="inline-flex items-center gap-1 font-medium text-foreground"
               >
                 <LLMProviderLogo provider={currentProvider} className="h-3 w-3 shrink-0" />
                 <span>{currentLabel}</span>
               </span>
-              {targetProvider && (
-                <>
-                  <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/70" />
-                  <span
-                    data-testid="switch-provider-target-badge"
-                    className="inline-flex items-center gap-1 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary"
-                  >
-                    <LLMProviderLogo provider={targetProvider} className="h-3 w-3 shrink-0" />
-                    <span>{targetLabel}</span>
-                  </span>
-                </>
-              )}
             </div>
           </div>
 
@@ -362,19 +360,19 @@ export default function AgentSwitchProviderModal({
             aria-label="关闭切换引擎弹窗"
             disabled={submitting}
             onClick={onClose}
-            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
+            className="friday-gba-btn-secondary inline-flex h-7 w-7 shrink-0 items-center justify-center bg-[var(--surface-bubble)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
           {nodeOffline && (
             <div
               role="alert"
               data-testid="switch-provider-node-offline"
-              className="flex items-center gap-2 rounded-xl bg-[var(--gba-warm)] px-3 py-2 text-xs text-[var(--gba-gold-text)]"
+              className="friday-gba-card flex items-center gap-2 bg-[var(--gba-warm)] px-3 py-2 text-xs text-[var(--gba-gold-text)]"
             >
               <WifiOff className="h-3.5 w-3.5 shrink-0" />
               <span>所属节点当前离线，暂不可检测或切换底层引擎。</span>
@@ -420,7 +418,10 @@ export default function AgentSwitchProviderModal({
                 暂无其他可用 CLI 引擎
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-2" data-testid="switch-provider-installed-list">
+              <div
+                className={installedTargets.length === 1 ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}
+                data-testid="switch-provider-installed-list"
+              >
                 {installedTargets.map(({ provider: providerId, probe }) => {
                   const meta = LLM_PROVIDER_DISPLAY_META[providerId];
                   const selected = targetProvider === providerId;
@@ -440,9 +441,9 @@ export default function AgentSwitchProviderModal({
                         setBusyConfirmMessage(null);
                         setErrorMessage(null);
                       }}
-                      className={`flex items-center gap-2 rounded-xl px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                      className={`friday-gba-card flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                         selected
-                          ? 'bg-primary/15 text-foreground ring-1 ring-primary/60'
+                          ? 'bg-[var(--gba-cta)] text-foreground shadow-[inset_0_0_0_1.5px_var(--gba-border-focus)]'
                           : 'bg-[var(--surface-bubble)] text-foreground hover:bg-[var(--surface-hover)]'
                       }`}
                     >
@@ -464,7 +465,11 @@ export default function AgentSwitchProviderModal({
             {!nodeOffline && targetProvider && targetModels.length > 0 && (
               <div
                 data-testid="switch-provider-model-section"
-                className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2"
+                className={
+                  selectedTargetModel && targetSupportedEfforts.length > 0
+                    ? 'grid grid-cols-1 gap-2.5 pt-0.5 sm:grid-cols-2'
+                    : 'grid grid-cols-1 gap-2.5 pt-0.5'
+                }
               >
                 <div className="space-y-1">
                   <span className="block text-[11px] font-medium text-muted-foreground">目标模型</span>
@@ -496,31 +501,106 @@ export default function AgentSwitchProviderModal({
                 )}
               </div>
             )}
+          </div>
 
-            {/* Collapsed uninstalled/unsupported engines */}
-            {!nodeOffline && unavailableTargets.length > 0 && (
-              <div
-                data-testid="switch-provider-unavailable-group"
-                className="rounded-xl bg-[var(--surface-bubble)] px-3 py-2"
+          {/* Collapsible handoff strategy summary & unavailable engines links */}
+          <div className="space-y-2 border-t border-[var(--surface-hairline)] pt-2.5">
+            <div data-testid="switch-provider-handoff-group" className="space-y-2">
+              <button
+                type="button"
+                data-testid="switch-provider-handoff-toggle"
+                aria-expanded={handoffExpanded}
+                onClick={() => setHandoffExpanded((prev) => !prev)}
+                className="flex w-full items-start gap-1.5 text-left text-[11px] leading-relaxed text-muted-foreground transition-colors hover:text-foreground"
               >
+                {handoffExpanded ? (
+                  <ChevronDown className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                )}
+                <span data-testid="switch-provider-handoff-summary" className="min-w-0 flex-1">
+                  <span className="font-medium text-foreground/90">交接策略：</span>
+                  {handoffSummaryText}
+                </span>
+                <span className="shrink-0 text-[10px] font-medium text-primary">
+                  {handoffExpanded ? '收起' : '调整'}
+                </span>
+              </button>
+
+              {handoffExpanded && (
+                <div
+                  data-testid="switch-provider-handoff-panel"
+                  className="friday-gba-card space-y-2.5 bg-[var(--surface-bubble)] p-3"
+                >
+                  <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
+                    <input
+                      type="checkbox"
+                      data-testid="switch-provider-handoff-checkbox"
+                      checked={generateHandoff}
+                      disabled={submitting || nodeOffline}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setGenerateHandoff(checked);
+                        if (!checked) {
+                          setWakeForHandoff(false);
+                        }
+                      }}
+                      className="mt-0.5 h-3.5 w-3.5 accent-primary"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium">自动提取交接摘录</span>
+                      <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
+                        归档旧会话并生成交接单，等级完整保留
+                      </span>
+                    </span>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2 text-xs ${
+                      generateHandoff && !nodeOffline
+                        ? 'cursor-pointer text-foreground'
+                        : 'cursor-not-allowed text-muted-foreground opacity-60'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="switch-provider-wake-checkbox"
+                      checked={generateHandoff && wakeForHandoff}
+                      disabled={submitting || nodeOffline || !generateHandoff}
+                      onChange={(event) => setWakeForHandoff(event.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 accent-primary"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium">静默唤醒新引擎整理记忆</span>
+                      <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
+                        勾选会消耗 1 次唤醒额度；不勾则省额度，下次开工自动读取
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {/* Minimal single-line collapsible link for uninstalled/unsupported engines */}
+            {!nodeOffline && unavailableTargets.length > 0 && (
+              <div data-testid="switch-provider-unavailable-group" className="space-y-1.5">
                 <button
                   type="button"
                   data-testid="switch-provider-unavailable-toggle"
+                  aria-expanded={unavailableExpanded}
                   onClick={() => setUnavailableExpanded((prev) => !prev)}
-                  className="flex w-full items-center justify-between gap-2 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+                  className="inline-flex items-center gap-1 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
                 >
-                  <span className="flex items-center gap-1">
-                    {unavailableExpanded ? (
-                      <ChevronDown className="h-3 w-3" />
-                    ) : (
-                      <ChevronRight className="h-3 w-3" />
-                    )}
-                    <span>未安装或不可用引擎（{unavailableTargets.length}）</span>
-                  </span>
+                  {unavailableExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>未安装或不可用引擎（{unavailableTargets.length}）</span>
                 </button>
 
                 {unavailableExpanded && (
-                  <div className="mt-2 flex flex-wrap gap-1.5 pb-0.5">
+                  <div className="flex flex-wrap gap-1.5 pl-4">
                     {unavailableTargets.map(({ provider: providerId, probe }) => {
                       const meta = LLM_PROVIDER_DISPLAY_META[providerId];
                       const reasonLabel = probe && probe.installed && !probe.supportsManagedAgent
@@ -532,7 +612,7 @@ export default function AgentSwitchProviderModal({
                           key={providerId}
                           data-testid={`switch-provider-unavailable-${providerId}`}
                           title={tooltip}
-                          className="inline-flex cursor-not-allowed items-center gap-1 rounded-md bg-[var(--surface-sidebar)] px-2 py-0.5 text-[10px] text-muted-foreground/75 opacity-70"
+                          className="inline-flex cursor-not-allowed items-center gap-1 bg-[var(--surface-bubble)] px-2 py-0.5 text-[10px] text-muted-foreground/80 opacity-75 [clip-path:var(--gba-cut-sm)]"
                         >
                           <LLMProviderLogo provider={providerId} className="h-3 w-3 shrink-0 grayscale" />
                           <span>{meta.label}</span>
@@ -544,55 +624,6 @@ export default function AgentSwitchProviderModal({
                 )}
               </div>
             )}
-          </div>
-
-          {/* Handoff & Wake options */}
-          <div className="friday-gba-card space-y-2.5 bg-[var(--surface-bubble)] p-3.5">
-            <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
-              <input
-                type="checkbox"
-                data-testid="switch-provider-handoff-checkbox"
-                checked={generateHandoff}
-                disabled={submitting || nodeOffline}
-                onChange={(event) => {
-                  const checked = event.target.checked;
-                  setGenerateHandoff(checked);
-                  if (!checked) {
-                    setWakeForHandoff(false);
-                  }
-                }}
-                className="mt-0.5 h-3.5 w-3.5 accent-primary"
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block font-medium">自动提取交接摘录</span>
-                <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
-                  归档旧会话并生成交接单，等级完整保留
-                </span>
-              </span>
-            </label>
-
-            <label
-              className={`flex items-start gap-2 text-xs ${
-                generateHandoff && !nodeOffline
-                  ? 'cursor-pointer text-foreground'
-                  : 'cursor-not-allowed text-muted-foreground opacity-60'
-              }`}
-            >
-              <input
-                type="checkbox"
-                data-testid="switch-provider-wake-checkbox"
-                checked={generateHandoff && wakeForHandoff}
-                disabled={submitting || nodeOffline || !generateHandoff}
-                onChange={(event) => setWakeForHandoff(event.target.checked)}
-                className="mt-0.5 h-3.5 w-3.5 accent-primary"
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block font-medium">静默唤醒新引擎整理记忆</span>
-                <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
-                  不勾则省额度，下次开工自动读取
-                </span>
-              </span>
-            </label>
           </div>
 
           {/* Busy 409 secondary confirmation warning */}
@@ -614,7 +645,7 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-busy-cancel"
                   disabled={submitting}
                   onClick={() => setBusyConfirmMessage(null)}
-                  className="bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
+                  className="friday-gba-btn-secondary px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
                 >
                   取消
                 </button>
@@ -623,7 +654,7 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-force-confirm"
                   disabled={submitting || nodeOffline}
                   onClick={() => void executeSwitch(true)}
-                  className="bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+                  className="bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity [clip-path:var(--gba-cut-sm)] hover:opacity-90 disabled:opacity-45"
                 >
                   {submitting ? '强制切换中…' : '强制中断并切换'}
                 </button>
@@ -636,7 +667,7 @@ export default function AgentSwitchProviderModal({
             <div
               role="alert"
               data-testid="switch-provider-error"
-              className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              className="friday-gba-card bg-destructive/10 px-3 py-2 text-xs text-destructive"
             >
               {errorMessage}
             </div>
@@ -650,7 +681,7 @@ export default function AgentSwitchProviderModal({
             data-testid="switch-provider-cancel"
             disabled={submitting}
             onClick={onClose}
-            className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
+            className="friday-gba-btn-secondary h-8 px-3.5 text-xs font-medium disabled:opacity-45"
           >
             取消
           </button>
@@ -659,7 +690,7 @@ export default function AgentSwitchProviderModal({
             data-testid="switch-provider-submit"
             disabled={submitting || nodeOffline || !targetProvider || Boolean(busyConfirmMessage)}
             onClick={() => void executeSwitch(false)}
-            className="h-8 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
+            className="friday-gba-btn-primary h-8 px-4 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
           >
             {submitting ? '切换中…' : targetLabel ? `切换至 ${targetLabel}` : '确认切换'}
           </button>

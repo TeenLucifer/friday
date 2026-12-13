@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -10,7 +10,7 @@ import {
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import AgentSwitchProviderModal from '@/modules/agents/AgentSwitchProviderModal';
-import { AgentHeroCard } from '@/modules/agents/components/AgentHeroCard';
+import { AgentHeroCard, MAX_HERO_CARD_HEIGHT } from '@/modules/agents/components/AgentHeroCard';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
   formatCompactTokens,
@@ -273,6 +273,28 @@ function AgentDetailDrawerContent({
   const [agentsMdResponsibility, setAgentsMdResponsibility] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const [heroMaxCardHeight, setHeroMaxCardHeight] = useState<number>(MAX_HERO_CARD_HEIGHT);
+  const [isCompactScrollViewport, setIsCompactScrollViewport] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = scrollViewportRef.current;
+    if (!el) return;
+    const syncMaxHeight = () => {
+      const viewportH = el.clientHeight;
+      if (viewportH <= 0) return;
+      const compact = viewportH < 640;
+      const verticalPad = compact ? 24 : 72; // py-3 (12+12) on short windows like 1280×600; py-9 (36+36) on standard desktop
+      const nextCap = Math.min(MAX_HERO_CARD_HEIGHT, Math.max(490, Math.floor(viewportH - verticalPad)));
+      setIsCompactScrollViewport((prev) => (prev === compact ? prev : compact));
+      setHeroMaxCardHeight((prev) => (prev === nextCap ? prev : nextCap));
+    };
+    syncMaxHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncMaxHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const [evolutionModal, setEvolutionModal] = useState<{
     evolutions: readonly PokemonEvolutionEdge[];
@@ -600,7 +622,11 @@ function AgentDetailDrawerContent({
     <div
       data-escape-layer
       data-testid="agent-detail-drawer-backdrop"
-      className="friday-gba-page-enter fixed inset-y-0 left-0 right-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
+      style={{
+        bottom: 'var(--friday-companion-inset-bottom, 0px)',
+        right: 'var(--friday-companion-inset-right, 0px)',
+      }}
+      className="friday-gba-page-enter fixed left-0 top-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
     >
       <div
         role="dialog"
@@ -717,8 +743,11 @@ function AgentDetailDrawerContent({
           </div>
         )}
 
-        {/* Full-Page 2-Column GBA Summary Body (`043`): 1240px centered, 468×750px left hero card + 56px gap + right 3-tab panel */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-9">
+        {/* Full-Page 2-Column GBA Summary Body (`043`): 1240px centered, 468px viewport-adaptive left hero card + 56px gap + right 3-tab panel */}
+        <div
+          ref={scrollViewportRef}
+          className={`min-h-0 flex-1 overflow-y-auto px-6 ${isCompactScrollViewport ? 'py-3' : 'py-9'}`}
+        >
           <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[56px] lg:grid-cols-[468px_minmax(0,1fr)]">
             <AgentHeroCard
               agent={displayAgent}
@@ -728,6 +757,7 @@ function AgentDetailDrawerContent({
               progression={progression}
               liveStatus={liveStatus}
               isNodeOffline={agentNodeOffline}
+              maxCardHeight={heroMaxCardHeight}
               testIdPrefix="agent-drawer"
               canPickInitialPokemon={canPickInitialPokemon && Boolean(agentsCtx)}
               onPickInitialPokemon={() => setPokemonPickerOpen(true)}

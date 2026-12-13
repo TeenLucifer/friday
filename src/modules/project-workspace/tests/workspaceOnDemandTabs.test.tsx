@@ -81,6 +81,10 @@ vi.mock('@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch', () => ({
   }),
 }));
 
+vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
+  default: () => <div data-testid="mock-workspace-terminal" />,
+}));
+
 vi.mock('@/modules/project-workspace/WorkspaceDockPanels', () => ({
   buildDockTabContextMenuItems: () => [],
   DockActionsProvider: ({ children }: { children: unknown }) => children,
@@ -109,6 +113,7 @@ vi.mock('@/modules/sidebar/SidebarNodeSwitcherMenu', () => ({
   default: () => <div data-testid="mock-rail-brand" />,
 }));
 
+import { FRIDAY_OPEN_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 
 describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => {
@@ -128,7 +133,7 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
     cleanup();
   });
 
-  test('hides tab bar on single-group primary views, reveals it on terminal/file/split, broadcasts terminal count, and focuses existing terminal on event', async () => {
+  test('hides tab bar on single-group primary views, reveals it on file/split, broadcasts companion terminal count without Dockview clobbering, and focuses companion drawer on event', async () => {
     const receivedCounts: number[] = [];
     const onTerminalCount = (event: Event) => {
       const detail = (event as CustomEvent<{ count: number }>).detail;
@@ -140,22 +145,12 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
       id: 'group-chat',
       api: { component: 'groupChat', setActive: vi.fn() },
     };
-    const term1: MockDockPanel = {
-      id: 'terminal:t1',
-      api: { component: 'terminal', setActive: vi.fn() },
-      params: { kind: 'terminal' },
-    };
-    const term2: MockDockPanel = {
-      id: 'terminal:t2',
-      api: { component: 'terminal', setActive: vi.fn() },
-      params: { kind: 'terminal' },
-    };
     const filePanel: MockDockPanel = {
       id: 'file:readme',
       api: { component: 'file', setActive: vi.fn() },
     };
 
-    dockHarness.panels = [chatPanel, term1, term2];
+    dockHarness.panels = [chatPanel];
     dockHarness.activePanel = chatPanel;
 
     try {
@@ -179,30 +174,41 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
       });
 
       const container = screen.getByTestId('workspace-dockview-container');
-      // 1. Single group + groupChat active (even with 2 background terminals alive) -> tabs hidden, terminal count = 2.
+      // 1. Single group + groupChat active -> tabs hidden; opening 2 companion terminals broadcasts count = 2.
       expect(container.getAttribute('data-tabs-hidden')).toBe('true');
       expect(container.className).toContain('workspace-dockview--tabs-hidden');
+
+      act(() => {
+        window.dispatchEvent(new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, { detail: { isPlainShell: true } }));
+        window.dispatchEvent(new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, { detail: { isPlainShell: true } }));
+      });
+      expect(receivedCounts.at(-1)).toBe(2);
+      expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
+
+      // Collapse companion drawer (keeps both tabs alive), then dispatch focus-existing-terminal -> reopens drawer without touching Dockview tabs.
+      fireEvent.click(screen.getByTestId('companion-collapse-btn'));
+      expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('false');
       expect(receivedCounts.at(-1)).toBe(2);
 
-      // 2. Dispatching focus-existing-terminal focuses an existing terminal instead of opening a new one, revealing tabs.
       act(() => {
         window.dispatchEvent(new CustomEvent('workbench:focus-existing-terminal'));
       });
-      expect(term2.api.setActive).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
       expect(dockHarness.openNewTerminal).not.toHaveBeenCalled();
-      expect(container.getAttribute('data-tabs-hidden')).toBe('false');
+      expect(container.getAttribute('data-tabs-hidden')).toBe('true');
 
-      // 3. Switching to kanban hides tabs again while single-group.
+      // 3. Switching to kanban hides tabs while single-group AND does not clobber companion terminal count.
       const kanbanPanel: MockDockPanel = {
         id: 'kanban',
         api: { component: 'kanban', setActive: vi.fn() },
       };
-      dockHarness.panels = [chatPanel, kanbanPanel, term1, term2, filePanel];
+      dockHarness.panels = [chatPanel, kanbanPanel, filePanel];
       dockHarness.activePanel = kanbanPanel;
       act(() => {
         for (const cb of dockHarness.activeListeners) cb({ panel: kanbanPanel });
       });
       expect(container.getAttribute('data-tabs-hidden')).toBe('true');
+      expect(receivedCounts.at(-1)).toBe(2);
 
       // 4. Opening a file panel reveals the tab bar.
       dockHarness.activePanel = filePanel;
@@ -265,13 +271,12 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
       id: 'group-chat',
       api: { component: 'groupChat', setActive: vi.fn() },
     };
-    const termPanel: MockDockPanel = {
-      id: 'terminal:t-strict',
-      api: { component: 'terminal', setActive: vi.fn() },
-      params: { kind: 'terminal' },
+    const filePanel: MockDockPanel = {
+      id: 'file:strict',
+      api: { component: 'file', setActive: vi.fn() },
     };
 
-    dockHarness.panels = [chatPanel, termPanel];
+    dockHarness.panels = [chatPanel, filePanel];
     dockHarness.activePanel = chatPanel;
 
     render(
@@ -296,7 +301,7 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
     });
 
     // Even after StrictMode Mount 1 -> Simulated Unmount -> Mount 2 (with single onReady),
-    // listeners stay attached and focus-existing-terminal still reaches the preserved API!
+    // listeners stay attached and focus-existing-terminal opens the companion terminal drawer cleanly!
     expect(dockHarness.activeListeners.size).toBe(1);
     const container = screen.getByTestId('workspace-dockview-container');
     expect(container.getAttribute('data-tabs-hidden')).toBe('true');
@@ -304,8 +309,13 @@ describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => 
     act(() => {
       window.dispatchEvent(new CustomEvent('workbench:focus-existing-terminal'));
     });
-    expect(termPanel.api.setActive).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
     expect(dockHarness.openNewTerminal).not.toHaveBeenCalled();
+
+    dockHarness.activePanel = filePanel;
+    act(() => {
+      for (const cb of dockHarness.activeListeners) cb({ panel: filePanel });
+    });
     expect(container.getAttribute('data-tabs-hidden')).toBe('false');
   });
 });

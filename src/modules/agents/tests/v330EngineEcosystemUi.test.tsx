@@ -337,7 +337,17 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
 
     await screen.findByTestId('switch-provider-installed-list');
-    // Offline agent defaults wakeForHandoff to false, generateHandoff to true.
+    // Header only displays current engine (never duplicates target engine in header).
+    expect(screen.queryByTestId('switch-provider-target-badge')).toBeNull();
+    expect(screen.getByTestId('switch-provider-current-badge').textContent).toContain('Claude Code');
+
+    // Offline agent keeps handoff panel collapsed by default with clear summary (archiving + zero wake cost).
+    expect(screen.queryByTestId('switch-provider-handoff-panel')).toBeNull();
+    expect(screen.getByTestId('switch-provider-handoff-summary').textContent).toContain('归档并生成交接单');
+    expect(screen.getByTestId('switch-provider-handoff-summary').textContent).toContain('省额度');
+
+    // Expanding handoff panel reveals checkboxes with offline defaults (generateHandoff=true, wakeForHandoff=false).
+    fireEvent.click(screen.getByTestId('switch-provider-handoff-toggle'));
     expect((screen.getByTestId('switch-provider-handoff-checkbox') as HTMLInputElement).checked).toBe(true);
     expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).checked).toBe(false);
 
@@ -398,6 +408,10 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
 
     await screen.findByTestId('switch-provider-installed-list');
+    // Online/busy agent summary communicates silent wake cost by default while collapsed.
+    expect(screen.queryByTestId('switch-provider-handoff-panel')).toBeNull();
+    expect(screen.getByTestId('switch-provider-handoff-summary').textContent).toContain('消耗 1 次唤醒');
+    fireEvent.click(screen.getByTestId('switch-provider-handoff-toggle'));
     expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).checked).toBe(true);
 
     // P2-2: unchecking generateHandoff unchecks and disables wakeForHandoff; re-checking re-enables it.
@@ -825,5 +839,99 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     // 2nd Escape (with no friday-select menu open, despite bare data-escape-layer backdrop/ancestor) MUST close the modal!
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('v3.4.5 #1: AgentSwitchProviderModal removes duplicate header badge, uses chamfered GBA controls with zero rounded-*, and covers single-engine, multi-model, offline, and cancel flows', async () => {
+    // 1. Single usable engine ('codex') + multi-model + reasoning effort: Codex appears only on option card & submit CTA (not duplicated in header).
+    mockProvidersAvailable.mockResolvedValueOnce(
+      jsonResponse({
+        success: true,
+        data: {
+          probedAt: '2026-12-13T11:30:00.000Z',
+          cached: false,
+          providers: [
+            { provider: 'claude', installed: true, supportsManagedAgent: true, models: [] },
+            {
+              provider: 'codex',
+              installed: true,
+              version: '0.45.0',
+              supportsManagedAgent: true,
+              models: [
+                {
+                  id: 'gpt-5.4',
+                  label: 'GPT-5.4',
+                  defaultReasoningEffort: 'medium',
+                  supportedReasoningEfforts: ['low', 'medium', 'high'],
+                },
+                {
+                  id: 'gpt-5.3-codex',
+                  label: 'GPT-5.3 Codex',
+                  supportedReasoningEfforts: [],
+                },
+              ],
+            },
+            { provider: 'agy', installed: false, supportsManagedAgent: true, models: [] },
+            { provider: 'opencode', installed: false, supportsManagedAgent: true, models: [] },
+            { provider: 'pi', installed: false, supportsManagedAgent: true, models: [] },
+            { provider: 'gemini', installed: false, supportsManagedAgent: true, models: [] },
+          ],
+        },
+      }),
+    );
+
+    const onClose = vi.fn();
+    const first = render(
+      <AgentSwitchProviderModal
+        open
+        agent={makeAgent({ name: '骑拉帝纳', provider: 'claude', alive: false, busy: false })}
+        onClose={onClose}
+      />,
+    );
+
+    const list = await screen.findByTestId('switch-provider-installed-list');
+    // Single target engine renders cleanly as 1-column full-width card instead of half-empty 2-column grid.
+    expect(list.className).toContain('grid-cols-1');
+    expect(screen.queryByTestId('switch-provider-target-badge')).toBeNull();
+
+    // Verify modal contains zero legacy rounded-xl / rounded-lg / rounded-md classes & uses GBA chamfered controls.
+    const modal = screen.getByTestId('agent-switch-provider-modal');
+    expect(modal.innerHTML).not.toMatch(/\brounded-(?:xl|lg|md)\b/);
+    expect(screen.getByTestId('switch-provider-option-codex').className).toContain('friday-gba-card');
+    expect(screen.getByTestId('switch-provider-cancel').className).toContain('friday-gba-btn-secondary');
+    expect(screen.getByTestId('switch-provider-submit').className).toContain('friday-gba-btn-primary');
+
+    // Count exact occurrences of "Codex" inside modal text: option card + submit CTA = 2 (no 3rd duplicate in header).
+    const codexMatches = (modal.textContent ?? '').match(/Codex/g) ?? [];
+    expect(codexMatches.length).toBe(2);
+
+    // Multi-model + reasoning effort selection & cancel does not submit.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-gpt-5.4'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-high'));
+
+    fireEvent.click(screen.getByTestId('switch-provider-cancel'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mockAgentsSwitchProvider).not.toHaveBeenCalled();
+    first.unmount();
+
+    // 2. Offline remote node shows chamfered offline alert, skips probe, and disables submit.
+    mockNodesState = [
+      { id: 'node-mac', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline', platform: 'win32' },
+    ];
+    mockProvidersAvailable.mockClear();
+    render(
+      <AgentSwitchProviderModal
+        open
+        agent={makeAgent({ nodeId: 'node-win', provider: 'claude', alive: false, busy: false })}
+        onClose={vi.fn()}
+      />,
+    );
+    const offlineAlert = screen.getByTestId('switch-provider-node-offline');
+    expect(offlineAlert.className).toContain('friday-gba-card');
+    expect(offlineAlert.className).not.toMatch(/\brounded-(?:xl|lg|md)\b/);
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+    expect(mockProvidersAvailable).not.toHaveBeenCalled();
   });
 });

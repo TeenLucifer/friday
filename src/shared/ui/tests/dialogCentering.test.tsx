@@ -4,7 +4,7 @@ import path from 'node:path';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { ConfirmDialog } from '@/shared/ui';
+import { ConfirmDialog, Dialog, DialogContent } from '@/shared/ui';
 
 afterEach(() => {
   cleanup();
@@ -29,6 +29,8 @@ describe('Dialog & ConfirmDialog viewport centering under normal and reduced mot
     const wrapper = dialog.parentElement;
     expect(wrapper).toBeTruthy();
     expect(wrapper?.className).toContain('fixed inset-0');
+    expect(wrapper?.className).toContain('z-[9920]');
+    expect(wrapper?.className).not.toContain('z-[1000]');
     expect(wrapper?.className).toContain('flex');
     expect(wrapper?.className).toContain('items-center');
     expect(wrapper?.className).toContain('justify-center');
@@ -40,6 +42,20 @@ describe('Dialog & ConfirmDialog viewport centering under normal and reduced mot
     expect(dialog.className).not.toContain('-translate-y-1/2');
     expect(dialog.className).toContain('friday-gba-modal');
     expect(dialog.className).toContain('friday-gba-step-enter');
+  });
+
+  test('DialogContent defaults to z-[9910] above companion terminal (z-[9450]) and ConfirmDialog sits at z-[9920]', () => {
+    render(
+      <Dialog open onOpenChange={vi.fn()}>
+        <DialogContent data-testid="plain-dialog">
+          <div>Command Palette</div>
+        </DialogContent>
+      </Dialog>,
+    );
+
+    const plainWrapper = screen.getByTestId('plain-dialog').parentElement;
+    expect(plainWrapper?.className).toContain('z-[9910]');
+    expect(plainWrapper?.className).not.toContain('z-50');
   });
 
   test('index.css reduced-motion and popin/cursor keyframes never clobber positioning transform', () => {

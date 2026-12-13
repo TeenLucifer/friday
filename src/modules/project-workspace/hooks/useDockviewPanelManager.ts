@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { DockviewApi, DockviewReadyEvent } from 'dockview-react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
+import { FRIDAY_RENAME_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
 import { useNodes } from '@/modules/nodes';
 import {
   GROUP_CHAT_PANEL_ID,
@@ -1148,11 +1149,18 @@ export function useDockviewPanelManager({
 
   const syncSessionTabTitle = useCallback(
     (options: { sessionId: string; title: string; provider?: LLMProvider; nodeId?: string }) => {
-      const api = dockApiRef.current;
-      if (!api) return;
       const selfId = selfPeerIdRef.current;
       const normalizedNode = normalizePeerId(options.nodeId ?? activeNodeIdRef.current, selfId);
       const baseTitle = options.title.trim() || options.sessionId.slice(0, 12);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_RENAME_COMPANION_TERMINAL_EVENT, {
+            detail: { sessionId: options.sessionId, title: baseTitle, nodeId: normalizedNode },
+          }),
+        );
+      }
+      const api = dockApiRef.current;
+      if (!api) return;
       const resolvedTitle = formatNodeTabTitle(baseTitle, normalizedNode);
 
       const updatedPanelIds = new Set<string>();
@@ -1329,6 +1337,19 @@ export function useDockviewPanelManager({
       },
     ) => {
       dockApiRef.current = event.api;
+
+      // FRIDAY v3.4.5 (#3): Strip any stale restored legacy top Dockview `terminal` panels on startup.
+      const initialPanels = Array.isArray(event.api.panels) ? [...event.api.panels] : [];
+      for (const panel of initialPanels) {
+        if (panel?.api?.component === 'terminal') {
+          try {
+            panel.api.close?.();
+          } catch {
+            // Ignore already-closed panel.
+          }
+        }
+      }
+
       bindDockListeners(event.api);
 
       const project = selectedProjectRef.current;

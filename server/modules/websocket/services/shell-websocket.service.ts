@@ -41,6 +41,7 @@ import {
   shouldAutoOpenUrlFromOutput,
   type ShellWebSocketDependencies,
 } from '@/modules/websocket/services/shell-command-builder.js';
+import { resolveWorkbenchRoot } from '@/shared/cli-paths.js';
 import { stripAnsiSequences } from '@/shared/utils.js';
 
 export {
@@ -125,6 +126,56 @@ function isExistingDirectory(candidatePath: string): boolean {
   } catch {
     return false;
   }
+}
+
+const PLAIN_SHELL_PLACEHOLDER_PATHS = new Set(['', '.', './', '.\\', '~', '~/', '~\\']);
+
+/**
+ * Returns true when a plain-shell init payload carries an empty/default placeholder path
+ * (e.g. `.`, `./`, `~`, `~/`, `""`, or omitted) rather than an explicit directory path.
+ */
+export function isPlainShellDefaultPlaceholder(rawProjectPath: unknown): boolean {
+  if (rawProjectPath === undefined || rawProjectPath === null) {
+    return true;
+  }
+  if (typeof rawProjectPath !== 'string') {
+    return false;
+  }
+  return PLAIN_SHELL_PLACEHOLDER_PATHS.has(rawProjectPath.trim());
+}
+
+/**
+ * Safely resolves the default working directory for a plain interactive shell on this node:
+ * 1. The node's configured workbench root (`WORKBENCH_ROOT` / `WORKSPACES_ROOT` / `<home>/workbench`) when it exists.
+ * 2. `os.homedir()` when it exists.
+ * 3. `process.cwd()` as a final existing-directory fallback.
+ */
+export function resolvePlainShellDefaultDirectory(options?: {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  cwd?: string;
+  isDirectory?: (candidatePath: string) => boolean;
+}): string | null {
+  const checkDir = options?.isDirectory ?? isExistingDirectory;
+  const homeDir = options?.homeDir ?? os.homedir();
+  const workbenchRoot = resolveWorkbenchRoot({
+    env: options?.env ?? process.env,
+    homeDir,
+  });
+  const candidates = [
+    workbenchRoot,
+    path.resolve(homeDir),
+    options?.cwd ? path.resolve(options.cwd) : process.cwd(),
+  ];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (checkDir(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function defaultResolveAgentFallbackDirectories(
@@ -254,7 +305,6 @@ export function handleShellConnection(
 
       if (data.type === 'init') {
         if (ptySessionKey) return;
-        const projectPath = readString(data.projectPath, process.cwd());
         const sessionId = readString(data.sessionId) || null;
         const terminalId = readString(data.terminalId) || null;
         if (terminalId && !SAFE_SESSION_ID_PATTERN.test(terminalId)) {
@@ -274,6 +324,14 @@ export function handleShellConnection(
           readBoolean(data.isPlainShell)
           || (!!initialCommand && !hasSession)
           || provider === 'plain-shell';
+        const defaultPlainShellDir =
+          isPlainShell && isPlainShellDefaultPlaceholder(data.projectPath)
+            ? resolvePlainShellDefaultDirectory({
+                env: dependencies.sessionDiscoveryEnv ?? process.env,
+                homeDir: dependencies.sessionDiscoveryHomeDir ?? os.homedir(),
+              })
+            : null;
+        const projectPath = defaultPlainShellDir ?? readString(data.projectPath, process.cwd());
         const resumeSessionId = isPlainShell ? '' : resolveResumeSessionId(data, dependencies);
 
         urlDetectionBuffer = '';
@@ -528,13 +586,13 @@ export function handleShellConnection(
         });
         shellProcess = sessionEntry.pty;
 
-        let welcomeMsg = `\x1b[36mStarting terminal in: ${projectPath}\x1b[0m\r\n`;
+        let welcomeMsg = `\x1b[36mStarting terminal in: ${displayProjectPath}\x1b[0m\r\n`;
         if (!isPlainShell) {
           const providerName = resolveInteractiveProviderDisplayName(provider);
           welcomeMsg =
             hasSession && resumeSessionId
-              ? `\x1b[36mResuming ${providerName} session ${resumeSessionId} in: ${projectPath}\x1b[0m\r\n`
-              : `\x1b[36mStarting new ${providerName} session in: ${projectPath}\x1b[0m\r\n`;
+              ? `\x1b[36mResuming ${providerName} session ${resumeSessionId} in: ${displayProjectPath}\x1b[0m\r\n`
+              : `\x1b[36mStarting new ${providerName} session in: ${displayProjectPath}\x1b[0m\r\n`;
         }
 
         ws.send(

@@ -183,7 +183,7 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
     if (!open) return null;
 
     return createPortal(
-      <div className={cn('fixed inset-0 z-50 flex items-center justify-center p-4', wrapperClassName)}>
+      <div className={cn('fixed inset-0 z-[9910] flex items-center justify-center p-4', wrapperClassName)}>
         {/* Overlay */}
         <div
           data-friday-scrim="true"
@@ -266,7 +266,7 @@ export function ConfirmDialog({
     <Dialog open={open} onOpenChange={(next) => { if (!loading) onOpenChange(next); }}>
       <DialogContent
         data-testid={testId}
-        wrapperClassName="z-[1000]"
+        wrapperClassName="z-[9920]"
         className="max-w-[440px] p-0"
         onEscapeKeyDown={() => {
           if (!loading) onOpenChange(false);

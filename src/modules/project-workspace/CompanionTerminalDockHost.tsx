@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
   ChevronDown,
@@ -9,15 +9,23 @@ import {
   Plus,
 } from 'lucide-react';
 
+import {
+  lookupAuthoritativeAgentMeta,
+  lookupAuthoritativeAvatarPokemonId,
+  useGroupChatOptional,
+} from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
 import type { TerminalFileLinkTarget } from '@/modules/standalone-shell';
-import { normalizePeerId } from '@/shared/nodeRouting';
+import { api as cloudcliApi } from '@/shared/api';
+import { isLocalNode, isRemoteNode, normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
 import type { LLMProvider, Project, ProjectSession } from '@/shared/types';
 import { ConfirmDialog, PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 
 export const FRIDAY_OPEN_COMPANION_TERMINAL_EVENT = 'friday:open-companion-terminal';
 export const FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT = 'friday:toggle-companion-terminal';
+export const FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT = 'friday:focus-companion-terminal';
+export const FRIDAY_RENAME_COMPANION_TERMINAL_EVENT = 'friday:rename-companion-terminal';
 export const FRIDAY_COMPANION_TERMINAL_STATE_EVENT = 'friday:companion-terminal-state';
 const WORKSPACE_TERMINAL_COUNT_EVENT = 'workbench:terminal-count';
 
@@ -36,6 +44,8 @@ export type OpenCompanionTerminalDetail = {
   /** Default `false` so peeking an agent never steals chat composer focus. */
   focus?: boolean;
   dockMode?: CompanionDockMode;
+  /** Optional pre-resolved ProjectSession metadata (preserves `lastActivity`, `title`, etc.). */
+  session?: ProjectSession | null;
   project?: Project;
 };
 
@@ -44,11 +54,14 @@ type CompanionTerminalTab = {
   terminalId: string;
   project: Project;
   session: ProjectSession | null;
+  /** Session ID discovered after cold-start bind, kept separate from `session` so live StandaloneShell never remounts. */
+  boundSessionId?: string;
   nodeId: string;
   isPlainShell: boolean;
   provider?: LLMProvider;
   taskId?: string;
   agentId?: string;
+  cwd?: string;
   avatarPokemonId?: number | null;
   label: string;
   autoFocus: boolean;
@@ -58,6 +71,8 @@ type CompanionTerminalTab = {
 export type CompanionTerminalDockHostProps = {
   projects: Project[];
   selectedProject: Project | null;
+  /** Optional node-scoped workbench project resolver so remote nodes use their own `workbenchRoot`. */
+  resolveNodeProject?: (nodeId: string) => Project | null;
   open: boolean;
   dockMode: CompanionDockMode;
   bottomHeightPct: number;
@@ -67,24 +82,34 @@ export type CompanionTerminalDockHostProps = {
   onBottomHeightPctChange: (pct: number) => void;
   onRightWidthPxChange: (px: number) => void;
   onOpenFile?: (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId?: string) => void;
+  onTabFocus?: (taskId: string, nodeId: string) => void;
 };
 
 type CompanionTerminalPaneProps = {
   tab: CompanionTerminalTab;
   isVisible: boolean;
   onRegisterTabKill: (tabId: string, kill: () => void) => () => void;
+  onSessionBound: (tabId: string, sessionId: string, provider: string) => void;
   onOpenFile?: (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId?: string) => void;
+  onTabFocus?: (taskId: string, nodeId: string) => void;
 };
 
 const CompanionTerminalPane = memo(function CompanionTerminalPane({
   tab,
   isVisible,
   onRegisterTabKill,
+  onSessionBound,
   onOpenFile,
+  onTabFocus,
 }: CompanionTerminalPaneProps) {
   const handleRegisterKill = useCallback(
     (kill: () => void) => onRegisterTabKill(tab.id, kill),
     [onRegisterTabKill, tab.id],
+  );
+
+  const handleSessionBound = useCallback(
+    (sessionId: string, provider: string) => onSessionBound(tab.id, sessionId, provider),
+    [onSessionBound, tab.id],
   );
 
   const handleOpenFile = useCallback(
@@ -98,17 +123,23 @@ const CompanionTerminalPane = memo(function CompanionTerminalPane({
     <div
       data-testid={`companion-pane-${tab.id}`}
       className={isVisible ? 'h-full w-full' : 'hidden'}
+      onMouseDownCapture={() => {
+        if (tab.taskId) {
+          onTabFocus?.(tab.taskId, tab.nodeId);
+        }
+      }}
     >
       <WorkspaceTerminal
         project={tab.project}
         session={tab.session}
         isActive={isVisible}
         autoFocusOnActivate={tab.autoFocus}
-        newSessionTrigger={1}
+        newSessionTrigger={tab.session ? 0 : 1}
         initialTerminalId={tab.terminalId}
         nodeId={tab.nodeId}
         initialProvider={tab.provider}
         isPlainShell={tab.isPlainShell}
+        onSessionIdentified={handleSessionBound}
         onRegisterKill={handleRegisterKill}
         onOpenFile={onOpenFile ? handleOpenFile : undefined}
       />
@@ -126,9 +157,9 @@ function matchesExistingAgentTab(
   if (normalizePeerId(tab.nodeId, selfPeerId) !== normalizedNode) return false;
   const requestedSessionId = detail.sessionId?.trim();
   if (requestedSessionId) {
-    // When an explicit sessionId is requested, match ONLY on that exact sessionId so
+    // When an explicit sessionId is requested, match ONLY on that exact sessionId (initial or cold-bound) so
     // resetting/switching an agent's session opens the new bound session instead of stale preview.
-    return tab.session?.id === requestedSessionId;
+    return tab.session?.id === requestedSessionId || tab.boundSessionId === requestedSessionId;
   }
   return Boolean(detail.agentId && tab.agentId === detail.agentId);
 }
@@ -137,36 +168,68 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
-function buildFallbackProject(
+function readProjectNodeId(project: Project | null | undefined): string | undefined {
+  const raw = project?.nodeId;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+/**
+ * Resolves a node-safe Project target for a companion terminal tab.
+ * Remote nodes MUST NEVER inherit the local Mac `selectedProject` path (which causes `Invalid project path` on Linux/Win);
+ * instead they resolve their own `workbenchRoot` or fall back to `.` for the remote server to resolve safely.
+ */
+export function buildFallbackProject(
   nodeId: string,
   cwd: string | undefined,
   label: string | undefined,
   selectedProject: Project | null,
   projects: Project[],
+  selfPeerId?: string | null,
+  resolvedNodeProject?: Project | null,
 ): Project {
+  const normalizedNode = normalizePeerId(nodeId, selfPeerId);
   const trimmedCwd = cwd?.trim();
   if (trimmedCwd) {
     const leaf = trimmedCwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop() || 'Shell';
     return {
-      projectId: `companion:${nodeId}:${trimmedCwd}`,
+      projectId: `companion:${normalizedNode}:${trimmedCwd}`,
       name: label?.trim() || leaf,
       displayName: label?.trim() || leaf,
       path: trimmedCwd,
       fullPath: trimmedCwd,
+      nodeId: normalizedNode,
     };
   }
-  if (selectedProject) {
-    return selectedProject;
+  if (resolvedNodeProject) {
+    return resolvedNodeProject;
   }
-  if (projects.length > 0) {
-    return projects[0];
+  const nodeMatchedProject = projects.find((candidate) => {
+    const candidateNode = readProjectNodeId(candidate);
+    return Boolean(candidateNode && normalizePeerId(candidateNode, selfPeerId) === normalizedNode);
+  });
+  if (nodeMatchedProject) {
+    return nodeMatchedProject;
+  }
+  if (isLocalNode(normalizedNode, selfPeerId)) {
+    const selectedNode = readProjectNodeId(selectedProject);
+    if (selectedProject && (!selectedNode || isLocalNode(selectedNode, selfPeerId))) {
+      return selectedProject;
+    }
+    const localFallback = projects.find((candidate) => {
+      const candidateNode = readProjectNodeId(candidate);
+      return !candidateNode || isLocalNode(candidateNode, selfPeerId);
+    });
+    if (localFallback) {
+      return localFallback;
+    }
   }
   return {
-    projectId: `workbench:${nodeId}`,
+    projectId: `workbench:${normalizedNode}`,
     name: label?.trim() || 'Shell',
     displayName: label?.trim() || 'Shell',
     path: '.',
     fullPath: '.',
+    nodeId: normalizedNode,
   };
 }
 
@@ -181,6 +244,7 @@ function buildFallbackProject(
 function CompanionTerminalDockHost({
   projects,
   selectedProject,
+  resolveNodeProject,
   open,
   dockMode,
   bottomHeightPct,
@@ -190,13 +254,18 @@ function CompanionTerminalDockHost({
   onBottomHeightPctChange,
   onRightWidthPxChange,
   onOpenFile,
+  onTabFocus,
 }: CompanionTerminalDockHostProps) {
   const { nodes, activeNodeId, selfPeerId } = useNodes();
+  const groupChat = useGroupChatOptional();
+  const agentAvatarIndex = groupChat?.agentAvatarIndex ?? null;
+  const groupMembers = groupChat?.members;
   const [tabs, setTabs] = useState<CompanionTerminalTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [shellMenuOpen, setShellMenuOpen] = useState(false);
   const [pendingKillTab, setPendingKillTab] = useState<CompanionTerminalTab | null>(null);
 
+  const sectionRef = useRef<HTMLElement | null>(null);
   const tabsRef = useRef(tabs);
   const openRef = useRef(open);
   const dockModeRef = useRef(dockMode);
@@ -248,6 +317,68 @@ function CompanionTerminalDockHost({
     );
   }, [tabs.length]);
 
+  // Publish live companion dock insets as root CSS variables so full-page drawers (`AgentDetailDrawer` / `TaskDetailDrawer`)
+  // yield the docked bottom/right area cleanly without overlapping or hiding controls.
+  useLayoutEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const rootStyle = document.documentElement.style;
+    const resetInsets = () => {
+      rootStyle.setProperty('--friday-companion-inset-bottom', '0px');
+      rootStyle.setProperty('--friday-companion-inset-right', '0px');
+    };
+    if (!open || dockMode === 'fullscreen') {
+      resetInsets();
+      return undefined;
+    }
+
+    const syncInsets = (observedWidth?: number, observedHeight?: number) => {
+      const el = sectionRef.current;
+      if (dockMode === 'bottom') {
+        const rectHeight = el ? el.getBoundingClientRect().height || el.offsetHeight : 0;
+        const height = Math.max(0, Math.round(rectHeight > 0 ? rectHeight : (observedHeight ?? 0)));
+        rootStyle.setProperty('--friday-companion-inset-bottom', `${height}px`);
+        rootStyle.setProperty('--friday-companion-inset-right', '0px');
+      } else {
+        const rectWidth = el ? el.getBoundingClientRect().width || el.offsetWidth : 0;
+        const width = Math.max(
+          0,
+          Math.round(
+            rectWidth > 0
+              ? rectWidth
+              : observedWidth && observedWidth > 0
+                ? observedWidth
+                : rightWidthPx,
+          ),
+        );
+        rootStyle.setProperty('--friday-companion-inset-bottom', '0px');
+        rootStyle.setProperty('--friday-companion-inset-right', `${width}px`);
+      }
+    };
+
+    syncInsets();
+    const el = sectionRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const rect = entry?.contentRect;
+      syncInsets(rect?.width, rect?.height);
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [bottomHeightPct, dockMode, open, rightWidthPx]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof document === 'undefined') return;
+      document.documentElement.style.setProperty('--friday-companion-inset-bottom', '0px');
+      document.documentElement.style.setProperty('--friday-companion-inset-right', '0px');
+    };
+  }, []);
+
   // Publish companion terminal visibility + active agent so composer nameplate highlights the peeked sprite.
   useEffect(() => {
     window.dispatchEvent(
@@ -292,6 +423,56 @@ function CompanionTerminalDockHost({
     };
   }, []);
 
+  // Bind cold-started agent terminal sessions back to the tab & `api.agents.update` so re-opening reuses the session
+  // without mutating `tab.session` (which would change `<StandaloneShell key>` and remount the live PTY).
+  const handleTabSessionBound = useCallback(
+    (tabId: string, sessionId: string, provider: string) => {
+      const targetTab = tabsRef.current.find((t) => t.id === tabId);
+      if (!targetTab) return;
+      const previousSessionId = targetTab.boundSessionId ?? targetTab.session?.id ?? null;
+      const supportedProvider = toSupportedProvider(provider, targetTab.provider ?? 'claude');
+      tabsRef.current = tabsRef.current.map((t) =>
+        t.id === tabId
+          ? { ...t, boundSessionId: sessionId, provider: supportedProvider }
+          : t,
+      );
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? { ...t, boundSessionId: sessionId, provider: supportedProvider }
+            : t,
+        ),
+      );
+
+      if (targetTab.agentId && previousSessionId !== sessionId) {
+        const boundAgentId = targetTab.agentId;
+        const boundCwd = targetTab.cwd;
+        const targetNodeId = normalizePeerId(targetTab.nodeId, selfPeerId);
+        void cloudcliApi.agents
+          .update(
+            boundAgentId,
+            {
+              sessionId,
+              provider: supportedProvider,
+              ...(boundCwd ? { launchCwd: boundCwd } : {}),
+            },
+            isRemoteNode(targetNodeId, selfPeerId) ? targetNodeId : undefined,
+          )
+          .then(() => {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('friday:agents-changed', { detail: { agentId: boundAgentId } }),
+              );
+            }
+          })
+          .catch((err: unknown) => {
+            console.error('[CompanionTerminalDockHost] Failed to bind terminal session to agent:', err);
+          });
+      }
+    },
+    [selfPeerId],
+  );
+
   const openOrFocusTab = useCallback(
     (detail: OpenCompanionTerminalDetail) => {
       const normalizedNode = normalizePeerId(detail.nodeId ?? activeNodeId, selfPeerId);
@@ -316,22 +497,70 @@ function CompanionTerminalDockHost({
       const id = isPlainShell
         ? `shell:${normalizedNode}:${terminalId}`
         : `agent:${normalizedNode}:${detail.agentId || 'session'}:${trimmedSessionId || terminalId}`;
+      const resolvedNodeProj = !detail.project && !detail.cwd?.trim()
+        ? resolveNodeProject?.(normalizedNode) ?? null
+        : null;
       const project =
         detail.project
-        ?? buildFallbackProject(normalizedNode, detail.cwd, detail.label, selectedProject, projects);
+        ?? buildFallbackProject(
+          normalizedNode,
+          detail.cwd,
+          detail.label,
+          selectedProject,
+          projects,
+          selfPeerId,
+          resolvedNodeProj,
+        );
       const nodeInfo = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalizedNode);
       const defaultShellLabel = nodeInfo && !nodeInfo.isLocal
         ? `Shell · ${nodeInfo.displayName}`
         : `Shell ${tabsRef.current.filter((t) => t.isPlainShell).length + 1}`;
-      const label = detail.label?.trim() || (isPlainShell ? defaultShellLabel : detail.agentId || '终端');
-      const session: ProjectSession | null = trimmedSessionId
-        ? {
-            id: trimmedSessionId,
-            title: label,
-            summary: label,
-            provider: detail.provider,
-          }
+      const authMeta = !isPlainShell
+        ? lookupAuthoritativeAgentMeta(
+            {
+              nodeId: normalizedNode,
+              agentId: detail.agentId,
+              taskId: detail.taskId,
+              sessionId: trimmedSessionId,
+            },
+            agentAvatarIndex,
+          )
         : null;
+      const resolvedAvatarId =
+        detail.avatarPokemonId
+        ?? (!isPlainShell
+          ? lookupAuthoritativeAvatarPokemonId(
+              {
+                nodeId: normalizedNode,
+                agentId: detail.agentId,
+                taskId: detail.taskId,
+                sessionId: trimmedSessionId,
+              },
+              agentAvatarIndex,
+            )
+          : null);
+      const label =
+        detail.label?.trim()
+        || authMeta?.name?.trim()
+        || (isPlainShell ? defaultShellLabel : detail.agentId || '终端');
+      const session: ProjectSession | null = detail.session
+        ? {
+            ...detail.session,
+            id: trimmedSessionId ?? detail.session.id,
+            title: detail.session.title || label,
+            summary: detail.session.summary || label,
+            provider: detail.provider ?? detail.session.provider,
+            __provider: detail.provider ?? detail.session.__provider ?? detail.session.provider,
+          }
+        : trimmedSessionId
+          ? {
+              id: trimmedSessionId,
+              title: label,
+              summary: label,
+              provider: detail.provider,
+              __provider: detail.provider,
+            }
+          : null;
 
       const nextTab: CompanionTerminalTab = {
         id,
@@ -343,7 +572,8 @@ function CompanionTerminalDockHost({
         provider: detail.provider,
         taskId: detail.taskId,
         agentId: detail.agentId,
-        avatarPokemonId: detail.avatarPokemonId ?? null,
+        cwd: detail.cwd?.trim() || undefined,
+        avatarPokemonId: resolvedAvatarId ?? null,
         label,
         autoFocus: Boolean(detail.focus),
       };
@@ -363,11 +593,23 @@ function CompanionTerminalDockHost({
       }
       onOpenChange(true);
     },
-    [activeNodeId, nodes, onDockModeChange, onOpenChange, projects, selectedProject, selfPeerId],
+    [
+      activeNodeId,
+      agentAvatarIndex,
+      nodes,
+      onDockModeChange,
+      onOpenChange,
+      projects,
+      resolveNodeProject,
+      selectedProject,
+      selfPeerId,
+    ],
   );
 
-  // Listen for cross-module `friday:open-companion-terminal` and `friday:toggle-companion-terminal`.
-  useEffect(() => {
+  // Listen for cross-module `friday:open-companion-terminal`, `toggle`, `focus`, and `rename`.
+  // Use `useLayoutEffect` so the listeners are attached BEFORE sibling `DockviewReact` / `useWorkspaceTerminalLaunch`
+  // mount `useEffect`s can synchronously dispatch an initial open event.
+  useLayoutEffect(() => {
     const handleOpen = (event: Event) => {
       const detail = (event as CustomEvent<OpenCompanionTerminalDetail | undefined>).detail ?? {};
       openOrFocusTab(detail);
@@ -383,13 +625,45 @@ function CompanionTerminalDockHost({
       }
       openOrFocusTab({ isPlainShell: true, focus: true });
     };
+    const handleFocusExisting = () => {
+      if (tabsRef.current.length > 0) {
+        onOpenChange(true);
+        return;
+      }
+      openOrFocusTab({ isPlainShell: true, focus: true });
+    };
+    const handleRename = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ sessionId?: string; title?: string; nodeId?: string } | undefined>
+      ).detail;
+      const targetSessionId = detail?.sessionId?.trim();
+      const nextTitle = detail?.title?.trim();
+      if (!targetSessionId || !nextTitle) return;
+      const targetNode = detail?.nodeId ? normalizePeerId(detail.nodeId, selfPeerId) : null;
+      const updateList = (list: CompanionTerminalTab[]) =>
+        list.map((tab) => {
+          if (tab.session?.id !== targetSessionId && tab.boundSessionId !== targetSessionId) return tab;
+          if (targetNode && normalizePeerId(tab.nodeId, selfPeerId) !== targetNode) return tab;
+          return {
+            ...tab,
+            label: nextTitle,
+            session: tab.session ? { ...tab.session, title: nextTitle, summary: nextTitle } : tab.session,
+          };
+        });
+      tabsRef.current = updateList(tabsRef.current);
+      setTabs(updateList);
+    };
     window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpen);
     window.addEventListener(FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT, handleToggle);
+    window.addEventListener(FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT, handleFocusExisting);
+    window.addEventListener(FRIDAY_RENAME_COMPANION_TERMINAL_EVENT, handleRename);
     return () => {
       window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpen);
       window.removeEventListener(FRIDAY_TOGGLE_COMPANION_TERMINAL_EVENT, handleToggle);
+      window.removeEventListener(FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT, handleFocusExisting);
+      window.removeEventListener(FRIDAY_RENAME_COMPANION_TERMINAL_EVENT, handleRename);
     };
-  }, [onOpenChange, openOrFocusTab]);
+  }, [onOpenChange, openOrFocusTab, selfPeerId]);
 
   // Global Ctrl+` shortcut toggles the companion terminal drawer cleanly.
   useEffect(() => {
@@ -494,10 +768,10 @@ function CompanionTerminalDockHost({
   const containerClassName = !open
     ? 'hidden'
     : dockMode === 'fullscreen'
-      ? 'absolute inset-0 z-30 flex flex-col bg-[var(--surface-rail)]'
+      ? 'fixed inset-y-0 left-0 right-0 md:left-[44px] z-[9450] flex flex-col bg-[var(--surface-rail)]'
       : dockMode === 'right'
-        ? 'friday-gba-drawer-right relative z-20 flex h-full shrink-0 flex-col border-l border-[var(--surface-hairline)] bg-[var(--surface-rail)]'
-        : 'friday-gba-drawer-bottom relative z-20 flex w-full shrink-0 flex-col border-t-2 border-[var(--gba-brand)] bg-[var(--surface-rail)]';
+        ? 'friday-gba-drawer-right relative z-[9450] flex h-full shrink-0 flex-col border-l border-[var(--surface-hairline)] bg-[var(--surface-rail)]'
+        : 'friday-gba-drawer-bottom relative z-[9450] flex w-full shrink-0 flex-col border-t-2 border-[var(--gba-brand)] bg-[var(--surface-rail)]';
 
   const containerStyle = !open
     ? undefined
@@ -509,6 +783,7 @@ function CompanionTerminalDockHost({
 
   return (
     <section
+      ref={sectionRef}
       data-testid="companion-terminal-dock"
       data-open={open ? 'true' : 'false'}
       data-dock-mode={dockMode}
@@ -559,7 +834,9 @@ function CompanionTerminalDockHost({
               role="menu"
               data-testid="companion-shell-node-menu"
               aria-label="选择终端节点"
-              className="friday-gba-menu friday-gba-step-enter absolute bottom-[calc(100%+6px)] left-0 z-50 min-w-[210px] p-2"
+              className={`friday-gba-menu friday-gba-step-enter absolute left-0 z-50 min-w-[210px] p-2 ${
+                dockMode === 'bottom' ? 'bottom-[calc(100%+6px)]' : 'top-[calc(100%+6px)]'
+              }`}
             >
               {onlineNodes.map((node) => (
                 <button
@@ -594,6 +871,33 @@ function CompanionTerminalDockHost({
         >
           {tabs.map((tab) => {
             const isTabActive = activeTab?.id === tab.id;
+            const effectiveSessionId = tab.boundSessionId ?? tab.session?.id;
+            const liveBusy =
+              !tab.isPlainShell
+              && Boolean(
+                tab.busy
+                  || groupMembers?.some(
+                    (m) =>
+                      m.alive
+                      && m.busy
+                      && normalizePeerId(m.nodeId, selfPeerId) === normalizePeerId(tab.nodeId, selfPeerId)
+                      && ((effectiveSessionId && m.sessionId === effectiveSessionId)
+                        || (tab.agentId && (m as { agentId?: string | null }).agentId === tab.agentId)),
+                  ),
+              );
+            const liveAvatarId =
+              tab.avatarPokemonId
+              ?? (!tab.isPlainShell
+                ? lookupAuthoritativeAvatarPokemonId(
+                    {
+                      nodeId: tab.nodeId,
+                      agentId: tab.agentId,
+                      taskId: tab.taskId,
+                      sessionId: effectiveSessionId,
+                    },
+                    agentAvatarIndex,
+                  )
+                : null);
             return (
               <div
                 key={tab.id}
@@ -609,19 +913,24 @@ function CompanionTerminalDockHost({
                 <button
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setActiveTabId(tab.id)}
+                  onClick={() => {
+                    setActiveTabId(tab.id);
+                    if (tab.taskId) {
+                      onTabFocus?.(tab.taskId, tab.nodeId);
+                    }
+                  }}
                   className="flex h-full max-w-[168px] items-center gap-1.5 px-2 text-xs font-medium"
                   title={tab.label}
                 >
-                  {!tab.isPlainShell && tab.avatarPokemonId && (
+                  {!tab.isPlainShell && liveAvatarId && (
                     <img
-                      src={`/avatars/pokemon/${tab.avatarPokemonId}.png`}
+                      src={`/avatars/pokemon/${liveAvatarId}.png`}
                       alt=""
                       className="h-4 w-4 shrink-0 object-contain [image-rendering:pixelated]"
                     />
                   )}
                   <span className="truncate">{tab.label}</span>
-                  {tab.busy && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
+                  {liveBusy && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                 </button>
                 <button
                   type="button"
@@ -703,7 +1012,9 @@ function CompanionTerminalDockHost({
             tab={tab}
             isVisible={open && activeTab?.id === tab.id}
             onRegisterTabKill={registerTabKill}
+            onSessionBound={handleTabSessionBound}
             onOpenFile={onOpenFile}
+            onTabFocus={onTabFocus}
           />
         ))}
       </div>

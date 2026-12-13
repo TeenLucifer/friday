@@ -4,6 +4,10 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { PaletteOpsProvider } from '@/modules/command-palette';
+import {
+  FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
+  type OpenCompanionTerminalDetail,
+} from '@/modules/project-workspace/CompanionTerminalDockHost';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
@@ -13,6 +17,7 @@ import type { CodeEditorFile, Project } from '@/shared/types';
 const state = vi.hoisted(() => ({
   activeNodeId: 'local',
   addPanelCalls: [] as Array<{ id: string; component: string; title?: string; params?: Record<string, unknown> }>,
+  companionOpenCalls: [] as OpenCompanionTerminalDetail[],
   listTasksMock: vi.fn(),
   refreshTasksMock: vi.fn(),
   remoteSnapshotLoaded: false,
@@ -68,8 +73,15 @@ vi.mock('@/modules/nodes', () => ({
   }),
 }));
 
+const handleCompanionOpenEvent = (event: Event) => {
+  const detail = (event as CustomEvent<OpenCompanionTerminalDetail | undefined>).detail;
+  if (detail) state.companionOpenCalls.push(detail);
+};
+
 beforeEach(() => {
   setCurrentSelfPeerId('local');
+  state.companionOpenCalls.length = 0;
+  window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleCompanionOpenEvent);
 });
 
 vi.mock('@/modules/tasks', async (importOriginal) => {
@@ -269,8 +281,10 @@ const MAC_WORKBENCH_PROJECT: Project = {
 };
 
 afterEach(() => {
+  window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleCompanionOpenEvent);
   state.activeNodeId = 'local';
   state.addPanelCalls.length = 0;
+  state.companionOpenCalls.length = 0;
   state.listTasksMock.mockReset();
   state.refreshTasksMock.mockReset();
   state.remoteSnapshotLoaded = false;
@@ -402,27 +416,21 @@ test('lazily resolves remote workbench metadata for openTaskSession on cold star
   });
 
   await waitFor(() => {
-    const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
-    expect(termPanel).toBeDefined();
+    expect(state.companionOpenCalls.length).toBeGreaterThanOrEqual(1);
   });
 
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
   expect(state.listTasksMock).toHaveBeenCalledWith('node-win');
-  const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
-  const params = termPanel?.params as {
-    nodeId?: string;
-    project?: Project;
-    session?: { id?: string; provider?: string; summary?: string };
-  } | undefined;
-  expect(termPanel?.id).toBe('session:node-win:ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
-  expect(termPanel?.title).toBe('[Win工作机] Win 验收 2 号');
-  expect(params?.nodeId).toBe('node-win');
-  expect(params?.project?.projectId).toBe('win-wb-id');
-  expect(params?.project?.fullPath).toBe('D:/workbench/friday');
-  expect(params?.session?.id).toBe('ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
-  expect(params?.session?.provider).toBe('agy');
+  const launch = state.companionOpenCalls[0];
+  expect(launch.label).toBe('Win 验收 2 号');
+  expect(launch.nodeId).toBe('node-win');
+  expect(launch.project?.projectId).toBe('win-wb-id');
+  expect(launch.project?.fullPath).toBe('D:/workbench/friday');
+  expect(launch.sessionId).toBe('ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
+  expect(launch.provider).toBe('agy');
 });
 
-test('still opens a remote session panel with safe fallback project when cold-start metadata fetch fails', async () => {
+test('still opens a remote session in companion dock with safe fallback project when cold-start metadata fetch fails', async () => {
   state.listTasksMock.mockRejectedValue(new Error('Remote node unreachable'));
 
   renderWorkspace();
@@ -442,20 +450,15 @@ test('still opens a remote session panel with safe fallback project when cold-st
   });
 
   await waitFor(() => {
-    const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
-    expect(termPanel).toBeDefined();
+    expect(state.companionOpenCalls.length).toBeGreaterThanOrEqual(1);
   });
 
-  const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
-  const params = termPanel?.params as {
-    nodeId?: string;
-    project?: Project;
-    session?: { id?: string };
-  } | undefined;
-  expect(termPanel?.title).toBe('[Win工作机] Win 验收 2 号');
-  expect(params?.nodeId).toBe('node-win');
-  expect(params?.project?.projectId).toBe('workbench:node-win');
-  expect(params?.session?.id).toBe('ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  const launch = state.companionOpenCalls[0];
+  expect(launch.label).toBe('Win 验收 2 号');
+  expect(launch.nodeId).toBe('node-win');
+  expect(launch.project?.projectId).toBe('workbench:node-win');
+  expect(launch.sessionId).toBe('ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
 });
 
 test('openTaskSession prefers current task preferredRepo path over stale moved historical project in projectsRef', () => {
@@ -490,19 +493,15 @@ test('openTaskSession prefers current task preferredRepo path over stale moved h
     );
   });
 
-  const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
-  expect(termPanel).toBeDefined();
-  const params = termPanel?.params as {
-    nodeId?: string;
-    project?: Project;
-    session?: { id?: string; provider?: string; summary?: string; lastActivity?: string };
-  } | undefined;
-  expect(params?.nodeId).toBe('local');
-  expect(params?.project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
-  expect(params?.project?.path).toBe('/Users/dev/workbench/pet-collar');
-  expect(params?.session?.id).toBe('01a12e9d-aaaa-4bbb-cccc-111111111111');
-  expect(params?.session?.summary).toBe('宠物项圈PM');
-  expect(params?.session?.lastActivity).toBe('2026-12-08T10:00:00.000Z');
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  expect(state.companionOpenCalls).toHaveLength(1);
+  const launch = state.companionOpenCalls[0];
+  expect(launch.nodeId).toBe('local');
+  expect(launch.project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
+  expect(launch.project?.path).toBe('/Users/dev/workbench/pet-collar');
+  expect(launch.session?.id).toBe('01a12e9d-aaaa-4bbb-cccc-111111111111');
+  expect(launch.session?.summary).toBe('宠物项圈PM');
+  expect(launch.session?.lastActivity).toBe('2026-12-08T10:00:00.000Z');
 });
 
 test('openTaskSession does not mix remote projectsRef when activeNodeId is remote and opening a local task session', () => {
@@ -539,18 +538,14 @@ test('openTaskSession does not mix remote projectsRef when activeNodeId is remot
     );
   });
 
-  const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
-  expect(termPanel).toBeDefined();
-  const params = termPanel?.params as {
-    nodeId?: string;
-    project?: Project;
-    session?: { id?: string; provider?: string; summary?: string };
-  } | undefined;
-  expect(params?.nodeId).toBe('local');
-  expect(params?.project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
-  expect(params?.project?.path).toBe('/Users/dev/workbench/pet-collar');
-  expect(params?.project?.projectId).not.toBe('win-pet-collar');
-  expect(params?.session?.id).toBe('01a12e9d-bbbb-4bbb-cccc-222222222222');
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  expect(state.companionOpenCalls).toHaveLength(1);
+  const launch = state.companionOpenCalls[0];
+  expect(launch.nodeId).toBe('local');
+  expect(launch.project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
+  expect(launch.project?.path).toBe('/Users/dev/workbench/pet-collar');
+  expect(launch.project?.projectId).not.toBe('win-pet-collar');
+  expect(launch.sessionId).toBe('01a12e9d-bbbb-4bbb-cccc-222222222222');
 });
 
 test('when activeNodeId is remote with selectedProject D:\\workbench, local openNewTerminal / launchTaskTerminal / openFilePanel / openTaskSession all use Mac /Users/... paths', () => {
@@ -679,29 +674,32 @@ test('when activeNodeId is remote with selectedProject D:\\workbench, local open
   });
 
   // Verify direct openNewTerminal & openFilePanel use Mac /Users/dev/workbench, never D:\workbench
-  const directTerm = directCalls.find((call) => call.component === 'terminal');
   const directFile = directCalls.find((call) => call.component === 'file');
-  expect((directTerm?.params.project as Project | undefined)?.fullPath).toBe('/Users/dev/workbench');
-  expect(directTerm?.params.nodeId).toBe('local');
+  expect(directCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  expect(state.companionOpenCalls).toHaveLength(4);
+  expect(state.companionOpenCalls[0].project?.fullPath).toBe('/Users/dev/workbench');
+  expect(state.companionOpenCalls[0].nodeId).toBe('local');
   expect((directFile?.params.file as CodeEditorFile | undefined)?.projectPath).toBe('/Users/dev/workbench');
   expect((directFile?.params.file as CodeEditorFile | undefined)?.nodeId).toBe('local');
 
   // Verify WorkspaceMain launchTaskTerminal / openTaskFile / openTaskSession all resolve Mac /Users/... paths
-  const workspaceTerminals = state.addPanelCalls.filter((call) => call.component === 'terminal');
   const workspaceFiles = state.addPanelCalls.filter((call) => call.component === 'file');
-  expect(workspaceTerminals).toHaveLength(3);
   expect(workspaceFiles).toHaveLength(1);
 
-  expect((workspaceTerminals[0].params?.project as Project | undefined)?.fullPath).toBe('/Users/dev/workbench/tasks/_friday');
-  expect((workspaceTerminals[1].params?.project as Project | undefined)?.fullPath).toBe('/Users/dev/workbench/pet-collar');
-  expect((workspaceTerminals[2].params?.project as Project | undefined)?.fullPath).toBe('/Users/dev/workbench/pet-collar');
+  expect(state.companionOpenCalls[1].project?.fullPath).toBe('/Users/dev/workbench/tasks/_friday');
+  expect(state.companionOpenCalls[2].project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
+  expect(state.companionOpenCalls[3].project?.fullPath).toBe('/Users/dev/workbench/pet-collar');
   expect((workspaceFiles[0].params?.file as CodeEditorFile | undefined)?.projectPath).toBe('/Users/dev/workbench');
   expect((workspaceFiles[0].params?.file as CodeEditorFile | undefined)?.path).toBe('/Users/dev/workbench/claudecodeui/README.md');
 
   for (const call of [...directCalls, ...state.addPanelCalls]) {
-    const projectPath = (call.params?.project as Project | undefined)?.fullPath
-      ?? (call.params?.file as CodeEditorFile | undefined)?.projectPath
-      ?? '';
+    const projectPath = (call.params?.file as CodeEditorFile | undefined)?.projectPath ?? '';
+    expect(projectPath.startsWith('D:')).toBe(false);
+    expect(projectPath.startsWith('/Users/dev/workbench')).toBe(true);
+  }
+  for (const launch of state.companionOpenCalls) {
+    const projectPath = launch.project?.fullPath ?? launch.cwd ?? '';
     expect(projectPath.startsWith('D:')).toBe(false);
     expect(projectPath.startsWith('/Users/dev/workbench')).toBe(true);
   }
@@ -742,19 +740,18 @@ test('opens and launches remote node peer _friday terminal and session with remo
   });
 
   await waitFor(() => {
-    const termPanels = state.addPanelCalls.filter((call) => call.component === 'terminal');
-    expect(termPanels.length).toBe(2);
+    expect(state.companionOpenCalls.length).toBe(2);
   });
 
-  const termPanels = state.addPanelCalls.filter((call) => call.component === 'terminal');
-  const sessionParams = termPanels[0]?.params as { nodeId?: string; taskId?: string; project?: Project } | undefined;
-  const launchParams = termPanels[1]?.params as { nodeId?: string; taskId?: string; project?: Project } | undefined;
+  expect(state.addPanelCalls.filter((call) => call.component === 'terminal')).toHaveLength(0);
+  const sessionLaunch = state.companionOpenCalls[0];
+  const terminalLaunch = state.companionOpenCalls[1];
 
-  expect(sessionParams?.nodeId).toBe('node-win');
-  expect(sessionParams?.taskId).toBe('_friday');
-  expect(sessionParams?.project?.fullPath).toBe('D:/workbench/tasks/_friday');
+  expect(sessionLaunch.nodeId).toBe('node-win');
+  expect(sessionLaunch.taskId).toBe('_friday');
+  expect(sessionLaunch.project?.fullPath).toBe('D:/workbench/tasks/_friday');
 
-  expect(launchParams?.nodeId).toBe('node-win');
-  expect(launchParams?.taskId).toBe('_friday');
-  expect(launchParams?.project?.fullPath).toBe('D:/workbench/tasks/_friday');
+  expect(terminalLaunch.nodeId).toBe('node-win');
+  expect(terminalLaunch.taskId).toBe('_friday');
+  expect(terminalLaunch.project?.fullPath).toBe('D:/workbench/tasks/_friday');
 });

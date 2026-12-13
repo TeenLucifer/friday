@@ -92,6 +92,7 @@ const harness = vi.hoisted(() => ({
     }>;
   },
   killSpiesByTerminalId: new Map<string, ReturnType<typeof vi.fn>>(),
+  lastOnSessionIdentified: null as null | ((sessionId: string, provider: string) => void),
   activeNodeId: 'local',
   activeNodeListeners: new Set<(nextId: string) => void>(),
   setActiveNodeIdSpy: vi.fn((nextId: string) => {
@@ -316,6 +317,7 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => {
     initialTerminalId,
     nodeId,
     isPlainShell,
+    onSessionIdentified,
     onRegisterKill,
   }: {
     project: Project;
@@ -324,8 +326,10 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => {
     initialTerminalId?: string;
     nodeId?: string;
     isPlainShell?: boolean;
+    onSessionIdentified?: (sessionId: string, provider: string) => void;
     onRegisterKill?: (kill: () => void) => () => void;
   }) {
+    harness.lastOnSessionIdentified = onSessionIdentified ?? null;
     useEffect(() => {
       if (!onRegisterKill) return undefined;
       const key = isPlainShell
@@ -548,7 +552,7 @@ test('shows FRIDAY pixel home watermark on fresh load, omits legacy WorkspaceTas
   expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
   expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
 
-  // 3. Opening two different agent terminals mounts cleanly with NO legacy WorkspaceTaskContextBar and NO shell-node-toolbar.
+  // 3. Opening two different agent terminals mounts cleanly inside CompanionTerminalDockHost (zero Dockview terminal tabs, NO legacy context bar).
   act(() => {
     harness.registeredWorkspaceActions?.openTaskSession(
       { provider: 'agy', id: 'sess-alpha', label: '主对话' },
@@ -564,18 +568,16 @@ test('shows FRIDAY pixel home watermark on fresh load, omits legacy WorkspaceTas
     );
   });
 
-  const alphaPanel = screen.getByTestId('dock-panel-terminal-session:sess-alpha');
-  const betaPanel = screen.getByTestId('dock-panel-terminal-session:sess-beta');
+  expect((harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal')).toHaveLength(0);
+  const companionDock = screen.getByTestId('companion-terminal-dock');
+  expect(companionDock.getAttribute('data-open')).toBe('true');
+  expect(within(companionDock).queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(companionDock).queryByTestId('shell-node-toolbar')).toBeNull();
+  expect(within(companionDock).getAllByTestId('mock-terminal')).toHaveLength(2);
+  expect(within(companionDock).getByTestId('companion-terminal-tabs').textContent).toContain('主对话');
+  expect(within(companionDock).getByTestId('companion-terminal-tabs').textContent).toContain('前端改造');
 
-  expect(within(alphaPanel).queryByTestId('workspace-task-context-bar')).toBeNull();
-  expect(within(alphaPanel).queryByTestId('shell-node-toolbar')).toBeNull();
-  expect(within(alphaPanel).getByTestId('mock-terminal')).toBeTruthy();
-
-  expect(within(betaPanel).queryByTestId('workspace-task-context-bar')).toBeNull();
-  expect(within(betaPanel).queryByTestId('shell-node-toolbar')).toBeNull();
-  expect(within(betaPanel).getByTestId('mock-terminal')).toBeTruthy();
-
-  // 4. Plain shell terminal renders NO context bar and DOES render shell-node-toolbar.
+  // 4. Plain shell TerminalDockPanel (direct unit test) renders NO context bar and DOES render shell-node-toolbar.
   act(() => {
     harness.dockApi?.addPanel({
       id: 'terminal:plain-shell',
@@ -742,7 +744,7 @@ test('Agent session terminal tab detaches without killing PTY on close while pla
     </PaletteOpsProvider>,
   );
 
-  // 1. Open two Agent session terminals + one plain shell terminal.
+  // 1. Open two Agent session terminals + one plain shell terminal in CompanionTerminalDockHost.
   act(() => {
     harness.registeredWorkspaceActions?.openTaskSession(
       { provider: 'agy', id: 'sess-alpha', label: '主对话' },
@@ -759,14 +761,7 @@ test('Agent session terminal tab detaches without killing PTY on close while pla
     harness.registeredWorkspaceActions?.openNewTerminal?.();
   });
 
-  const terminalPanels = (harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal');
-  const alphaPanel = terminalPanels.find((p) => p.params?.taskId === 'task-alpha');
-  const betaPanel = terminalPanels.find((p) => p.params?.taskId === 'task-beta');
-  const plainPanel = terminalPanels.find((p) => p.params?.isPlainShell === true);
-  expect(alphaPanel).toBeTruthy();
-  expect(betaPanel).toBeTruthy();
-  expect(plainPanel).toBeTruthy();
-
+  expect((harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal')).toHaveLength(0);
   const alphaKill = harness.killSpiesByTerminalId.get('sess-alpha');
   const betaKill = harness.killSpiesByTerminalId.get('sess-beta');
   const plainKill = harness.killSpiesByTerminalId.get('plain');
@@ -774,31 +769,28 @@ test('Agent session terminal tab detaches without killing PTY on close while pla
   expect(betaKill).toBeTruthy();
   expect(plainKill).toBeTruthy();
 
-  // 2. Closing Agent session tab alpha via `×` (removePanel) detaches cleanly WITHOUT calling killPanel!
-  act(() => {
-    harness.dockApi?.removePanel(alphaPanel!.id);
-  });
+  // 2. Closing Agent session tab alpha via `×` detaches cleanly WITHOUT calling killPanel!
+  fireEvent.click(screen.getByRole('button', { name: '断开预览 主对话' }));
   expect(alphaKill).toHaveBeenCalledTimes(0);
 
-  // 3. Closing plain shell tab via `×` (removePanel) DOES call killPanel!
-  act(() => {
-    harness.dockApi?.removePanel(plainPanel!.id);
-  });
+  // 3. Closing plain shell tab via `×` opens confirm dialog and DOES call killPanel upon confirmation!
+  fireEvent.click(screen.getByRole('button', { name: /^关闭 Shell/ }));
+  expect(plainKill).toHaveBeenCalledTimes(0);
+  fireEvent.click(screen.getByRole('button', { name: '结束进程' }));
   expect(plainKill).toHaveBeenCalledTimes(1);
 
   // 4. Agent tab beta renders no legacy stop-process context bar and detaches cleanly without killing PTY on close.
-  const betaNode = screen.getByTestId(`dock-panel-terminal-${betaPanel!.id}`);
-  expect(within(betaNode).queryByTestId('workspace-task-context-bar')).toBeNull();
-  expect(within(betaNode).queryByTestId('context-bar-stop-process-button')).toBeNull();
-  act(() => {
-    harness.dockApi?.removePanel(betaPanel!.id);
-  });
+  const companionDock = screen.getByTestId('companion-terminal-dock');
+  expect(within(companionDock).queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(companionDock).queryByTestId('context-bar-stop-process-button')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '断开预览 前端改造' }));
   expect(betaKill).toHaveBeenCalledTimes(0);
-  expect(screen.queryByTestId(`dock-panel-terminal-${betaPanel!.id}`)).toBeNull();
+  expect(screen.queryByRole('button', { name: '断开预览 前端改造' })).toBeNull();
 });
 
 test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real sessionId back to api.agents.update and emits friday:agents-changed', async () => {
   harness.mockAgentsUpdate.mockClear();
+  harness.lastOnSessionIdentified = null;
   const changedListener = vi.fn();
   window.addEventListener('friday:agents-changed', changedListener);
 
@@ -832,19 +824,15 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
       });
     });
 
-    const agentPanel = (harness.dockApi?.panels ?? []).find(
-      (p) => p.component === 'terminal' && p.title === '新同学小蓝',
-    );
-    expect(agentPanel).toBeTruthy();
-    const params = agentPanel!.params as {
-      project: Project;
-      onSessionBound?: (panelId: string, sessionId: string, provider: string) => void;
-    };
-    expect(params.project.fullPath).toBe('/Users/dev/workbench/agents/agent-new-1');
+    expect((harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal')).toHaveLength(0);
+    const mockTerm = screen.getByTestId('mock-terminal');
+    expect(mockTerm.getAttribute('data-project-path')).toBe('/Users/dev/workbench/agents/agent-new-1');
+    expect(screen.getByTestId('companion-terminal-tabs').textContent).toContain('新同学小蓝');
+    expect(harness.lastOnSessionIdentified).toBeTruthy();
 
     // Simulate CLI reporting real sessionId -> calls api.agents.update and fires friday:agents-changed!
     await act(async () => {
-      params.onSessionBound?.(agentPanel!.id, 'real-sess-999', 'codex');
+      harness.lastOnSessionIdentified?.('real-sess-999', 'codex');
       await Promise.resolve();
     });
 
@@ -1058,7 +1046,7 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
       </PaletteOpsProvider>,
     );
 
-    // 1. Open local session terminal -> emits terminal with nodeId='local' and sessionId='sess-local-1'.
+    // 1. Open local & remote session terminals -> open in CompanionTerminalDockHost (never add Dockview terminal tabs or replace primary view).
     act(() => {
       harness.registeredWorkspaceActions?.openTaskSession(
         { provider: 'agy', id: 'sess-local-1', label: '星期五 · high' },
@@ -1066,16 +1054,6 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
         '_friday',
         'local',
       );
-    });
-    expect(details[details.length - 1]).toEqual({
-      component: 'terminal',
-      panelId: 'session:sess-local-1',
-      sessionId: 'sess-local-1',
-      nodeId: 'local',
-    });
-
-    // 2. Open remote session terminal -> emits terminal with nodeId='win-1' and sessionId='sess-win-1'.
-    act(() => {
       harness.registeredWorkspaceActions?.openTaskSession(
         { provider: 'codex', id: 'sess-win-1', label: 'Win 验收 1 号' },
         undefined,
@@ -1083,12 +1061,10 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
         'win-1',
       );
     });
-    expect(details[details.length - 1]).toEqual({
-      component: 'terminal',
-      panelId: 'session:win-1:sess-win-1',
-      sessionId: 'sess-win-1',
-      nodeId: 'win-1',
-    });
+    expect((harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal')).toHaveLength(0);
+    expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
+    expect(screen.getByTestId('companion-terminal-tabs').textContent).toContain('星期五 · high');
+    expect(screen.getByTestId('companion-terminal-tabs').textContent).toContain('Win 验收 1 号');
 
     // 3. Open Quota Board -> emits quota-board with null sessionId & nodeId.
     act(() => {
@@ -1249,18 +1225,42 @@ test('Plain shell tab renders NodePillSwitcher toolbar, lazily keeps per-node PT
     </PaletteOpsProvider>,
   );
 
-  // Open an Agent session terminal AND a plain shell terminal.
+  // Direct TerminalDockPanel unit check: Agent vs plain shell toolbar, lazy multi-node PTY persistence, and kill-all on close.
+  const killRegistry = new Map<string, () => void>();
   act(() => {
-    harness.registeredWorkspaceActions?.openTaskSession(
-      { provider: 'agy', id: 'sess-alpha', label: '主对话' },
-      'adas-repo',
-      'task-alpha',
-      'local',
-    );
-    harness.registeredWorkspaceActions?.launchTaskTerminal({
-      taskId: 'task-alpha',
-      isPlainShell: true,
-      nodeId: 'local',
+    harness.dockApi?.addPanel({
+      id: 'session:sess-alpha',
+      component: 'terminal',
+      title: '主对话',
+      params: {
+        kind: 'terminal',
+        project: MAC_PROJECT,
+        session: { id: 'sess-alpha', provider: 'agy' },
+        newSessionTrigger: 0,
+        terminalId: 'sess-alpha',
+        nodeId: 'local',
+        isPlainShell: false,
+      },
+    });
+    harness.dockApi?.addPanel({
+      id: 'terminal:plain-multi',
+      component: 'terminal',
+      title: 'Shell · workbench',
+      params: {
+        kind: 'terminal',
+        project: MAC_PROJECT,
+        session: null,
+        newSessionTrigger: 1,
+        terminalId: 'plain-multi',
+        nodeId: 'local',
+        isPlainShell: true,
+        onRegisterKill: (panelId: string, kill: () => void) => {
+          killRegistry.set(panelId, kill);
+          return () => {
+            if (killRegistry.get(panelId) === kill) killRegistry.delete(panelId);
+          };
+        },
+      },
     });
   });
 
@@ -1320,6 +1320,7 @@ test('Plain shell tab renders NodePillSwitcher toolbar, lazily keeps per-node PT
 
   // Closing the plain shell tab kills ALL mounted node PTYs (both local and win-1).
   act(() => {
+    killRegistry.get(plainPanelRecord!.id)?.();
     harness.dockApi?.removePanel(plainPanelRecord!.id);
   });
   expect(localKill).toHaveBeenCalledTimes(1);
@@ -1351,10 +1352,19 @@ test('plain shell TerminalDockPanel automatically falls back to local when the a
   );
 
   act(() => {
-    harness.registeredWorkspaceActions?.launchTaskTerminal({
-      taskId: 'task-alpha',
-      isPlainShell: true,
-      nodeId: 'local',
+    harness.dockApi?.addPanel({
+      id: 'terminal:plain-offline',
+      component: 'terminal',
+      title: 'Shell · workbench',
+      params: {
+        kind: 'terminal',
+        project: MAC_PROJECT,
+        session: null,
+        newSessionTrigger: 1,
+        terminalId: 'plain-offline',
+        nodeId: 'local',
+        isPlainShell: true,
+      },
     });
   });
 
@@ -1438,7 +1448,8 @@ test('v3.4.4 Gate 1: friday:return-home shows non-destructive Lakeside Home over
   fakeEditor.focus();
   expect(document.activeElement).toBe(fakeEditor);
 
-  expect(harness.dockApi?.panels.length).toBe(2);
+  expect(harness.dockApi?.panels.length).toBe(1);
+  expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
   expect(screen.queryByTestId('workspace-home-overlay')).toBeNull();
 
   // Trigger Return Home -> overlay mounts LakesideHomeStage, Dock subtree becomes `inert`, and focus moves to Home!
@@ -1448,7 +1459,7 @@ test('v3.4.4 Gate 1: friday:return-home shows non-destructive Lakeside Home over
   expect(screen.getByTestId('workspace-home-overlay')).toBeTruthy();
   expect(dockSubtree.hasAttribute('inert')).toBe(true);
   expect(dockSubtree.getAttribute('aria-hidden')).toBe('true');
-  expect(harness.dockApi?.panels.length).toBe(2);
+  expect(harness.dockApi?.panels.length).toBe(1);
   expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
   expect(document.activeElement).not.toBe(fakeEditor);
 
@@ -1475,7 +1486,8 @@ test('v3.4.4 Gate 1: friday:return-home shows non-destructive Lakeside Home over
   expect(dockSubtree.hasAttribute('inert')).toBe(false);
   expect(document.activeElement).toBe(fakeEditor);
   expect(fakeEditor.textContent).toBe('未发送草稿');
-  expect(harness.dockApi?.panels.length).toBe(2);
+  expect(harness.dockApi?.panels.length).toBe(1);
+  expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('true');
 
   // Trigger Return Home again -> re-clicking Group Chat from left rail dismisses overlay too!
   act(() => {
@@ -1487,5 +1499,5 @@ test('v3.4.4 Gate 1: friday:return-home shows non-destructive Lakeside Home over
   });
   expect(screen.queryByTestId('workspace-home-overlay')).toBeNull();
   expect(dockSubtree.hasAttribute('inert')).toBe(false);
-  expect(harness.dockApi?.panels.length).toBe(2);
+  expect(harness.dockApi?.panels.length).toBe(1);
 });

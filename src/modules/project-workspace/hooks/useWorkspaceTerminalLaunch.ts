@@ -2,14 +2,13 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { DockviewReadyEvent } from 'dockview-react';
 
 import { usePaletteOpsRegister } from '@/modules/command-palette';
+import {
+  FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
+  type OpenCompanionTerminalDetail,
+} from '@/modules/project-workspace/CompanionTerminalDockHost';
 import type { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useFileOpenResolver } from '@/modules/project-workspace/hooks/useFileOpenResolver';
-import type { TerminalDockParams } from '@/modules/project-workspace/WorkspaceDockPanels';
-import {
-  isAbsoluteFilePath,
-  notifyActiveDockPanel,
-  sessionPanelId,
-} from '@/modules/project-workspace/utils/workspacePathUtils';
+import { isAbsoluteFilePath } from '@/modules/project-workspace/utils/workspacePathUtils';
 import {
   COORDINATOR_TASK_ID,
   isLocalNode,
@@ -51,8 +50,6 @@ export function useWorkspaceTerminalLaunch({
   sessionSelectTrigger,
   onShowSettings,
 }: UseWorkspaceTerminalLaunchOptions) {
-  const terminalSeqRef = useRef(0);
-
   const {
     setSelectedTaskId,
     setFocusedTask,
@@ -67,9 +64,6 @@ export function useWorkspaceTerminalLaunch({
     onDockSessionFocusRef,
     lastNewSessionTriggerRef,
     lastOpenedSessionKeyRef,
-    boundSessionsRef,
-    panelTaskMetaRef,
-    formatNodeTabTitle,
     readNodeContext,
     canReadLocalProjectsCache,
     resolveWorkbenchProject,
@@ -77,11 +71,6 @@ export function useWorkspaceTerminalLaunch({
     resolveFridayProject,
     resolveTaskDirProject,
     ensureRemoteWorkbenchProject,
-    syncSelectedTaskForPanel,
-    handlePanelFocus,
-    handleRegisterPanelKill,
-    handleSessionBound,
-    handleOpenTerminalFile,
     openKanban,
     openQuotaBoard,
     openPokedexBoard,
@@ -91,6 +80,10 @@ export function useWorkspaceTerminalLaunch({
     attachDockReady,
   } = manager;
 
+  /**
+   * FRIDAY v3.4.5 (#3): All desktop terminal launches route exclusively to `CompanionTerminalDockHost`
+   * (zero legacy top Dockview `component: 'terminal'` tabs).
+   */
   const openNewTerminal = useCallback(
     (options?: {
       groupId?: string;
@@ -104,70 +97,26 @@ export function useWorkspaceTerminalLaunch({
       cwd?: string;
       label?: string;
     }) => {
-      const api = dockApiRef.current;
       const normalizedNode = normalizePeerId(options?.nodeId ?? activeNodeIdRef.current, selfPeerIdRef.current);
+      const isPlainShell = Boolean(options?.isPlainShell);
       const project = options?.project
         ?? resolveWorkbenchProject(normalizedNode)
         ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null);
-      if (!api || !project) return;
+      const explicitCwd = options?.cwd?.trim() || project?.fullPath || project?.path || undefined;
+      const customLabel = options?.label?.trim() || undefined;
 
-      terminalSeqRef.current += 1;
-      const terminalId = `term-${Date.now()}-${terminalSeqRef.current}`;
-      const id = `terminal:${terminalId}`;
-      const isPlainShell = Boolean(options?.isPlainShell);
-      const providerLabel = options?.initialProvider ? options.initialProvider.toUpperCase() : 'CLI';
-      const customLabel = options?.label?.trim();
-      const baseTitle = customLabel
-        ? customLabel
-        : isPlainShell
-          ? `Shell · ${project.displayName}`
-          : `${providerLabel} · ${project.displayName}`;
-      const title = formatNodeTabTitle(baseTitle, normalizedNode);
-
-      if ((options?.taskId || options?.agentId) && !isPlainShell) {
-        panelTaskMetaRef.current.set(id, {
-          ...(options?.taskId ? { taskId: options.taskId } : {}),
-          nodeId: normalizedNode,
-          ...(options?.agentId ? { agentId: options.agentId } : {}),
-          ...(options?.cwd ? { cwd: options.cwd } : {}),
-        });
-      }
-
-      const referenceGroup = options?.groupId
-        ? api.getGroup(options.groupId)
-        : (api.activeGroup ?? api.groups[0]);
-      // Open inside the currently focused pane unless the caller explicitly requests a split direction.
-      const direction = options?.direction ?? 'within';
-      const position = referenceGroup
-        ? direction === 'within'
-          ? { referenceGroup: referenceGroup.id }
-          : { referenceGroup: referenceGroup.id, direction }
-        : undefined;
-
-      const params: TerminalDockParams = {
-        kind: 'terminal',
-        project,
-        session: null,
-        newSessionTrigger: Math.max(1, lastNewSessionTriggerRef.current + 1),
-        terminalId,
+      const detail: OpenCompanionTerminalDetail = {
         nodeId: normalizedNode,
-        initialProvider: options?.initialProvider,
+        ...(options?.taskId ? { taskId: options.taskId } : {}),
+        ...(options?.agentId ? { agentId: options.agentId } : {}),
+        ...(options?.initialProvider ? { provider: options.initialProvider } : {}),
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(customLabel ? { label: customLabel } : {}),
+        ...(project ? { project } : {}),
         isPlainShell,
-        taskId: options?.taskId,
-        onPanelFocus: handlePanelFocus,
-        onSessionBound: handleSessionBound,
-        onRegisterKill: handleRegisterPanelKill,
-        onOpenFile: handleOpenTerminalFile,
+        focus: true,
       };
-
-      api.addPanel({
-        id,
-        component: 'terminal',
-        title,
-        params,
-        position,
-      });
-      notifyActiveDockPanel({ component: 'terminal', panelId: id, sessionId: null, nodeId: normalizedNode });
+      window.dispatchEvent(new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, { detail }));
       if (options?.taskId) {
         if (setFocusedTask) setFocusedTask(options.taskId, normalizedNode);
         else setSelectedTaskId(options.taskId);
@@ -176,14 +125,6 @@ export function useWorkspaceTerminalLaunch({
     [
       activeNodeIdRef,
       canReadLocalProjectsCache,
-      dockApiRef,
-      formatNodeTabTitle,
-      handleOpenTerminalFile,
-      handlePanelFocus,
-      handleRegisterPanelKill,
-      handleSessionBound,
-      lastNewSessionTriggerRef,
-      panelTaskMetaRef,
       resolveWorkbenchProject,
       selectedProjectRef,
       selfPeerIdRef,
@@ -194,131 +135,40 @@ export function useWorkspaceTerminalLaunch({
 
   const openSessionPanel = useCallback(
     (project: Project, session: ProjectSession, nodeId?: string, taskId?: string) => {
-      const api = dockApiRef.current;
-      if (!api) return;
-
       const resolvedProvider = resolveSessionProvider(session);
       const normalizedSession: ProjectSession = resolvedProvider
         ? { ...session, provider: resolvedProvider, __provider: resolvedProvider }
         : session;
       const normalizedNode = normalizePeerId(nodeId, selfPeerIdRef.current);
       const baseTitle = getSessionTitle(normalizedSession) || `${resolvedProvider ?? 'CLI'} · ${project.displayName}`;
-      const resolvedTitle = formatNodeTabTitle(baseTitle, normalizedNode);
-
-      // Reuse an existing panel if this session is already open on the same node under any provider alias or fresh terminal tab.
-      const panelKey = sessionPanelId(normalizedSession, normalizedNode);
-      const existingById = api.getPanel(panelKey);
-      if (existingById) {
-        if (resolvedTitle && existingById.title !== resolvedTitle) {
-          existingById.api.setTitle(resolvedTitle);
-        }
-        existingById.api.setActive();
-        notifyActiveDockPanel({
-          component: 'terminal',
-          panelId: existingById.id,
-          sessionId: normalizedSession.id,
-          nodeId: normalizedNode,
-        });
-        syncSelectedTaskForPanel(existingById);
-        return;
-      }
-
-      for (const panel of api.panels ?? []) {
-        const panelParams = panel.params as Partial<TerminalDockParams> | undefined;
-        if (
-          panelParams?.kind === 'terminal'
-          && panelParams.session?.id === normalizedSession.id
-          && normalizePeerId(panelParams.nodeId, selfPeerIdRef.current) === normalizedNode
-        ) {
-          if (resolvedTitle && panel.title !== resolvedTitle) {
-            panel.api.setTitle(resolvedTitle);
-          }
-          panel.api.setActive();
-          notifyActiveDockPanel({
-            component: 'terminal',
-            panelId: panel.id,
-            sessionId: normalizedSession.id,
-            nodeId: normalizedNode,
-          });
-          syncSelectedTaskForPanel(panel);
-          return;
-        }
-      }
-
-      for (const [panelId, bound] of boundSessionsRef.current.entries()) {
-        if (bound.sessionId === normalizedSession.id && bound.nodeId === normalizedNode) {
-          const panel = api.getPanel(panelId);
-          if (panel) {
-            if (resolvedTitle && panel.title !== resolvedTitle) {
-              panel.api.setTitle(resolvedTitle);
-            }
-            panel.api.setActive();
-            notifyActiveDockPanel({
-              component: 'terminal',
-              panelId: panel.id,
-              sessionId: normalizedSession.id,
-              nodeId: normalizedNode,
-            });
-            syncSelectedTaskForPanel(panel);
-            return;
-          }
-          boundSessionsRef.current.delete(panelId);
-        }
-      }
-
-      const referenceGroup = api.activeGroup ?? api.groups[0];
-      // Always open inside the currently focused pane without auto-splitting.
-      const position = referenceGroup ? { referenceGroup: referenceGroup.id } : undefined;
 
       const owningTaskId = taskId ?? readNodeContext(normalizedNode).tasks.find(
         (task) => task.sessions.some((s) => s.id === normalizedSession.id),
       )?.id;
 
-      const params: TerminalDockParams = {
-        kind: 'terminal',
-        project,
-        session: normalizedSession,
-        newSessionTrigger: 0,
-        terminalId: '',
+      const detail: OpenCompanionTerminalDetail = {
         nodeId: normalizedNode,
-        taskId: owningTaskId,
-        onPanelFocus: handlePanelFocus,
-        onSessionBound: handleSessionBound,
-        onRegisterKill: handleRegisterPanelKill,
-        onOpenFile: handleOpenTerminalFile,
-      };
-
-      api.addPanel({
-        id: panelKey,
-        component: 'terminal',
-        title: resolvedTitle,
-        params,
-        position,
-      });
-      notifyActiveDockPanel({
-        component: 'terminal',
-        panelId: panelKey,
+        ...(owningTaskId ? { taskId: owningTaskId } : {}),
         sessionId: normalizedSession.id,
-        nodeId: normalizedNode,
-      });
+        session: normalizedSession,
+        ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+        cwd: project.fullPath || project.path,
+        label: baseTitle,
+        project,
+        isPlainShell: false,
+        focus: true,
+      };
+      window.dispatchEvent(new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, { detail }));
       if (owningTaskId) {
         if (setFocusedTask) setFocusedTask(owningTaskId, normalizedNode);
         else setSelectedTaskId(owningTaskId);
       }
     },
     [
-      boundSessionsRef,
-      dockApiRef,
-      formatNodeTabTitle,
-      handleOpenTerminalFile,
-      handlePanelFocus,
-      handleRegisterPanelKill,
-      handleSessionBound,
       readNodeContext,
       selfPeerIdRef,
       setFocusedTask,
       setSelectedTaskId,
-      syncSelectedTaskForPanel,
     ],
   );
 
@@ -429,10 +279,11 @@ export function useWorkspaceTerminalLaunch({
         }
 
         const fallbackDisplayName = trimmedRepo || 'workbench';
+        const fallbackPath = trimmedRepo || '.';
         const fallbackOwner: Project = {
           projectId: `workbench:${normalizedNode}`,
-          path: fallbackDisplayName,
-          fullPath: fallbackDisplayName,
+          path: fallbackPath,
+          fullPath: fallbackPath,
           displayName: fallbackDisplayName,
         };
         openWithOwner(fallbackOwner);
@@ -523,7 +374,17 @@ export function useWorkspaceTerminalLaunch({
               ...(options.label ? { label: options.label } : {}),
             });
           });
+          return;
         }
+        // Still launch in companion dock with node-safe fallback path (`.` for remote nodes).
+        openNewTerminal({
+          initialProvider: options.provider,
+          isPlainShell: options.isPlainShell,
+          taskId: options.taskId,
+          nodeId: normalizedNode,
+          ...(options.agentId ? { agentId: options.agentId } : {}),
+          ...(options.label ? { label: options.label } : {}),
+        });
         return;
       }
       openNewTerminal({

@@ -2635,3 +2635,73 @@ test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar
     'agent-arceus-name-mismatch',
   );
 });
+
+test('v3.4.5 #2 AgentEditModal: decluttered single-field role combobox, compact partner strip, no duplicate engine card, GBA cut buttons, and cancel does not write', async () => {
+  const onClose = vi.fn();
+  const onUpdated = vi.fn();
+  const editAgent: AgentRecord = {
+    ...SAMPLE_AGENTS[0]!,
+    id: 'agent-giratina',
+    name: '骑拉帝纳',
+    role: '总控',
+    avatarPokemonId: 487,
+    status: 'active',
+  };
+
+  render(
+    <AgentsProvider>
+      <AgentEditModal
+        open
+        agent={editAgent}
+        existingRoles={['总控', '项目验收', '工程全栈']}
+        onClose={onClose}
+        onUpdated={onUpdated}
+        onRequestSwitchProvider={vi.fn()}
+      />
+    </AgentsProvider>,
+  );
+
+  const modal = screen.getByTestId('agent-edit-modal');
+  // 1. No duplicate engine card even when deprecated onRequestSwitchProvider prop is passed.
+  assert.equal(within(modal).queryByTestId('agent-edit-provider-readonly'), null);
+  assert.equal(within(modal).queryByTestId('agent-edit-switch-provider-link'), null);
+
+  // 2. Role candidates are collapsed by default (no duplicate permanent chip row beneath input).
+  assert.equal(within(modal).queryByTestId('agent-edit-role-suggestions'), null);
+  assert.equal(within(modal).queryByTestId('agent-edit-role-chip-总控'), null);
+
+  // 3. Focusing role input expands combobox choices; Escape closes dropdown first without closing modal;
+  // clicking the still-focused input re-expands candidates cleanly (`aria-expanded`: true -> false -> true).
+  const roleInput = within(modal).getByTestId('agent-edit-role-input') as HTMLInputElement;
+  fireEvent.focus(roleInput);
+  assert.equal(roleInput.getAttribute('aria-expanded'), 'true');
+  assert.ok(within(modal).getByTestId('agent-edit-role-suggestions'));
+  fireEvent.keyDown(window, { key: 'Escape' });
+  assert.equal(roleInput.getAttribute('aria-expanded'), 'false');
+  assert.equal(within(modal).queryByTestId('agent-edit-role-suggestions'), null);
+  assert.equal(onClose.mock.calls.length, 0);
+  fireEvent.click(roleInput);
+  assert.equal(roleInput.getAttribute('aria-expanded'), 'true');
+  assert.ok(within(modal).getByTestId('agent-edit-role-suggestions'));
+
+  // 4. Selecting an existing role fills the input and collapses dropdown; typing a custom role also works.
+  fireEvent.click(within(modal).getByTestId('agent-edit-role-chip-项目验收'));
+  assert.equal(roleInput.value, '项目验收');
+  assert.equal(within(modal).queryByTestId('agent-edit-role-suggestions'), null);
+  fireEvent.change(roleInput, { target: { value: '架构治理' } });
+  assert.equal(roleInput.value, '架构治理');
+
+  // 5. All footer buttons use GBA cut styling with zero legacy rounded-lg / rounded-xl / rounded-md classes.
+  const cancelBtn = within(modal).getByTestId('agent-edit-cancel');
+  const submitBtn = within(modal).getByTestId('agent-edit-submit');
+  assert.ok(cancelBtn.className.includes('friday-gba-btn-secondary'));
+  assert.ok(submitBtn.className.includes('friday-gba-btn-primary'));
+  assert.equal(modal.innerHTML.includes('rounded-lg'), false);
+  assert.equal(modal.innerHTML.includes('rounded-xl'), false);
+  assert.equal(modal.innerHTML.includes('rounded-md'), false);
+
+  // 6. Cancel closes modal without writing any API mutation.
+  fireEvent.click(cancelBtn);
+  assert.equal(onClose.mock.calls.length, 1);
+  assert.equal(mockAgentsUpdate.mock.calls.length, 0);
+});

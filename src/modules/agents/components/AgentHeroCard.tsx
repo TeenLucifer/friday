@@ -33,68 +33,78 @@ export type HeroSpriteLayout = {
 };
 
 const DEFAULT_STAGE_INNER_WIDTH = 464;
-const STANDARD_CARD_HEIGHT = 750;
-const STANDARD_STAGE_HEIGHT = 530;
-const STANDARD_INFO_HEIGHT = 216;
-const COMPACT_INFO_HEIGHT = 184;
+export const MAX_HERO_CARD_HEIGHT = 678; // Giratina #0487 reference cap (62px bottom breathing room at 1470×842)
+const MIN_HERO_CARD_HEIGHT = 490; // Guarantees non-sprite budget (<= 196px) never exceeds 40% of card height
+const STANDARD_INFO_HEIGHT = 184;
+const TIGHT_INFO_HEIGHT = 172;
+const ULTRA_COMPACT_INFO_HEIGHT = 154; // Fits 5 rows (24+18+18+18px EXP+32px actions = 110px) + 44px breathing room
 const CARD_FRAME_PADDING = 4; // p-[2px] top + bottom
-const MAX_VISIBLE_SPRITE_HEIGHT = 462; // Deoxys #0386: 77 * 6 = 462px (61.6% of 750px)
 const HORIZONTAL_SAFE_INSET = 12; // 6px breathing room on each side so tails/ears never clip
 
 const spriteBoundsCache = new Map<string, SpriteOpaqueBounds>();
 
 /**
  * Computes aspect-preserving, zero-clip Hero Card dimensions from a sprite's opaque pixel bounds
- * (alpha >= 128). Tall/square sprites keep the standard 750px card / 530px stage; wide sprites
- * (e.g. Mew, Bulbasaur, Gengar) fit cleanly inside the stage width and compress empty vertical
- * stage/footer padding so visible sprite height stays >= 60% without stretching or cropping.
+ * (alpha >= 128) and the available scroll viewport height. Caps height at `678px` (Giratina
+ * reference) and scales non-sprite vertical space (<= 40% of card height) down to compact
+ * viewports (including `1280×600`) so all 4 bottom actions stay reachable on the first screen
+ * while keeping visible sprite height >= 60%.
  */
 export function computeHeroSpriteLayout(
   bounds: SpriteOpaqueBounds | null,
   stageInnerWidth = DEFAULT_STAGE_INNER_WIDTH,
+  maxCardHeight = MAX_HERO_CARD_HEIGHT,
 ): HeroSpriteLayout {
   const safeStageWidth =
     Number.isFinite(stageInnerWidth) && stageInnerWidth > 0
       ? stageInnerWidth
       : DEFAULT_STAGE_INNER_WIDTH;
+  const safeCardCap =
+    Number.isFinite(maxCardHeight) && maxCardHeight > 0
+      ? Math.min(MAX_HERO_CARD_HEIGHT, Math.max(MIN_HERO_CARD_HEIGHT, Math.round(maxCardHeight)))
+      : MAX_HERO_CARD_HEIGHT;
+  const isUltraCompact = safeCardCap < 560;
+  const isTightViewport = !isUltraCompact && safeCardCap < 620;
+  const infoHeight = isUltraCompact
+    ? ULTRA_COMPACT_INFO_HEIGHT
+    : isTightViewport
+      ? TIGHT_INFO_HEIGHT
+      : STANDARD_INFO_HEIGHT;
+  const topPad = isUltraCompact ? 26 : isTightViewport ? 30 : 34; // clears top NO.xxxx / LV.N header
+  const bottomPad = isUltraCompact ? 12 : isTightViewport ? 16 : 20;
+  const maxStageHeight = Math.max(240, safeCardCap - infoHeight - CARD_FRAME_PADDING);
+  const maxVisibleHeight = Math.max(180, maxStageHeight - topPad - bottomPad);
+  const maxVisibleWidth = Math.max(220, safeStageWidth - HORIZONTAL_SAFE_INSET);
 
   if (!bounds || bounds.opaqueWidth <= 0 || bounds.opaqueHeight <= 0) {
-    const fallbackSize = Math.min(452, Math.max(240, Math.round(safeStageWidth - HORIZONTAL_SAFE_INSET)));
+    const fallbackSize = Math.min(maxVisibleWidth, maxVisibleHeight);
     return {
-      cardHeight: STANDARD_CARD_HEIGHT,
-      stageHeight: STANDARD_STAGE_HEIGHT,
+      cardHeight: safeCardCap,
+      stageHeight: maxStageHeight,
       imgWidth: fallbackSize,
       imgHeight: fallbackSize,
-      imgBottom: 36,
+      imgBottom: bottomPad,
       imgOffsetX: 0,
       visibleWidth: fallbackSize,
       visibleHeight: fallbackSize,
-      heightRatio: fallbackSize / STANDARD_CARD_HEIGHT,
-      isCompact: false,
+      heightRatio: fallbackSize / safeCardCap,
+      isCompact: isUltraCompact || isTightViewport,
     };
   }
 
-  const maxVisibleWidth = Math.max(220, safeStageWidth - HORIZONTAL_SAFE_INSET);
   const scale = Math.min(
     maxVisibleWidth / bounds.opaqueWidth,
-    MAX_VISIBLE_SPRITE_HEIGHT / bounds.opaqueHeight,
+    maxVisibleHeight / bounds.opaqueHeight,
   );
   const visibleWidth = bounds.opaqueWidth * scale;
   const visibleHeight = bounds.opaqueHeight * scale;
   const imgWidth = Math.round(bounds.width * scale);
   const imgHeight = Math.round(bounds.height * scale);
 
-  const isStandard = visibleHeight >= STANDARD_CARD_HEIGHT * 0.6;
-  const topPad = isStandard
-    ? Math.max(34, Math.round((STANDARD_STAGE_HEIGHT - visibleHeight) * 0.48))
-    : 34; // clears top NO.xxxx / LV.N pixel header (14..31px)
-  const bottomPad = isStandard
-    ? Math.max(24, Math.round(STANDARD_STAGE_HEIGHT - visibleHeight - topPad))
-    : 20;
-  const stageHeight = isStandard
-    ? STANDARD_STAGE_HEIGHT
-    : Math.max(260, Math.round(visibleHeight + topPad + bottomPad));
-  const infoHeight = isStandard ? STANDARD_INFO_HEIGHT : COMPACT_INFO_HEIGHT;
+  const stageHeight = Math.min(
+    maxStageHeight,
+    Math.max(240, Math.round(visibleHeight + topPad + bottomPad)),
+  );
   const cardHeight = stageHeight + infoHeight + CARD_FRAME_PADDING;
 
   const transparentBottomPx = (bounds.height - 1 - bounds.maxY) * scale;
@@ -112,7 +122,7 @@ export function computeHeroSpriteLayout(
     visibleWidth: Math.round(visibleWidth),
     visibleHeight: Math.round(visibleHeight),
     heightRatio: visibleHeight / cardHeight,
-    isCompact: !isStandard,
+    isCompact: isUltraCompact || isTightViewport,
   };
 }
 
@@ -190,6 +200,8 @@ export type AgentHeroCardProps = {
   liveStatus: 'busy' | 'idle' | 'offline';
   isNodeOffline: boolean;
   isPm?: boolean;
+  /** Available viewport height cap passed from AgentDetailDrawer scroll container (defaults to 678px). */
+  maxCardHeight?: number;
   /** Prefix for data-testid attributes (`agent-drawer` in 043 detail, `team-hero` in 028 list). */
   testIdPrefix: 'agent-drawer' | 'team-hero';
   canPickInitialPokemon?: boolean;
@@ -217,6 +229,7 @@ export function AgentHeroCard({
   liveStatus,
   isNodeOffline,
   isPm = false,
+  maxCardHeight = MAX_HERO_CARD_HEIGHT,
   testIdPrefix,
   canPickInitialPokemon = false,
   onPickInitialPokemon,
@@ -284,7 +297,8 @@ export function AgentHeroCard({
     }
   }, [pokemonSpec.src]);
 
-  const heroLayout = computeHeroSpriteLayout(spriteBounds, stageInnerWidth);
+  const heroLayout = computeHeroSpriteLayout(spriteBounds, stageInnerWidth, maxCardHeight);
+  const isUltraCompact = heroLayout.cardHeight < 560;
   const modelSummary = [agent.model, agent.reasoningEffort].filter(Boolean).join(' · ');
 
   const spriteImageEl = (
@@ -316,7 +330,7 @@ export function AgentHeroCard({
     <aside
       data-testid={testIdPrefix === 'agent-drawer' ? 'agent-drawer-progression' : 'team-hero-card'}
       data-hero-compact={heroLayout.isCompact ? 'true' : 'false'}
-      className="h-[750px] w-full self-start bg-[var(--surface-hairline)] p-[2px] dark:bg-[#3c4553]"
+      className="h-[678px] w-full self-start bg-[var(--surface-hairline)] p-[2px] dark:bg-[#3c4553]"
       style={{
         clipPath: HERO_CARD_CUT_CLIP,
         height: `${heroLayout.cardHeight}px`,
@@ -326,11 +340,11 @@ export function AgentHeroCard({
         className="flex h-full flex-col bg-[var(--surface-card)]"
         style={{ clipPath: HERO_CARD_CUT_CLIP }}
       >
-        {/* Upper GBA Scanline Sprite Stage (auto-fits opaque sprite bounds, >= 60% visible height) */}
+        {/* Upper GBA Scanline Sprite Stage (auto-fits opaque sprite bounds & viewport cap, >= 60% visible height) */}
         <div
           ref={stageRef}
           data-testid={`${testIdPrefix}-sprite-stage`}
-          className="relative isolate h-[530px] flex-none overflow-hidden [--hero-s1:var(--gba-stage-base,#EAF4FF)] [--hero-s2:#C2E1FF] [--hero-scan:rgba(111,171,228,0.15)] dark:[--hero-s1:#172641] dark:[--hero-s2:#204479] dark:[--hero-scan:rgba(124,185,255,0.06)]"
+          className="relative isolate h-[490px] flex-none overflow-hidden [--hero-s1:var(--gba-stage-base,#EAF4FF)] [--hero-s2:#C2E1FF] [--hero-scan:rgba(111,171,228,0.15)] dark:[--hero-s1:#172641] dark:[--hero-s2:#204479] dark:[--hero-scan:rgba(124,185,255,0.06)]"
           style={{
             height: `${heroLayout.stageHeight}px`,
             backgroundImage:
@@ -348,19 +362,29 @@ export function AgentHeroCard({
             aria-hidden="true"
             data-testid={`${testIdPrefix}-stage-shadow`}
             className={`pointer-events-none absolute left-1/2 h-[29px] w-[286px] -translate-x-1/2 rounded-[50%] bg-[#152d53]/15 dark:bg-[#091224]/45 ${
-              heroLayout.isCompact ? 'bottom-[14px]' : 'bottom-[19px]'
+              heroLayout.isCompact ? 'bottom-[10px]' : 'bottom-[14px]'
             }`}
           />
 
           {/* Top-corner NO.xxxx & LV.N pixel readout */}
-          <div className="pointer-events-none absolute left-[18px] right-[18px] top-[14px] z-[2] flex items-center justify-between gap-2">
-            <span className="font-pixel text-[17px] leading-none tracking-wide text-[#2055AC] dark:text-[#9CCFFF]">
+          <div
+            className={`pointer-events-none absolute left-[18px] right-[18px] z-[2] flex items-center justify-between gap-2 ${
+              isUltraCompact ? 'top-[8px]' : 'top-[14px]'
+            }`}
+          >
+            <span
+              className={`font-pixel leading-none tracking-wide text-[#2055AC] dark:text-[#9CCFFF] ${
+                isUltraCompact ? 'text-[14px]' : 'text-[17px]'
+              }`}
+            >
               {agent.avatarPokemonId == null ? 'NO.----' : `NO.${paddedDexNo}`}
             </span>
             <span
               data-testid={`${testIdPrefix}-level`}
               data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-              className={`font-pixel text-[17px] leading-none tabular-nums ${
+              className={`font-pixel leading-none tabular-nums ${
+                isUltraCompact ? 'text-[14px]' : 'text-[17px]'
+              } ${
                 progression.isMaxLevel
                   ? 'text-[var(--gba-gold-text)]'
                   : 'text-[#2055AC] dark:text-[#9CCFFF]'
@@ -435,10 +459,14 @@ export function AgentHeroCard({
           )}
         </div>
 
-        {/* Lower Compact Info Stack (216px standard, 184px when wide-sprite stage compresses whitespace) */}
+        {/* Lower Compact Info Stack (184px standard, 172px tight, 154px ultra-compact; 18px PixelExpBar & 32px buttons untouched) */}
         <div
           className={`flex flex-1 flex-col justify-between px-5 ${
-            heroLayout.isCompact ? 'pb-[12px] pt-[10px]' : 'pb-[17px] pt-[13px]'
+            isUltraCompact
+              ? 'py-[8px]'
+              : heroLayout.isCompact
+                ? 'pb-[10px] pt-[8px]'
+                : 'pb-[12px] pt-[10px]'
           }`}
         >
           {/* Row 1: Name + PM + Gold Easter-egg + Genus | Status */}
@@ -449,12 +477,18 @@ export function AgentHeroCard({
                   type="button"
                   data-testid="team-hero-open-profile-btn"
                   onClick={onOpenProfile}
-                  className="truncate text-left text-[21px] font-semibold leading-[29px] text-foreground transition-colors hover:text-primary"
+                  className={`truncate text-left font-semibold text-foreground transition-colors hover:text-primary ${
+                    isUltraCompact ? 'text-[18px] leading-[24px]' : 'text-[21px] leading-[29px]'
+                  }`}
                 >
                   {agent.name}
                 </button>
               ) : (
-                <h2 className="truncate text-[21px] font-semibold leading-[29px] text-foreground">
+                <h2
+                  className={`truncate font-semibold text-foreground ${
+                    isUltraCompact ? 'text-[18px] leading-[24px]' : 'text-[21px] leading-[29px]'
+                  }`}
+                >
                   {agent.name}
                 </h2>
               )}
@@ -516,7 +550,11 @@ export function AgentHeroCard({
           </div>
 
           {/* Row 2: Compact 2-col Facts (职能 | 引擎) */}
-          <div className="grid grid-cols-[1fr_45%] items-center gap-3 text-[14px]">
+          <div
+            className={`grid grid-cols-[1fr_45%] items-center gap-3 ${
+              isUltraCompact ? 'text-[13px] leading-[18px]' : 'text-[14px]'
+            }`}
+          >
             <div className="flex min-w-0 items-center">
               <span className="mr-3 shrink-0 text-muted-foreground">职能</span>
               <span
@@ -564,7 +602,11 @@ export function AgentHeroCard({
           </div>
 
           {/* Row 3: Compact 2-col Facts (属性 | 特性) */}
-          <div className="grid grid-cols-[1fr_45%] items-center gap-3 text-[14px]">
+          <div
+            className={`grid grid-cols-[1fr_45%] items-center gap-3 ${
+              isUltraCompact ? 'text-[13px] leading-[18px]' : 'text-[14px]'
+            }`}
+          >
             <div className="flex min-w-0 items-center">
               <span className="mr-3 shrink-0 text-muted-foreground">属性</span>
               <span

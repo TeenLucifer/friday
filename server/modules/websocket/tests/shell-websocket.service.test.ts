@@ -20,11 +20,13 @@ import {
   formatBracketedPaste,
   getManagedPtySnapshot,
   handleShellConnection,
+  isPlainShellDefaultPlaceholder,
   isUserTypingActive,
   listAllManagedPtySnapshots,
   listBusyClaudeShellSessions,
   listBusyCodexShellSessions,
   nudgeManagedPtyEnter,
+  resolvePlainShellDefaultDirectory,
   resolvePlainShellLaunch,
   subscribeManagedPtyLifecycle,
   type ClaudeSessionBusyState,
@@ -2383,6 +2385,148 @@ test('handleShellConnection cold-start falls back from stale projectPath to pers
     );
   } finally {
     console.log = origLog;
+    for (const ptyProc of spawnedPtys) ptyProc.emitExit();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v3.4.5 #7: plain shell resolves default placeholders (., ~, empty) to workbench root or homedir while rejecting explicit invalid paths', () => {
+  // Pure placeholder classifier assertions
+  for (const placeholder of [undefined, null, '', '   ', '.', './', '.\\', '~', '~/', '~\\']) {
+    assert.equal(isPlainShellDefaultPlaceholder(placeholder), true);
+  }
+  for (const explicit of ['/Users/mac/workbench', 'D:\\workbench', '~/nonexistent-sub', '../escape', '/nonexistent']) {
+    assert.equal(isPlainShellDefaultPlaceholder(explicit), false);
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-plain-shell-default-'));
+  const fakeHome = path.join(tmpRoot, 'home');
+  const fakeWorkbench = path.join(tmpRoot, 'custom-workbench');
+  const missingWorkbench = path.join(tmpRoot, 'missing-workbench');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeWorkbench, { recursive: true });
+
+  const spawnedPtys: ReturnType<typeof createFakePty>[] = [];
+  const spawnedCwds: string[] = [];
+
+  try {
+    // (1) Pure helper prefers existing workbench root, otherwise falls back to homeDir.
+    assert.equal(
+      resolvePlainShellDefaultDirectory({
+        env: { WORKSPACES_ROOT: fakeWorkbench },
+        homeDir: fakeHome,
+      }),
+      fakeWorkbench,
+    );
+    assert.equal(
+      resolvePlainShellDefaultDirectory({
+        env: { WORKSPACES_ROOT: missingWorkbench },
+        homeDir: fakeHome,
+      }),
+      fakeHome,
+    );
+
+    // (2) handleShellConnection resolves '.', '~', and '' to existing workbench root when isPlainShell=true.
+    for (const [idx, rawPath] of ['.', '~', ''].entries()) {
+      const socket = createFakeSocket();
+      handleShellConnection(socket as never, {
+        resolveProviderSessionId: () => null,
+        sessionDiscoveryEnv: { WORKSPACES_ROOT: fakeWorkbench },
+        sessionDiscoveryHomeDir: fakeHome,
+        spawnPty: ((_file: string, _args: string | string[], opts?: { cwd?: string }) => {
+          spawnedCwds.push(opts?.cwd ?? '');
+          const proc = createFakePty();
+          spawnedPtys.push(proc);
+          return proc;
+        }) as never,
+      });
+
+      socket.emit(
+        'message',
+        JSON.stringify({
+          type: 'init',
+          projectPath: rawPath,
+          terminalId: `plain-placeholder-${idx}-${Date.now()}`,
+          hasSession: false,
+          provider: 'plain-shell',
+          isPlainShell: true,
+        }),
+      );
+
+      const frames = socket.frames.map((frame) => JSON.parse(frame) as Record<string, unknown>);
+      assert.equal(frames.some((frame) => frame.type === 'error'), false);
+      assert.ok(
+        frames.some(
+          (frame) =>
+            frame.type === 'output'
+            && typeof frame.data === 'string'
+            && frame.data.includes(`Starting terminal in: ${fakeWorkbench}`),
+        ),
+      );
+    }
+    assert.deepEqual(spawnedCwds, [fakeWorkbench, fakeWorkbench, fakeWorkbench]);
+
+    // (3) When workbench root does not exist on the node, plain shell placeholder falls back to homeDir.
+    const homeSocket = createFakeSocket();
+    handleShellConnection(homeSocket as never, {
+      resolveProviderSessionId: () => null,
+      sessionDiscoveryEnv: { WORKSPACES_ROOT: missingWorkbench },
+      sessionDiscoveryHomeDir: fakeHome,
+      spawnPty: ((_file: string, _args: string | string[], opts?: { cwd?: string }) => {
+        spawnedCwds.push(opts?.cwd ?? '');
+        const proc = createFakePty();
+        spawnedPtys.push(proc);
+        return proc;
+      }) as never,
+    });
+    homeSocket.emit(
+      'message',
+      JSON.stringify({
+        type: 'init',
+        projectPath: '~',
+        terminalId: `plain-home-fallback-${Date.now()}`,
+        hasSession: false,
+        provider: 'plain-shell',
+        isPlainShell: true,
+      }),
+    );
+    assert.equal(spawnedCwds.at(-1), fakeHome);
+    assert.equal(
+      homeSocket.frames.some((frame) => (JSON.parse(frame) as Record<string, unknown>).type === 'error'),
+      false,
+    );
+
+    // (4) Explicit non-existent absolute path or traversal path STILL strictly returns Invalid project path.
+    for (const invalidPath of [path.join(tmpRoot, 'does-not-exist'), '~/does-not-exist-subdir']) {
+      const badSocket = createFakeSocket();
+      let badSpawned = 0;
+      handleShellConnection(badSocket as never, {
+        resolveProviderSessionId: () => null,
+        sessionDiscoveryEnv: { WORKSPACES_ROOT: fakeWorkbench },
+        sessionDiscoveryHomeDir: fakeHome,
+        spawnPty: (() => {
+          badSpawned += 1;
+          return createFakePty();
+        }) as never,
+      });
+      badSocket.emit(
+        'message',
+        JSON.stringify({
+          type: 'init',
+          projectPath: invalidPath,
+          terminalId: `plain-invalid-${Date.now()}`,
+          hasSession: false,
+          provider: 'plain-shell',
+          isPlainShell: true,
+        }),
+      );
+      assert.equal(badSpawned, 0);
+      assert.deepEqual(
+        badSocket.frames.map((frame) => JSON.parse(frame) as Record<string, unknown>),
+        [{ type: 'error', message: 'Invalid project path' }],
+      );
+    }
+  } finally {
     for (const ptyProc of spawnedPtys) ptyProc.emitExit();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
