@@ -45,12 +45,19 @@ describe('Dialog & ConfirmDialog viewport centering under normal and reduced mot
   test('index.css reduced-motion and popin/cursor keyframes never clobber positioning transform', () => {
     const css = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
 
-    const gbaReducedBlock = css.match(
-      /\.friday-gba-cursor,\s*\.friday-gba-step-enter[\s\S]*?\}/,
+    const mediaGbaReducedBlock = css.match(
+      /html:not\(\[data-reduced-motion='false'\]\)\s+\.friday-gba-cursor[\s\S]*?\}/,
     )?.[0];
-    expect(gbaReducedBlock).toBeTruthy();
-    expect(gbaReducedBlock).toContain('animation: none !important');
-    expect(gbaReducedBlock).not.toContain('transform: none');
+    expect(mediaGbaReducedBlock).toBeTruthy();
+    expect(mediaGbaReducedBlock).toContain('animation: none !important');
+    expect(mediaGbaReducedBlock).not.toContain('transform: none');
+
+    const userReducedBlock = css.match(
+      /html\.friday-reduced-motion\s+\.friday-gba-cursor[\s\S]*?\}/,
+    )?.[0];
+    expect(userReducedBlock).toBeTruthy();
+    expect(userReducedBlock).toContain('animation: none !important');
+    expect(userReducedBlock).not.toContain('transform: none');
 
     const popinBlock = css.match(/@keyframes friday-gba-popin\s*\{[\s\S]*?\n\s*\}/)?.[0];
     expect(popinBlock).toBeTruthy();

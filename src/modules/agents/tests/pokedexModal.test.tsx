@@ -307,3 +307,31 @@ test('PokedexPanel displays official genus/types/abilities/flavorText in detail 
   );
   assert.ok(within(detail).getByTestId('pokedex-preview-evolve-btn'));
 });
+
+test('PokedexPanel C12 + C14: renders 8-col NO.xxxx tiles, shows gold Easter-egg titles in selected summary by ID (493 创世神 / 386 外星人), and preserves search query', () => {
+  render(<PokedexPanel />);
+  const panel = screen.getByTestId('pokedex-board-panel');
+  const grid = within(panel).getByTestId('pokedex-grid');
+  assert.ok(grid.className.includes('lg:grid-cols-8'));
+  assert.ok(within(panel).getByTestId('pokedex-entry-1').textContent?.includes('NO.0001'));
+
+  const searchInput = within(panel).getByTestId('pokedex-search') as HTMLInputElement;
+  fireEvent.change(searchInput, { target: { value: '代欧奇希斯' } });
+  const deoxysTile = within(panel).getByTestId('pokedex-entry-386');
+  assert.equal(deoxysTile.textContent?.includes('外星人'), false);
+  fireEvent.click(deoxysTile);
+
+  const detail = within(panel).getByTestId('pokedex-detail-panel');
+  const scrollContainer = within(panel).getByTestId('pokedex-scroll-container');
+  assert.equal(scrollContainer.contains(detail), false);
+  assert.equal(within(detail).getByTestId('pokedex-detail-easter-egg').textContent, '外星人');
+  assert.equal(searchInput.value, '代欧奇希斯');
+
+  fireEvent.change(searchInput, { target: { value: '493' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-493'));
+  assert.equal(within(detail).getByTestId('pokedex-detail-easter-egg').textContent, '创世神');
+
+  fireEvent.change(searchInput, { target: { value: '8' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-8'));
+  assert.equal(within(detail).queryByTestId('pokedex-detail-easter-egg'), null);
+});

@@ -51,29 +51,18 @@ function QuotaWindowRow({
   const resetTooltip = countdown && resetClock ? `${countdown} · ${resetClock}` : primaryReset;
 
   return (
-    <div data-testid={`quota-window-${windowItem.id}`} className="space-y-1.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs">
-        <div className="flex items-baseline gap-2">
-          <span className="font-medium text-foreground/90">{windowItem.label}</span>
-          <span
-            data-testid={`quota-window-pct-${windowItem.id}`}
-            data-tone={tone}
-            className={`font-semibold tabular-nums ${getPercentTextClass(tone)}`}
-          >
-            剩 {clampedPercent}%
-          </span>
-        </div>
-        {primaryReset && (
-          <span
-            data-testid={`quota-window-reset-${windowItem.id}`}
-            title={resetTooltip || undefined}
-            className="text-[11px] tabular-nums text-muted-foreground"
-          >
-            {primaryReset}
-          </span>
-        )}
+    <div data-testid={`quota-window-${windowItem.id}`} className="space-y-2.5">
+      <div className="flex items-baseline justify-between gap-3 text-[14px] leading-[20px]">
+        <span className="min-w-0 truncate font-medium text-foreground/90">{windowItem.label}</span>
+        <span
+          data-testid={`quota-window-pct-${windowItem.id}`}
+          data-tone={tone}
+          className={`shrink-0 font-semibold tabular-nums ${getPercentTextClass(tone)}`}
+        >
+          剩 {clampedPercent}%
+        </span>
       </div>
-      <div className="h-2 w-full overflow-hidden bg-[var(--gba-slot)]">
+      <div className="h-[9px] w-full overflow-hidden bg-[var(--gba-slot)]">
         <div
           data-testid={`quota-window-bar-${windowItem.id}`}
           data-tone={tone}
@@ -81,6 +70,15 @@ function QuotaWindowRow({
           style={{ width: `${clampedPercent}%` }}
         />
       </div>
+      {primaryReset && (
+        <div
+          data-testid={`quota-window-reset-${windowItem.id}`}
+          title={resetTooltip || undefined}
+          className="text-[12px] leading-[17px] tabular-nums text-muted-foreground"
+        >
+          {primaryReset}
+        </div>
+      )}
     </div>
   );
 }
@@ -130,12 +128,12 @@ function ProviderQuotaCard({
       data-testid={`quota-provider-section-${itemKey}`}
       data-provider={item.provider}
       data-status={item.status}
-      className="friday-gba-card flex h-full flex-col gap-4 p-4"
+      className="friday-gba-card flex flex-col gap-6 px-[22px] py-6"
     >
-      {/* Card Header: Provider + Plan + Stale (+ optional Node Platform Badge when viewing multiple nodes) */}
-      <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-hairline)] pb-2.5">
+      {/* Card Header: 18px Provider + Plan on left, Machine / Stale inline on right */}
+      <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
+          <h2 className="text-[18px] font-semibold leading-[26px] tracking-tight text-foreground">
             {item.displayName}
           </h2>
           {item.planLabel && (
@@ -145,7 +143,16 @@ function ProviderQuotaCard({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex min-w-0 shrink-0 items-center gap-2">
+          {item.nodeName && (
+            <span
+              data-testid={`quota-node-name-${itemKey}`}
+              title={item.nodeName}
+              className="max-w-[160px] truncate text-xs text-muted-foreground"
+            >
+              {item.nodeName}
+            </span>
+          )}
           {item.stale && (
             <span
               data-testid={`quota-stale-badge-${itemKey}`}
@@ -195,7 +202,7 @@ function ProviderQuotaCard({
                         )}
                       </div>
                     )}
-                    <div className="space-y-2.5">
+                    <div className="space-y-6">
                       {group.windows.map((windowItem) => (
                         <QuotaWindowRow
                           key={windowItem.id}
@@ -342,10 +349,10 @@ export default function QuotaBoardPanel() {
       data-testid="quota-board-panel"
       className="friday-gba-page-enter flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]"
     >
-      {/* Single-row top toolbar aligned with TeamBoard / KanbanBoard */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-sm font-semibold tracking-tight text-foreground">额度</h1>
+      {/* Single-row 66px top toolbar aligned with C01 Workbench header */}
+      <header className="flex h-[66px] shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]">
+        <div className="flex min-w-0 items-center gap-3">
+          <h1 className="text-[16px] font-semibold tracking-tight text-foreground">额度</h1>
 
           <NodePillSwitcher
             selectedNodeId={normalizedActiveNodeId}
@@ -356,7 +363,7 @@ export default function QuotaBoardPanel() {
           />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2.5">
           {updatedLabel && (
             <span
               data-testid="quota-updated-at"
@@ -372,32 +379,32 @@ export default function QuotaBoardPanel() {
             title={refreshTitle}
             disabled={isRefreshing}
             onClick={() => void refresh()}
-            className="friday-gba-btn-secondary inline-flex h-7 w-7 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-50"
+            className="friday-gba-btn-secondary inline-flex h-8 w-8 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </header>
 
-      {/* Responsive full-width quota grid */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-        <div className="mx-auto max-w-[1360px]">
+      {/* 2-column 612px content-fit quota layout (1240px inner width at 1440px viewport, first card y=150px) */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[1320px] px-5 pb-9 pt-9 lg:px-10">
           {isLoading && !data ? (
             <div
               data-testid="quota-loading-skeleton"
-              className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3"
+              className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2"
             >
-              {[0, 1, 2].map((index) => (
+              {[0, 1].map((index) => (
                 <div
                   key={index}
-                  className="friday-gba-card space-y-3 p-4"
+                  className="friday-gba-card space-y-3 px-[22px] py-[18px]"
                 >
                   <div className="flex items-center justify-between">
                     <div className="h-4 w-24 animate-pulse bg-[var(--surface-active)]" />
-                    <div className="h-4 w-10 animate-pulse bg-[var(--surface-active)]" />
+                    <div className="h-4 w-16 animate-pulse bg-[var(--surface-active)]" />
                   </div>
-                  <div className="h-2 w-full animate-pulse bg-[var(--surface-active)]" />
-                  <div className="h-2 w-4/5 animate-pulse bg-[var(--surface-active)]" />
+                  <div className="h-[9px] w-full animate-pulse bg-[var(--surface-active)]" />
+                  <div className="h-[9px] w-4/5 animate-pulse bg-[var(--surface-active)]" />
                 </div>
               ))}
             </div>
@@ -428,23 +435,31 @@ export default function QuotaBoardPanel() {
               </p>
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className="space-y-5">
               {activeItems.length > 0 && (
-                <div
-                  data-testid="quota-board-grid"
-                  data-card-count={activeItems.length}
-                  className={gridClassName}
-                >
-                  {activeItems.map((item) => (
-                    <ProviderQuotaCard
-                      key={`${item.provider}:${item.nodeId}`}
-                      item={item}
-                      nowMs={nowMs}
-                      isRefreshing={isRefreshing}
-                      onRetry={() => void refresh()}
-                      showPlatformBadge={false}
-                    />
-                  ))}
+                <div className="space-y-3">
+                  <h2
+                    data-testid="quota-active-section-heading"
+                    className="flex min-h-[36px] items-center text-[18px] font-semibold tracking-tight text-foreground"
+                  >
+                    已启用
+                  </h2>
+                  <div
+                    data-testid="quota-board-grid"
+                    data-card-count={activeItems.length}
+                    className={gridClassName}
+                  >
+                    {activeItems.map((item) => (
+                      <ProviderQuotaCard
+                        key={`${item.provider}:${item.nodeId}`}
+                        item={item}
+                        nowMs={nowMs}
+                        isRefreshing={isRefreshing}
+                        onRetry={() => void refresh()}
+                        showPlatformBadge={false}
+                      />
+                    ))}
+                  </div>
                 </div>
               )}
 

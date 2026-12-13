@@ -1058,6 +1058,16 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     syncService.onSyncDelta((delta: SyncDeltaEvent) => {
       broadcastWsFrame(delta);
     });
+    syncService.blobStore.onBlobReady?.((blob) => {
+      const changedChannels = syncService.repository.findChannelIdsForBlob?.(blob.sha256) ?? [];
+      broadcastWsFrame({
+        type: 'group_chat.blob_ready',
+        sha256: blob.sha256,
+        mimeType: blob.mimeType,
+        sizeBytes: blob.sizeBytes,
+        changedChannels,
+      });
+    });
     syncService.onOpsApplied((appliedOps: SyncOpRecord[]) => {
       const selfPeerId = getNodeId();
       const deleteOps = appliedOps.filter(

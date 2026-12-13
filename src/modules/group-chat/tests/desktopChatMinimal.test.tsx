@@ -647,10 +647,13 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
     assert.equal(screen.queryByTestId('chat-header-more-change-avatar'), null);
 
-    // Member rows showcase Lv.xx (gold at Lv.100) without cluttered easter-egg badges or `· 空闲` suffix.
+    // Member rows showcase Lv.xx (gold at Lv.100) + C14 golden Easter-egg title by avatarPokemonId without `· 空闲` suffix.
     const arceusLv = screen.getByTestId('member-level-badge-local-_friday-sess-arceus');
     assert.equal(arceusLv.textContent, 'Lv.24');
-    assert.equal(screen.queryByTestId('member-easter-egg-badge-local-_friday-sess-arceus'), null);
+    const arceusEgg = screen.getByTestId('member-easter-egg-badge-local-_friday-sess-arceus');
+    assert.equal(arceusEgg.textContent, '创世神');
+    assert.ok(arceusEgg.className.includes('text-[#905800]'));
+    assert.ok(arceusEgg.className.includes('dark:text-[#FFD16A]'));
     const arceusRow = screen.getByTestId('chat-member-row-local-_friday-sess-arceus');
     assert.equal(arceusRow.textContent?.includes('空闲'), false);
 

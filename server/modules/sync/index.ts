@@ -7,7 +7,9 @@ export {
   createSyncBlobStore,
   inferMimeFromPath,
   isValidSha256,
+  MAX_SYNC_BLOB_BYTES,
   type BlobFetchPeer,
+  type BlobPushRequestOptions,
   type SyncBlobStore,
   type SyncBlobStoreOptions,
 } from '@/modules/sync/sync.blobs.js';

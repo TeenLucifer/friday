@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -222,7 +222,8 @@ describe('KanbanBoard & TaskDetailDrawer prefer live Agents state over stale tas
     );
 
     fireEvent.click(screen.getByTestId('task-summary-tab-members'));
-    const avatar = screen.getByTestId('pokemon-avatar-工程 2 号');
+    const membersSection = screen.getByTestId('drawer-members-section');
+    const avatar = within(membersSection).getByTestId('pokemon-avatar-工程 2 号');
     assert.equal(avatar.getAttribute('data-avatar-status'), 'idle');
   });
 });

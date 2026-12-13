@@ -92,6 +92,9 @@
     --gba-cta: #E4EDFF;
     --gba-warm: color-mix(in srgb, #905800 10%, #F2F4F7);
     --gba-slot: #C4CCD7;
+    --gba-exp-shell: #E3E8EF;
+    --gba-exp-track: #C4CCD7;
+    --gba-exp-divider: rgba(15, 23, 42, 0.18);
     --gba-cut: polygon(
       0 4px, 2px 4px, 2px 2px, 4px 2px, 4px 0,
       calc(100% - 4px) 0, calc(100% - 4px) 2px, calc(100% - 2px) 2px, calc(100% - 2px) 4px, 100% 4px,
@@ -175,6 +178,9 @@
     --gba-cta: rgba(37, 99, 235, 0.16);
     --gba-warm: color-mix(in srgb, #FFD16A 10%, #1E2026);
     --gba-slot: #31343D;
+    --gba-exp-shell: #101217;
+    --gba-exp-track: #495462;
+    --gba-exp-divider: rgba(16, 18, 23, 0.45);
 
     /* Nav input design tokens — dark overrides */
     --nav-input-bg: 225 11.8% 13.3% / 0.92;
@@ -211,6 +217,7 @@
 
   html, body {
     height: 100%;
+    min-height: 100%;
     margin: 0;
     padding: 0;
     /* The app shell is a fixed inset-0 container (see ProjectWorkspaceShell), so the
@@ -220,40 +227,40 @@
     overflow: hidden;
     overscroll-behavior-y: contain;
   }
-  
-  /* Root element with safe area padding for PWA */
+
+  /* Match mobile shell & composer canvas seamlessly so iOS standalone overscroll/home-indicator never reveals a mismatched seam. */
+  html.friday-mobile-shell,
+  html.friday-mobile-shell body {
+    background-color: #F4F5F7;
+  }
+
+  html.dark.friday-mobile-shell,
+  html.dark.friday-mobile-shell body {
+    background-color: #0D0F14;
+  }
+
+  /* Root element fills viewport cleanly; individual headers/footers own their own safe-area-inset-* padding. */
   #root {
-    min-height: 100vh;
+    min-height: 100%;
+    height: 100%;
     margin: 0;
     padding: 0;
     box-sizing: border-box;
   }
-  
-  /* Apply safe area padding in standalone mode */
-  @supports (padding-top: env(safe-area-inset-top)) {
-    @media (display-mode: standalone) {
-      #root {
-        padding-top: var(--safe-area-inset-top);
-        padding-left: var(--safe-area-inset-left);
-        padding-right: var(--safe-area-inset-right);
-      }
+
+  /* iOS Standalone PWA (viewport-fit=cover + black-translucent): extend html backing canvas to full physical screen height. */
+  @media (display-mode: standalone) {
+    html {
+      min-height: 100%;
+      min-height: 100lvh;
+      min-height: calc(100% + env(safe-area-inset-top));
     }
-  }
 
-  /* PWA mode detected by JavaScript - more reliable */
-  body.pwa-mode #root {
-    padding-left: var(--safe-area-inset-left);
-    padding-right: var(--safe-area-inset-right);
-    height: 100vh;
-    overflow: hidden;
-  }
-
-  /* Adjust fixed inset positioning in PWA mode */
-  body.pwa-mode .fixed.inset-0 {
-    top: var(--header-total-padding);
-    left: var(--safe-area-inset-left);
-    right: var(--safe-area-inset-right);
-    bottom: 0;
+    body,
+    #root {
+      min-height: 100%;
+      min-height: 100lvh;
+    }
   }
   
   /* Scoped transition utilities — components opt in explicitly via Tailwind classes
@@ -277,16 +284,25 @@
     transition: box-shadow 200ms ease-in-out;
   }
   
-  /* Respect reduced motion preference */
+  /* Respect reduced motion preference (OS media query OR persisted user accessibility toggle) */
   @media (prefers-reduced-motion: reduce) {
-    *,
-    ::before,
-    ::after {
+    html:not([data-reduced-motion='false']) *,
+    html:not([data-reduced-motion='false']) ::before,
+    html:not([data-reduced-motion='false']) ::after {
       animation-duration: 0.01ms !important;
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
     }
+  }
+
+  html.friday-reduced-motion *,
+  html.friday-reduced-motion ::before,
+  html.friday-reduced-motion ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -811,22 +827,38 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .friday-sprite-track-left,
-    .friday-sprite-track-right {
+    html:not([data-reduced-motion='false']) .friday-sprite-track-left,
+    html:not([data-reduced-motion='false']) .friday-sprite-track-right {
       animation: none !important;
       transform: none !important;
     }
 
     /* Never clobber positioning transforms (e.g. -translate-y-1/2) under reduced motion. */
-    .friday-gba-cursor,
-    .friday-gba-step-enter,
-    .friday-gba-page-enter,
-    .friday-gba-drawer-bottom,
-    .friday-gba-drawer-right,
-    .friday-gba-exp-fill {
+    html:not([data-reduced-motion='false']) .friday-gba-cursor,
+    html:not([data-reduced-motion='false']) .friday-gba-step-enter,
+    html:not([data-reduced-motion='false']) .friday-gba-page-enter,
+    html:not([data-reduced-motion='false']) .friday-gba-drawer-bottom,
+    html:not([data-reduced-motion='false']) .friday-gba-drawer-right,
+    html:not([data-reduced-motion='false']) .friday-gba-exp-fill {
       animation: none !important;
       transition: none !important;
     }
+  }
+
+  html.friday-reduced-motion .friday-sprite-track-left,
+  html.friday-reduced-motion .friday-sprite-track-right {
+    animation: none !important;
+    transform: none !important;
+  }
+
+  html.friday-reduced-motion .friday-gba-cursor,
+  html.friday-reduced-motion .friday-gba-step-enter,
+  html.friday-reduced-motion .friday-gba-page-enter,
+  html.friday-reduced-motion .friday-gba-drawer-bottom,
+  html.friday-reduced-motion .friday-gba-drawer-right,
+  html.friday-reduced-motion .friday-gba-exp-fill {
+    animation: none !important;
+    transition: none !important;
   }
 
   /* ============================================================================
@@ -1073,6 +1105,27 @@
 
   .friday-gba-exp-fill {
     animation: friday-gba-exp-grow 160ms steps(8, end);
+  }
+
+  /* C02: Standard 18px double-cut GBA EXP gauge (scoped strictly to EXP bars, never quota bars) */
+  .friday-gba-exp-shell {
+    background-color: var(--gba-exp-shell);
+    clip-path: var(--gba-cut-sm);
+    box-shadow: inset 0 0 0 1px var(--surface-hairline);
+  }
+
+  .friday-gba-exp-track {
+    background-color: var(--gba-exp-track);
+    clip-path: var(--gba-cut-sm);
+    box-shadow: inset 0 0 0 1px var(--surface-hairline);
+  }
+
+  .friday-gba-exp-segments {
+    background-image: repeating-linear-gradient(
+      to right,
+      transparent 0 10px,
+      var(--gba-exp-divider) 10px 12px
+    );
   }
 
   /* Pixel left Activity Rail active entry with golden ▶ cursor */

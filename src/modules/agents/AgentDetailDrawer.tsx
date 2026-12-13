@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ArrowLeftRight,
   ChevronDown,
   ChevronRight,
-  FileText,
-  MessageCircle,
-  Pencil,
+  ChevronsUpDown,
+  Ellipsis,
   RotateCcw,
   Zap,
 } from 'lucide-react';
@@ -36,11 +34,13 @@ import {
 } from '@/modules/agents/utils/agentTemplatesApi';
 import {
   getPokemonChineseName,
+  getPokemonEasterEggTitle,
   PokemonAvatar,
   PokemonAvatarPickerModal,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import * as sharedApi from '@/shared/api';
 import { api } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
@@ -50,6 +50,7 @@ import {
   isRemoteNode,
   normalizePeerId,
   toSupportedProvider,
+  withNodeApiPrefix,
   type PlatformBadge,
 } from '@/shared/nodeRouting';
 import type { SyncDeltaEvent } from '@shared/sync-contract';
@@ -58,9 +59,6 @@ import {
   LLMProviderLogo,
   PixelBusyMatrix,
   PixelExpBar,
-  PixelFolderIcon,
-  PixelTerminalIcon,
-  PokemonTypeBadge,
 } from '@/shared/ui';
 
 export type AgentDetailDrawerProps = {
@@ -75,10 +73,66 @@ export type AgentDetailDrawerProps = {
   onEditAgent?: (agent: AgentRecord) => void;
 };
 
-const DOC_TABS: ReadonlyArray<{ filename: AgentDocumentFilename; label: string }> = [
-  { filename: 'AGENTS.md', label: 'AGENTS.md' },
-  { filename: 'memory.md', label: 'memory.md' },
+const DOC_TABS: ReadonlyArray<{ filename: AgentDocumentFilename; label: string; description: string }> = [
+  { filename: 'AGENTS.md', label: 'AGENTS.md', description: '职责与指令' },
+  { filename: 'memory.md', label: 'memory.md', description: '长期记忆' },
 ];
+
+function cleanRoleParagraph(raw: string): string {
+  const lines: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('<!--') || trimmed.endsWith('-->') || trimmed === '---') {
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(trimmed)) continue;
+    const cleaned = trimmed
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^\d+\.\s+/, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .trim();
+    if (cleaned) lines.push(cleaned);
+    if (lines.join(' ').length >= 260) break;
+  }
+  return lines.join('\n').trim();
+}
+
+function extractResponsibilityFromAgentsMd(markdown: string): string {
+  const extractByHeading = (headingPattern: RegExp): string => {
+    const lines = markdown.split(/\r?\n/);
+    let capturing = false;
+    const collected: string[] = [];
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (/^#{1,3}\s+/.test(trimmed)) {
+        if (capturing) break;
+        if (headingPattern.test(trimmed)) {
+          capturing = true;
+        }
+        continue;
+      }
+      if (!capturing) continue;
+      if (!trimmed || trimmed.startsWith('<!--') || trimmed.endsWith('-->') || trimmed === '---') {
+        continue;
+      }
+      const cleaned = trimmed
+        .replace(/^[-*+]\s+/, '')
+        .replace(/^\d+\.\s+/, '')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .trim();
+      if (cleaned) collected.push(cleaned);
+      if (collected.join(' ').length >= 260) break;
+    }
+    return collected.join('\n').trim();
+  };
+
+  const personal = extractByHeading(/^#{1,3}\s+个人补充说明/);
+  const roleSection = extractByHeading(/^#{1,3}\s+(?:职能定位|职责)/);
+  if (roleSection && personal) return `${roleSection}\n${personal}`;
+  return roleSection || personal;
+}
 
 const STATUS_BADGE_META: Record<
   AgentProjectStatus,
@@ -246,6 +300,9 @@ function AgentDetailDrawerContent({
   const [sessionHistoryError, setSessionHistoryError] = useState<string | null>(null);
   const [sessionHistoryVersion, setSessionHistoryVersion] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [agentsMdResponsibility, setAgentsMdResponsibility] = useState<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [evolutionModal, setEvolutionModal] = useState<{
     evolutions: readonly PokemonEvolutionEdge[];
@@ -271,16 +328,69 @@ function AgentDetailDrawerContent({
     }
   }, [agentsCtx, liveAgentFromContext, onClose]);
 
-  // Close on Escape key (yield to nested evolution, Pokémon picker, or engine switch modal when open).
+  // Close on Escape key (yield to open FridaySelect menus, overflow menu, or nested modals).
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !evolutionModal && !pokemonPickerOpen && !switchProviderOpen) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('[data-escape-layer="friday-select"]')) return;
+      if (moreMenuOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMoreMenuOpen(false);
+        return;
+      }
+      if (!evolutionModal && !pokemonPickerOpen && !switchProviderOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [evolutionModal, onClose, pokemonPickerOpen, switchProviderOpen]);
+  }, [evolutionModal, moreMenuOpen, onClose, pokemonPickerOpen, switchProviderOpen]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return undefined;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, [moreMenuOpen]);
+
+  // Fetch agent's real AGENTS.md responsibility section when online (falls back to DB role template or explicit 待补充).
+  useEffect(() => {
+    let fetchFn: ((url: string) => Promise<Response>) | undefined;
+    try {
+      fetchFn = (sharedApi as { authenticatedFetch?: (url: string) => Promise<Response> }).authenticatedFetch;
+    } catch {
+      fetchFn = undefined;
+    }
+    if (agentNodeOffline || typeof fetchFn !== 'function') {
+      setAgentsMdResponsibility(null);
+      return undefined;
+    }
+    let cancelled = false;
+    const remoteNode = isLocalNode(nodeId, selfPeerId) ? undefined : nodeId;
+    void Promise.resolve(
+      fetchFn(
+        withNodeApiPrefix(`/api/agents/${encodeURIComponent(agent.id)}/files/AGENTS.md`, remoteNode),
+      ),
+    )
+      .then(async (response) => {
+        if (cancelled || !response?.ok) return;
+        const payload = (await response.json().catch(() => null)) as { content?: unknown } | null;
+        if (cancelled || typeof payload?.content !== 'string') return;
+        const extracted = extractResponsibilityFromAgentsMd(payload.content);
+        setAgentsMdResponsibility(extracted || null);
+      })
+      .catch(() => {
+        // Degrade cleanly to matched DB role template or explicit 待补充.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.id, agentNodeOffline, nodeId, selfPeerId]);
 
   // Lazily fetch archived engine & session history when the History tab is opened or refreshed.
   useEffect(() => {
@@ -504,7 +614,32 @@ function AgentDetailDrawerContent({
   };
 
   const paddedDexNo = String(currentPokemonId).padStart(4, '0');
-  const workspacePath = displayAgent.workspaceDir || displayAgent.launchCwd || '';
+  const easterEggTitle = getPokemonEasterEggTitle(currentPokemonId);
+  const matchedNode = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === nodeId);
+  const nodeDisplayLabel =
+    displayAgent.nodeName?.trim()
+    || matchedNode?.displayName?.trim()
+    || matchedNode?.name?.trim()
+    || (isRemoteNode(nodeId, selfPeerId) ? nodeId : '本机');
+  const matchedRoleTemplate = useMemo(() => {
+    const targetRole = (displayAgent.role || '').trim();
+    if (!targetRole) return null;
+    return (agentsCtx?.roleTemplates ?? []).find((tpl) => tpl.roleName.trim() === targetRole) ?? null;
+  }, [agentsCtx?.roleTemplates, displayAgent.role]);
+  const responsibilityText = useMemo(() => {
+    if (agentsMdResponsibility?.trim()) return agentsMdResponsibility.trim();
+    if (matchedRoleTemplate?.content?.trim()) {
+      const cleaned = cleanRoleParagraph(matchedRoleTemplate.content);
+      if (cleaned) return cleaned;
+    }
+    return null;
+  }, [agentsMdResponsibility, matchedRoleTemplate?.content]);
+  const expTooltipText = progression.isMaxLevel
+    ? `LV.${progression.level} MAX · ${progression.exp.toLocaleString('en-US')} EXP · 累计非缓存 Token：${formatCompactTokens(progression.expTokens)}`
+    : `LV.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP · 累计非缓存 Token：${formatCompactTokens(progression.expTokens)}`;
+  const partnerDiffersFromName =
+    displayAgent.avatarPokemonId != null
+    && partnerName.trim().toLowerCase() !== displayAgent.name.trim().toLowerCase();
 
   return (
     <div
@@ -520,49 +655,98 @@ function AgentDetailDrawerContent({
         data-summary-page="agent"
         className="flex h-full w-full flex-col overflow-hidden"
       >
-        {/* Full-Page Summary Top Bar */}
-        <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6">
+        {/* Full-Page Summary Top Bar (`66px` matching 043: source back link + optional offline pill + overflow menu, zero duplicate name/busy) */}
+        <header className="flex h-[66px] shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
               data-testid="agent-detail-back-btn"
               aria-label="返回"
               onClick={onClose}
-              className="friday-gba-btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-xs font-medium"
+              className="inline-flex shrink-0 items-center gap-1.5 text-[14px] font-medium text-primary transition-opacity hover:opacity-80"
             >
-              <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-              <span>返回</span>
+              <ArrowLeft className="h-4 w-4 shrink-0" />
+              <span>人员列表</span>
             </button>
-            <h2 className="truncate text-[15px] font-semibold text-foreground">
-              {displayAgent.name}
-            </h2>
-            <span
-              data-testid="agent-drawer-live-status"
-              className={`inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ${liveStatusMeta.textClass}`}
-            >
-              {liveStatus === 'busy' ? (
-                <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-              ) : (
-                <span className={`h-1.5 w-1.5 rounded-full ${liveStatusMeta.dotClass}`} />
-              )}
-              <span>{liveStatusMeta.label}</span>
-            </span>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
-            <span
-              data-testid="agent-drawer-platform-badge"
-              className="font-pixel rounded-sm bg-[var(--surface-bubble)] px-2 py-0.5 text-[10px] uppercase leading-none text-muted-foreground"
-            >
+            {agentNodeOffline && (
+              <span className="shrink-0 rounded-sm bg-[var(--surface-bubble)] px-2 py-0.5 text-[12px] font-medium text-muted-foreground">
+                离线只读
+              </span>
+            )}
+            <span data-testid="agent-drawer-platform-badge" className="sr-only">
               {platformTag}
             </span>
           </div>
+
+          {!agentNodeOffline && (onEditAgent || displayAgent.status !== 'archived') && (
+            <div ref={moreMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                data-testid="agent-detail-more-btn"
+                aria-label="更多操作"
+                aria-expanded={moreMenuOpen}
+                onClick={() => setMoreMenuOpen((prev) => !prev)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              >
+                <Ellipsis className="h-4 w-4" />
+              </button>
+              {moreMenuOpen && (
+                <div
+                  role="menu"
+                  data-testid="agent-detail-more-menu"
+                  className="friday-gba-menu friday-gba-step-enter absolute right-0 top-full z-[9500] mt-1.5 min-w-[168px] p-2.5"
+                >
+                  {onEditAgent && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        onEditAgent(displayAgent);
+                      }}
+                      className="flex min-h-[38px] w-full items-center rounded-sm px-3 text-left text-[14px] text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+                    >
+                      编辑人员
+                    </button>
+                  )}
+                  {displayAgent.status !== 'archived' && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setActionError(null);
+                        setSwitchProviderOpen(true);
+                      }}
+                      className="flex min-h-[38px] w-full items-center rounded-sm px-3 text-left text-[14px] text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+                    >
+                      切换引擎
+                    </button>
+                  )}
+                  {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setActiveTab('history');
+                        setConfirmResetOpen(true);
+                      }}
+                      className="flex min-h-[38px] w-full items-center rounded-sm px-3 text-left text-[14px] text-destructive transition-colors hover:bg-destructive/10"
+                    >
+                      重置会话
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </header>
 
         {agentNodeOffline && (
           <div
             data-testid="agent-drawer-offline-banner"
-            className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-6 py-2 text-[11px] text-muted-foreground"
+            className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-6 py-2 text-[12px] text-muted-foreground"
           >
             所属节点当前离线（离线只读），仅可查看本地镜像档案与历史单聊记录。
           </div>
@@ -572,37 +756,50 @@ function AgentDetailDrawerContent({
           <div
             data-testid="agent-drawer-action-error"
             role="alert"
-            className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-6 py-2 text-[11px] text-destructive"
+            className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-6 py-2 text-xs text-destructive"
           >
             {actionError}
           </div>
         )}
 
-        {/* Full-Page 2-Column GBA Summary Body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto grid w-full max-w-[1280px] grid-cols-1 gap-6 lg:grid-cols-[360px_minmax(0,1fr)]">
-            {/* Left Fixed Identity Stage (~360px) */}
+        {/* Full-Page 2-Column GBA Summary Body: 1240px centered, 360px left card + 62px gap + 818px right panel */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-9">
+          <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[62px] lg:grid-cols-[360px_minmax(0,1fr)]">
+            {/* Left Fixed Identity Stage (360px, 26px horizontal padding -> 308px inner width, 42px top padding -> stage y178) */}
             <aside
               data-testid="agent-drawer-progression"
-              className="friday-gba-card flex flex-col gap-4 self-start p-5"
+              className="friday-gba-card flex flex-col self-start px-[26px] pb-[26px] pt-[42px]"
             >
-              {/* NO. & LV. Header */}
+              {/* NO. & LV. Header (`16px` golden pixel font on same line) */}
               <div className="flex items-center justify-between gap-2">
-                <span className="font-pixel text-[11px] tracking-wide text-muted-foreground">
+                <span className="font-pixel text-[16px] leading-none tracking-wide text-[#905800] dark:text-[#FFD16A]">
                   {displayAgent.avatarPokemonId == null ? 'NO.----' : `NO.${paddedDexNo}`}
                 </span>
                 <span
                   data-testid="agent-drawer-level"
                   data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                  className="font-pixel text-[11px] leading-none tabular-nums text-amber-600 dark:text-amber-300"
+                  className="font-pixel text-[16px] leading-none tabular-nums text-[#905800] dark:text-[#FFD16A]"
                 >
                   LV.{progression.level}
                   {progression.isMaxLevel ? ' MAX' : ''}
                 </span>
               </div>
 
-              {/* Sprite Stage + Name + Genus-only Subtitle */}
-              <div className="flex flex-col items-center gap-2.5 py-2 text-center">
+              {/* 308×187 GBA Scanline Sprite Stage (3px base + 2px stripe, cut corners, 158px centered crisp sprite) */}
+              <div
+                data-testid="agent-drawer-sprite-stage"
+                className="relative mb-4 mt-[18px] grid h-[187px] w-full place-items-center [--stage-base:#F2F4F7] [--stage-stripe:#E9F2FF] dark:[--stage-base:#1E2026] dark:[--stage-stripe:color-mix(in_srgb,#2563EB_8%,#1E2026)]"
+                style={{
+                  clipPath: 'var(--gba-cut)',
+                  backgroundImage:
+                    'repeating-linear-gradient(0deg, var(--stage-base) 0px, var(--stage-base) 3px, var(--stage-stripe) 3px, var(--stage-stripe) 5px)',
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute bottom-4 h-3 w-[106px] bg-black/15 dark:bg-black/35"
+                  style={{ clipPath: 'var(--gba-cut-sm)' }}
+                />
                 {canPickInitialPokemon ? (
                   <button
                     type="button"
@@ -610,7 +807,7 @@ function AgentDetailDrawerContent({
                     aria-label="选择伙伴宝可梦"
                     title="点击选择伙伴宝可梦"
                     onClick={() => setPokemonPickerOpen(true)}
-                    className="relative cursor-pointer rounded-sm p-1 ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
+                    className="relative z-[1] cursor-pointer rounded-sm p-1 ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
                   >
                     <PokemonAvatar
                       taskId={displayAgent.id}
@@ -618,16 +815,16 @@ function AgentDetailDrawerContent({
                       sessionId={displayAgent.sessionId}
                       label={displayAgent.name}
                       spec={pokemonSpec}
-                      size="lg"
-                      boxClassName="h-20 w-20"
-                      status={liveStatus}
+                      size="xl"
+                      boxClassName="h-[158px] w-[158px]"
+                      status={liveStatus === 'offline' ? 'offline' : null}
                     />
                   </button>
                 ) : (
                   <div
                     data-testid="agent-detail-avatar"
                     title={partnerName}
-                    className={`relative ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
+                    className={`relative z-[1] ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
                   >
                     <PokemonAvatar
                       taskId={displayAgent.id}
@@ -635,27 +832,47 @@ function AgentDetailDrawerContent({
                       sessionId={displayAgent.sessionId}
                       label={displayAgent.name}
                       spec={pokemonSpec}
-                      size="lg"
-                      boxClassName="h-20 w-20"
-                      status={liveStatus}
+                      size="xl"
+                      boxClassName="h-[158px] w-[158px]"
+                      status={liveStatus === 'offline' ? 'offline' : null}
                     />
                   </div>
                 )}
+              </div>
 
-                <div className="space-y-1">
-                  <div
-                    data-testid="agent-drawer-partner-name"
-                    className="text-base font-semibold text-foreground"
-                  >
-                    {displayAgent.avatarPokemonId == null ? '未选定伙伴宝可梦' : partnerName}
-                  </div>
-                  {partnerDexMeta?.genus && (
-                    <div
-                      data-testid="agent-drawer-pokemon-genus"
-                      className="text-xs text-muted-foreground"
+              {/* Left-aligned Name (20px) + C14 Easter-egg Gold Title (14px) + Genus (13px) */}
+              <div className="text-left">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <h2 className="truncate text-[20px] font-semibold leading-snug text-foreground">
+                    {displayAgent.name}
+                  </h2>
+                  {easterEggTitle && (
+                    <span
+                      data-testid="agent-drawer-easter-egg"
+                      className="shrink-0 text-[14px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
                     >
+                      {easterEggTitle}
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[13px] text-muted-foreground">
+                  {displayAgent.avatarPokemonId == null ? (
+                    <span data-testid="agent-drawer-partner-name">未选定伙伴宝可梦</span>
+                  ) : partnerDiffersFromName ? (
+                    <span data-testid="agent-drawer-partner-name">{partnerName}</span>
+                  ) : (
+                    <span data-testid="agent-drawer-partner-name" className="sr-only">
+                      {partnerName}
+                    </span>
+                  )}
+                  {partnerDiffersFromName && partnerDexMeta?.genus && (
+                    <span aria-hidden="true" className="opacity-50">·</span>
+                  )}
+                  {partnerDexMeta?.genus && (
+                    <span data-testid="agent-drawer-pokemon-genus">
                       {partnerDexMeta.genus}
-                    </div>
+                    </span>
                   )}
                 </div>
 
@@ -664,7 +881,7 @@ function AgentDetailDrawerContent({
                     type="button"
                     data-testid="agent-drawer-pick-pokemon-btn"
                     onClick={() => setPokemonPickerOpen(true)}
-                    className="friday-gba-btn-secondary inline-flex h-7 items-center px-2.5 text-[11px] font-medium text-primary"
+                    className="friday-gba-btn-secondary mt-2 inline-flex h-7 items-center px-2.5 text-[12px] font-medium text-primary"
                   >
                     选择伙伴宝可梦
                   </button>
@@ -680,88 +897,110 @@ function AgentDetailDrawerContent({
                         previewOnly: false,
                       })
                     }
-                    className="animate-pulse inline-flex h-7 items-center gap-1 rounded-sm bg-amber-400 px-3 text-[11px] font-bold text-slate-950 transition-colors hover:bg-amber-300"
+                    className="animate-pulse mt-2 inline-flex h-8 items-center gap-1 rounded-sm bg-amber-400 px-3 text-[12px] font-bold text-slate-950 transition-colors hover:bg-amber-300"
                   >
-                    <Zap className="h-3 w-3" />
+                    <Zap className="h-3.5 w-3.5" />
                     <span>立即进化</span>
                   </button>
                 )}
               </div>
 
-              {/* 2×2 Capability Grid: 职能 / 引擎 / 属性 / 特性 */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
-                  <div className="text-[10px] text-muted-foreground">职能</div>
+              {/* Dedicated 42px Status Row (4-dot PixelBusyMatrix moved here cleanly) */}
+              <div className="mt-2.5 flex min-h-[42px] items-center justify-between gap-2 border-y border-[var(--surface-hairline)] text-[14px]">
+                <span className="text-muted-foreground">状态</span>
+                <span
+                  data-testid="agent-drawer-live-status"
+                  className={`inline-flex items-center gap-2 font-medium ${
+                    liveStatus === 'busy'
+                      ? 'text-foreground'
+                      : liveStatusMeta.textClass
+                  }`}
+                >
+                  {liveStatus === 'busy' && (
+                    <PixelBusyMatrix className="h-[14px] w-[14px] shrink-0" />
+                  )}
+                  <span>{agentNodeOffline ? '节点离线' : liveStatusMeta.label}</span>
+                </span>
+              </div>
+
+              {/* 2×2 Capability Grid (150×60px each, gap 8px, label 13px / value 14px, plain text types, inline engine switch) */}
+              <div className="my-3.5 grid grid-cols-2 gap-2">
+                <div
+                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
+                  style={{ clipPath: 'var(--gba-cut-sm)' }}
+                >
+                  <div className="text-[13px] leading-tight text-muted-foreground">职能</div>
                   <div
                     data-testid="agent-drawer-role-badge"
-                    className="mt-1 truncate text-xs font-medium text-foreground"
+                    className="mt-1 truncate text-[14px] font-medium leading-tight text-foreground"
                   >
                     {displayAgent.role || '成员'}
                   </div>
                 </div>
 
-                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-[10px] text-muted-foreground">引擎</span>
+                <div
+                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
+                  style={{ clipPath: 'var(--gba-cut-sm)' }}
+                >
+                  <div className="text-[13px] leading-tight text-muted-foreground">引擎</div>
+                  <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
+                    <span
+                      data-testid="agent-drawer-provider-badge"
+                      className="truncate text-[14px] font-medium leading-tight text-foreground"
+                    >
+                      {displayAgent.provider || 'agy'}
+                    </span>
                     {displayAgent.status !== 'archived' && (
                       <button
                         type="button"
                         data-testid="agent-drawer-switch-provider-btn"
                         disabled={agentNodeOffline}
+                        aria-label="切换底层引擎"
                         title={agentNodeOffline ? '节点离线不可切换' : '切换底层 CLI 引擎'}
                         onClick={() => {
                           setActionError(null);
                           setSwitchProviderOpen(true);
                         }}
-                        className="inline-flex items-center gap-0.5 text-[10px] font-medium text-primary transition-colors hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex shrink-0 items-center text-muted-foreground transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
-                        <span>切换</span>
+                        <ChevronsUpDown className="h-3.5 w-3.5" />
                       </button>
                     )}
-                  </div>
-                  <div
-                    data-testid="agent-drawer-provider-badge"
-                    className="mt-1 inline-flex max-w-full items-center gap-1.5 font-mono text-xs text-foreground"
-                  >
-                    <LLMProviderLogo
-                      provider={toSupportedProvider(displayAgent.provider)}
-                      className="h-3.5 w-3.5 shrink-0"
-                    />
-                    <span className="truncate">{displayAgent.provider || 'agy'}</span>
                   </div>
                   {(displayAgent.model || displayAgent.reasoningEffort) && (
                     <div
                       data-testid="agent-drawer-model-badge"
                       title={[displayAgent.model, displayAgent.reasoningEffort].filter(Boolean).join(' · ')}
-                      className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground"
+                      className="mt-0.5 truncate font-mono text-[11px] leading-tight text-muted-foreground"
                     >
                       {[displayAgent.model, displayAgent.reasoningEffort].filter(Boolean).join(' · ')}
                     </div>
                   )}
                 </div>
 
-                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
-                  <div className="text-[10px] text-muted-foreground">属性</div>
+                <div
+                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
+                  style={{ clipPath: 'var(--gba-cut-sm)' }}
+                >
+                  <div className="text-[13px] leading-tight text-muted-foreground">属性</div>
                   <div
                     data-testid="agent-drawer-pokemon-types"
-                    className="mt-1 flex flex-wrap items-center gap-1"
+                    className="mt-1 truncate text-[14px] font-medium leading-tight text-foreground"
                   >
-                    {partnerDexMeta && partnerDexMeta.types.length > 0 ? (
-                      partnerDexMeta.types.map((type) => (
-                        <PokemonTypeBadge key={type} type={type} />
-                      ))
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
+                    {partnerDexMeta && partnerDexMeta.types.length > 0
+                      ? partnerDexMeta.types.join(' / ')
+                      : '—'}
                   </div>
                 </div>
 
-                <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
-                  <div className="text-[10px] text-muted-foreground">特性</div>
+                <div
+                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
+                  style={{ clipPath: 'var(--gba-cut-sm)' }}
+                >
+                  <div className="text-[13px] leading-tight text-muted-foreground">特性</div>
                   <div
                     data-testid="agent-drawer-pokemon-abilities"
-                    className="mt-1 truncate text-xs text-foreground"
+                    className="mt-1 truncate text-[14px] font-medium leading-tight text-foreground"
                     title={partnerDexMeta?.abilities.join(' / ') || undefined}
                   >
                     {partnerDexMeta && partnerDexMeta.abilities.length > 0
@@ -771,41 +1010,38 @@ function AgentDetailDrawerContent({
                 </div>
               </div>
 
-              {/* GBA Segmented EXP Gauge & Readout */}
-              <div className="space-y-1.5">
-                <div
-                  data-testid="agent-drawer-exp-bar"
-                  aria-label="伙伴经验进度"
-                  aria-valuenow={progression.levelProgressPct}
-                >
-                  <PixelExpBar
-                    progress={progression.levelProgressPct}
-                    isMaxLevel={progression.isMaxLevel}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums text-muted-foreground">
-                  <span data-testid="agent-drawer-exp-summary">
-                    {progression.isMaxLevel
-                      ? `MAX · ${progression.exp.toLocaleString('en-US')} EXP`
-                      : `${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`}
-                  </span>
-                  <span data-testid="agent-drawer-exp-tokens">
-                    累计非缓存 Token：{formatCompactTokens(progression.expTokens)}
-                  </span>
-                </div>
+              {/* Standard GBA EXP Gauge (exact numbers in tooltip + sr-only readouts) */}
+              <div
+                data-testid="agent-drawer-exp-bar"
+                aria-label="伙伴经验进度"
+                aria-valuenow={progression.levelProgressPct}
+                title={expTooltipText}
+                className="my-1.5 w-full"
+              >
+                <PixelExpBar
+                  progress={progression.levelProgressPct}
+                  isMaxLevel={progression.isMaxLevel}
+                />
+                <span data-testid="agent-drawer-exp-summary" className="sr-only">
+                  {progression.isMaxLevel
+                    ? `MAX · ${progression.exp.toLocaleString('en-US')} EXP`
+                    : `${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`}
+                </span>
+                <span data-testid="agent-drawer-exp-tokens" className="sr-only">
+                  累计非缓存 Token：{formatCompactTokens(progression.expTokens)}
+                </span>
               </div>
 
-              {/* Bottom 4 Quick Actions */}
-              <div className="grid grid-cols-2 gap-2 pt-1">
+              {/* Bottom 2×2 Quick Actions (149×40px, gap 10px: 发起单聊/终端 + 目录/编辑) */}
+              <div className="mt-4 grid grid-cols-2 gap-[10px]">
                 {onOpenDm && (
                   <button
                     type="button"
                     data-testid="agent-drawer-action-dm"
                     title={agentNodeOffline ? '查看历史单聊记录（离线只读）' : '发起单聊'}
                     onClick={() => onOpenDm(displayAgent)}
-                    className="friday-gba-btn-primary col-span-2 inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium"
+                    className="friday-gba-btn-primary inline-flex h-10 items-center justify-center text-[14px] font-medium"
                   >
-                    <MessageCircle className="h-3.5 w-3.5" />
                     <span>{agentNodeOffline ? '单聊历史' : '发起单聊'}</span>
                   </button>
                 )}
@@ -816,24 +1052,22 @@ function AgentDetailDrawerContent({
                   title={agentNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
                   onClick={() => onOpenTerminal(displayAgent)}
                   className={`${
-                    onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary col-span-2'
-                  } inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45`}
+                    onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary'
+                  } inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45`}
                 >
-                  <PixelTerminalIcon className="h-3.5 w-3.5" />
                   <span>终端</span>
                 </button>
                 <button
                   type="button"
                   data-testid="agent-drawer-action-workspace"
                   disabled={agentNodeOffline}
-                  title={agentNodeOffline ? '所属节点离线，无法访问远端目录' : '打开工作目录'}
+                  title={agentNodeOffline ? '所属节点离线，无法访问远端目录' : (displayAgent.workspaceDir || displayAgent.launchCwd || '打开工作目录')}
                   onClick={() => {
                     onOpenWorkspace(displayAgent);
                     onClose();
                   }}
-                  className="friday-gba-btn-secondary inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                  className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  <PixelFolderIcon className="h-3.5 w-3.5" />
                   <span>目录</span>
                 </button>
                 {onEditAgent && (
@@ -843,21 +1077,20 @@ function AgentDetailDrawerContent({
                     disabled={agentNodeOffline}
                     title={agentNodeOffline ? '所属节点离线，暂不支持编辑' : '编辑人员'}
                     onClick={() => onEditAgent(displayAgent)}
-                    className="friday-gba-btn-secondary col-span-2 inline-flex h-8 items-center justify-center gap-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                    className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <Pencil className="h-3 w-3" />
                     <span>编辑</span>
                   </button>
                 )}
               </div>
             </aside>
 
-            {/* Right 3-Tab Summary Content: 档案 | 项目 | 记录 */}
-            <div className="flex min-w-0 flex-col gap-4">
+            {/* Right 3-Tab Summary Content (818px): 档案 | 项目 | 记录 */}
+            <div className="flex min-w-0 flex-col">
               <div
                 role="tablist"
                 aria-label="人员档案页签"
-                className="flex items-center gap-1 border-b border-[var(--surface-hairline)]"
+                className="flex min-h-[51px] items-center gap-[26px] border-b border-[var(--surface-hairline)]"
               >
                 {(
                   [
@@ -875,15 +1108,15 @@ function AgentDetailDrawerContent({
                       aria-selected={isActive}
                       data-testid={`agent-summary-tab-${tab.id}`}
                       onClick={() => setActiveTab(tab.id)}
-                      className={`inline-flex h-9 items-center gap-1.5 border-b-2 px-3.5 text-xs font-medium transition-colors ${
+                      className={`relative inline-flex h-[51px] items-center gap-1.5 text-[15px] transition-colors ${
                         isActive
-                          ? 'border-primary text-foreground'
-                          : 'border-transparent text-muted-foreground hover:text-foreground'
+                          ? 'font-semibold text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[3px] after:bg-primary'
+                          : 'font-normal text-muted-foreground hover:text-foreground'
                       }`}
                     >
                       <span>{tab.label}</span>
                       {'count' in tab && tab.count > 0 && (
-                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                        <span className="text-[12px] tabular-nums text-muted-foreground">
                           {tab.count}
                         </span>
                       )}
@@ -892,21 +1125,33 @@ function AgentDetailDrawerContent({
                 })}
               </div>
 
-              {/* Tab 1: 档案 */}
+              {/* Tab 1: 档案 (C08: 职责介绍 18px + right-aligned node name 13px + 15/27 real body + 818×49 personal docs list) */}
               {activeTab === 'profile' && (
-                <div className="space-y-4 text-xs">
-                  {workspacePath && (
-                    <section className="friday-gba-card space-y-1.5 p-4">
-                      <h3 className="text-[11px] font-semibold text-muted-foreground">工作目录</h3>
-                      <p className="break-all font-mono text-xs text-foreground/90">
-                        {workspacePath}
-                      </p>
-                    </section>
-                  )}
+                <div className="space-y-6 py-5">
+                  <section data-testid="agent-drawer-responsibility-section" className="space-y-2.5">
+                    <div className="flex min-h-[36px] items-baseline justify-between gap-3">
+                      <h3 className="text-[18px] font-semibold leading-9 text-foreground">
+                        职责介绍
+                      </h3>
+                      <span className="shrink-0 text-[13px] text-muted-foreground">
+                        {nodeDisplayLabel}
+                      </span>
+                    </div>
+                    <p
+                      data-testid="agent-drawer-responsibility-body"
+                      className={`whitespace-pre-line text-[15px] leading-[27px] ${
+                        responsibilityText ? 'text-foreground/90' : 'text-muted-foreground/75'
+                      }`}
+                    >
+                      {responsibilityText ?? '待补充'}
+                    </p>
+                  </section>
 
-                  <section data-testid="agent-drawer-docs-section" className="space-y-2.5">
-                    <h3 className="text-[11px] font-semibold text-muted-foreground">个人文档</h3>
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <section data-testid="agent-drawer-docs-section" className="space-y-1">
+                    <h3 className="min-h-[36px] text-[18px] font-semibold leading-9 text-foreground">
+                      个人文档
+                    </h3>
+                    <div className="divide-y divide-[var(--surface-hairline)]">
                       {DOC_TABS.map((tab) => (
                         <button
                           key={tab.filename}
@@ -915,10 +1160,13 @@ function AgentDetailDrawerContent({
                           disabled={agentNodeOffline}
                           title={agentNodeOffline ? '所属节点离线，无法读取远端文档' : `打开 ${tab.label}`}
                           onClick={() => onOpenFile?.(displayAgent, tab.filename)}
-                          className="friday-gba-card flex items-center gap-2 px-3.5 py-3 text-left font-mono text-xs text-foreground transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+                          className="flex min-h-[49px] w-full items-center justify-between gap-3 px-1.5 text-left text-[14.5px] text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
                         >
-                          <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                          <span className="truncate">{tab.label}</span>
+                          <span className="truncate font-mono">{tab.label}</span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[13px] text-muted-foreground">
+                            <span>{tab.description}</span>
+                            <ChevronRight className="h-4 w-4" />
+                          </span>
                         </button>
                       ))}
                     </div>
@@ -928,7 +1176,7 @@ function AgentDetailDrawerContent({
 
               {/* Tab 2: 项目 */}
               {activeTab === 'projects' && (
-                <div className="space-y-5 text-xs">
+                <div className="space-y-5 py-5 text-xs">
                   <section data-testid="agent-drawer-active-projects" className="space-y-2.5">
                     <div className="flex items-center gap-2">
                       <h3 className="text-[11px] font-semibold text-muted-foreground">活跃项目</h3>
@@ -1047,7 +1295,7 @@ function AgentDetailDrawerContent({
 
               {/* Tab 3: 记录 */}
               {activeTab === 'history' && (
-                <div className="space-y-5 text-xs">
+                <div className="space-y-5 py-5 text-xs">
                   <section data-testid="agent-drawer-session-history" className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="text-[11px] font-semibold text-muted-foreground">

@@ -263,8 +263,9 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to canonical a
   assert.ok(closeCall);
   assert.equal(closeCall[0], '/api/nodes/node-e2e-beta/proxy/api/tasks/same-id-proj/close');
 
-  // B01: 2-step delete must pass target nodeId = "node-e2e-beta".
+  // B01: 2-step delete (inside ⋯ overflow menu) must pass target nodeId = "node-e2e-beta".
   fireEvent.click(within(screen.getByTestId('drawer-close-confirm')).getByRole('button', { name: '取消' }));
+  fireEvent.click(screen.getByTestId('task-detail-more-btn'));
   fireEvent.click(screen.getByTestId('drawer-delete-task-btn'));
   fireEvent.click(screen.getByTestId('drawer-delete-confirm-btn'));
 
@@ -357,7 +358,8 @@ test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer
   assert.ok(gammaOption.textContent?.includes('星期五 (Linux 节点 C)'));
   fireEvent.keyDown(document, { key: 'Escape' });
 
-  // B17: Subtask assignee select encodes composite nodeId:agentId and distinguishes B vs C (inside 进度 tab).
+  // P0-2 + B17: Subtask assignee select strictly lists ONLY bound project members (A & B), NEVER unbound Node C,
+  // encodes composite nodeId:agentId, and distinguishes duplicate 星期五 with distinct machine labels.
   fireEvent.click(screen.getByTestId('task-summary-tab-progress'));
   const subAssigneeTrigger = screen.getByTestId('drawer-subtask-assignee-sub-cross-1');
   assert.equal(subAssigneeTrigger.getAttribute('data-value'), 'node-e2e-beta:_friday');
@@ -365,16 +367,20 @@ test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer
 
   fireEvent.click(subAssigneeTrigger);
   const subAssigneeMenu = screen.getByTestId('drawer-subtask-assignee-sub-cross-1-menu');
-  const gammaAssigneeOption = within(subAssigneeMenu).getByTestId(
-    'drawer-subtask-assignee-sub-cross-1-option-node-e2e-gamma:_friday',
+  assert.equal(
+    within(subAssigneeMenu).queryByTestId('drawer-subtask-assignee-sub-cross-1-option-node-e2e-gamma:_friday'),
+    null,
   );
-  assert.ok(gammaAssigneeOption.textContent?.includes('星期五 (Linux 节点 C)'));
-  fireEvent.click(gammaAssigneeOption);
+  const alphaAssigneeOption = within(subAssigneeMenu).getByTestId(
+    `drawer-subtask-assignee-sub-cross-1-option-${PEER_ALPHA}:_friday`,
+  );
+  assert.ok(alphaAssigneeOption.textContent?.includes('星期五 (MacBook A)'));
+  fireEvent.click(alphaAssigneeOption);
 
   await waitFor(() => {
     assert.deepEqual(mockUpdateTask.mock.calls.at(-1), [
       'sub-cross-1',
-      { assigneeAgentId: '_friday', assigneeNodeId: 'node-e2e-gamma' },
+      { assigneeAgentId: '_friday', assigneeNodeId: PEER_ALPHA },
     ]);
   });
 
@@ -611,5 +617,6 @@ test('v3 offline read-only: TaskDetailDrawer displays offline banner, disables m
   );
   // Write controls disabled when owner peer is offline.
   assert.equal((screen.getByTestId('drawer-close-project-btn') as HTMLButtonElement).disabled, true);
+  fireEvent.click(screen.getByTestId('task-detail-more-btn'));
   assert.equal((screen.getByTestId('drawer-delete-task-btn') as HTMLButtonElement).disabled, true);
 });

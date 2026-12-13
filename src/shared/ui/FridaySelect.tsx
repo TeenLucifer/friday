@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
@@ -24,7 +24,9 @@ export type FridaySelectProps = {
   disabled?: boolean;
   /** When true, automatically expands the portaled listbox on mount (e.g. one-click add-member picker). */
   defaultOpen?: boolean;
-  size?: 'xs' | 'sm' | 'md'; // xs: h-6 text-[11px], sm: h-7 text-xs, md: h-8 text-xs
+  size?: 'xs' | 'sm' | 'md' | 'lg'; // xs: h-6 text-[11px], sm: h-7 text-xs, md: h-8 text-xs, lg: h-10 text-[14px] (42px options)
+  /** Optional upper bound (px) for the portaled menu before clamping to viewport space (default 280). Never override max-height via `!max-h-*` in menuClassName. */
+  menuMaxHeight?: number;
   className?: string;
   menuClassName?: string;
   id?: string;
@@ -40,25 +42,51 @@ const SIZE_CLASSES: Record<NonNullable<FridaySelectProps['size']>, string> = {
   xs: 'h-6 gap-1 px-2 text-[11px]',
   sm: 'h-7 gap-1.5 px-2.5 text-xs',
   md: 'h-8 gap-1.5 px-2.5 text-xs',
+  lg: 'h-10 gap-2 px-3 text-[14px]',
 };
 
 const OPTION_TEXT_CLASSES: Record<NonNullable<FridaySelectProps['size']>, string> = {
   xs: 'px-2 py-1 text-[11px]',
   sm: 'px-2.5 py-1.5 text-xs',
   md: 'px-2.5 py-1.5 text-xs',
+  lg: 'min-h-[42px] px-3 py-2 text-[14px]',
 };
 
 const MENU_MAX_HEIGHT = 280;
 const MENU_GAP = 4;
 const VIEWPORT_MARGIN = 8;
+/** Must sit above top-level modals (e.g. Settings z-[9999]) so portaled options are never occluded. */
+const DEFAULT_SELECT_PORTAL_Z_INDEX = 10050;
+
+function resolveSelectPortalZIndex(triggerEl: HTMLElement | null): number {
+  if (!triggerEl || typeof window === 'undefined') {
+    return DEFAULT_SELECT_PORTAL_Z_INDEX;
+  }
+  let highestAncestorZ = 0;
+  let cursor: HTMLElement | null = triggerEl;
+  while (cursor && cursor !== document.body && cursor !== document.documentElement) {
+    const rawZ = window.getComputedStyle(cursor).zIndex || cursor.style.zIndex;
+    const parsedZ = Number.parseInt(rawZ, 10);
+    if (Number.isFinite(parsedZ) && parsedZ > highestAncestorZ) {
+      highestAncestorZ = parsedZ;
+    }
+    cursor = cursor.parentElement;
+  }
+  return Math.max(DEFAULT_SELECT_PORTAL_Z_INDEX, highestAncestorZ + 50);
+}
 
 function computeMenuPlacement(
   triggerEl: HTMLElement | null,
   options: readonly FridaySelectOption[],
-  measuredMenuHeight?: number,
+  size: NonNullable<FridaySelectProps['size']>,
+  measuredContentHeight?: number,
+  menuMaxHeight: number = MENU_MAX_HEIGHT,
+  measuredContentWidth?: number,
 ): MenuPlacement {
   const hasRichContent = options.some((opt) => Boolean(opt.group || opt.badge || opt.icon));
   const preferredMinWidth = hasRichContent ? 236 : 96;
+  const portalZIndex = resolveSelectPortalZIndex(triggerEl);
+  const resolvedCap = Math.max(96, Math.round(menuMaxHeight));
 
   if (!triggerEl || typeof window === 'undefined') {
     return {
@@ -68,8 +96,8 @@ function computeMenuPlacement(
         top: 0,
         left: 0,
         minWidth: Math.max(120, preferredMinWidth),
-        maxHeight: MENU_MAX_HEIGHT,
-        zIndex: 9950,
+        maxHeight: resolvedCap,
+        zIndex: portalZIndex,
       },
     };
   }
@@ -86,48 +114,61 @@ function computeMenuPlacement(
     }
     prevGroup = grp;
   }
-  const estimatedHeight = Math.min(
-    MENU_MAX_HEIGHT,
-    measuredMenuHeight && measuredMenuHeight > 0
-      ? measuredMenuHeight
-      : Math.max(36, options.length * 30 + groupHeaderCount * 24 + 10),
+  const estimatedRowHeight = size === 'lg' ? 42 : 34;
+  const naturalContentHeight =
+    measuredContentHeight && measuredContentHeight > 0
+      ? measuredContentHeight
+      : Math.max(40, options.length * estimatedRowHeight + groupHeaderCount * 26 + 18);
+  const desiredHeight = Math.min(resolvedCap, naturalContentHeight);
+
+  const availableBelow = Math.max(0, viewportHeight - rect.bottom - MENU_GAP - VIEWPORT_MARGIN);
+  const availableAbove = Math.max(0, rect.top - MENU_GAP - VIEWPORT_MARGIN);
+  const shouldFlipUp = availableBelow < desiredHeight && availableAbove > availableBelow;
+
+  const viewportMaxWidth = Math.max(120, viewportWidth - VIEWPORT_MARGIN * 2);
+  const minWidth = Math.min(Math.max(rect.width, preferredMinWidth), viewportMaxWidth);
+  const effectiveWidth = Math.min(
+    viewportMaxWidth,
+    Math.max(minWidth, measuredContentWidth && measuredContentWidth > 0 ? measuredContentWidth : minWidth),
   );
-
-  const spaceBelow = viewportHeight - rect.bottom - VIEWPORT_MARGIN;
-  const spaceAbove = rect.top - VIEWPORT_MARGIN;
-  const shouldFlipUp = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
-
-  const minWidth = Math.max(rect.width, preferredMinWidth);
-  const maxAllowedLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - minWidth - VIEWPORT_MARGIN);
+  const maxAllowedLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - VIEWPORT_MARGIN - effectiveWidth);
   const left = Math.max(VIEWPORT_MARGIN, Math.min(rect.left, maxAllowedLeft));
+  const maxWidth = Math.max(minWidth, viewportWidth - VIEWPORT_MARGIN - left);
 
   if (shouldFlipUp) {
-    const maxHeight = Math.min(MENU_MAX_HEIGHT, Math.max(96, spaceAbove - MENU_GAP));
+    const bottom = Math.max(VIEWPORT_MARGIN, viewportHeight - rect.top + MENU_GAP);
+    const maxViewportHeight = Math.max(48, viewportHeight - bottom - VIEWPORT_MARGIN);
+    const maxHeight = Math.min(resolvedCap, maxViewportHeight);
     return {
       placement: 'top',
       style: {
         position: 'fixed',
-        bottom: Math.max(VIEWPORT_MARGIN, viewportHeight - rect.top + MENU_GAP),
+        bottom,
         left,
         minWidth,
-        maxWidth: Math.max(minWidth, viewportWidth - VIEWPORT_MARGIN * 2),
+        maxWidth,
         maxHeight,
-        zIndex: 9950,
+        zIndex: portalZIndex,
       },
     };
   }
 
-  const maxHeight = Math.min(MENU_MAX_HEIGHT, Math.max(96, spaceBelow - MENU_GAP));
+  const top = Math.max(
+    VIEWPORT_MARGIN,
+    Math.min(rect.bottom + MENU_GAP, Math.max(VIEWPORT_MARGIN, viewportHeight - VIEWPORT_MARGIN - 48)),
+  );
+  const maxViewportHeight = Math.max(48, viewportHeight - top - VIEWPORT_MARGIN);
+  const maxHeight = Math.min(resolvedCap, maxViewportHeight);
   return {
     placement: 'bottom',
     style: {
       position: 'fixed',
-      top: rect.bottom + MENU_GAP,
+      top,
       left,
       minWidth,
-      maxWidth: Math.max(minWidth, viewportWidth - VIEWPORT_MARGIN * 2),
+      maxWidth,
       maxHeight,
-      zIndex: 9950,
+      zIndex: portalZIndex,
     },
   };
 }
@@ -158,6 +199,7 @@ export function FridaySelect({
   disabled = false,
   defaultOpen = false,
   size = 'sm',
+  menuMaxHeight = MENU_MAX_HEIGHT,
   className = '',
   menuClassName = '',
   id,
@@ -166,6 +208,7 @@ export function FridaySelect({
   const listboxId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const shouldScrollHighlightedRef = useRef(Boolean(defaultOpen && !disabled));
   const [open, setOpen] = useState(() => Boolean(defaultOpen && !disabled));
   const [highlightedIndex, setHighlightedIndex] = useState(() => {
     if (!defaultOpen || disabled) return -1;
@@ -175,7 +218,7 @@ export function FridaySelect({
       : options.findIndex((opt) => !opt.disabled);
   });
   const [menuPlacement, setMenuPlacement] = useState<MenuPlacement>(() =>
-    computeMenuPlacement(null, options),
+    computeMenuPlacement(null, options, size, undefined, menuMaxHeight),
   );
 
   const selectedIndex = useMemo(
@@ -185,9 +228,74 @@ export function FridaySelect({
   const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : null;
 
   const updatePosition = useCallback(() => {
-    const measuredHeight = menuRef.current?.getBoundingClientRect().height;
-    setMenuPlacement(computeMenuPlacement(triggerRef.current, options, measuredHeight));
-  }, [options]);
+    const menuEl = menuRef.current;
+    const menuRect = menuEl?.getBoundingClientRect();
+    const measuredContentHeight = menuEl
+      ? Math.max(menuEl.scrollHeight, Math.ceil(menuRect?.height ?? 0))
+      : undefined;
+    let measuredContentWidth: number | undefined;
+    if (menuEl) {
+      const baseWidth = Math.max(menuEl.scrollWidth, Math.ceil(menuRect?.width ?? 0));
+      let maxTruncatedOverflow = 0;
+      const truncatedLabels = menuEl.querySelectorAll<HTMLElement>('[data-option-label="true"]');
+      truncatedLabels.forEach((labelEl) => {
+        const overflow = labelEl.scrollWidth - labelEl.clientWidth;
+        if (overflow > maxTruncatedOverflow) {
+          maxTruncatedOverflow = overflow;
+        }
+      });
+      measuredContentWidth = baseWidth + maxTruncatedOverflow;
+    }
+    setMenuPlacement(
+      computeMenuPlacement(
+        triggerRef.current,
+        options,
+        size,
+        measuredContentHeight,
+        menuMaxHeight,
+        measuredContentWidth,
+      ),
+    );
+  }, [menuMaxHeight, options, size]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
+  }, [open, updatePosition]);
+
+  // Keep keyboard-highlighted (or initially selected) option visible inside the menu container
+  // by adjusting only `menuRef.current.scrollTop` (never calling `scrollIntoView` on outer scroll containers).
+  useEffect(() => {
+    if (!open || highlightedIndex < 0 || !shouldScrollHighlightedRef.current) return;
+    shouldScrollHighlightedRef.current = false;
+    const menuEl = menuRef.current;
+    if (!menuEl) return;
+    const optionEl = menuEl.querySelector<HTMLElement>(
+      `[data-option-index="${highlightedIndex}"]`,
+    );
+    if (!optionEl) return;
+
+    const menuRect = menuEl.getBoundingClientRect();
+    const optionRect = optionEl.getBoundingClientRect();
+    if (menuRect.height > 0 && optionRect.height > 0) {
+      const edgePadding = 8;
+      if (optionRect.top < menuRect.top + edgePadding) {
+        menuEl.scrollTop = Math.max(0, menuEl.scrollTop - (menuRect.top + edgePadding - optionRect.top));
+      } else if (optionRect.bottom > menuRect.bottom - edgePadding) {
+        menuEl.scrollTop += optionRect.bottom - (menuRect.bottom - edgePadding);
+      }
+      return;
+    }
+
+    // Fallback when layout geometry is zeroed (e.g. jsdom unit tests with mocked offsetTop/clientHeight).
+    const optTop = optionEl.offsetTop;
+    const optBottom = optTop + optionEl.offsetHeight;
+    if (optTop < menuEl.scrollTop) {
+      menuEl.scrollTop = optTop;
+    } else if (menuEl.clientHeight > 0 && optBottom > menuEl.scrollTop + menuEl.clientHeight) {
+      menuEl.scrollTop = Math.max(0, optBottom - menuEl.clientHeight);
+    }
+  }, [highlightedIndex, open]);
 
   const closeMenu = useCallback((restoreFocus = false) => {
     setOpen(false);
@@ -203,10 +311,11 @@ export function FridaySelect({
       selectedIndex >= 0 && !options[selectedIndex]?.disabled
         ? selectedIndex
         : options.findIndex((opt) => !opt.disabled);
-    setMenuPlacement(computeMenuPlacement(triggerRef.current, options));
+    shouldScrollHighlightedRef.current = true;
+    setMenuPlacement(computeMenuPlacement(triggerRef.current, options, size, undefined, menuMaxHeight));
     setHighlightedIndex(initialIdx);
     setOpen(true);
-  }, [disabled, options, selectedIndex]);
+  }, [disabled, menuMaxHeight, options, selectedIndex, size]);
 
   const selectOptionAt = useCallback(
     (index: number) => {
@@ -233,6 +342,7 @@ export function FridaySelect({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        event.stopImmediatePropagation();
         closeMenu(true);
         return;
       }
@@ -242,6 +352,7 @@ export function FridaySelect({
       }
       if (event.key === 'ArrowDown') {
         event.preventDefault();
+        shouldScrollHighlightedRef.current = true;
         setHighlightedIndex((prev) =>
           findNextEnabledIndex(options, prev < 0 ? selectedIndex : prev, 1),
         );
@@ -249,6 +360,7 @@ export function FridaySelect({
       }
       if (event.key === 'ArrowUp') {
         event.preventDefault();
+        shouldScrollHighlightedRef.current = true;
         setHighlightedIndex((prev) =>
           findNextEnabledIndex(options, prev < 0 ? (selectedIndex >= 0 ? selectedIndex : 0) : prev, -1),
         );
@@ -256,12 +368,14 @@ export function FridaySelect({
       }
       if (event.key === 'Home') {
         event.preventDefault();
+        shouldScrollHighlightedRef.current = true;
         const firstIdx = options.findIndex((opt) => !opt.disabled);
         setHighlightedIndex(firstIdx);
         return;
       }
       if (event.key === 'End') {
         event.preventDefault();
+        shouldScrollHighlightedRef.current = true;
         for (let idx = options.length - 1; idx >= 0; idx -= 1) {
           if (!options[idx]?.disabled) {
             setHighlightedIndex(idx);
@@ -281,7 +395,8 @@ export function FridaySelect({
       }
     };
 
-    const handleViewportChange = () => {
+    const handleViewportChange = (event: Event) => {
+      if (event.target === menuRef.current) return;
       updatePosition();
     };
 
@@ -290,7 +405,7 @@ export function FridaySelect({
       : null;
 
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', handleViewportChange);
     window.addEventListener('scroll', handleViewportChange, true);
 
@@ -299,7 +414,7 @@ export function FridaySelect({
         window.cancelAnimationFrame(rafId);
       }
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', handleViewportChange);
       window.removeEventListener('scroll', handleViewportChange, true);
     };
@@ -320,10 +435,11 @@ export function FridaySelect({
         id={listboxId}
         role="listbox"
         aria-label={ariaLabel}
+        data-escape-layer="friday-select"
         data-testid={testId ? `${testId}-menu` : undefined}
         data-placement={menuPlacement.placement}
         style={menuPlacement.style}
-        className={`overflow-y-auto friday-gba-menu friday-gba-step-enter p-2 text-popover-foreground ${menuClassName}`}
+        className={`overflow-x-hidden overflow-y-auto friday-gba-menu friday-gba-step-enter p-2 text-popover-foreground ${menuClassName}`}
       >
         {options.length === 0 ? (
           <div className="px-2.5 py-1.5 text-xs text-muted-foreground">暂无可选项</div>
@@ -354,11 +470,13 @@ export function FridaySelect({
                   aria-selected={isSelected}
                   aria-disabled={option.disabled || undefined}
                   disabled={option.disabled}
+                  data-option-index={index}
                   data-option-value={option.value}
                   data-highlighted={isHighlighted ? 'true' : 'false'}
                   data-testid={testId ? `${testId}-option-${option.value}` : undefined}
                   onMouseEnter={() => {
                     if (!option.disabled) {
+                      shouldScrollHighlightedRef.current = false;
                       setHighlightedIndex(index);
                     }
                   }}
@@ -394,7 +512,9 @@ export function FridaySelect({
                         {option.icon}
                       </span>
                     )}
-                    <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                    <span data-option-label="true" className="min-w-0 flex-1 truncate">
+                      {option.label}
+                    </span>
                   </span>
                   {(badgeText || isSelected) && (
                     <span className="flex shrink-0 items-center gap-1.5">

@@ -183,7 +183,15 @@ export default function AgentCreateModal({
   useEffect(() => {
     if (!open || starterPickerOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting) return;
+      if (
+        event.key !== 'Escape'
+        || event.defaultPrevented
+        || event.isComposing
+        || submitting
+        || Boolean(document.querySelector('[data-escape-layer="friday-select"]'))
+      ) {
+        return;
+      }
       event.preventDefault();
       onClose();
     };

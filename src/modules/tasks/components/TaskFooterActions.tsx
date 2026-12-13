@@ -119,7 +119,7 @@ export function TaskFooterActions({
           </div>
         </div>
       ) : (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-col items-stretch gap-2">
           {isTopLevelProject && (
             safeStatus === 'archived' || safeStatus === 'done' ? (
               <button
@@ -128,7 +128,7 @@ export function TaskFooterActions({
                 disabled={readOnly}
                 title={readOnly ? '离线只读' : undefined}
                 onClick={() => onRestoreArchived(taskId)}
-                className="friday-gba-btn-secondary inline-flex flex-1 items-center justify-center px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                className="friday-gba-btn-secondary inline-flex h-9 w-full items-center justify-center px-3 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
               >
                 恢复项目
               </button>
@@ -139,26 +139,12 @@ export function TaskFooterActions({
                 disabled={readOnly}
                 title={readOnly ? '离线只读' : undefined}
                 onClick={onOpenClosePanel}
-                className="friday-gba-btn-secondary inline-flex flex-1 items-center justify-center px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-9 w-full items-center justify-center rounded-sm px-3 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
               >
-                结项归档
+                归档
               </button>
             )
           )}
-
-          <button
-            type="button"
-            data-testid="drawer-delete-task-btn"
-            disabled={readOnly}
-            title={readOnly ? '离线只读' : undefined}
-            onClick={onOpenDeleteConfirm}
-            className={`friday-gba-btn-secondary inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-45 ${
-              isTopLevelProject ? 'shrink-0' : 'w-full'
-            }`}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>{isTopLevelProject ? '删除项目' : '删除子任务'}</span>
-          </button>
         </div>
       )}
     </div>

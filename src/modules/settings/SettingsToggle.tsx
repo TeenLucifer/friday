@@ -5,16 +5,24 @@ type SettingsToggleProps = {
   onChange: (value: boolean) => void;
   ariaLabel: string;
   disabled?: boolean;
+  testId?: string;
 };
 
 /** Used by the settings module's appearance, browser-use, tasks and voice tabs to render a boolean setting switch. */
-export default function SettingsToggle({ checked, onChange, ariaLabel, disabled }: SettingsToggleProps) {
+export default function SettingsToggle({
+  checked,
+  onChange,
+  ariaLabel,
+  disabled,
+  testId,
+}: SettingsToggleProps) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      data-testid={testId}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       style={{ clipPath: 'var(--gba-cut-sm)' }}

@@ -386,7 +386,8 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   const panel = screen.getByTestId('quota-board-panel');
   const grid = screen.getByTestId('quota-board-grid');
   assert.ok(grid.className.includes('lg:grid-cols-2'));
-  assert.ok(grid.className.includes('xl:grid-cols-3'));
+  assert.equal(grid.className.includes('xl:grid-cols-3'), false);
+  assert.equal(screen.getByTestId('quota-active-section-heading').textContent, '已启用');
   assert.equal(screen.queryByTestId('quota-board-node-badges'), null);
   const switcher = screen.getByTestId('quota-board-node-switcher');
   assert.equal(switcher.getAttribute('role'), 'tablist');
@@ -888,12 +889,15 @@ test('useQuotaSnapshot immediately filters offline remote node items, recomputes
 });
 
 test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/3+ grid layout, and renders 0-installed supported agents empty state', async () => {
-  // Helper assertions
-  assert.equal(getQuotaGridClassName(1).includes('max-w-lg'), true);
+  // Helper assertions (v3.4.3 C11: 2-column 612px content-fit grid, never xl:grid-cols-3)
+  assert.equal(getQuotaGridClassName(1).includes('max-w-[612px]'), true);
+  assert.equal(getQuotaGridClassName(1).includes('items-start'), true);
   assert.equal(getQuotaGridClassName(1).includes('lg:grid-cols-2'), false);
   assert.equal(getQuotaGridClassName(2).includes('lg:grid-cols-2'), true);
+  assert.equal(getQuotaGridClassName(2).includes('items-start'), true);
   assert.equal(getQuotaGridClassName(2).includes('xl:grid-cols-3'), false);
-  assert.equal(getQuotaGridClassName(3).includes('xl:grid-cols-3'), true);
+  assert.equal(getQuotaGridClassName(3).includes('lg:grid-cols-2'), true);
+  assert.equal(getQuotaGridClassName(3).includes('xl:grid-cols-3'), false);
 
   assert.equal(
     shouldDisplayQuotaCard({
@@ -1119,7 +1123,7 @@ test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/
   // 1 active card on local (`claude`) + 1 unconfigured channel (`opencode`) folded into「未启用通道 (1)」; 4 uninstalled cards hidden.
   const localGrid = screen.getByTestId('quota-board-grid');
   assert.equal(localGrid.getAttribute('data-card-count'), '1');
-  assert.equal(localGrid.className.includes('max-w-lg'), true);
+  assert.equal(localGrid.className.includes('max-w-[612px]'), true);
   assert.equal(screen.queryByTestId('quota-provider-section-opencode-local'), null);
   const localInactiveToggle = screen.getByTestId('quota-inactive-channels-toggle');
   assert.ok(localInactiveToggle.textContent?.includes('未启用通道 (1)'));
@@ -1130,12 +1134,12 @@ test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/
   assert.equal(screen.queryByTestId('quota-provider-section-pi-local'), null);
   assert.equal(screen.queryByTestId('quota-provider-section-gemini-local'), null);
 
-  // Switch to Linux 小新 -> 1 installed card -> max-w-lg single-card layout
+  // Switch to Linux 小新 -> 1 installed card -> max-w-[612px] single-card content-fit layout
   fireEvent.click(screen.getByTestId('quota-node-filter-linux-1'));
   rerender(<QuotaBoardPanel />);
   const linuxGrid = screen.getByTestId('quota-board-grid');
   assert.equal(linuxGrid.getAttribute('data-card-count'), '1');
-  assert.equal(linuxGrid.className.includes('max-w-lg'), true);
+  assert.equal(linuxGrid.className.includes('max-w-[612px]'), true);
   assert.equal(linuxGrid.className.includes('lg:grid-cols-2'), false);
   assert.ok(screen.getByTestId('quota-provider-section-claude-linux-1'));
   assert.equal(screen.queryByTestId('quota-provider-section-agy-linux-1'), null);

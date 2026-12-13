@@ -547,9 +547,19 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
     }
 
     const html = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf8');
+    expect(html).toContain('name="apple-mobile-web-app-capable" content="yes"');
+    expect(html).toContain('name="apple-mobile-web-app-status-bar-style" content="black-translucent"');
     expect(html).toContain('media="(prefers-color-scheme: dark)"');
     expect(html).toContain('media="(prefers-color-scheme: light)"');
     expect(html).toContain('#0D0F14');
+    expect(html).toContain('#F4F5F7');
+
+    // Legacy conflicting PWA CSS overrides must stay deleted so standalone iPhone never develops a ~54-59pt bottom bar.
+    const indexCss = fs.readFileSync(path.join(REPO_ROOT, 'src/index.css'), 'utf8');
+    expect(indexCss).not.toContain('body.pwa-mode .fixed.inset-0');
+    expect(indexCss).not.toContain('body.pwa-mode #root');
+    expect(indexCss).toContain('html.friday-mobile-shell');
+    expect(indexCss).toContain('calc(100% + env(safe-area-inset-top))');
 
     // Mobile login screen uses 16px (text-base) input and does not auto-focus on <768px mobile.
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
@@ -557,6 +567,149 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
     const tokenInput = screen.getByTestId('lan-token-input');
     expect(tokenInput.className).toContain('text-base');
     expect(document.activeElement).not.toBe(tokenInput);
+  });
+
+  test('useMobileViewportLock compensates for iOS Standalone PWA 59pt short-ICB bottom gap and restores seamlessly after keyboard close', async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockVV = {
+      height: 793,
+      offsetTop: 0,
+      addEventListener: (type: string, fn: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    const origVV = window.visualViewport;
+    const origScreen = window.screen;
+    const origStandalone = (window.navigator as Navigator & { standalone?: boolean }).standalone;
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 393 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 793 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+    Object.defineProperty(window, 'screen', { configurable: true, value: { width: 393, height: 852 } });
+    Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: true });
+
+    try {
+      const { unmount } = render(<MobileChatShell />);
+      const shell = screen.getByTestId('mobile-chat-shell');
+
+      // Resting standalone iPhone 15 Pro (screen=852, short ICB innerHeight=793 -> 59pt shortfall):
+      // shell must expand to full physical 852px instead of stopping 59pt short!
+      expect(shell.getAttribute('data-standalone-pwa')).toBe('true');
+      expect(shell.getAttribute('data-keyboard-open')).toBe('false');
+      expect(shell.style.top).toBe('0px');
+      expect(shell.style.bottom).toBe('auto');
+      expect(shell.style.height).toBe('852px');
+      expect(document.documentElement.classList.contains('friday-mobile-shell')).toBe(true);
+      expect(document.documentElement.style.minHeight).toBe('852px');
+      expect(document.documentElement.style.getPropertyValue('--friday-mobile-safe-bottom')).toBe(
+        'max(10px, env(safe-area-inset-bottom))',
+      );
+
+      // Virtual keyboard opens -> shrinks strictly to visualViewport and zeroes bottom safe-area inset.
+      mockVV.height = 460;
+      mockVV.offsetTop = 20;
+      await act(async () => {
+        for (const fn of listeners.get('resize') ?? []) fn(new Event('resize'));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(shell.getAttribute('data-keyboard-open')).toBe('true');
+      expect(shell.style.height).toBe('460px');
+      expect(shell.style.top).toBe('20px');
+      expect(document.documentElement.style.getPropertyValue('--friday-mobile-safe-bottom')).toBe('0px');
+
+      // Virtual keyboard closes -> cleanly restores full 852px physical height (zero 59pt bottom bar).
+      mockVV.height = 793;
+      mockVV.offsetTop = 0;
+      await act(async () => {
+        for (const fn of listeners.get('resize') ?? []) fn(new Event('resize'));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(shell.getAttribute('data-keyboard-open')).toBe('false');
+      expect(shell.style.height).toBe('852px');
+      expect(shell.style.top).toBe('0px');
+
+      unmount();
+      expect(document.documentElement.classList.contains('friday-mobile-shell')).toBe(false);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+      Object.defineProperty(window, 'visualViewport', { configurable: true, value: origVV });
+      Object.defineProperty(window, 'screen', { configurable: true, value: origScreen });
+      Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: origStandalone });
+    }
+  });
+
+  test('useMobileViewportLock skips short-ICB height stretch in narrow desktop standalone PWA and iPad Split View', () => {
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    const origVV = window.visualViewport;
+    const origScreen = window.screen;
+    const origMatchMedia = window.matchMedia;
+    const origStandalone = (window.navigator as Navigator & { standalone?: boolean }).standalone;
+
+    const mockVV = {
+      height: 1868,
+      offsetTop: 0,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    // Simulate portrait desktop standalone PWA window resized narrow (1080×1920 screen, 600×1868 window -> 52px shortfall).
+    // Without the physicalWidth guard, this exact geometry previously mis-stretched height to 1920px!
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 600 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 1868 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: mockVV });
+    Object.defineProperty(window, 'screen', { configurable: true, value: { width: 1080, height: 1920 } });
+    Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: false });
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('display-mode: standalone'),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+
+    try {
+      const { unmount } = render(<MobileChatShell />);
+      const shell = screen.getByTestId('mobile-chat-shell');
+
+      expect(shell.getAttribute('data-standalone-pwa')).toBe('true');
+      expect(shell.style.height).toBe('auto');
+      expect(shell.style.bottom).toBe('0px');
+      expect(document.documentElement.style.minHeight).toBe('');
+      unmount();
+
+      // Simulate portrait iPad Split View standalone (834×1194 screen, 500×1142 split pane -> 52px shortfall).
+      // Without the physicalWidth guard, this exact geometry previously mis-stretched height to 1194px!
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 500 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 1142 });
+      Object.defineProperty(window, 'screen', { configurable: true, value: { width: 834, height: 1194 } });
+      Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: true });
+      mockVV.height = 1142;
+
+      const { unmount: unmountIpad } = render(<MobileChatShell />);
+      const ipadShell = screen.getByTestId('mobile-chat-shell');
+      expect(ipadShell.style.height).toBe('auto');
+      expect(ipadShell.style.bottom).toBe('0px');
+      expect(document.documentElement.style.minHeight).toBe('');
+      unmountIpad();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+      Object.defineProperty(window, 'visualViewport', { configurable: true, value: origVV });
+      Object.defineProperty(window, 'screen', { configurable: true, value: origScreen });
+      Object.defineProperty(window.navigator, 'standalone', { configurable: true, value: origStandalone });
+      window.matchMedia = origMatchMedia;
+    }
   });
 
   test('New-DM vaul drawer starts DM, transitions to chat, and closes first on Back popstate', async () => {

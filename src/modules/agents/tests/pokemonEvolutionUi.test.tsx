@@ -498,7 +498,9 @@ test('Offline Pokémon avatars preserve grayscale status and TeamBoard EXP bar s
   assert.equal(card.getAttribute('data-agent-status'), 'offline');
   assert.ok(card.querySelector('.grayscale'), 'offline avatar should preserve grayscale visual cue');
   const expBar = screen.getByTestId('team-card-exp-bar-offline-1');
-  assert.ok(expBar.className.includes('bottom-0') && expBar.className.includes('inset-x-0'));
+  // C04: EXP bar flows inside the card (14px bottom padding) instead of absolute bottom-0 flush clipping.
+  assert.equal(expBar.className.includes('absolute'), false);
+  assert.ok(expBar.querySelector('[data-pixel-exp-bar="true"]'));
   unmount();
 
   render(<SidebarAgentsPanel />);

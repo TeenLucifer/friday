@@ -76,7 +76,7 @@ function MobileRouteFallback() {
   return (
     <div
       data-testid="mobile-route-loading"
-      className="flex h-full w-full items-center justify-center bg-[#F7F8FA] text-sm text-muted-foreground dark:bg-[#0D0F14]"
+      className="flex h-full w-full items-center justify-center bg-[#F4F5F7] text-sm text-muted-foreground dark:bg-[#0D0F14]"
     >
       加载中…
     </div>
@@ -267,8 +267,9 @@ export function MobileChatShell() {
       data-testid="mobile-chat-shell"
       data-route-kind={currentView.kind}
       data-keyboard-open={viewport.keyboardOpen ? 'true' : 'false'}
+      data-standalone-pwa={viewport.isStandalonePwa ? 'true' : 'false'}
       style={viewport.containerStyle}
-      className="flex flex-col overflow-hidden bg-[#F7F8FA] text-foreground dark:bg-[#0D0F14]"
+      className="flex flex-col overflow-hidden bg-[#F4F5F7] text-foreground dark:bg-[#0D0F14]"
     >
       {/* Keep Screen 1 mounted (hidden on drill-down) to preserve exact list scrollTop. */}
       <MobileChannelListView

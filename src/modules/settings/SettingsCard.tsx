@@ -8,12 +8,11 @@ type SettingsCardProps = {
   divided?: boolean;
 };
 
-/** Used by the settings module's appearance, browser-use, git and tasks tabs to group related rows in a card. */
+/** Flat hairline-divided row container for Settings (no nested box-in-box card chrome). */
 export default function SettingsCard({ children, className, divided }: SettingsCardProps) {
   return (
     <div
       className={cn(
-        'friday-gba-card bg-[var(--surface-bubble)]',
         divided && 'divide-y divide-[var(--surface-hairline)]',
         className,
       )}

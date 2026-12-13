@@ -1157,13 +1157,13 @@ test('FridaySelect portals listbox to document.body, supports keyboard navigatio
   assert.ok(trigger.className.includes('h-6'));
   assert.equal(screen.queryByTestId('demo-select-menu'), null);
 
-  // 1. Open menu -> portaled directly under document.body (outside clipped-drawer) with fixed z-[9950].
+  // 1. Open menu -> portaled directly under document.body (outside clipped-drawer) above modal overlay (z >= 10050).
   fireEvent.click(trigger);
   const menu = screen.getByTestId('demo-select-menu');
   assert.equal(trigger.getAttribute('aria-expanded'), 'true');
   assert.equal(menu.parentElement, document.body);
   assert.equal(menu.style.position, 'fixed');
-  assert.equal(menu.style.zIndex, '9950');
+  assert.ok(Number(menu.style.zIndex) >= 10050);
   assert.equal(within(menu).getByTestId('demo-select-option-all').getAttribute('aria-selected'), 'true');
 
   // 2. Escape closes menu without propagating to parent modal/drawer.
@@ -2149,7 +2149,8 @@ test('TeamBoard supports embedded workbench mode (external search & node filters
   assert.equal(screen.queryByTestId('team-filter-dept-all'), null);
   assert.equal(screen.queryByTestId('team-board-search-input'), null);
   assert.ok(screen.getByTestId('team-embedded-header'));
-  assert.equal(screen.getByTestId('team-embedded-count').textContent?.trim(), '2');
+  // C03 removes the redundant "团队 N" heading row; actions stay accessible when no toolbar portal host is mounted.
+  assert.equal(screen.queryByTestId('team-embedded-count'), null);
   assert.ok(screen.getByRole('button', { name: '提示词模板' }));
   assert.ok(screen.getByRole('button', { name: '新建人员' }));
 
@@ -2170,7 +2171,7 @@ test('TeamBoard supports embedded workbench mode (external search & node filters
     </AgentsProvider>,
   );
   await screen.findByTestId('team-agent-card-agent-fe');
-  assert.equal(screen.getByTestId('team-embedded-count').textContent?.trim(), '1');
+  assert.equal(screen.queryByTestId('team-embedded-count'), null);
   assert.equal(screen.queryByTestId('team-agent-card-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-idle-badge-agent-fe'), null);
 });
@@ -2528,4 +2529,75 @@ test('AgentCreateModal dynamically lists models and reasoning efforts per engine
   assert.equal(payload.provider, 'codex');
   assert.equal(payload.model, 'gpt-5.4');
   assert.equal(payload.reasoningEffort, 'xhigh');
+});
+
+test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar-actions only when active, renders Pokémon-ID Easter-egg titles & busy 工作中 text', async () => {
+  const teamSample: AgentRecord[] = [
+    {
+      ...SAMPLE_AGENTS[0]!,
+      id: 'agent-deoxys',
+      name: '普通别名',
+      role: '项目验收',
+      avatarPokemonId: 386,
+      alive: true,
+      busy: true,
+      projects: [
+        {
+          projectId: 'p-1',
+          projectNodeId: 'local',
+          projectTitle: '核心项目',
+          projectStatus: 'in_progress',
+          memberRole: 'pm',
+          joinedAt: '2026-12-12T00:00:00.000Z',
+        },
+      ],
+    },
+    {
+      ...SAMPLE_AGENTS[0]!,
+      id: 'agent-arceus-name-mismatch',
+      name: '阿尔宙斯',
+      role: '总控',
+      avatarPokemonId: 1, // Bulbasaur has no Easter-egg title -> MUST NOT match by name!
+      alive: true,
+      busy: false,
+      projects: [],
+    },
+  ];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: teamSample }));
+
+  render(
+    <div data-testid="workbench-dock-panel">
+      <div id="friday-workbench-toolbar-actions" data-testid="portal-slot" />
+      <div data-testid="workbench-team-board-section" data-active="true">
+        <AgentsProvider>
+          <TeamBoard embedded />
+        </AgentsProvider>
+      </div>
+    </div>,
+  );
+
+  await screen.findByTestId('team-agent-card-agent-deoxys');
+  const slot = screen.getByTestId('portal-slot');
+  assert.ok(within(slot).getByTestId('team-board-templates-button'));
+  assert.ok(within(slot).getByTestId('team-board-create-button'));
+
+  // C14: strictly by Pokémon ID (386 -> 外星人), NEVER by agent name (Bulbasaur named 阿尔宙斯 gets no title).
+  assert.equal(screen.getByTestId('team-card-easter-egg-agent-deoxys').textContent, '外星人');
+  assert.equal(screen.queryByTestId('team-card-easter-egg-agent-arceus-name-mismatch'), null);
+  assert.equal(screen.getByTestId('team-card-pm-agent-deoxys').textContent, 'PM');
+  assert.equal(screen.getByTestId('team-card-status-text-agent-deoxys').textContent, '工作中');
+  assert.equal(screen.queryByTestId('team-card-status-text-agent-arceus-name-mismatch'), null);
+
+  // P2 regression: Enter / Space on nested interactive button inside TeamBoard card must NOT open detail drawer.
+  const nestedTerminalBtn = screen.getByTestId('team-card-terminal-agent-deoxys');
+  fireEvent.keyDown(nestedTerminalBtn, { key: 'Enter' });
+  fireEvent.keyDown(nestedTerminalBtn, { key: ' ' });
+  assert.equal(Boolean(screen.queryByTestId('mock-agent-detail-drawer')), false);
+
+  // Pressing Enter directly on the card itself opens the detail drawer.
+  fireEvent.keyDown(screen.getByTestId('team-agent-card-agent-deoxys'), { key: 'Enter' });
+  assert.equal(
+    screen.getByTestId('mock-agent-detail-drawer').getAttribute('data-agent-id'),
+    'agent-deoxys',
+  );
 });

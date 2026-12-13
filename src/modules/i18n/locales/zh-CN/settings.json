@@ -16,6 +16,11 @@
     "about": "关于"
   },
   "appearanceSettings": {
+    "general": "常规",
+    "reducedMotion": {
+      "label": "减少动态效果",
+      "description": "关闭过渡动效与脉冲动画，默认跟随系统偏好"
+    },
     "theme": {
       "label": "主题",
       "description": "选择浅色或深色外观，或跟随操作系统设置",

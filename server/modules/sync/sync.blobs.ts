@@ -8,13 +8,15 @@ import type { SyncBlobRecord } from '@shared/sync-contract.js';
 import type { SyncRepository } from '@/modules/sync/sync.db.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 
-const MAX_SYNC_BLOB_BYTES = 20 * 1024 * 1024; // 20 MB cap
+export const MAX_SYNC_BLOB_BYTES = 20 * 1024 * 1024; // 20 MB cap
 const DEFAULT_BLOB_FETCH_TIMEOUT_MS = 15_000;
+const DEFAULT_BLOB_PUSH_TIMEOUT_MS = 15_000;
 const DEFAULT_MISSING_BLOB_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000, 10_000];
 const DEFAULT_MAX_ON_DEMAND_HOPS = 3;
 
 export const SYNC_BLOB_HOP_HEADER = 'x-sync-blob-hop';
 export const SYNC_BLOB_VISITED_HEADER = 'x-sync-blob-visited';
+export const SYNC_BLOB_ORIGIN_HEADER = 'x-sync-blob-origin';
 
 const EXT_BY_MIME: Record<string, string> = {
   'image/png': '.png',
@@ -59,6 +61,11 @@ export type EnsureBlobReadyOptions = {
   onBlobReady?: (blob: SyncBlobRecord) => void;
 };
 
+export type BlobPushRequestOptions = {
+  timeoutMs?: number;
+  originPeerId?: string;
+};
+
 export type SyncBlobStoreOptions = {
   repository: SyncRepository;
   blobsDir?: string;
@@ -71,6 +78,11 @@ export type SyncBlobStoreOptions = {
     sha256: string,
     requestOptions?: BlobFetchRequestOptions,
   ) => Promise<{ buffer: Buffer; mimeType: string } | null>;
+  pushBlobToPeer?: (
+    peer: BlobFetchPeer,
+    blob: { sha256: string; buffer: Buffer; mimeType: string },
+    requestOptions?: BlobPushRequestOptions,
+  ) => Promise<boolean>;
 };
 
 export function isValidSha256(value: unknown): value is string {
@@ -166,6 +178,65 @@ function defaultFetchBlobFromPeer(
   });
 }
 
+function defaultPushBlobToPeer(
+  peer: BlobFetchPeer,
+  blob: { sha256: string; buffer: Buffer; mimeType: string },
+  requestOptions?: BlobPushRequestOptions,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let targetUrl: URL;
+    try {
+      const base = new URL(peer.url);
+      const basePath = base.pathname.replace(/\/+$/, '');
+      targetUrl = new URL(`${base.origin}${basePath}/api/sync/blobs/${encodeURIComponent(blob.sha256)}`);
+    } catch {
+      resolve(false);
+      return;
+    }
+
+    const isHttps = targetUrl.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+
+    const headers: Record<string, string> = {
+      'X-Node-Token': peer.token,
+      'Content-Type': blob.mimeType || 'application/octet-stream',
+      'Content-Length': String(blob.buffer.length),
+    };
+    if (requestOptions?.originPeerId?.trim()) {
+      headers[SYNC_BLOB_ORIGIN_HEADER] = requestOptions.originPeerId.trim();
+    }
+
+    const req = transport.request(
+      targetUrl,
+      {
+        method: 'PUT',
+        headers,
+        timeout: requestOptions?.timeoutMs ?? DEFAULT_BLOB_PUSH_TIMEOUT_MS,
+        ...(isHttps ? { rejectUnauthorized: !peer.insecureTls } : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 0;
+        res.resume();
+        res.on('end', () => finish(statusCode >= 200 && statusCode < 300));
+        res.on('error', () => finish(false));
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on('error', () => finish(false));
+    req.end(blob.buffer);
+  });
+}
+
 /**
  * Content-addressed SHA-256 attachment blob store and background peer pull queue.
  * Keeps binary payloads out of SQLite while enabling zero-contact A<->C then A<->B image relay.
@@ -174,6 +245,7 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
   const { repository } = options;
   const blobsDir = options.blobsDir ?? path.join(resolveFridayDataDir(), 'sync-blobs');
   const fetchBlob = options.fetchBlobFromPeer ?? defaultFetchBlobFromPeer;
+  const pushBlob = options.pushBlobToPeer ?? defaultPushBlobToPeer;
   const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_MISSING_BLOB_RETRY_DELAYS_MS;
   const maxOnDemandHops = Math.max(1, options.maxOnDemandHops ?? DEFAULT_MAX_ON_DEMAND_HOPS);
 
@@ -183,6 +255,7 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
   };
 
   const inFlightEntries = new Map<string, InFlightBlobEntry>();
+  const inFlightPushes = new Map<string, Promise<boolean>>();
   const retryState = new Map<string, { attempts: number; nextRetryAt: number }>();
   const blobReadyListeners = new Set<(blob: SyncBlobRecord) => void>();
 
@@ -214,9 +287,13 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     };
   }
 
-  function notifyBlobReady(blob: SyncBlobRecord, perCallCallback?: (blob: SyncBlobRecord) => void): void {
+  function notifyBlobReady(
+    blob: SyncBlobRecord,
+    perCallCallback?: (blob: SyncBlobRecord) => void,
+    skipPrimaryCallback = false,
+  ): void {
     retryState.delete(blob.sha256);
-    const primary = lastOnBlobReady ?? perCallCallback;
+    const primary = skipPrimaryCallback ? perCallCallback : (lastOnBlobReady ?? perCallCallback);
     if (primary) {
       try {
         primary(blob);
@@ -300,14 +377,32 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
   }
 
   function saveBlobBuffer(buffer: Buffer, mimeType: string, expectedSha256?: string): SyncBlobRecord {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      throw new Error('Blob buffer must not be empty');
+    }
+    if (buffer.length > MAX_SYNC_BLOB_BYTES) {
+      throw new Error(`Blob exceeds maximum allowed size (${MAX_SYNC_BLOB_BYTES} bytes)`);
+    }
     const actualHash = crypto.createHash('sha256').update(buffer).digest('hex');
     if (expectedSha256 && actualHash !== expectedSha256.toLowerCase()) {
       throw new Error(`Blob SHA-256 mismatch: expected ${expectedSha256}, got ${actualHash}`);
     }
     ensureBlobsDir();
-    const ext = EXT_BY_MIME[mimeType.toLowerCase()] ?? '.bin';
+    const effectiveMime = mimeType?.trim() || 'application/octet-stream';
+    const ext = EXT_BY_MIME[effectiveMime.toLowerCase()] ?? '.bin';
     const targetPath = path.join(blobsDir, `${actualHash}${ext}`);
-    if (!fs.existsSync(targetPath)) {
+    let needsWrite = !fs.existsSync(targetPath);
+    if (!needsWrite) {
+      try {
+        const existingStat = fs.statSync(targetPath);
+        if (!existingStat.isFile() || existingStat.size !== buffer.length) {
+          needsWrite = true;
+        }
+      } catch {
+        needsWrite = true;
+      }
+    }
+    if (needsWrite) {
       const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
       fs.writeFileSync(tmpPath, buffer);
       fs.renameSync(tmpPath, targetPath);
@@ -315,7 +410,7 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     return repository.upsertBlob({
       sha256: actualHash,
       localPath: targetPath,
-      mimeType,
+      mimeType: effectiveMime,
       sizeBytes: buffer.length,
       status: 'ready',
     });
@@ -327,7 +422,14 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     if (!record || record.status !== 'ready' || !record.localPath) {
       return null;
     }
-    if (!fs.existsSync(record.localPath)) {
+    let validFileSize = 0;
+    try {
+      const stat = fs.statSync(record.localPath);
+      validFileSize = stat.isFile() ? stat.size : 0;
+    } catch {
+      validFileSize = 0;
+    }
+    if (validFileSize <= 0 || record.sizeBytes <= 0) {
       repository.upsertBlob({
         sha256: record.sha256,
         localPath: '',
@@ -340,12 +442,132 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     return record;
   }
 
+  /**
+   * Verifies and ingests a proactively pushed blob (HTTP `PUT /api/sync/blobs/:sha256` or WS `blob_push`).
+   * Idempotently preserves valid ready blobs and self-heals `missing` / `size_bytes=0` empty-shell rows.
+   */
+  function ingestPushedBlob(
+    sha256: string,
+    buffer: Buffer,
+    mimeType?: string,
+    options?: { onBlobReady?: (blob: SyncBlobRecord) => void; skipPrimaryCallback?: boolean },
+  ): { blob: SyncBlobRecord; alreadyReady: boolean } {
+    const cleanHash = sha256.trim().toLowerCase();
+    if (!isValidSha256(cleanHash)) {
+      throw new Error('Invalid SHA-256 blob digest');
+    }
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      throw new Error('Blob buffer must not be empty');
+    }
+    if (buffer.length > MAX_SYNC_BLOB_BYTES) {
+      throw new Error(`Blob exceeds maximum allowed size (${MAX_SYNC_BLOB_BYTES} bytes)`);
+    }
+    const actualHash = crypto.createHash('sha256').update(buffer).digest('hex');
+    if (actualHash !== cleanHash) {
+      throw new Error(`Blob SHA-256 mismatch: expected ${cleanHash}, got ${actualHash}`);
+    }
+
+    const existingReady = getReadyBlob(cleanHash);
+    if (existingReady && existingReady.sizeBytes === buffer.length) {
+      return { blob: existingReady, alreadyReady: true };
+    }
+
+    const existingRow = repository.getBlob(cleanHash);
+    const effectiveMime =
+      mimeType?.trim() && mimeType.trim().toLowerCase() !== 'application/octet-stream'
+        ? mimeType.trim()
+        : (existingRow?.mimeType?.trim() || mimeType?.trim() || 'application/octet-stream');
+    const saved = saveBlobBuffer(buffer, effectiveMime, cleanHash);
+    notifyBlobReady(saved, options?.onBlobReady, Boolean(options?.skipPrimaryCallback));
+    return { blob: saved, alreadyReady: false };
+  }
+
+  /**
+   * Proactively pushes a locally ready blob to a reachable remote peer via `PUT /api/sync/blobs/:sha256`.
+   * Deduplicates concurrent pushes to the same `(peerId, sha256)` pair.
+   */
+  async function pushBlobToPeer(
+    peer: BlobFetchPeer,
+    sha256: string,
+    requestOptions?: BlobPushRequestOptions,
+  ): Promise<boolean> {
+    const cleanHash = sha256.trim().toLowerCase();
+    if (!isValidSha256(cleanHash) || !peer.url?.trim()) return false;
+    const ready = getReadyBlob(cleanHash);
+    if (!ready) return false;
+
+    const inflightKey = `${peer.peerId.trim() || peer.url}\0${cleanHash}`;
+    const existing = inFlightPushes.get(inflightKey);
+    if (existing) return existing;
+
+    const task = (async (): Promise<boolean> => {
+      let buffer: Buffer;
+      try {
+        buffer = fs.readFileSync(ready.localPath);
+      } catch {
+        return false;
+      }
+      if (buffer.length === 0 || buffer.length > MAX_SYNC_BLOB_BYTES) return false;
+      return pushBlob(
+        peer,
+        {
+          sha256: cleanHash,
+          buffer,
+          mimeType: ready.mimeType || 'application/octet-stream',
+        },
+        {
+          timeoutMs: requestOptions?.timeoutMs,
+          originPeerId: requestOptions?.originPeerId ?? selfPeerIdProvider?.(),
+        },
+      );
+    })();
+
+    inFlightPushes.set(inflightKey, task);
+    void task.finally(() => {
+      if (inFlightPushes.get(inflightKey) === task) {
+        inFlightPushes.delete(inflightKey);
+      }
+    });
+    return task;
+  }
+
+  /** Proactively pushes a set of locally ready blobs to all supplied remote peers concurrently. */
+  async function pushBlobsToPeers(
+    sha256s: readonly string[],
+    peers: readonly BlobFetchPeer[],
+    requestOptions?: BlobPushRequestOptions,
+  ): Promise<{ pushed: number; attempted: number }> {
+    const cleanHashes = [...new Set(sha256s.map((h) => h.trim().toLowerCase()).filter(isValidSha256))];
+    if (cleanHashes.length === 0 || peers.length === 0) {
+      return { pushed: 0, attempted: 0 };
+    }
+    const uniquePeers: BlobFetchPeer[] = [];
+    const seenPeers = new Set<string>();
+    for (const peer of peers) {
+      const key = peer.peerId.trim() || peer.url.trim();
+      if (!key || seenPeers.has(key)) continue;
+      seenPeers.add(key);
+      uniquePeers.push(peer);
+    }
+    const jobs: Array<Promise<boolean>> = [];
+    for (const peer of uniquePeers) {
+      for (const sha256 of cleanHashes) {
+        jobs.push(pushBlobToPeer(peer, sha256, requestOptions).catch(() => false));
+      }
+    }
+    const results = await Promise.all(jobs);
+    return {
+      pushed: results.filter(Boolean).length,
+      attempted: jobs.length,
+    };
+  }
+
   function racePeersForBlob(
     candidatePeers: readonly BlobFetchPeer[],
     cleanHash: string,
     fallbackMime: string,
     fetchOpts: BlobFetchRequestOptions,
-  ): Promise<SyncBlobRecord | null> {
+  ): Promise<{ blob: SyncBlobRecord; alreadyReady: boolean } | null> {
     return new Promise((resolve) => {
       let settled = false;
       let remaining = candidatePeers.length;
@@ -363,11 +585,21 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
       for (const peer of candidatePeers) {
         void fetchBlob(peer, cleanHash, fetchOpts)
           .then((fetched) => {
-            if (settled || !fetched) {
+            if (settled || stopped || !fetched) {
               finishOne();
               return;
             }
             try {
+              // Re-check before writing: if a concurrent proactive PUT / WS blob_push already
+              // materialized this exact blob, skip redundant DB upsert & duplicate ready notifications.
+              const existingReady = getReadyBlob(cleanHash);
+              if (existingReady && existingReady.sizeBytes === fetched.buffer.length) {
+                if (!settled) {
+                  settled = true;
+                  resolve({ blob: existingReady, alreadyReady: true });
+                  return;
+                }
+              }
               const saved = saveBlobBuffer(
                 fetched.buffer,
                 fetched.mimeType || fallbackMime,
@@ -375,7 +607,7 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
               );
               if (!settled) {
                 settled = true;
-                resolve(saved);
+                resolve({ blob: saved, alreadyReady: false });
                 return;
               }
             } catch {
@@ -436,6 +668,7 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     const targetPeerIds = new Set(candidatePeers.map((peer) => peer.peerId.trim()));
 
     const promise = (async (): Promise<SyncBlobRecord | null> => {
+      if (stopped) return null;
       const existingRow = repository.getBlob(cleanHash);
       const fallbackMime = existingRow?.mimeType || mimeHint || 'application/octet-stream';
       if (existingRow && existingRow.status !== 'ready') {
@@ -455,9 +688,15 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
         ...(requestOptions?.timeoutMs !== undefined ? { timeoutMs: requestOptions.timeoutMs } : {}),
       });
 
+      if (stopped) {
+        return downloaded?.blob ?? null;
+      }
+
       if (downloaded) {
-        notifyBlobReady(downloaded, requestOptions?.onBlobReady);
-        return downloaded;
+        if (!downloaded.alreadyReady) {
+          notifyBlobReady(downloaded.blob, requestOptions?.onBlobReady);
+        }
+        return downloaded.blob;
       }
 
       const currentRow = repository.getBlob(cleanHash);
@@ -643,8 +882,11 @@ export function createSyncBlobStore(options: SyncBlobStoreOptions) {
     blobsDir,
     registerLocalFile,
     saveBlobBuffer,
+    ingestPushedBlob,
     getReadyBlob,
     ensureBlobReady,
+    pushBlobToPeer,
+    pushBlobsToPeers,
     pullMissingBlobs,
     configurePeerSource,
     onBlobReady,

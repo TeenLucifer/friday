@@ -1055,8 +1055,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       if (!sha256 || !/^[0-9a-f]{64}$/i.test(sha256)) continue;
       const cleanHash = sha256.toLowerCase();
       const existingBlob = db
-        .prepare('SELECT status FROM sync_blobs WHERE sha256 = ?')
-        .get(cleanHash) as { status: SyncBlobStatus } | undefined;
+        .prepare('SELECT status, size_bytes, local_path FROM sync_blobs WHERE sha256 = ?')
+        .get(cleanHash) as { status: SyncBlobStatus; size_bytes: number; local_path: string } | undefined;
       if (!existingBlob) {
         const mimeType = asNonEmptyString(att.mimeType, 'application/octet-stream');
         db.prepare(
@@ -1064,7 +1064,17 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
            VALUES (?, '', ?, 0, 'missing', ?)`,
         ).run(cleanHash, mimeType, nowIso);
         missingBlobs.push({ sha256: cleanHash, mimeType, channelId });
-      } else if (existingBlob.status === 'missing') {
+      } else if (
+        existingBlob.status === 'missing'
+        || (existingBlob.status === 'ready' && (existingBlob.size_bytes <= 0 || !existingBlob.local_path))
+      ) {
+        if (existingBlob.status === 'ready') {
+          db.prepare(
+            `UPDATE sync_blobs
+             SET status = 'missing', local_path = '', size_bytes = 0, updated_at = ?
+             WHERE sha256 = ?`,
+          ).run(nowIso, cleanHash);
+        }
         missingBlobs.push({
           sha256: cleanHash,
           ...(asNullableString(att.mimeType) ? { mimeType: asNullableString(att.mimeType)! } : {}),
@@ -1863,17 +1873,20 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     return { localChangeSeq: nextSeq, changedChannels };
   }
 
-  function listMissingBlobs(limit = 50): SyncBlobRecord[] {
+  function listMissingBlobs(limit = 50, offset = 0): SyncBlobRecord[] {
     const db = resolveDb();
+    const safeLimit = Math.max(1, Math.min(Math.floor(limit), 1_000));
+    const safeOffset = Math.max(0, Math.floor(offset));
     const rows = db
       .prepare(
         `SELECT sha256, local_path, mime_type, size_bytes, status, updated_at
          FROM sync_blobs
          WHERE status = 'missing'
-         ORDER BY updated_at ASC
-         LIMIT ?`,
+            OR (status = 'ready' AND (size_bytes <= 0 OR local_path = ''))
+         ORDER BY updated_at ASC, sha256 ASC
+         LIMIT ? OFFSET ?`,
       )
-      .all(limit) as Array<{
+      .all(safeLimit, safeOffset) as Array<{
         sha256: string;
         local_path: string;
         mime_type: string;

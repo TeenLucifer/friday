@@ -1147,6 +1147,98 @@ describe('MobileChatSearchView', () => {
     assert.equal(onSelectHit.mock.calls[0][0], channel.id);
     assert.equal(onSelectHit.mock.calls[0][1], 'msg-hit-42');
   });
+
+  test('v3.4.3 Gate 2 P0: MobileMessageBubble and MobileChatSearchView ignore legacy artifacts when structured attachments exist (zero duplicate 404 gray box)', async () => {
+    const sha = 'ce43d85211223344556677889900aabbccddeeff001122334455667788990011';
+    const syncedMessage = makeMessage({
+      msgUid: 'msg-synced-img-1',
+      nodeId: 'remote-node',
+      content: '跨机图片同步测试',
+      attachments: [
+        {
+          kind: 'image',
+          sha256: sha,
+          filename: 'photo.png',
+          name: 'photo.png',
+          url: `/api/sync/blobs/${sha}`,
+          blobUrl: `/api/sync/blobs/${sha}`,
+          nodeId: 'remote-node',
+        },
+      ],
+      artifacts: [`/tmp/friday-v343-qa/sync-blobs/${sha}.png`],
+    });
+
+    mockApi.groupChat.artifactImage.mockClear();
+    const { container, unmount } = render(
+      <MobileMessageBubble
+        message={syncedMessage}
+        channelId={makeProjectChannel().id}
+        isGroupChannel
+        selfPeerId="local"
+      />,
+    );
+
+    // Must render exactly 1 image card from structured attachments, never a second 404 card from sync-blobs artifacts.
+    assert.equal(
+      container.querySelectorAll('[data-testid="mobile-bubble-image"], [data-testid="mobile-bubble-image-placeholder"]').length,
+      1,
+    );
+    assert.equal(mockApi.groupChat.artifactImage.mock.calls.length, 0);
+    unmount();
+
+    // Legacy message with empty attachments still falls back cleanly to message.artifacts.
+    const legacyMessage = makeMessage({
+      msgUid: 'msg-legacy-art-1',
+      content: '旧版产物图',
+      attachments: [],
+      artifacts: ['/tmp/legacy-shot.png', '/tmp/README.md'],
+    });
+    const { container: legacyContainer, unmount: unmountLegacy } = render(
+      <MobileMessageBubble
+        message={legacyMessage}
+        channelId={makeProjectChannel().id}
+        isGroupChannel
+        selfPeerId="local"
+      />,
+    );
+    assert.equal(
+      legacyContainer.querySelectorAll('[data-testid="mobile-bubble-image"], [data-testid="mobile-bubble-image-placeholder"]').length,
+      1,
+    );
+    assert.ok(legacyContainer.textContent?.includes('README.md'));
+    unmountLegacy();
+
+    // MobileChatSearchView follows the exact same contract: only 1 thumbnail, zero artifact-image calls.
+    mockApi.groupChat.artifactImage.mockClear();
+    const channel = makeProjectChannel();
+    mockGroupChatState.value = makeMockGroupChatContext();
+    mockApi.groupChat.searchMessages.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        ok: true,
+        items: [syncedMessage],
+        nextCursor: null,
+        hasMore: false,
+      }),
+    });
+
+    const { container: searchContainer } = render(
+      <MobileChatSearchView
+        channelId={channel.id}
+        onBack={vi.fn()}
+        onSelectHit={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByTestId('mobile-chat-search-input'), { target: { value: '跨机图片' } });
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-search-hit-msg-synced-img-1'));
+    });
+    assert.equal(
+      searchContainer.querySelectorAll('[data-gallery-thumb]').length,
+      1,
+    );
+    assert.equal(mockApi.groupChat.artifactImage.mock.calls.length, 0);
+  });
 });
 
 describe('MobileFilePreviewView', () => {

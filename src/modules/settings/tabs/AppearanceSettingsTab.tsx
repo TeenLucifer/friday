@@ -1,9 +1,10 @@
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { languages } from '@/modules/i18n';
 import { useTheme } from '@/shared/context/ThemeContext';
 import type { CodeEditorSettingsState, ThemeMode } from '@/shared/types';
 import { FridaySelect } from '@/shared/ui';
-import { LanguageSelector } from '@/modules/i18n';
 import SettingsCard from '@/modules/settings/SettingsCard';
 import SettingsRow from '@/modules/settings/SettingsRow';
 import SettingsSection from '@/modules/settings/SettingsSection';
@@ -19,7 +20,7 @@ type AppearanceSettingsTabProps = {
   onClaudeSkipPermissionsChange: (value: boolean) => void;
 };
 
-/** Rendered by Settings for the "appearance" tab, covering theme, editor and terminal preferences. */
+/** Rendered by Settings for the "appearance" tab, covering theme, reduced motion, language, editor and terminal preferences. */
 export default function AppearanceSettingsTab({
   codeEditorSettings,
   onCodeEditorWordWrapChange,
@@ -29,20 +30,31 @@ export default function AppearanceSettingsTab({
   claudeSkipPermissions,
   onClaudeSkipPermissionsChange,
 }: AppearanceSettingsTabProps) {
-  const { t } = useTranslation('settings');
-  const { themeMode, setThemeMode } = useTheme();
+  const { i18n, t } = useTranslation('settings');
+  const { themeMode, setThemeMode, reducedMotion, setReducedMotion } = useTheme();
+  const languageOptions = useMemo(
+    () => languages.map((lang) => ({ value: lang.value, label: lang.nativeName })),
+    [],
+  );
+  const resolvedLanguage = useMemo(() => {
+    const exact = languages.find((lang) => lang.value === i18n.language);
+    if (exact) return exact.value;
+    const prefix = (i18n.language || '').split('-')[0];
+    return languages.find((lang) => lang.value.startsWith(prefix))?.value ?? languages[0]?.value ?? 'zh-CN';
+  }, [i18n.language]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SettingsSection title={t('appearanceSettings.general', { defaultValue: '常规' })}>
         <SettingsCard divided>
           <SettingsRow label={t('appearanceSettings.theme.label')}>
             <FridaySelect
+              data-testid="settings-theme-select"
               value={themeMode}
               onChange={(value) => setThemeMode(value as ThemeMode)}
               ariaLabel={t('appearanceSettings.theme.label')}
-              size="md"
-              className="w-36"
+              size="lg"
+              className="w-[245px]"
               options={[
                 { value: 'light', label: t('appearanceSettings.theme.light') },
                 { value: 'dark', label: t('appearanceSettings.theme.dark') },
@@ -50,7 +62,37 @@ export default function AppearanceSettingsTab({
               ]}
             />
           </SettingsRow>
-          <LanguageSelector />
+
+          <SettingsRow
+            label={t('appearanceSettings.reducedMotion.label', { defaultValue: '减少动态效果' })}
+            description={t('appearanceSettings.reducedMotion.description', {
+              defaultValue: '关闭过渡动效与脉冲动画，默认跟随系统偏好',
+            })}
+          >
+            <SettingsToggle
+              testId="settings-reduced-motion-toggle"
+              checked={reducedMotion}
+              onChange={setReducedMotion}
+              ariaLabel={t('appearanceSettings.reducedMotion.label', { defaultValue: '减少动态效果' })}
+            />
+          </SettingsRow>
+
+          <SettingsRow
+            label={t('account.languageLabel', { defaultValue: '界面语言' })}
+            description={t('account.languageDescription', { defaultValue: '切换应用界面显示语言' })}
+          >
+            <FridaySelect
+              data-testid="settings-language-select"
+              value={resolvedLanguage}
+              onChange={(value) => {
+                void i18n.changeLanguage(value);
+              }}
+              ariaLabel={t('account.languageLabel', { defaultValue: '界面语言' })}
+              size="lg"
+              className="w-[245px]"
+              options={languageOptions}
+            />
+          </SettingsRow>
         </SettingsCard>
       </SettingsSection>
 
@@ -84,11 +126,12 @@ export default function AppearanceSettingsTab({
 
           <SettingsRow label={t('appearanceSettings.codeEditor.fontSize.label')}>
             <FridaySelect
+              data-testid="settings-font-size-select"
               value={codeEditorSettings.fontSize}
               onChange={onCodeEditorFontSizeChange}
               ariaLabel={t('appearanceSettings.codeEditor.fontSize.label')}
-              size="md"
-              className="w-28"
+              size="lg"
+              className="w-[245px]"
               options={[
                 { value: '10', label: '10px' },
                 { value: '11', label: '11px' },
@@ -109,7 +152,9 @@ export default function AppearanceSettingsTab({
         <SettingsCard>
           <SettingsRow
             label={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI 跳过权限确认' })}
-            description="附带 --dangerously-skip-permissions 启动"
+            description={t('terminalSettings.skipPermissions.description', {
+              defaultValue: '附带 --dangerously-skip-permissions 启动',
+            })}
           >
             <SettingsToggle
               checked={claudeSkipPermissions}

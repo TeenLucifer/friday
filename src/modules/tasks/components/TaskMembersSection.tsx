@@ -139,19 +139,29 @@ export function TaskMembersSection({
           {(() => {
             const memberNameCounts = new Map<string, number>();
             const memberIdCounts = new Map<string, number>();
+            const resolveSameNodeEmbedded = (
+              member: TaskProjectMemberRecord,
+              normalizedNode: string,
+            ) => {
+              if (!member.agent) return undefined;
+              const embeddedNode = normalizePeerId(member.agent.nodeId ?? member.agentNodeId, selfPeerId);
+              return embeddedNode === normalizedNode ? member.agent : undefined;
+            };
             for (const member of activeMembers) {
-              const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-              const agent = agentByCompositeKey.get(memberKey) ?? member.agent ?? agentById.get(member.agentId);
+              const normalizedNode = normalizePeerId(member.agentNodeId, selfPeerId);
+              const memberKey = makeMemberCompositeKey(normalizedNode, member.agentId);
+              const agent =
+                agentByCompositeKey.get(memberKey) ?? resolveSameNodeEmbedded(member, normalizedNode);
               const memberName = agent?.name ?? member.agentId;
               memberNameCounts.set(memberName, (memberNameCounts.get(memberName) ?? 0) + 1);
               memberIdCounts.set(member.agentId, (memberIdCounts.get(member.agentId) ?? 0) + 1);
             }
 
             return activeMembers.map((member) => {
-            const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
             const normalizedMemberNode = normalizePeerId(member.agentNodeId, selfPeerId);
+            const memberKey = makeMemberCompositeKey(normalizedMemberNode, member.agentId);
             const poolAgent = agentByCompositeKey.get(memberKey);
-            const agent = poolAgent ?? member.agent ?? agentById.get(member.agentId);
+            const agent = poolAgent ?? resolveSameNodeEmbedded(member, normalizedMemberNode);
             const memberName = agent?.name ?? member.agentId;
             const roleLabel = agent?.role?.trim() || '成员';
             const isPm = member.memberRole.toLowerCase() === 'pm';

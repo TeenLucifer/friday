@@ -226,29 +226,51 @@ export type PixelExpBarProps = {
   className?: string;
 };
 
-/** GBA-style segmented EXP experience bar (cobalt blue while growing, champagne gold at max level). */
+/**
+ * Standard 18px GBA segmented EXP gauge (C02):
+ * - Outer pixel-cut shell: `#101217` (dark) / `#E3E8EF` (light)
+ * - Left 12px Silkscreen `EXP` pixel label (cobalt blue while growing, champagne gold at MAX)
+ * - Inner 8px pixel-cut track core: `#495462` (dark) / `#C4CCD7` (light) with crisp cell dividers
+ * - Preserves label and double-layer contour at 0%, intermediate, near-max, and MAX.
+ */
 export function PixelExpBar({ progress, isMaxLevel = false, className = '' }: PixelExpBarProps) {
   const clamped = Number.isFinite(progress) ? Math.max(0, Math.min(100, Math.round(progress))) : 0;
+  const fillPct = isMaxLevel ? 100 : clamped;
   return (
     <div
       role="progressbar"
-      aria-valuenow={clamped}
+      aria-valuenow={fillPct}
       aria-valuemin={0}
       aria-valuemax={100}
       data-pixel-exp-bar="true"
       data-max-level={isMaxLevel ? 'true' : 'false'}
-      className={`relative h-[7px] w-full overflow-hidden bg-[var(--gba-slot)] ${className}`.trim()}
-      style={{ clipPath: 'var(--gba-cut-sm)' }}
+      className={`friday-gba-exp-shell flex h-[18px] w-full items-center gap-2 px-2 ${className}`.trim()}
     >
+      <span
+        data-pixel-exp-label="true"
+        className={`font-pixel shrink-0 select-none text-[12px] leading-none tracking-[0.04em] ${
+          isMaxLevel ? 'text-[var(--gba-gold)]' : 'text-[var(--gba-blue)]'
+        }`}
+      >
+        EXP
+      </span>
       <div
-        className="friday-gba-exp-fill h-full transition-[width] duration-150"
-        style={{
-          width: `${isMaxLevel ? 100 : clamped}%`,
-          backgroundColor: isMaxLevel ? 'var(--gba-gold)' : 'var(--gba-brand)',
-          backgroundImage:
-            'repeating-linear-gradient(to right, transparent 0 6px, rgba(0, 0, 0, 0.22) 6px 7px)',
-        }}
-      />
+        data-pixel-exp-track="true"
+        className="friday-gba-exp-track relative h-[8px] min-w-0 flex-1 overflow-hidden"
+      >
+        <div
+          data-pixel-exp-fill="true"
+          className="friday-gba-exp-fill h-full transition-[width] duration-150"
+          style={{
+            width: `${fillPct}%`,
+            backgroundColor: isMaxLevel ? 'var(--gba-gold)' : 'var(--gba-brand)',
+          }}
+        />
+        <div
+          aria-hidden="true"
+          className="friday-gba-exp-segments pointer-events-none absolute inset-0"
+        />
+      </div>
     </div>
   );
 }

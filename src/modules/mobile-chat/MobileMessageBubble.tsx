@@ -213,7 +213,7 @@ export function formatMobileTimeDivider(iso: string, nowMs = Date.now()): string
   return `${target.getFullYear()}年${target.getMonth() + 1}月${target.getDate()}日 ${hm}`;
 }
 
-/** Extracts displayable non-image files from message attachments and artifacts. */
+/** Extracts displayable non-image files from message attachments (or legacy artifacts when attachments is absent). */
 export function extractMessageFileRefs(
   message: GroupMessage,
   selfPeerId = getCurrentSelfPeerId(),
@@ -221,17 +221,21 @@ export function extractMessageFileRefs(
   const files: MobileMessageFileRef[] = [];
   const seen = new Set<string>();
   const defaultNodeId = normalizePeerId(message.nodeId, selfPeerId);
+  const attachments = (message.attachments ?? []) as GroupMessageAttachment[];
 
-  for (const att of (message.attachments ?? []) as GroupMessageAttachment[]) {
-    if (!att || att.kind !== 'file') continue;
-    const rawPath = att.path?.trim() || '';
-    if (!rawPath || isImageArtifactPath(rawPath)) continue;
-    const nodeId = normalizePeerId(att.nodeId || defaultNodeId, selfPeerId);
-    const key = `${nodeId}::${rawPath}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const basename = att.name?.trim() || rawPath.replace(/\\/g, '/').split('/').pop() || rawPath;
-    files.push({ key, filePath: rawPath, title: basename, nodeId });
+  if (attachments.length > 0) {
+    for (const att of attachments) {
+      if (!att || att.kind !== 'file') continue;
+      const rawPath = att.path?.trim() || '';
+      if (!rawPath || isImageArtifactPath(rawPath)) continue;
+      const nodeId = normalizePeerId(att.nodeId || defaultNodeId, selfPeerId);
+      const key = `${nodeId}::${rawPath}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const basename = att.name?.trim() || rawPath.replace(/\\/g, '/').split('/').pop() || rawPath;
+      files.push({ key, filePath: rawPath, title: basename, nodeId });
+    }
+    return files;
   }
 
   for (const rawArtifact of message.artifacts ?? []) {
@@ -254,40 +258,44 @@ function extractMessageImageRefs(
   const images: MobileMessageImageRef[] = [];
   const seen = new Set<string>();
   const defaultNodeId = normalizePeerId(message.nodeId, selfPeerId);
+  const attachments = (message.attachments ?? []) as GroupMessageAttachment[];
 
-  for (const att of (message.attachments ?? []) as GroupMessageAttachment[]) {
-    if (!att) continue;
-    if (att.kind === 'image') {
-      const filename = att.filename?.trim() || att.name?.trim() || '图片';
-      const nodeId = normalizePeerId(att.nodeId || defaultNodeId, selfPeerId);
-      const key = `att:${att.sha256 || att.filename || att.url || filename}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const assetFilename =
-        att.filename?.trim()
-        || (att.originalPath ? extractCloudCliAssetImageFilename(att.originalPath) : null);
-      images.push({
-        key,
-        filename,
-        nodeId,
-        blobSha256: att.sha256 ?? null,
-        assetFilename,
-        artifactPath: att.originalPath ?? null,
-      });
-    } else if (att.kind === 'file' && isImageArtifactPath(att.path || att.name || '')) {
-      const rawPath = att.path?.trim() || '';
-      const filename = att.name?.trim() || rawPath.replace(/\\/g, '/').split('/').pop() || '图片';
-      const key = `file-img:${rawPath || filename}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      images.push({
-        key,
-        filename,
-        nodeId: normalizePeerId(att.nodeId || defaultNodeId, selfPeerId),
-        assetFilename: rawPath ? extractCloudCliAssetImageFilename(rawPath) : null,
-        artifactPath: rawPath || null,
-      });
+  if (attachments.length > 0) {
+    for (const att of attachments) {
+      if (!att) continue;
+      if (att.kind === 'image') {
+        const filename = att.filename?.trim() || att.name?.trim() || '图片';
+        const nodeId = normalizePeerId(att.nodeId || defaultNodeId, selfPeerId);
+        const key = `att:${att.sha256 || att.filename || att.url || filename}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const assetFilename =
+          att.filename?.trim()
+          || (att.originalPath ? extractCloudCliAssetImageFilename(att.originalPath) : null);
+        images.push({
+          key,
+          filename,
+          nodeId,
+          blobSha256: att.sha256 ?? null,
+          assetFilename,
+          artifactPath: att.originalPath ?? null,
+        });
+      } else if (att.kind === 'file' && isImageArtifactPath(att.path || att.name || '')) {
+        const rawPath = att.path?.trim() || '';
+        const filename = att.name?.trim() || rawPath.replace(/\\/g, '/').split('/').pop() || '图片';
+        const key = `file-img:${rawPath || filename}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        images.push({
+          key,
+          filename,
+          nodeId: normalizePeerId(att.nodeId || defaultNodeId, selfPeerId),
+          assetFilename: rawPath ? extractCloudCliAssetImageFilename(rawPath) : null,
+          artifactPath: rawPath || null,
+        });
+      }
     }
+    return images;
   }
 
   for (const rawArtifact of message.artifacts ?? []) {
@@ -763,7 +771,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
         data-sender-type="system"
         className="flex justify-center px-4 py-1"
       >
-        <span className="rounded-full bg-black/[0.04] px-3 py-1 text-center text-[12px] leading-snug text-[#7C8598] dark:bg-white/[0.05]">
+        <span className="max-w-full break-words rounded-full bg-black/[0.04] px-3 py-1 text-center text-[12px] leading-snug text-[#7C8598] [overflow-wrap:anywhere] dark:bg-white/[0.05]">
           {mentionContext ? formatStructuredMentionPreview(message.content, mentionContext) : message.content}
         </span>
       </div>

@@ -16,6 +16,11 @@
     "about": "About"
   },
   "appearanceSettings": {
+    "general": "General",
+    "reducedMotion": {
+      "label": "Reduce Motion",
+      "description": "Disable transition and pulse animations; follows system preference by default"
+    },
     "theme": {
       "label": "Theme",
       "description": "Choose a light or dark appearance, or follow your operating system",

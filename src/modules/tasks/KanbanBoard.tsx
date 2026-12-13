@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArchiveRestore,
   ChevronDown,
@@ -58,21 +67,21 @@ const MAX_CARD_MEMBER_AVATARS = 8;
 
 const PROJECT_STATUS_META: Record<
   ProjectBoardStatus,
-  { title: string; badgeClass: string; order: number }
+  { title: string; textClass: string; order: number }
 > = {
   in_progress: {
     title: '进行中',
-    badgeClass: 'bg-primary/15 text-primary',
+    textClass: 'text-[#1C56CF] dark:text-[#7FB5FF]',
     order: 0,
   },
   in_review: {
     title: '待验收',
-    badgeClass: 'bg-amber-500/15 text-amber-600 dark:text-amber-300',
+    textClass: 'text-[#905800] dark:text-[#FFD16A]',
     order: 1,
   },
   todo: {
     title: '待办',
-    badgeClass: 'bg-[var(--surface-active)] text-muted-foreground',
+    textClass: 'text-muted-foreground',
     order: 2,
   },
 };
@@ -161,16 +170,28 @@ function ProjectCapsuleCard({
       data-kanban-card={task.id}
       data-project-status={effectiveStatus}
       data-selected={isSelected ? 'true' : 'false'}
+      tabIndex={0}
+      aria-label={`项目：${task.title}`}
       onClick={() => onCardClick(task.id, taskNodeId)}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onCardClick(task.id, taskNodeId);
+        }
+      }}
       onContextMenu={onCardContextMenu}
-      className="friday-gba-card group flex cursor-pointer flex-col gap-3 p-4 transition-colors"
+      className="friday-gba-card group flex min-h-[152px] cursor-pointer flex-col justify-between px-[27px] pb-[20px] pt-[23px] text-left transition-colors focus-visible:outline-none focus-visible:shadow-[inset_0_0_0_1.5px_var(--gba-gold)]"
     >
-      {/* 1. Top row: boxless Pokémon member sprites + pure status pill (no dot) + busy matrix */}
-      <div className="flex items-center justify-between gap-2">
+      {/* 1. Upper lineup band (~558×63px): 36px Pokémon sprites + light text status */}
+      <div
+        className="flex min-h-[63px] items-center justify-between gap-3 bg-[#E9F2FF] px-4 py-3 dark:bg-[color-mix(in_srgb,#2563EB_8%,#1E2026)]"
+        style={{ clipPath: 'var(--gba-cut-sm)' }}
+      >
         {hasMembersRow ? (
           <div
             data-testid={`kanban-members-${task.id}`}
-            className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+            className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5"
           >
             {activeMembers.slice(0, MAX_CARD_MEMBER_AVATARS).map((member) => {
               const agent = lookupAgent(member.agentId, member.agentNodeId || taskNodeId) ?? member.agent;
@@ -189,7 +210,7 @@ function ProjectCapsuleCard({
                     ? 'idle'
                     : 'offline';
               const memberTitle = `${memberName}${isPm ? ' (PM)' : ''}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
-              const spriteWrapClass = `relative inline-flex h-7 w-7 shrink-0 items-center justify-center transition-transform ${
+              const spriteWrapClass = `relative inline-flex h-9 w-9 shrink-0 items-center justify-center transition-transform ${
                 memberOffline ? 'opacity-65 grayscale' : ''
               }`;
               const avatarEl = (
@@ -199,8 +220,8 @@ function ProjectCapsuleCard({
                   sessionId={memberSessionId}
                   label={memberName}
                   spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
-                  size="sm"
-                  boxClassName="h-7 w-7 bg-transparent"
+                  size="md"
+                  boxClassName="h-9 w-9 bg-transparent"
                   status={memberStatus}
                 />
               );
@@ -253,7 +274,7 @@ function ProjectCapsuleCard({
               <span
                 data-testid={`kanban-member-overflow-${task.id}`}
                 title={`还有 ${activeMembers.length - MAX_CARD_MEMBER_AVATARS} 位项目成员`}
-                className="font-pixel inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-sm bg-[var(--surface-active)] px-1.5 text-[10px] tabular-nums text-muted-foreground"
+                className="font-pixel inline-flex h-7 min-w-7 shrink-0 items-center justify-center rounded-sm bg-[var(--surface-active)] px-1.5 text-[11px] tabular-nums text-muted-foreground"
               >
                 +{activeMembers.length - MAX_CARD_MEMBER_AVATARS}
               </span>
@@ -280,8 +301,8 @@ function ProjectCapsuleCard({
                   sessionId={assigneeSessionId}
                   label={assigneeAgent.name}
                   spec={resolvePokemonSpecById(assigneeAgent.avatarPokemonId)}
-                  size="sm"
-                  boxClassName="h-7 w-7 bg-transparent"
+                  size="md"
+                  boxClassName="h-9 w-9 bg-transparent"
                   status={assigneeStatus}
                 />
               );
@@ -307,7 +328,7 @@ function ProjectCapsuleCard({
                         assigneeAgent.nodeId || taskNodeId,
                       );
                     }}
-                    className={`relative inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center transition-transform hover:scale-105 ${
+                    className={`relative inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center transition-transform hover:scale-105 ${
                       assigneeOffline ? 'opacity-65 grayscale' : ''
                     }`}
                   >
@@ -321,7 +342,7 @@ function ProjectCapsuleCard({
                   data-testid={`kanban-assignee-badge-${task.id}`}
                   title={assigneeTitle}
                   onClick={(event) => event.stopPropagation()}
-                  className={`relative inline-flex h-7 w-7 shrink-0 items-center justify-center ${
+                  className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center ${
                     assigneeOffline ? 'opacity-65 grayscale' : ''
                   }`}
                 >
@@ -334,11 +355,11 @@ function ProjectCapsuleCard({
           <span />
         )}
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
           {isNodeOffline && (
             <span
               data-testid={`kanban-card-offline-badge-${task.id}`}
-              className="rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+              className="rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground"
             >
               离线只读
             </span>
@@ -349,30 +370,34 @@ function ProjectCapsuleCard({
               title={`${runningCount} 位成员正在处理中`}
               className="inline-flex shrink-0 items-center"
             >
-              <PixelBusyMatrix className="h-2.5 w-2.5" />
+              <PixelBusyMatrix className="h-3 w-3" />
             </span>
           )}
           <span
             data-testid={`kanban-card-status-${task.id}`}
-            className={`inline-flex shrink-0 items-center rounded-sm px-2 py-0.5 text-[11px] font-medium leading-none ${statusMeta.badgeClass}`}
+            className={`inline-flex shrink-0 items-center text-[13px] font-medium leading-none ${statusMeta.textClass}`}
           >
             <span>{statusMeta.title}</span>
           </span>
         </div>
       </div>
 
-      {/* 2. Bottom row: project title + bottom-right gold pixel progress counter */}
-      <div className="flex items-end justify-between gap-2">
+      {/* 2. Bottom row: project title + right-aligned pixel progress counter */}
+      <div className="flex items-center justify-between gap-4 pt-4">
         <h3
           title={task.id}
-          className="line-clamp-2 min-w-0 flex-1 text-[13.5px] font-semibold leading-snug text-foreground"
+          className="line-clamp-2 min-w-0 flex-1 text-[15px] font-semibold leading-snug text-foreground"
         >
           {task.title}
         </h3>
         {subtasks.length > 0 && (
           <span
             data-testid={`kanban-subtask-progress-${task.id}`}
-            className="font-pixel inline-flex shrink-0 items-center text-[11px] tabular-nums text-amber-600 dark:text-amber-300"
+            className={`font-pixel inline-flex shrink-0 items-center text-[13px] tabular-nums ${
+              isSelected
+                ? 'text-[#905800] dark:text-[#FFD16A]'
+                : 'text-foreground/85'
+            }`}
           >
             {doneSubtasks}/{subtasks.length}
           </span>
@@ -487,9 +512,45 @@ export default function KanbanBoard({
   const [pendingConfirmAction, setPendingConfirmAction] = useState<ProjectPendingConfirmAction | null>(null);
   const contextMenu = useContextMenu<ProjectContextTarget>();
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarPortalTarget, setToolbarPortalTarget] = useState<HTMLElement | null>(null);
+  const [isActiveWorkbenchTab, setIsActiveWorkbenchTab] = useState(true);
   const archivedSectionRef = useRef<HTMLDivElement | null>(null);
   const externalReturnToRef = useRef<unknown>(null);
   const openedViaExternalNavRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!embedded || hideEmbeddedHeader || typeof document === 'undefined') {
+      setToolbarPortalTarget(null);
+      return undefined;
+    }
+    const syncPortalState = () => {
+      const slot = document.getElementById('friday-workbench-toolbar-actions');
+      setToolbarPortalTarget((prev) => (prev === slot ? prev : slot));
+      const sectionEl = rootRef.current?.closest('[data-testid="workbench-projects-board-section"]');
+      const nextActive = !sectionEl || sectionEl.getAttribute('data-active') !== 'false';
+      setIsActiveWorkbenchTab((prev) => (prev === nextActive ? prev : nextActive));
+    };
+    syncPortalState();
+    const sectionEl = rootRef.current?.closest('[data-testid="workbench-projects-board-section"]');
+    let sectionObserver: MutationObserver | null = null;
+    if (sectionEl) {
+      sectionObserver = new MutationObserver(syncPortalState);
+      sectionObserver.observe(sectionEl, {
+        attributes: true,
+        attributeFilter: ['data-active'],
+      });
+    }
+    const rafId = typeof window !== 'undefined' && !document.getElementById('friday-workbench-toolbar-actions')
+      ? window.requestAnimationFrame(syncPortalState)
+      : null;
+    return () => {
+      sectionObserver?.disconnect();
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [embedded, hideEmbeddedHeader]);
 
   useEffect(() => {
     let cancelled = false;
@@ -957,18 +1018,50 @@ export default function KanbanBoard({
 
   const hasFilterActive = effectiveQuery.trim().length > 0 || (!embedded && memberFilter !== 'all');
 
+  const createProjectButton = (
+    <button
+      type="button"
+      disabled={isCreateTargetOffline}
+      title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : undefined}
+      onClick={() => {
+        setDrawerTarget(null);
+        setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
+      }}
+      className="friday-gba-btn-primary inline-flex h-10 items-center justify-center gap-1.5 px-4 text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+    >
+      <PixelPlusIcon className="h-3.5 w-3.5" />
+      <span>新建项目</span>
+    </button>
+  );
+
   const gridAndArchivedContent = (
-    <>
+    <div className="mx-auto w-full max-w-[1240px] pt-4">
+      {/* Section Header: 进行中 N 项 (027) */}
+      <div
+        data-testid="kanban-embedded-header"
+        className="mb-3 flex min-h-[36px] items-center justify-between gap-2"
+      >
+        <div className="flex items-baseline gap-2.5">
+          <h2 className="text-[18px] font-semibold leading-9 tracking-tight text-foreground">
+            进行中
+          </h2>
+          <span className="text-[13px] font-normal tabular-nums text-muted-foreground">
+            <span data-testid="kanban-embedded-count">{filteredCards.length}</span> 项
+          </span>
+        </div>
+        {embedded && !hideEmbeddedHeader && !toolbarPortalTarget && createProjectButton}
+      </div>
+
       {isLoading && extendedTasks.length === 0 ? (
         <div className="grid min-h-[120px] place-items-center text-xs text-muted-foreground">加载中…</div>
       ) : filteredCards.length === 0 ? (
-        <div className="friday-gba-card flex min-h-[112px] flex-col items-center justify-center gap-2 px-4 py-7 text-center text-xs text-muted-foreground/75">
+        <div className="friday-gba-card flex min-h-[112px] flex-col items-center justify-center gap-2 px-4 py-7 text-center text-sm text-muted-foreground/75">
           <span>{hasFilterActive ? '没有符合筛选条件的项目' : '暂无活跃项目'}</span>
         </div>
       ) : (
         <div
           data-testid="kanban-project-grid"
-          className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+          className="grid grid-cols-1 gap-4 lg:grid-cols-2"
         >
           {filteredCards.map((card) => {
             const cardNodeId = readTaskNodeId(card, selectedNodeId);
@@ -1020,33 +1113,34 @@ export default function KanbanBoard({
         </div>
       )}
 
-      {/* Collapsible Archived Drawer */}
+      {/* Collapsible Archived Drawer (`已归档 N 项` with right-aligned chevron) */}
       {(archivedBoardTasks.length > 0 || (!includeArchived && typeof loadArchivedTasks === 'function')) && (
-        <div ref={archivedSectionRef} className="mt-4">
-          <div aria-hidden="true" className="mb-2.5 h-px bg-[var(--surface-hairline)]" />
+        <div ref={archivedSectionRef} className="mt-6">
           <button
             type="button"
             data-testid="kanban-archived-toggle"
             aria-expanded={archivedExpanded}
             onClick={handleToggleArchivedDrawer}
-            className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+            className="flex min-h-[44px] w-full items-center justify-between gap-2 px-0.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
           >
+            <span className="inline-flex items-baseline gap-2.5">
+              <span className="text-[18px] font-semibold leading-9 text-foreground">已归档</span>
+              {archivedBoardTasks.length > 0 && (
+                <span className="text-[13px] font-normal tabular-nums text-muted-foreground">
+                  {archivedBoardTasks.length} 项
+                </span>
+              )}
+              {isLoadingArchived && <PixelBusyMatrix className="h-3 w-3" />}
+            </span>
             {archivedExpanded ? (
-              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+              <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
             )}
-            <span>已归档</span>
-            {archivedBoardTasks.length > 0 && (
-              <span className="text-[11px] tabular-nums text-muted-foreground/70">
-                {archivedBoardTasks.length}
-              </span>
-            )}
-            {isLoadingArchived && <PixelBusyMatrix className="h-2.5 w-2.5" />}
           </button>
 
           {archivedExpanded && (
-            <div data-testid="kanban-archived-section" className="mt-2.5">
+            <div data-testid="kanban-archived-section" className="mt-3">
               {isLoadingArchived && archivedBoardTasks.length === 0 ? (
                 <div className="friday-gba-card px-3 py-5 text-center text-xs text-muted-foreground">
                   正在加载已归档项目…
@@ -1056,13 +1150,14 @@ export default function KanbanBoard({
                   暂无已归档项目
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                   {archivedBoardTasks.map((task) => {
                     const archivedNodeId = readTaskNodeId(task, selectedNodeId);
                     return (
                       <article
                         key={`${archivedNodeId}:${task.id}`}
                         data-testid={`kanban-archived-card-${task.id}`}
+                        tabIndex={0}
                         onClick={() => {
                           if (typeof setFocusedTask === 'function') {
                             setFocusedTask(task.id, archivedNodeId);
@@ -1071,6 +1166,18 @@ export default function KanbanBoard({
                           }
                           setDrawerTarget({ taskId: task.id, nodeId: archivedNodeId });
                         }}
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            if (typeof setFocusedTask === 'function') {
+                              setFocusedTask(task.id, archivedNodeId);
+                            } else {
+                              setSelectedTaskId(task.id);
+                            }
+                            setDrawerTarget({ taskId: task.id, nodeId: archivedNodeId });
+                          }
+                        }}
                         onContextMenu={(event) =>
                           contextMenu.open(event, {
                             task: task as unknown as WorkbenchTask,
@@ -1078,13 +1185,13 @@ export default function KanbanBoard({
                             isArchived: true,
                           })
                         }
-                        className="friday-gba-card group flex cursor-pointer items-center justify-between gap-2 p-3.5 opacity-80 transition-all hover:opacity-100"
+                        className="friday-gba-card group flex min-h-[56px] cursor-pointer items-center justify-between gap-2 px-5 py-3.5 opacity-80 transition-all hover:opacity-100 focus-visible:outline-none focus-visible:shadow-[inset_0_0_0_1.5px_var(--gba-gold)]"
                       >
-                        <h3 className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground/85" title={task.title}>
+                        <h3 className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-foreground/85" title={task.title}>
                           {task.title}
                         </h3>
                         <div
-                          className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
+                          className="flex shrink-0 items-center gap-1.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
                           onClick={(event) => event.stopPropagation()}
                         >
                           <button
@@ -1093,9 +1200,9 @@ export default function KanbanBoard({
                             title={offlineNodeIdSet.has(archivedNodeId) ? '离线只读' : '取消归档'}
                             aria-label={`取消归档「${task.title}」`}
                             onClick={() => void applyStatusChange(task.id, 'in_progress', archivedNodeId)}
-                            className="friday-gba-btn-secondary inline-flex h-6 items-center gap-1 px-2 text-[10px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
+                            className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40"
                           >
-                            <ArchiveRestore className="h-3 w-3" />
+                            <ArchiveRestore className="h-3.5 w-3.5" />
                             <span>恢复</span>
                           </button>
                           <button
@@ -1110,9 +1217,9 @@ export default function KanbanBoard({
                                 nodeId: archivedNodeId,
                               })
                             }
-                            className="rounded-sm p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
+                            className="rounded-sm p-1.5 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </article>
@@ -1124,11 +1231,12 @@ export default function KanbanBoard({
           )}
         </div>
       )}
-    </>
+    </div>
   );
 
   return (
     <div
+      ref={rootRef}
       data-testid="kanban-board"
       data-embedded={embedded ? 'true' : 'false'}
       className={
@@ -1138,37 +1246,11 @@ export default function KanbanBoard({
       }
     >
       {embedded ? (
-        hideEmbeddedHeader ? null : (
-        <div
-          data-testid="kanban-embedded-header"
-          className="mb-3.5 flex items-center justify-between gap-2"
-        >
-          <div className="flex items-baseline gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight text-foreground">项目</h2>
-            <span
-              data-testid="kanban-embedded-count"
-              className="text-xs font-normal tabular-nums text-muted-foreground/70"
-            >
-              {filteredCards.length}
-            </span>
-          </div>
-          <button
-            type="button"
-            disabled={isCreateTargetOffline}
-            title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : undefined}
-            onClick={() => {
-              setDrawerTarget(null);
-              setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
-            }}
-            className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <PixelPlusIcon className="h-3.5 w-3.5" />
-            <span>新建项目</span>
-          </button>
-        </div>
-        )
+        !hideEmbeddedHeader && toolbarPortalTarget && isActiveWorkbenchTab
+          ? createPortal(createProjectButton, toolbarPortalTarget)
+          : null
       ) : (
-        <div className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-5 py-2">
+        <div className="flex min-h-[66px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px] py-2">
           <div className="flex flex-wrap items-center gap-2">
             <NodePillSwitcher
               selectedNodeId={selectedNodeId}
@@ -1204,29 +1286,17 @@ export default function KanbanBoard({
                 value={queryText}
                 onChange={(event) => setQueryText(event.target.value)}
                 placeholder="搜索项目…"
-                className="friday-gba-input h-8 w-40 pl-8 pr-3 text-xs sm:w-48"
+                className="friday-gba-input h-10 w-52 pl-9 pr-3 text-[14px] sm:w-[244px]"
               />
             </div>
 
-            <button
-              type="button"
-              disabled={isCreateTargetOffline}
-              title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : undefined}
-              onClick={() => {
-                setDrawerTarget(null);
-                setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
-              }}
-              className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <PixelPlusIcon className="h-3.5 w-3.5" />
-              <span>新建项目</span>
-            </button>
+            {createProjectButton}
           </div>
         </div>
       )}
 
       {error && (
-        <div role="alert" className="mb-3 shrink-0 rounded-lg bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
+        <div role="alert" className="mx-auto mb-3 w-full max-w-[1240px] shrink-0 rounded-sm bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
           {error}
         </div>
       )}
@@ -1234,8 +1304,8 @@ export default function KanbanBoard({
       {embedded ? (
         <div data-testid="kanban-canvas">{gridAndArchivedContent}</div>
       ) : (
-        <div data-testid="kanban-canvas" className="min-h-0 flex-1 overflow-y-auto bg-[var(--surface-chat)] px-6 py-5">
-          <div className="mx-auto max-w-[1600px]">{gridAndArchivedContent}</div>
+        <div data-testid="kanban-canvas" className="min-h-0 flex-1 overflow-y-auto bg-[var(--surface-chat)] px-6 py-6">
+          {gridAndArchivedContent}
         </div>
       )}
 

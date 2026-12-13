@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 
 import { WebSocket, type ClientOptions } from 'ws';
 
@@ -13,7 +14,12 @@ import {
   type NodesService,
   type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
-import { isValidSha256, type SyncService } from '@/modules/sync/index.js';
+import {
+  isValidSha256,
+  MAX_SYNC_BLOB_BYTES,
+  type BlobFetchPeer,
+  type SyncService,
+} from '@/modules/sync/index.js';
 import { attachWebSocketHeartbeat, WS_OPEN_STATE } from '@/modules/websocket/index.js';
 import type {
   GroupMemberPtyState,
@@ -29,9 +35,17 @@ const MAX_MEMBERS_RPC_TIMEOUT_MS = 3_500;
 const LAST_MEMBERS_CACHE_TTL_MS = 60_000;
 const DEFAULT_REPLAY_BATCH_SIZE = 200;
 const DEFAULT_MAX_REPLAY_BATCHES_PER_ROUND = 25;
+const MAX_WS_BLOB_PUSH_BYTES = MAX_SYNC_BLOB_BYTES;
+const MAX_SYNC_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
+const BLOB_REQUEST_COOLDOWN_MS = 15_000;
+const RECENT_BLOB_PUSH_DEDUP_MS = 2_500;
+const WS_BLOB_DRAIN_PACE_MS = 60;
+const MAX_BLOB_REQUEST_BATCH = 32;
+const MAX_TRACKED_BLOB_TIMESTAMPS = 1_000;
 
 export const GROUP_SYNC_CAPABILITY_SYNC_V3 = 'sync_v3';
 export const GROUP_SYNC_CAPABILITY_MEMBERS_RPC = 'members_rpc';
+export const GROUP_SYNC_CAPABILITY_BLOB_PUSH = 'blob_push';
 
 const VALID_PTY_STATES = new Set<GroupMemberPtyState>(['running', 'idle', 'exited', 'external_locked', 'unknown']);
 
@@ -282,6 +296,65 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   let unsubscribeNodesChanged: (() => void) | null = null;
   let unsubscribeNodeStatusChanged: (() => void) | null = null;
   let unsubscribeBlobReady: (() => void) | null = null;
+  let unsubscribeMissingBlobRequest: (() => void) | null = null;
+  let wsBlobDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  const lastBlobRequestAtByHash = new Map<string, number>();
+  const inFlightPeerBlobPushes = new Map<string, Promise<void>>();
+  const recentlyPushedBlobAt = new Map<string, number>();
+
+  function pruneTimestampMap(map: Map<string, number>, ttlMs: number, now: number): void {
+    if (map.size <= MAX_TRACKED_BLOB_TIMESTAMPS) return;
+    for (const [key, ts] of map.entries()) {
+      if (now - ts >= ttlMs) {
+        map.delete(key);
+      }
+    }
+    if (map.size > MAX_TRACKED_BLOB_TIMESTAMPS) {
+      const overflow = map.size - MAX_TRACKED_BLOB_TIMESTAMPS;
+      let removed = 0;
+      for (const key of map.keys()) {
+        map.delete(key);
+        removed += 1;
+        if (removed >= overflow) break;
+      }
+    }
+  }
+
+  function clearRecentlyPushedForPeer(peerId: string | null | undefined): void {
+    const clean = peerId?.trim() || '';
+    if (!clean) return;
+    const prefix = `${clean}\0`;
+    for (const key of [...recentlyPushedBlobAt.keys()]) {
+      if (key.startsWith(prefix)) {
+        recentlyPushedBlobAt.delete(key);
+      }
+    }
+  }
+
+  function hasAnyLiveSyncSocket(): boolean {
+    for (const conn of outboundConnections.values()) {
+      if (conn.handshakeComplete && conn.ws && conn.ws.readyState === WS_OPEN_STATE) return true;
+    }
+    for (const peer of inboundPeers) {
+      if (peer.greeted && peer.ws.readyState === WS_OPEN_STATE) return true;
+    }
+    return false;
+  }
+
+  function scheduleWsBlobDrain(delayMs: number): void {
+    if (!started || !hasAnyLiveSyncSocket()) return;
+    if (wsBlobDrainTimer) {
+      clearTimeout(wsBlobDrainTimer);
+      wsBlobDrainTimer = null;
+    }
+    const clampedDelay = Math.max(20, Math.min(delayMs, BLOB_REQUEST_COOLDOWN_MS));
+    wsBlobDrainTimer = setTimeout(() => {
+      wsBlobDrainTimer = null;
+      if (!started) return;
+      drainMissingBlobsOverWs();
+    }, clampedDelay);
+    wsBlobDrainTimer.unref?.();
+  }
 
   function extractSocketRemoteAddress(ws: WebSocket): string | undefined {
     const raw = (ws as unknown as { _socket?: { remoteAddress?: unknown } })._socket?.remoteAddress;
@@ -408,8 +481,296 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       ...(urls.length > 0 ? { urls } : {}),
       onlineNeighborPeerIds: collectOnlineDirectNeighborPeerIds(),
       watermarks: syncService.getWatermarks(),
-      capabilities: [GROUP_SYNC_CAPABILITY_SYNC_V3, GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
+      capabilities: [
+        GROUP_SYNC_CAPABILITY_SYNC_V3,
+        GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+        GROUP_SYNC_CAPABILITY_BLOB_PUSH,
+      ],
     };
+  }
+
+  function extractImageBlobSha256sFromOps(ops: readonly SyncOpRecord[]): string[] {
+    const hashes = new Set<string>();
+    for (const op of ops) {
+      if (op.domain !== 'message' || op.opType === 'delete') continue;
+      const attachments = op.payload?.attachments;
+      if (!Array.isArray(attachments)) continue;
+      for (const rawAtt of attachments) {
+        if (!rawAtt || typeof rawAtt !== 'object') continue;
+        const sha = (rawAtt as Record<string, unknown>).sha256;
+        if (typeof sha === 'string' && isValidSha256(sha)) {
+          hashes.add(sha.trim().toLowerCase());
+        }
+      }
+    }
+    return [...hashes];
+  }
+
+  function resolveHttpPeerForPeerId(peerId: string | null | undefined): BlobFetchPeer | null {
+    const cleanPeerId = peerId?.trim() || '';
+    if (!cleanPeerId) return null;
+    const directOutbound = outboundConnections.get(cleanPeerId);
+    if (directOutbound?.node?.url?.trim()) {
+      return {
+        peerId: cleanPeerId,
+        url: directOutbound.node.url,
+        token: directOutbound.node.token,
+        insecureTls: directOutbound.node.insecureTls,
+      };
+    }
+    for (const conn of outboundConnections.values()) {
+      const candidateId = (conn.remotePeerId || conn.node.peerId || conn.node.id || '').trim();
+      if (candidateId === cleanPeerId && conn.node?.url?.trim()) {
+        return {
+          peerId: cleanPeerId,
+          url: conn.node.url,
+          token: conn.node.token,
+          insecureTls: conn.node.insecureTls,
+        };
+      }
+    }
+    const stored = nodesService?.listStoredRemoteNodes?.().find((n) => (n.peerId || n.id) === cleanPeerId);
+    if (stored?.url?.trim()) {
+      return {
+        peerId: cleanPeerId,
+        url: stored.url,
+        token: stored.token,
+        insecureTls: stored.insecureTls,
+      };
+    }
+    return null;
+  }
+
+  function sendBlobPushOverWs(ws: WebSocket | null | undefined, sha256: string): boolean {
+    if (!ws || ws.readyState !== WS_OPEN_STATE) return false;
+    const ready = syncService.blobStore.getReadyBlob(sha256);
+    if (!ready || ready.sizeBytes <= 0 || ready.sizeBytes > MAX_WS_BLOB_PUSH_BYTES) return false;
+    try {
+      const buf = fs.readFileSync(ready.localPath);
+      if (buf.length === 0 || buf.length > MAX_WS_BLOB_PUSH_BYTES) return false;
+      return sendJson(ws, {
+        type: 'blob_push',
+        sha256: ready.sha256,
+        mimeType: ready.mimeType || 'application/octet-stream',
+        dataBase64: buf.toString('base64'),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Proactively delivers locally ready blobs to a peer:
+   * 1. Primary transport: HTTP `PUT /api/sync/blobs/:sha256` (zero base64 overhead, full 20 MB cap).
+   * 2. Automatic fallback: WS `blob_push` over an already-established `/ws/group-sync` socket when
+   *    the peer has no reachable HTTP URL (e.g. inbound-only NAT peer) or HTTP PUT fails.
+   * Coalesces concurrent/immediate-duplicate pushes per `(peerId, sha256)` so a live push followed
+   * milliseconds later by the peer's `blob_request` never emits duplicate frames.
+   */
+  async function pushReadyBlobsToPeer(
+    peerId: string | null | undefined,
+    sha256s: readonly string[],
+    fallbackWs?: WebSocket | null,
+  ): Promise<void> {
+    const cleanHashes = [...new Set(sha256s.map((h) => h.trim().toLowerCase()).filter(isValidSha256))];
+    if (cleanHashes.length === 0) return;
+
+    const readyHashes = cleanHashes.filter((sha) => Boolean(syncService.blobStore.getReadyBlob(sha)));
+    if (readyHashes.length === 0) return;
+
+    const httpPeer = resolveHttpPeerForPeerId(peerId);
+    const effectiveFallbackWs = fallbackWs ?? (peerId ? findSocketForPeer(peerId) : null);
+    const peerKey = peerId?.trim() || httpPeer?.peerId?.trim() || '__anon_ws__';
+
+    await Promise.all(
+      readyHashes.map((sha) => {
+        const pushKey = `${peerKey}\0${sha}`;
+        const existingInFlight = inFlightPeerBlobPushes.get(pushKey);
+        if (existingInFlight) return existingInFlight;
+
+        const now = Date.now();
+        const prevPushAt = recentlyPushedBlobAt.get(pushKey) ?? 0;
+        if (now - prevPushAt < RECENT_BLOB_PUSH_DEDUP_MS) {
+          return Promise.resolve();
+        }
+
+        const task = (async (): Promise<void> => {
+          let delivered = false;
+          if (httpPeer && typeof syncService.blobStore.pushBlobToPeer === 'function') {
+            delivered = await syncService.blobStore.pushBlobToPeer(httpPeer, sha).catch(() => false);
+          }
+          if (!delivered) {
+            delivered = sendBlobPushOverWs(effectiveFallbackWs, sha);
+          }
+          if (delivered) {
+            const doneAt = Date.now();
+            recentlyPushedBlobAt.set(pushKey, doneAt);
+            pruneTimestampMap(recentlyPushedBlobAt, RECENT_BLOB_PUSH_DEDUP_MS, doneAt);
+          }
+        })().finally(() => {
+          if (inFlightPeerBlobPushes.get(pushKey) === task) {
+            inFlightPeerBlobPushes.delete(pushKey);
+          }
+        });
+
+        inFlightPeerBlobPushes.set(pushKey, task);
+        return task;
+      }),
+    );
+  }
+
+  function proactivelyPushBlobsToConnectedPeers(
+    sha256s: readonly string[],
+    options?: { excludePeerId?: string | null; excludeWs?: WebSocket },
+  ): void {
+    const cleanHashes = [...new Set(sha256s.map((h) => h.trim().toLowerCase()).filter(isValidSha256))];
+    if (cleanHashes.length === 0) return;
+
+    const readyHashes = cleanHashes.filter((sha) => Boolean(syncService.blobStore.getReadyBlob(sha)));
+    if (readyHashes.length === 0) return;
+
+    const cleanExcludePeer = options?.excludePeerId?.trim() || '';
+    const pushedPeerIds = new Set<string>();
+
+    for (const conn of outboundConnections.values()) {
+      if (!conn.handshakeComplete || !conn.ws || conn.ws === options?.excludeWs) continue;
+      if (conn.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = (conn.remotePeerId || conn.node.peerId || conn.node.id || '').trim();
+      if (!peerId || peerId === cleanExcludePeer || pushedPeerIds.has(peerId)) continue;
+      pushedPeerIds.add(peerId);
+      void pushReadyBlobsToPeer(peerId, readyHashes, conn.ws).catch(() => undefined);
+    }
+
+    for (const peer of inboundPeers) {
+      if (!peer.greeted || peer.ws === options?.excludeWs || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = peer.peerId?.trim() || '';
+      if (peerId && (peerId === cleanExcludePeer || pushedPeerIds.has(peerId))) continue;
+      if (peerId) pushedPeerIds.add(peerId);
+      void pushReadyBlobsToPeer(peerId || null, readyHashes, peer.ws).catch(() => undefined);
+    }
+  }
+
+  function broadcastBlobRequest(
+    sha256s: readonly string[],
+    targetWs?: WebSocket,
+    requestOptions?: { force?: boolean },
+  ): boolean {
+    const now = Date.now();
+    const force = Boolean(requestOptions?.force);
+    const dueHashes: string[] = [];
+    for (const rawHash of sha256s) {
+      if (dueHashes.length >= MAX_BLOB_REQUEST_BATCH) break;
+      const clean = rawHash.trim().toLowerCase();
+      if (!isValidSha256(clean)) continue;
+      if (syncService.blobStore.getReadyBlob(clean)) continue;
+      const prevAt = lastBlobRequestAtByHash.get(clean) ?? 0;
+      if (!targetWs && !force && now - prevAt < BLOB_REQUEST_COOLDOWN_MS) continue;
+      lastBlobRequestAtByHash.set(clean, now);
+      dueHashes.push(clean);
+    }
+    if (dueHashes.length === 0) return false;
+    pruneTimestampMap(lastBlobRequestAtByHash, BLOB_REQUEST_COOLDOWN_MS, now);
+
+    const frame = {
+      type: 'blob_request',
+      sha256s: dueHashes,
+    };
+
+    if (targetWs) {
+      return sendJson(targetWs, frame);
+    }
+
+    const sentPeerIds = new Set<string>();
+    let sentAny = false;
+    for (const conn of outboundConnections.values()) {
+      if (!conn.handshakeComplete || !conn.ws || conn.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = conn.remotePeerId || conn.node.peerId || conn.node.id;
+      if (sentPeerIds.has(peerId)) continue;
+      if (sendJson(conn.ws, frame)) {
+        sentPeerIds.add(peerId);
+        sentAny = true;
+      }
+    }
+
+    for (const peer of inboundPeers) {
+      if (!peer.greeted || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = peer.peerId;
+      if (peerId && sentPeerIds.has(peerId)) continue;
+      if (sendJson(peer.ws, frame)) {
+        sentAny = true;
+        if (peerId) sentPeerIds.add(peerId);
+      }
+    }
+    return sentAny;
+  }
+
+  /**
+   * Drains ALL locally missing / 0-byte empty-shell blobs across connected `/ws/group-sync` peers
+   * in bounded batches (`MAX_BLOB_REQUEST_BATCH`), skipping cooldown-deferred (temporarily unsourced)
+   * hashes so large backlogs (65+ images) heal completely without head-of-line blocking or reconnects.
+   */
+  function drainMissingBlobsOverWs(
+    explicitSha256s?: readonly string[],
+    requestOptions?: { force?: boolean },
+  ): boolean {
+    if (!hasAnyLiveSyncSocket()) return false;
+
+    if (explicitSha256s && explicitSha256s.length > 0) {
+      const sent = broadcastBlobRequest(explicitSha256s, undefined, requestOptions);
+      if (explicitSha256s.length > MAX_BLOB_REQUEST_BATCH) {
+        scheduleWsBlobDrain(WS_BLOB_DRAIN_PACE_MS);
+      }
+      return sent;
+    }
+
+    const now = Date.now();
+    const pageSize = 128;
+    const dueBatch: string[] = [];
+    let hasMoreDueNow = false;
+    let earliestRetryAt = Number.POSITIVE_INFINITY;
+    let offset = 0;
+
+    while (offset < 4_096) {
+      const rows = syncService.repository.listMissingBlobs(pageSize, offset);
+      if (rows.length === 0) break;
+
+      for (const row of rows) {
+        const sha = row.sha256.trim().toLowerCase();
+        if (!isValidSha256(sha)) continue;
+        if (syncService.blobStore.getReadyBlob(sha)) continue;
+
+        const prevAt = lastBlobRequestAtByHash.get(sha) ?? 0;
+        const nextAllowedAt = prevAt + BLOB_REQUEST_COOLDOWN_MS;
+        if (!requestOptions?.force && now < nextAllowedAt) {
+          if (nextAllowedAt < earliestRetryAt) {
+            earliestRetryAt = nextAllowedAt;
+          }
+          continue;
+        }
+
+        if (dueBatch.length < MAX_BLOB_REQUEST_BATCH) {
+          dueBatch.push(sha);
+        } else {
+          hasMoreDueNow = true;
+          break;
+        }
+      }
+
+      if (hasMoreDueNow || rows.length < pageSize) break;
+      offset += rows.length;
+    }
+
+    let sent = false;
+    if (dueBatch.length > 0) {
+      sent = broadcastBlobRequest(dueBatch, undefined, { force: true });
+    }
+
+    if (hasMoreDueNow) {
+      scheduleWsBlobDrain(WS_BLOB_DRAIN_PACE_MS);
+    } else if (Number.isFinite(earliestRetryAt)) {
+      scheduleWsBlobDrain(Math.max(1_000, earliestRetryAt - now + 50));
+    }
+    return sent;
   }
 
   function broadcastBlobReady(sha256: string, mimeType?: string): void {
@@ -449,6 +810,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       wmIndex.set(`${wm.originPeerId}\0${wm.originEpoch}`, wm);
     }
 
+    const sentBlobHashes = new Set<string>();
+
     // Stream in bounded batches per round; if more remain (`hasMore: true`), receiver replies with
     // `sync_pull` carrying its updated watermarks to page smoothly until 100% caught up.
     for (let round = 0; round < maxReplayBatchesPerRound; round += 1) {
@@ -469,6 +832,10 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       });
       if (!sent) break;
 
+      for (const sha of extractImageBlobSha256sFromOps(batch)) {
+        sentBlobHashes.add(sha);
+      }
+
       for (const op of batch) {
         const key = `${op.originPeerId}\0${op.originEpoch}`;
         const existing = wmIndex.get(key);
@@ -486,6 +853,11 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       }
 
       if (!hasMore) break;
+    }
+
+    // Proactively push locally ready image blobs for replayed catch-up batches too (handles outbound-only NAT peers).
+    if (sentBlobHashes.size > 0) {
+      void pushReadyBlobsToPeer(remotePeerId, [...sentBlobHashes], ws).catch(() => undefined);
     }
   }
 
@@ -692,6 +1064,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
 
       const peerWatermarks = parseWatermarks(raw.watermarks);
       sendMissingOpsToPeer(ws, peerWatermarks, remotePeerId);
+      clearRecentlyPushedForPeer(remotePeerId);
+      lastBlobRequestAtByHash.clear();
       syncService.blobStore.resetRetryState?.();
       syncService.triggerMissingBlobPull();
       return;
@@ -708,10 +1082,50 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     if (type === 'blob_ready') {
       const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim().toLowerCase() : '';
       if (!isValidSha256(sha256)) return;
-      const localBlob = syncService.repository.getBlob(sha256);
-      if (localBlob && localBlob.status === 'missing') {
-        syncService.blobStore.resetRetryState?.(sha256);
-        syncService.triggerMissingBlobPull();
+      const localReady = syncService.blobStore.getReadyBlob(sha256);
+      if (!localReady) {
+        const localBlob = syncService.repository.getBlob(sha256);
+        if (localBlob && (localBlob.status === 'missing' || localBlob.sizeBytes <= 0 || !localBlob.localPath)) {
+          syncService.blobStore.resetRetryState?.(sha256);
+          syncService.triggerMissingBlobPull([sha256]);
+          broadcastBlobRequest([sha256], ws);
+        }
+      }
+      return;
+    }
+
+    if (type === 'blob_request') {
+      const rawList = Array.isArray(raw.sha256s) ? raw.sha256s : [];
+      const requestedHashes: string[] = [];
+      for (const item of rawList) {
+        if (requestedHashes.length >= MAX_BLOB_REQUEST_BATCH) break;
+        if (typeof item === 'string' && isValidSha256(item)) {
+          requestedHashes.push(item.trim().toLowerCase());
+        }
+      }
+      if (requestedHashes.length > 0) {
+        const requesterPeerId = context.getPeerId?.()?.trim() || null;
+        void pushReadyBlobsToPeer(requesterPeerId, requestedHashes, ws).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (type === 'blob_push') {
+      const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim().toLowerCase() : '';
+      const dataBase64 = typeof raw.dataBase64 === 'string' ? raw.dataBase64 : '';
+      const mimeType = typeof raw.mimeType === 'string' && raw.mimeType.trim()
+        ? raw.mimeType.trim()
+        : 'application/octet-stream';
+      if (!isValidSha256(sha256) || !dataBase64) return;
+      const estimatedBytes = Math.ceil((dataBase64.length * 3) / 4);
+      if (estimatedBytes > MAX_SYNC_BLOB_BYTES + 16) return;
+      try {
+        const buffer = Buffer.from(dataBase64, 'base64');
+        if (buffer.length > 0 && buffer.length <= MAX_SYNC_BLOB_BYTES) {
+          syncService.receivePushedBlob(sha256, buffer, mimeType);
+        }
+      } catch {
+        // Ignore corrupted or hash-mismatched WS blob_push frames.
       }
       return;
     }
@@ -743,7 +1157,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
 
     if (type === 'sync_pull') {
       const peerWatermarks = parseWatermarks(raw.watermarks);
-      sendMissingOpsToPeer(ws, peerWatermarks);
+      sendMissingOpsToPeer(ws, peerWatermarks, context.getPeerId?.() ?? null);
       return;
     }
 
@@ -807,6 +1221,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       inboundPeers.delete(entry);
       rejectPendingRequestsForSocket(ws, 'disconnected');
       if (entry.peerId && !hasAnyLiveConnectionForPeer(entry.peerId)) {
+        clearRecentlyPushedForPeer(entry.peerId);
         lastMembersSnapshotByPeer.delete(entry.peerId);
         clearRemoteNeighborList(entry.peerId);
         nodesService?.markNodeStatus?.(entry.peerId, 'offline');
@@ -851,6 +1266,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       headers: { 'X-Node-Token': conn.node.token },
       rejectUnauthorized: !conn.node.insecureTls,
       handshakeTimeout: handshakeTimeoutMs,
+      maxPayload: MAX_SYNC_WS_PAYLOAD_BYTES,
     });
     conn.ws = ws;
 
@@ -904,6 +1320,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       rejectPendingRequestsForSocket(ws, 'disconnected');
       const peerId = conn.remotePeerId || conn.node.peerId || conn.node.id;
       if (peerId && !hasAnyLiveConnectionForPeer(peerId)) {
+        clearRecentlyPushedForPeer(peerId);
         lastMembersSnapshotByPeer.delete(peerId);
         clearRemoteNeighborList(peerId);
         nodesService?.markNodeStatus?.(peerId, 'offline');
@@ -1175,10 +1592,18 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
           })),
     });
     unsubscribeBlobReady = syncService.blobStore.onBlobReady?.((blob) => {
+      lastBlobRequestAtByHash.delete(blob.sha256);
       broadcastBlobReady(blob.sha256, blob.mimeType);
+    }) ?? null;
+    unsubscribeMissingBlobRequest = syncService.onMissingBlobRequest?.((sha256s, reqOpts) => {
+      return drainMissingBlobsOverWs(sha256s, reqOpts);
     }) ?? null;
     unsubscribeLocalOp = syncService.onLocalOpEmitted((op) => {
       broadcastLiveOp(op);
+      const blobHashes = extractImageBlobSha256sFromOps([op]);
+      if (blobHashes.length > 0) {
+        proactivelyPushBlobsToConnectedPeers(blobHashes, { excludePeerId: op.originPeerId });
+      }
     });
     if (nodesService) {
       reconcileOutboundNodes(nodesService.listStoredRemoteNodes());
@@ -1202,6 +1627,15 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     started = false;
     unsubscribeBlobReady?.();
     unsubscribeBlobReady = null;
+    unsubscribeMissingBlobRequest?.();
+    unsubscribeMissingBlobRequest = null;
+    if (wsBlobDrainTimer) {
+      clearTimeout(wsBlobDrainTimer);
+      wsBlobDrainTimer = null;
+    }
+    lastBlobRequestAtByHash.clear();
+    inFlightPeerBlobPushes.clear();
+    recentlyPushedBlobAt.clear();
     syncService.blobStore.stop?.();
     unsubscribeLocalOp?.();
     unsubscribeLocalOp = null;

@@ -37,15 +37,12 @@ export function shouldDisplayQuotaCard(item: ProviderQuotaSnapshot): boolean {
   return item.installed || hasEffectiveQuotaData(item);
 }
 
-/** Returns responsive grid classes sized cleanly for 1, 2, or 3+ cards so cards never stretch awkwardly. */
+/** Returns responsive 2-column (612px) content-fit grid classes aligned with the v3.4.3 GBA quota spec. */
 export function getQuotaGridClassName(cardCount: number): string {
   if (cardCount <= 1) {
-    return 'grid grid-cols-1 items-stretch gap-4 max-w-lg';
+    return 'grid grid-cols-1 items-start gap-4 max-w-[612px]';
   }
-  if (cardCount === 2) {
-    return 'grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2 max-w-4xl';
-  }
-  return 'grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2 xl:grid-cols-3';
+  return 'grid grid-cols-1 items-start gap-4 lg:grid-cols-2';
 }
 
 function padTwo(value: number): string {

@@ -762,4 +762,68 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
     expect(screen.getByTestId('agent-drawer-model-badge').textContent).toBe('claude-opus-4-6 · high');
   });
+
+  test('AgentSwitchProviderModal yields first Escape to open FridaySelect model/reasoning menus and closes modal on second Escape (even when bare data-escape-layer exists)', async () => {
+    mockProvidersAvailable.mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: {
+          probedAt: '2026-12-13T04:15:00.000Z',
+          cached: false,
+          providers: [
+            { provider: 'agy', installed: true, supportsManagedAgent: true, models: [] },
+            {
+              provider: 'codex',
+              installed: true,
+              supportsManagedAgent: true,
+              models: [
+                {
+                  id: 'gpt-5.4',
+                  label: 'GPT-5.4',
+                  defaultReasoningEffort: 'medium',
+                  supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const onClose = vi.fn();
+    render(
+      <div data-escape-layer>
+        <AgentSwitchProviderModal
+          open
+          agent={makeAgent({ id: 'agent-esc', provider: 'agy', alive: false, busy: false })}
+          onClose={onClose}
+        />
+      </div>,
+    );
+
+    await screen.findByTestId('switch-provider-option-codex');
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+
+    // Open model dropdown -> 1st Escape MUST close only the dropdown, NOT the modal.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    expect(screen.getByTestId('switch-provider-model-select-menu')).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('switch-provider-model-select-menu')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Select gpt-5.4, open reasoning effort dropdown -> 1st Escape closes only the dropdown.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-gpt-5.4'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(screen.getByTestId('switch-provider-reasoning-select-menu')).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('switch-provider-reasoning-select-menu')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 2nd Escape (with no friday-select menu open, despite bare data-escape-layer backdrop/ancestor) MUST close the modal!
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

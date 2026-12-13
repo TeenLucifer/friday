@@ -184,17 +184,17 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         if (!api.isGroupActive) api.setActive();
       }}
     >
-      {/* Unified GBA top bar: `项目 | 人员` dual-page tabs + shared single-node switcher + single search box */}
+      {/* Unified 66px GBA top bar: `项目 | 人员` 16px tabs + single-node switcher + 244×40 search + rightmost action portal slot */}
       <div
         data-testid="workbench-filter-bar"
-        className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-2"
+        className="flex h-[66px] shrink-0 flex-nowrap items-center justify-between gap-4 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]"
       >
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-4">
           <div
             role="tablist"
             aria-label="工作台视图"
             data-testid="workbench-page-tabs"
-            className="flex items-center gap-1"
+            className="flex shrink-0 items-center gap-[26px]"
           >
             {(
               [
@@ -212,20 +212,17 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
                   data-testid={`workbench-tab-${tab.id}`}
                   data-selected={isSelected ? 'true' : 'false'}
                   onClick={() => switchWorkbenchPage(tab.id)}
-                  className={`relative inline-flex h-8 items-center gap-1.5 px-3 text-sm font-semibold transition-colors ${
+                  className={`relative inline-flex h-[65px] shrink-0 items-center whitespace-nowrap text-[16px] transition-colors ${
                     isSelected
-                      ? 'text-foreground shadow-[inset_0_-2px_0_var(--gba-brand)]'
-                      : 'text-muted-foreground hover:text-foreground'
+                      ? 'font-semibold text-foreground shadow-[inset_0_-3px_0_var(--gba-brand)]'
+                      : 'font-medium text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  {isSelected && <span aria-hidden="true" className="friday-gba-cursor" />}
                   <span>{tab.label}</span>
                 </button>
               );
             })}
           </div>
-
-          <div aria-hidden="true" className="h-4 w-px bg-[var(--surface-hairline)]" />
 
           <NodePillSwitcher
             selectedNodeId={normalizedActiveNodeId}
@@ -233,31 +230,41 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             ariaLabel="节点切换"
             containerTestId="workbench-node-tabs"
             testIdPrefix="workbench-node-filter"
+            className="min-w-0 shrink overflow-hidden"
           />
         </div>
 
-        <div className="relative w-56 max-w-full sm:w-64">
-          <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
-          <input
-            type="text"
-            aria-label="搜索项目或人员"
-            data-testid="workbench-search-input"
-            value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder="搜索项目或人员…"
-            className="friday-gba-input h-8 w-full pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60"
+        <div className="flex shrink-0 items-center gap-2.5">
+          <div className="relative h-10 w-[244px] shrink-0">
+            <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
+            <input
+              type="text"
+              aria-label={activePage === 'projects' ? '搜索项目' : '搜索人员'}
+              data-testid="workbench-search-input"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder={activePage === 'projects' ? '搜索项目…' : '搜索人员…'}
+              className="friday-gba-input h-10 w-full pl-9 pr-8 text-[14px] text-foreground placeholder:text-muted-foreground/60"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                data-testid="workbench-search-clear"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              >
+                <PixelCloseIcon className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {/* Shared portal slot for active sub-page primary toolbar buttons (Track C2 KanbanBoard / TeamBoard) */}
+          <div
+            id="friday-workbench-toolbar-actions"
+            data-testid="workbench-toolbar-actions"
+            className="flex shrink-0 items-center gap-2"
           />
-          {searchQuery && (
-            <button
-              type="button"
-              aria-label="清空搜索"
-              data-testid="workbench-search-clear"
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-            >
-              <PixelCloseIcon className="h-3 w-3" />
-            </button>
-          )}
         </div>
       </div>
 

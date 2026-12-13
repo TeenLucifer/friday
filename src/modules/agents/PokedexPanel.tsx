@@ -5,6 +5,7 @@ import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import type { AgentRecord } from '@/modules/agents/types';
 import {
+  getPokemonEasterEggTitle,
   POKEDEX_TOTAL_COUNT,
   POKEMON_CHINESE_NAMES,
   POKEMON_ENGLISH_NAMES,
@@ -205,13 +206,16 @@ export default function PokedexPanel() {
         continue;
       }
       const dexMeta = getPokemonDexMeta(entry.id);
+      const easterEggTitle = getPokemonEasterEggTitle(entry.id);
       const score = scoreAnyFuzzyField(
         [
           entry.zhName,
           entry.enName,
           entry.dexLabel,
+          `NO.${entry.paddedId}`,
           entry.paddedId,
           String(entry.id),
+          easterEggTitle,
           dexMeta?.genus,
           ...(dexMeta?.types ?? []),
           ...(dexMeta?.abilities ?? []),
@@ -246,6 +250,7 @@ export default function PokedexPanel() {
   const selectedDexMeta = selectedEntry ? getPokemonDexMeta(selectedEntry.id) : null;
   const selectedCollected = selectedEntry ? collectedIds.has(selectedEntry.id) : false;
   const selectedOwnerAgent = selectedEntry ? (ownerAgentByPokemonId.get(selectedEntry.id) ?? null) : null;
+  const selectedEasterEggTitle = selectedEntry ? getPokemonEasterEggTitle(selectedEntry.id) : null;
   const selectedChain = selectedEntry ? formatPokedexEvolutionChain(selectedEntry.id) : '';
   const selectedEvolutions = selectedEntry ? (POKEMON_EVOLUTIONS[selectedEntry.id] ?? []) : [];
   const previewAgent: AgentRecord | null =
@@ -272,15 +277,15 @@ export default function PokedexPanel() {
         data-testid="pokedex-board-panel"
         className="friday-gba-page-enter flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]"
       >
-        {/* Single-row top toolbar aligned with QuotaBoardPanel / TeamBoard */}
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
-          <h1 className="text-sm font-semibold tracking-tight text-foreground">精灵图鉴</h1>
+        {/* Single-row 66px top toolbar aligned with 062-dex-dark.png */}
+        <header className="flex h-[66px] shrink-0 items-center justify-between gap-4 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]">
+          <h1 className="text-[18px] font-semibold tracking-tight text-foreground">精灵图鉴</h1>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-5">
             <div
               role="tablist"
               aria-label="图鉴筛选"
-              className="inline-flex shrink-0 items-center gap-4"
+              className="inline-flex h-[66px] shrink-0 items-center gap-[26px]"
             >
               <button
                 type="button"
@@ -291,10 +296,10 @@ export default function PokedexPanel() {
                   setFilterMode('all');
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`relative py-1 text-xs font-medium transition-colors ${
+                className={`relative inline-flex h-full items-center text-[15px] transition-colors ${
                   filterMode === 'all'
-                    ? 'text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-primary'
-                    : 'text-muted-foreground hover:text-foreground'
+                    ? 'font-semibold text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[3px] after:bg-primary'
+                    : 'font-normal text-muted-foreground hover:text-foreground'
                 }`}
               >
                 全部
@@ -308,18 +313,18 @@ export default function PokedexPanel() {
                   setFilterMode('collected');
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`relative py-1 text-xs font-medium transition-colors ${
+                className={`relative inline-flex h-full items-center text-[15px] transition-colors ${
                   filterMode === 'collected'
-                    ? 'text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-primary'
-                    : 'text-muted-foreground hover:text-foreground'
+                    ? 'font-semibold text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[3px] after:bg-primary'
+                    : 'font-normal text-muted-foreground hover:text-foreground'
                 }`}
               >
                 已收录（{collectedIds.size}）
               </button>
             </div>
 
-            <div className="relative w-52 sm:w-64">
-              <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <div className="relative w-52 sm:w-[244px]">
+              <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <input
                 type="text"
                 data-testid="pokedex-search"
@@ -329,17 +334,20 @@ export default function PokedexPanel() {
                   setVisibleCount(PAGE_SIZE);
                 }}
                 placeholder="搜索图鉴…"
-                className="friday-gba-input h-7 w-full pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60"
+                className="friday-gba-input h-10 w-full pl-9 pr-3 text-[14px] text-foreground placeholder:text-muted-foreground/60"
               />
             </div>
           </div>
         </header>
 
-        {/* Responsive 1..1025 Paginated Grid */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          <div className="mx-auto max-w-[1360px]">
+        {/* Centered 1240px 8-Column Grid (145×130px tiles) */}
+        <div
+          data-testid="pokedex-scroll-container"
+          className="min-h-0 flex-1 overflow-y-auto px-6 py-6"
+        >
+          <div className="mx-auto w-full max-w-[1240px]">
             {visibleEntries.length === 0 ? (
-              <div className="flex h-44 items-center justify-center text-xs text-muted-foreground">
+              <div className="flex h-44 items-center justify-center text-sm text-muted-foreground">
                 {filterMode === 'collected' && !query.trim()
                   ? '暂无收录'
                   : '无匹配结果'}
@@ -348,7 +356,7 @@ export default function PokedexPanel() {
               <>
                 <div
                   data-testid="pokedex-grid"
-                  className="grid grid-cols-3 gap-2.5 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10"
+                  className="grid grid-cols-3 gap-[11px] sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8"
                 >
                   {visibleEntries.map((entry) => {
                     const isCollected = collectedIds.has(entry.id);
@@ -365,7 +373,7 @@ export default function PokedexPanel() {
                           setSelectedId(entry.id);
                           setPreviewOpen(false);
                         }}
-                        className={`friday-gba-card flex flex-col items-center gap-1 px-1.5 py-2.5 text-center transition-colors ${
+                        className={`friday-gba-card flex min-h-[130px] flex-col items-center justify-center gap-1.5 px-2.5 py-3 text-center transition-colors ${
                           isSelected
                             ? ''
                             : isCollected
@@ -373,24 +381,24 @@ export default function PokedexPanel() {
                               : 'bg-[var(--surface-sidebar)] hover:bg-[var(--surface-hover)]'
                         }`}
                       >
+                        <span className="font-pixel text-[13px] leading-none text-muted-foreground">
+                          NO.{entry.paddedId}
+                        </span>
                         <img
                           src={entry.src}
                           alt={entry.zhName}
                           loading="lazy"
                           decoding="async"
                           style={{ imageRendering: 'pixelated' }}
-                          className={`h-10 w-10 select-none object-contain [image-rendering:pixelated] ${
+                          className={`h-[60px] w-[60px] select-none object-contain [image-rendering:pixelated] ${
                             isCollected
                               ? 'drop-shadow-[0_1px_2px_rgba(0,0,0,0.22)]'
                               : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
                           }`}
                         />
-                        <span className="font-pixel text-[9px] leading-none text-muted-foreground/75">
-                          {entry.dexLabel}
-                        </span>
                         <span
-                          className={`w-full truncate text-[11px] leading-tight ${
-                            isCollected ? 'font-medium text-foreground' : 'text-muted-foreground/65'
+                          className={`w-full truncate text-[14px] leading-tight ${
+                            isCollected ? 'font-semibold text-foreground' : 'font-normal text-muted-foreground/65'
                           }`}
                         >
                           {entry.zhName}
@@ -401,12 +409,12 @@ export default function PokedexPanel() {
                 </div>
 
                 {remainingCount > 0 && (
-                  <div className="mt-4 flex justify-center pb-1">
+                  <div className="mt-5 flex justify-center pb-1">
                     <button
                       type="button"
                       data-testid="pokedex-load-more"
                       onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                      className="friday-gba-btn-secondary px-4 py-1.5 text-xs font-medium"
+                      className="friday-gba-btn-secondary h-9 px-4 text-[13px] font-medium"
                     >
                       加载更多 ({remainingCount})
                     </button>
@@ -417,122 +425,139 @@ export default function PokedexPanel() {
           </div>
         </div>
 
-        {/* Lightweight Selected Entry Detail Bar */}
+        {/* Selected Entry Summary Card pinned outside scroll container (~1240×120px) */}
         {selectedEntry && (
-          <div
-            data-testid="pokedex-detail-panel"
-            className="friday-gba-step-enter shrink-0 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3"
-          >
-            <div className="mx-auto flex max-w-[1360px] items-center gap-3">
-              <img
-                src={selectedEntry.src}
-                alt={selectedEntry.zhName}
-                style={{ imageRendering: 'pixelated' }}
-                className={`h-12 w-12 shrink-0 select-none object-contain [image-rendering:pixelated] ${
-                  selectedCollected
-                    ? 'drop-shadow-[0_2px_3px_rgba(0,0,0,0.25)]'
-                    : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
-                }`}
-              />
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-pixel text-[10px] text-muted-foreground">
-                    {selectedEntry.dexLabel}
-                  </span>
-                  <span className="text-xs font-semibold text-foreground">
-                    {selectedEntry.zhName}
-                  </span>
-                  {selectedCollected && (
-                    <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                      已收录
+          <div className="shrink-0 px-6 pb-5 pt-3">
+            <div className="mx-auto w-full max-w-[1240px]">
+              <div
+                data-testid="pokedex-detail-panel"
+                className="friday-gba-card friday-gba-step-enter flex min-h-[120px] items-center gap-5 px-[22px] py-[18px]"
+              >
+                <img
+                  src={selectedEntry.src}
+                  alt={selectedEntry.zhName}
+                  style={{ imageRendering: 'pixelated' }}
+                  className={`h-[66px] w-[66px] shrink-0 select-none object-contain [image-rendering:pixelated] ${
+                    selectedCollected
+                      ? 'drop-shadow-[0_2px_3px_rgba(0,0,0,0.25)]'
+                      : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
+                  }`}
+                />
+
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  {/* First layer: NO + Name + C14 Easter-egg Gold Title + Collected + Types */}
+                  <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                    <span className="font-pixel text-[13px] text-muted-foreground">
+                      NO.{selectedEntry.paddedId}
                     </span>
-                  )}
-                  {selectedDexMeta?.genus && (
-                    <span
-                      data-testid="pokedex-detail-genus"
-                      className="text-[11px] text-muted-foreground"
+                    <span className="text-[16px] font-semibold text-foreground">
+                      {selectedEntry.zhName}
+                    </span>
+                    {selectedEasterEggTitle && (
+                      <span
+                        data-testid="pokedex-detail-easter-egg"
+                        className="shrink-0 text-[14px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                      >
+                        {selectedEasterEggTitle}
+                      </span>
+                    )}
+                    {selectedCollected && (
+                      <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                        已收录
+                      </span>
+                    )}
+                    {selectedDexMeta && selectedDexMeta.types.length > 0 && (
+                      <span
+                        data-testid="pokedex-detail-types"
+                        className="inline-flex items-center gap-1"
+                      >
+                        {selectedDexMeta.types.map((type) => (
+                          <PokemonTypeBadge key={type} type={type} />
+                        ))}
+                      </span>
+                    )}
+                    {selectedDexMeta?.genus && (
+                      <span
+                        data-testid="pokedex-detail-genus"
+                        className="text-[13px] text-muted-foreground"
+                      >
+                        {selectedDexMeta.genus}
+                      </span>
+                    )}
+                    {selectedDexMeta && selectedDexMeta.abilities.length > 0 && (
+                      <span
+                        data-testid="pokedex-detail-abilities"
+                        className="text-[13px] text-muted-foreground"
+                      >
+                        特性：{selectedDexMeta.abilities.join(' / ')}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Second layer: flavor description + evolution chain */}
+                  {selectedDexMeta?.flavorText && (
+                    <p
+                      data-testid="pokedex-detail-flavor"
+                      title={selectedDexMeta.flavorText}
+                      className="line-clamp-2 text-[13px] leading-snug text-foreground/80"
                     >
-                      {selectedDexMeta.genus}
-                    </span>
+                      {selectedDexMeta.flavorText}
+                    </p>
                   )}
-                  {selectedDexMeta && selectedDexMeta.types.length > 0 && (
-                    <span
-                      data-testid="pokedex-detail-types"
-                      className="inline-flex items-center gap-1"
-                    >
-                      {selectedDexMeta.types.map((type) => (
-                        <PokemonTypeBadge key={type} type={type} />
-                      ))}
-                    </span>
-                  )}
-                  {selectedDexMeta && selectedDexMeta.abilities.length > 0 && (
-                    <span
-                      data-testid="pokedex-detail-abilities"
-                      className="text-[11px] text-muted-foreground"
-                    >
-                      特性：{selectedDexMeta.abilities.join(' / ')}
-                    </span>
-                  )}
-                </div>
-                {selectedDexMeta?.flavorText && (
-                  <p
-                    data-testid="pokedex-detail-flavor"
-                    title={selectedDexMeta.flavorText}
-                    className="line-clamp-2 text-[11px] leading-snug text-foreground/85"
+                  <div
+                    data-testid="pokedex-detail-evolution"
+                    className="truncate text-[12px] text-muted-foreground"
+                    title={selectedChain}
                   >
-                    {selectedDexMeta.flavorText}
-                  </p>
-                )}
-                <div
-                  data-testid="pokedex-detail-evolution"
-                  className="truncate text-[11px] text-muted-foreground"
-                  title={selectedChain}
-                >
-                  {selectedChain}
+                    {selectedChain}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2.5">
+                  {selectedOwnerAgent && (
+                    <button
+                      type="button"
+                      data-testid="pokedex-open-agent-detail-btn"
+                      onClick={() => {
+                        window.dispatchEvent(
+                          new CustomEvent('friday:open-workbench-detail', {
+                            detail: {
+                              kind: 'agent',
+                              id: selectedOwnerAgent.id,
+                              nodeId: selectedOwnerAgent.nodeId,
+                              returnTo: { panel: 'pokedex-board' },
+                            },
+                          }),
+                        );
+                      }}
+                      className="friday-gba-btn-primary inline-flex h-10 shrink-0 items-center justify-center px-4 text-[14px] font-medium"
+                    >
+                      查看员工
+                    </button>
+                  )}
+                  {selectedEvolutions.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="pokedex-preview-evolve-btn"
+                      onClick={() => setPreviewOpen(true)}
+                      className="friday-gba-btn-secondary inline-flex h-10 shrink-0 items-center justify-center px-3.5 text-[14px] font-medium"
+                    >
+                      进化预览
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="收起详情"
+                    onClick={() => {
+                      setPreviewOpen(false);
+                      setSelectedId(null);
+                    }}
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  >
+                    <PixelCloseIcon className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               </div>
-              {selectedOwnerAgent && (
-                <button
-                  type="button"
-                  data-testid="pokedex-open-agent-detail-btn"
-                  onClick={() => {
-                    window.dispatchEvent(
-                      new CustomEvent('friday:open-workbench-detail', {
-                        detail: {
-                          kind: 'agent',
-                          id: selectedOwnerAgent.id,
-                          nodeId: selectedOwnerAgent.nodeId,
-                          returnTo: { panel: 'pokedex-board' },
-                        },
-                      }),
-                    );
-                  }}
-                  className="friday-gba-btn-primary shrink-0 px-3 py-1.5 text-xs"
-                >
-                  查看员工
-                </button>
-              )}
-              {selectedEvolutions.length > 0 && (
-                <button
-                  type="button"
-                  data-testid="pokedex-preview-evolve-btn"
-                  onClick={() => setPreviewOpen(true)}
-                  className="friday-gba-btn-secondary shrink-0 px-2.5 py-1.5 text-xs font-medium"
-                >
-                  进化预览
-                </button>
-              )}
-              <button
-                type="button"
-                aria-label="收起详情"
-                onClick={() => {
-                  setPreviewOpen(false);
-                  setSelectedId(null);
-                }}
-                className="shrink-0 p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-              >
-                <PixelCloseIcon className="h-3 w-3" />
-              </button>
             </div>
           </div>
         )}

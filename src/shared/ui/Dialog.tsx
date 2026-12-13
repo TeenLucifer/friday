@@ -128,6 +128,9 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
 
       const handleKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
+          if (document.querySelector('[data-escape-layer="friday-select"]')) {
+            return;
+          }
           e.stopPropagation();
           onEscapeKeyDown?.();
           onOpenChange(false);

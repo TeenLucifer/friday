@@ -1124,3 +1124,45 @@ test('AgentDetailDrawer displays official Pokédex genus, types, abilities, and 
   assert.equal(within(unboundProgression).getByTestId('agent-drawer-pokemon-types').textContent, '—');
   assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-flavor'), null);
 });
+
+test('AgentDetailDrawer C05-C08 + C14: renders scanline stage, Pokémon-ID Easter-egg gold title, real role responsibility or 待补充, and 2 personal doc rows', () => {
+  const deoxysAgent: AgentRecord = {
+    id: 'agent-deoxys',
+    nodeId: 'local',
+    nodeName: 'MacBook Air',
+    name: '自定义代号',
+    role: '未配置职责职能',
+    provider: 'codex',
+    sessionId: 'sess-deoxys',
+    avatarPokemonId: 386,
+    workspaceDir: '/workbench/agents/agent-deoxys',
+    launchCwd: '/workbench/agents/agent-deoxys',
+    status: 'active',
+    alive: true,
+    busy: true,
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+  };
+
+  render(
+    <AgentDetailDrawer
+      open
+      agent={deoxysAgent}
+      onClose={vi.fn()}
+      onOpenTerminal={vi.fn()}
+      onOpenWorkspace={vi.fn()}
+      onOpenFile={vi.fn()}
+    />,
+  );
+
+  // C06 + C14: 386 shows 外星人 strictly by Pokémon ID even when employee name is 自定义代号; employee name stays visible.
+  assert.ok(screen.getByTestId('agent-drawer-sprite-stage'));
+  assert.equal(screen.getByTestId('agent-drawer-easter-egg').textContent, '外星人');
+  assert.equal(screen.getByTestId('agent-drawer-partner-name').textContent, '代欧奇希斯');
+  assert.ok(screen.getByTestId('agent-drawer-live-status').textContent?.includes('工作中'));
+
+  // C08: Empty responsibility explicitly displays 待补充 (never hardcoded fake copy), and personal docs show 职责与指令 / 长期记忆.
+  assert.equal(screen.getByTestId('agent-drawer-responsibility-body').textContent, '待补充');
+  assert.ok(screen.getByTestId('agent-drawer-doc-open-AGENTS.md').textContent?.includes('职责与指令'));
+  assert.ok(screen.getByTestId('agent-drawer-doc-open-memory.md').textContent?.includes('长期记忆'));
+});

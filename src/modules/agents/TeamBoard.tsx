@@ -1,9 +1,9 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
-  FileCode2,
   MessageCircle,
   Terminal,
   Trash2,
@@ -31,7 +31,12 @@ import {
   type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
 import type { AgentDocumentFilename } from '@/modules/agents/utils/agentTemplatesApi';
-import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
+import {
+  getPokemonEasterEggTitle,
+  PixelBusyMatrix,
+  PokemonAvatar,
+  useGroupChatOptional,
+} from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
@@ -147,9 +152,45 @@ function TeamBoard({
 
   const [restoringAgentKey, setRestoringAgentKey] = useState<string | null>(null);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarPortalTarget, setToolbarPortalTarget] = useState<HTMLElement | null>(null);
+  const [isActiveWorkbenchTab, setIsActiveWorkbenchTab] = useState(true);
   const externalReturnToRef = useRef<unknown>(null);
   const openedViaExternalNavRef = useRef(false);
   const contextMenu = useContextMenu<AgentRecord>();
+
+  useLayoutEffect(() => {
+    if (!embedded || hideEmbeddedHeader || typeof document === 'undefined') {
+      setToolbarPortalTarget(null);
+      return undefined;
+    }
+    const syncPortalState = () => {
+      const slot = document.getElementById('friday-workbench-toolbar-actions');
+      setToolbarPortalTarget((prev) => (prev === slot ? prev : slot));
+      const sectionEl = rootRef.current?.closest('[data-testid="workbench-team-board-section"]');
+      const nextActive = !sectionEl || sectionEl.getAttribute('data-active') !== 'false';
+      setIsActiveWorkbenchTab((prev) => (prev === nextActive ? prev : nextActive));
+    };
+    syncPortalState();
+    const sectionEl = rootRef.current?.closest('[data-testid="workbench-team-board-section"]');
+    let sectionObserver: MutationObserver | null = null;
+    if (sectionEl) {
+      sectionObserver = new MutationObserver(syncPortalState);
+      sectionObserver.observe(sectionEl, {
+        attributes: true,
+        attributeFilter: ['data-active'],
+      });
+    }
+    const rafId = typeof window !== 'undefined' && !document.getElementById('friday-workbench-toolbar-actions')
+      ? window.requestAnimationFrame(syncPortalState)
+      : null;
+    return () => {
+      sectionObserver?.disconnect();
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [embedded, hideEmbeddedHeader]);
 
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
@@ -404,11 +445,6 @@ function TeamBoard({
     templateSortOrderByRole,
   ]);
 
-  const totalActiveAgentsCount = useMemo(
-    () => departmentSections.reduce((sum, section) => sum + section.totalActive, 0),
-    [departmentSections],
-  );
-
   const archivedAgents = useMemo(
     () =>
       allAgents
@@ -602,6 +638,8 @@ function TeamBoard({
     );
     const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
     const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
+    const isRealPm = activeProjects.some((proj) => String(proj.memberRole).toLowerCase() === 'pm');
+    const easterEggTitle = getPokemonEasterEggTitle(pokemon.id);
     const cardKey = getAgentKey(agent, selfPeerId);
     const isCardSelected = detailAgentKey === cardKey;
 
@@ -617,177 +655,227 @@ function TeamBoard({
         onClick={() => setDetailAgentKey(cardKey)}
         onContextMenu={(event) => contextMenu.open(event, agent)}
         onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             setDetailAgentKey(cardKey);
           }
         }}
-        className={`friday-gba-card group relative flex cursor-pointer flex-col gap-2.5 overflow-hidden px-3.5 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+        className={`friday-gba-card group relative flex min-h-[132px] cursor-pointer flex-col justify-between px-[17px] pb-[14px] pt-[16px] text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
           isArchivedCard || isAgentOffline ? 'opacity-70 hover:opacity-95' : ''
         }`}
       >
-        {/* Top identity: full-color sprite + name + gold/muted pixel LV badge */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        {/* Top identity: 52px sprite (56px slot) + 3-line text stack */}
+        <div className="flex items-start gap-4">
+          <div className="relative flex w-[56px] shrink-0 items-center justify-center">
             <span className={isAgentOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
               <PokemonAvatar
                 spec={pokemon}
-                size="md"
-                status={liveStatus}
+                size="lg"
+                boxClassName="h-[52px] w-[52px]"
+                status={liveStatus === 'offline' ? 'offline' : null}
               />
             </span>
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <span className="truncate text-sm font-medium text-foreground">
-                {agent.name}
+            {liveStatus === 'busy' && (
+              <span
+                aria-hidden="true"
+                data-avatar-status-badge="busy"
+                className="pointer-events-none absolute -bottom-0.5 right-0 inline-flex h-[18px] w-[18px] items-center justify-center rounded-[2px] bg-[var(--surface-bubble)] p-0.5 ring-1 ring-emerald-500/40"
+              >
+                <PixelBusyMatrix className="h-[14px] w-[14px]" />
               </span>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            {/* Row 1: Name + real PM + Pokémon ID Easter-egg gold title | Right-aligned immovable LV */}
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="truncate text-[15px] font-semibold leading-snug text-foreground">
+                  {agent.name}
+                </span>
+                {isRealPm && (
+                  <span
+                    data-testid={`team-card-pm-${agent.id}`}
+                    className="font-pixel shrink-0 text-[11px] leading-none text-[#905800] dark:text-[#FFD16A]"
+                  >
+                    PM
+                  </span>
+                )}
+                {easterEggTitle && (
+                  <span
+                    data-testid={`team-card-easter-egg-${agent.id}`}
+                    className="shrink-0 text-[14px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                  >
+                    {easterEggTitle}
+                  </span>
+                )}
+              </div>
+
               <span
                 data-testid={`team-card-level-${agent.id}`}
                 data-max-level={progression.isMaxLevel ? 'true' : 'false'}
                 title={`LV.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
-                className={`font-pixel shrink-0 text-[10px] leading-none tabular-nums ${
+                className={`font-pixel shrink-0 text-[14px] leading-none tabular-nums ${
                   progression.isMaxLevel
-                    ? 'text-amber-500 dark:text-amber-300'
-                    : 'text-amber-600 dark:text-amber-300'
+                    ? 'text-[#905800] dark:text-[#FFD16A]'
+                    : 'text-foreground'
                 }`}
               >
                 LV.{progression.level}
               </span>
-              {isAgentOffline && (
-                <span
-                  data-testid={`team-card-offline-badge-${agent.id}`}
-                  title="所属节点当前离线，仅支持只读查看"
-                  className="shrink-0 rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
-                >
-                  离线只读
-                </span>
-              )}
             </div>
-          </div>
 
-          {/* Right actions: golden Evolve button (always visible when ready) + hover icon actions */}
-          <div
-            className="flex shrink-0 items-center gap-1"
-            onClick={(event) => event.stopPropagation()}
-          >
-            {canEvolve && (
-              <button
-                type="button"
-                data-testid={`team-card-evolve-${agent.id}`}
-                title="已达到进化条件，点击触发进化演出"
-                onClick={() =>
-                  setEvolvingTarget({
-                    agent,
-                    evolutions: progression.availableEvolutions,
-                  })
-                }
-                className="animate-pulse rounded-md bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-400/35 dark:text-amber-200"
+            {/* Row 2: 12px Role + busy/offline text | Hover quick actions (never crowds LV) */}
+            <div className="mt-1 flex min-h-[20px] items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-tight text-muted-foreground">
+                <span className="truncate">{agent.role || '成员'}</span>
+                {liveStatus === 'busy' && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0 opacity-60">·</span>
+                    <span
+                      data-testid={`team-card-status-text-${agent.id}`}
+                      className="shrink-0 font-medium text-[#007B56] dark:text-[#34D399]"
+                    >
+                      工作中
+                    </span>
+                  </>
+                )}
+                {isAgentOffline && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0 opacity-60">·</span>
+                    <span
+                      data-testid={`team-card-offline-badge-${agent.id}`}
+                      title="所属节点当前离线，仅支持只读查看"
+                      className="shrink-0 text-muted-foreground"
+                    >
+                      离线
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div
+                className="flex shrink-0 items-center gap-1"
+                onClick={(event) => event.stopPropagation()}
               >
-                进化
-              </button>
-            )}
+                {canEvolve && (
+                  <button
+                    type="button"
+                    data-testid={`team-card-evolve-${agent.id}`}
+                    title="已达到进化条件，点击触发进化演出"
+                    onClick={() =>
+                      setEvolvingTarget({
+                        agent,
+                        evolutions: progression.availableEvolutions,
+                      })
+                    }
+                    className="animate-pulse rounded-sm bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-400/35 dark:text-amber-200"
+                  >
+                    进化
+                  </button>
+                )}
 
-            <div
-              className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
-                isArchivedCard
-                  ? 'opacity-80 group-hover:opacity-100'
-                  : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'
-              }`}
-            >
-              {isArchivedCard ? (
-                <>
-                  <button
-                    type="button"
-                    data-testid={`team-card-restore-${agent.id}`}
-                    aria-label="恢复在职"
-                    title={isAgentOffline ? '所属节点离线，无法恢复' : '恢复在职'}
-                    disabled={isAgentOffline || restoringAgentKey === cardKey}
-                    onClick={() => void handleRestoreArchivedAgent(agent)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-40 dark:text-emerald-300"
+                <div
+                  className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
+                    isArchivedCard
+                      ? 'opacity-80 group-hover:opacity-100'
+                      : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'
+                  }`}
+                >
+                  {isArchivedCard ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`team-card-restore-${agent.id}`}
+                        aria-label="恢复在职"
+                        title={isAgentOffline ? '所属节点离线，无法恢复' : '恢复在职'}
+                        disabled={isAgentOffline || restoringAgentKey === cardKey}
+                        onClick={() => void handleRestoreArchivedAgent(agent)}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-40 dark:text-emerald-300"
+                      >
+                        <ArchiveRestore className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`team-card-delete-${agent.id}`}
+                        aria-label="删除员工"
+                        title={isAgentOffline ? '所属节点离线，无法删除' : '永久删除已归档员工'}
+                        disabled={isAgentOffline}
+                        onClick={() => setPendingConfirmAction({ kind: 'delete', agent })}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`team-card-terminal-${agent.id}`}
+                        aria-label={agent.sessionId ? '打开终端会话' : '启动终端'}
+                        title={isAgentOffline ? '所属节点离线，无法打开终端' : (agent.sessionId ? '打开终端会话' : '启动终端')}
+                        disabled={isAgentOffline}
+                        onClick={() => handleOpenAgentTerminal(agent)}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <Terminal className="h-3.5 w-3.5" />
+                      </button>
+                      {groupChat && (
+                        <button
+                          type="button"
+                          data-testid={`team-card-dm-${agent.id}`}
+                          aria-label={isAgentOffline ? '查看单聊历史' : '发起单聊'}
+                          title={isAgentOffline ? '查看私聊历史（离线只读）' : '发起单聊'}
+                          onClick={() => handleOpenAgentDm(agent)}
+                          className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Row 3: 12px plain project links without gray capsule pills */}
+            {visibleProjects.length > 0 && (
+              <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] leading-tight text-muted-foreground">
+                {visibleProjects.map((proj, projIndex) => (
+                  <span
+                    key={`${proj.projectNodeId}:${proj.projectId}`}
+                    className="inline-flex min-w-0 max-w-full items-center gap-1.5"
                   >
-                    <ArchiveRestore className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`team-card-delete-${agent.id}`}
-                    aria-label="删除员工"
-                    title={isAgentOffline ? '所属节点离线，无法删除' : '永久删除已归档员工'}
-                    disabled={isAgentOffline}
-                    onClick={() => setPendingConfirmAction({ kind: 'delete', agent })}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    data-testid={`team-card-terminal-${agent.id}`}
-                    aria-label={agent.sessionId ? '打开终端会话' : '启动终端'}
-                    title={isAgentOffline ? '所属节点离线，无法打开终端' : (agent.sessionId ? '打开终端会话' : '启动终端')}
-                    disabled={isAgentOffline}
-                    onClick={() => handleOpenAgentTerminal(agent)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
-                  >
-                    <Terminal className="h-3.5 w-3.5" />
-                  </button>
-                  {groupChat && (
+                    {projIndex > 0 && <span aria-hidden="true" className="opacity-45">·</span>}
                     <button
                       type="button"
-                      data-testid={`team-card-dm-${agent.id}`}
-                      aria-label={isAgentOffline ? '查看单聊历史' : '发起单聊'}
-                      title={isAgentOffline ? '查看私聊历史（离线只读）' : '发起单聊'}
-                      onClick={() => handleOpenAgentDm(agent)}
-                      className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      data-testid={`team-card-project-${agent.id}-${proj.projectId}`}
+                      title={`跳转到项目「${proj.projectTitle}」工作台`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleSelectProject(proj.projectId, proj.projectNodeId);
+                      }}
+                      className="max-w-full truncate text-left text-muted-foreground transition-colors hover:text-primary"
                     >
-                      <MessageCircle className="h-3.5 w-3.5" />
+                      {proj.projectTitle}
                     </button>
-                  )}
-                </>
-              )}
-            </div>
+                  </span>
+                ))}
+                {hiddenProjectCount > 0 && (
+                  <span
+                    data-testid={`team-card-project-overflow-${agent.id}`}
+                    className="shrink-0 tabular-nums text-muted-foreground/80"
+                  >
+                    +{hiddenProjectCount}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Active project tags (rendered only when projects exist) */}
-        {visibleProjects.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {visibleProjects.map((proj) => {
-              const isPm = proj.memberRole === 'pm';
-              return (
-                <button
-                  key={`${proj.projectNodeId}:${proj.projectId}`}
-                  type="button"
-                  data-testid={`team-card-project-${agent.id}-${proj.projectId}`}
-                  title={`跳转到项目「${proj.projectTitle}」工作台`}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    handleSelectProject(proj.projectId, proj.projectNodeId);
-                  }}
-                  className={`inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] transition-colors ${
-                    isPm
-                      ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300'
-                      : 'bg-[var(--surface-active)] text-foreground/85 hover:bg-primary/10 hover:text-foreground'
-                  }`}
-                >
-                  {isPm && (
-                    <span className="font-pixel text-[9px] uppercase leading-tight text-amber-600 dark:text-amber-300">
-                      PM
-                    </span>
-                  )}
-                  <span className="truncate">{proj.projectTitle}</span>
-                </button>
-              );
-            })}
-            {hiddenProjectCount > 0 && (
-              <span className="text-[11px] tabular-nums text-muted-foreground">
-                +{hiddenProjectCount}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* GBA Segmented Pixel EXP bar flush at card bottom edge */}
+        {/* Standard GBA Segmented Pixel EXP bar flowing inside card (14px from card bottom) */}
         <div
           aria-label={`${agent.name} 经验进度`}
           aria-valuenow={progression.levelProgressPct}
@@ -797,12 +885,11 @@ function TeamBoard({
               : `LV.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`
           }
           data-testid={`team-card-exp-bar-${agent.id}`}
-          className="pointer-events-none absolute inset-x-0 bottom-0"
+          className="mt-[13px] w-full"
         >
           <PixelExpBar
             progress={progression.levelProgressPct}
             isMaxLevel={progression.isMaxLevel}
-            className="!h-[4px]"
           />
         </div>
       </div>
@@ -811,8 +898,32 @@ function TeamBoard({
 
   const isLoading = agentsCtx?.isLoading ?? false;
 
+  const toolbarActionButtons = (
+    <>
+      <button
+        type="button"
+        data-testid="team-board-templates-button"
+        onClick={() => openTemplatesModal('global', null, false)}
+        className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center px-4 text-[14px] font-medium"
+      >
+        <span>提示词模板</span>
+      </button>
+
+      <button
+        type="button"
+        data-testid="team-board-create-button"
+        onClick={() => openCreateModalForRole(null)}
+        className="friday-gba-btn-primary inline-flex h-10 items-center justify-center gap-1.5 px-4 text-[14px] font-medium"
+      >
+        <PixelPlusIcon className="h-3.5 w-3.5" />
+        <span>新建人员</span>
+      </button>
+    </>
+  );
+
   return (
     <div
+      ref={rootRef}
       data-testid="team-board"
       data-embedded={embedded ? 'true' : 'false'}
       className={
@@ -822,67 +933,40 @@ function TeamBoard({
       }
     >
       {embedded ? (
-        hideEmbeddedHeader ? null : (
-        <div
-          data-testid="team-embedded-header"
-          className="mb-3 flex flex-wrap items-center justify-between gap-2"
-        >
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">团队</h2>
-            <span
-              data-testid="team-embedded-count"
-              className="text-xs font-medium tabular-nums text-muted-foreground"
-            >
-              {totalActiveAgentsCount}
-            </span>
+        hideEmbeddedHeader ? null : toolbarPortalTarget ? (
+          isActiveWorkbenchTab ? createPortal(toolbarActionButtons, toolbarPortalTarget) : null
+        ) : (
+          <div
+            data-testid="team-embedded-header"
+            className="mx-auto mb-3 flex w-full max-w-[1240px] flex-wrap items-center justify-end gap-2"
+          >
             {normalizedExternalNodeSet?.size === 1 && departmentSections.length === 1 && departmentSections[0]?.isOffline && (
               <span
                 data-testid={`team-dept-offline-${departmentSections[0].nodeId}`}
-                className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                className="mr-auto shrink-0 rounded-sm bg-[var(--surface-bubble)] px-2 py-0.5 text-[11px] font-medium leading-none text-muted-foreground"
               >
                 离线
               </span>
             )}
+            {toolbarActionButtons}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="team-board-templates-button"
-              onClick={() => openTemplatesModal('global', null, false)}
-              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
-            >
-              <FileCode2 className="h-3.5 w-3.5" />
-              <span>提示词模板</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="team-board-create-button"
-              onClick={() => openCreateModalForRole(null)}
-              className="friday-gba-btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium"
-            >
-              <PixelPlusIcon className="h-3 w-3" />
-              <span>新建人员</span>
-            </button>
-          </div>
-        </div>
         )
       ) : (
-        /* Clean Linear-style Single-Row Top Toolbar */
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
+        /* Clean Linear-style Single-Row Top Toolbar (standalone mode) */
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-3">
           {/* Left: Department segmented toggle + compact status select + search */}
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="group"
               aria-label="按部门筛选"
-              className="inline-flex h-7 items-center rounded-lg bg-[var(--surface-bubble)] p-0.5 text-xs"
+              className="inline-flex h-9 items-center rounded-sm bg-[var(--surface-bubble)] p-0.5 text-xs"
             >
               <button
                 type="button"
                 data-testid="team-filter-dept-all"
                 aria-pressed={effectiveDeptFilter === 'all'}
                 onClick={() => setDeptFilter('all')}
-                className={`h-full rounded-md px-2.5 font-medium transition-colors ${
+                className={`h-full rounded-sm px-2.5 font-medium transition-colors ${
                   effectiveDeptFilter === 'all'
                     ? 'bg-[var(--surface-active)] text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
@@ -897,7 +981,7 @@ function TeamBoard({
                   data-testid={`team-filter-dept-${dept.nodeId}`}
                   aria-pressed={effectiveDeptFilter === dept.nodeId}
                   onClick={() => setDeptFilter(dept.nodeId)}
-                  className={`inline-flex h-full items-center gap-1 rounded-md px-2.5 font-medium transition-colors ${
+                  className={`inline-flex h-full items-center gap-1 rounded-sm px-2.5 font-medium transition-colors ${
                     effectiveDeptFilter === dept.nodeId
                       ? 'bg-[var(--surface-active)] text-foreground'
                       : 'text-muted-foreground hover:text-foreground'
@@ -920,193 +1004,185 @@ function TeamBoard({
             />
 
             <div className="relative">
-              <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <input
                 type="text"
                 data-testid="team-board-search-input"
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder="搜索人员…"
-                className="friday-gba-input h-7 w-40 pl-8 pr-2 text-xs sm:w-52"
+                className="friday-gba-input h-10 w-52 pl-9 pr-3 text-[14px] sm:w-[244px]"
               />
             </div>
           </div>
 
           {/* Right: Templates + +Member */}
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-testid="team-board-templates-button"
-              onClick={() => openTemplatesModal('global', null, false)}
-              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
-            >
-              <FileCode2 className="h-3.5 w-3.5" />
-              <span>模板</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="team-board-create-button"
-              onClick={() => openCreateModalForRole(null)}
-              className="friday-gba-btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium"
-            >
-              <PixelPlusIcon className="h-3 w-3" />
-              <span>人员</span>
-            </button>
+            {toolbarActionButtons}
           </div>
         </header>
       )}
 
-      {/* Main Department -> Role Card Wall */}
-      <div className={embedded ? '' : 'min-h-0 flex-1 overflow-y-auto px-5 py-4'}>
-        {isLoading && departmentSections.length === 0 && archivedAgents.length === 0 ? (
-          <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
-            正在加载团队成员…
-          </div>
-        ) : departmentSections.length === 0 && archivedAgents.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
-            <PixelDinoMark className="h-8 w-auto text-muted-foreground/30" />
-            <p className="text-xs text-muted-foreground">
-              {hasAnyFilter ? '没有符合筛选条件的团队人员' : '还没有团队人员，新建一位开始协作'}
-            </p>
-            {!hasAnyFilter && (
-              <button
-                type="button"
-                onClick={() => openCreateModalForRole(null)}
-                className="mt-1 inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
-              >
-                <PixelPlusIcon className="h-3 w-3" />
-                <span>新建人员</span>
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-8">
-            {departmentSections.map((dept, deptIndex) => {
-              // When embedded in the unified Workbench and already scoped to a single node by the topbar NodePillSwitcher,
-              // omit the redundant duplicate node heading directly under "团队".
-              const hideRedundantDeptHeader =
-                embedded
-                && departmentSections.length === 1
-                && normalizedExternalNodeSet !== null
-                && normalizedExternalNodeSet.size === 1;
-              return (
-              <section
-                key={dept.nodeId}
-                data-testid={`team-dept-section-${dept.nodeId}`}
-                className={`space-y-4 ${deptIndex > 0 ? 'border-t border-[var(--surface-hairline)] pt-6' : ''}`}
-              >
-                {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount + offline pill */}
-                {!hideRedundantDeptHeader && (
-                  <div className="flex items-center gap-2">
-                    <span
-                      data-testid={`team-dept-node-${dept.nodeId}`}
-                      className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none ${
-                        dept.isOffline
-                          ? 'bg-[var(--surface-bubble)] text-muted-foreground'
-                          : dept.isRemote
-                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                            : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                      }`}
-                    >
-                      {formatPlatformBadge(
-                        nodes.find((n) => normalizePeerId(n.id, selfPeerId) === dept.nodeId)?.platform,
-                        dept.isRemote,
+      {/* Main Department -> Role Card Wall (1240px centered container) */}
+      <div className={embedded ? 'mx-auto w-full max-w-[1240px] pt-4' : 'min-h-0 flex-1 overflow-y-auto px-6 py-8'}>
+        <div className={embedded ? '' : 'mx-auto w-full max-w-[1240px]'}>
+          {isLoading && departmentSections.length === 0 && archivedAgents.length === 0 ? (
+            <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
+              正在加载团队成员…
+            </div>
+          ) : departmentSections.length === 0 && archivedAgents.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
+              <PixelDinoMark className="h-8 w-auto text-muted-foreground/30" />
+              <p className="text-sm text-muted-foreground">
+                {hasAnyFilter ? '没有符合筛选条件的团队人员' : '还没有团队人员，新建一位开始协作'}
+              </p>
+              {!hasAnyFilter && (
+                <button
+                  type="button"
+                  onClick={() => openCreateModalForRole(null)}
+                  className="friday-gba-btn-primary mt-1 inline-flex h-10 items-center gap-1.5 px-4 text-[14px] font-medium"
+                >
+                  <PixelPlusIcon className="h-3.5 w-3.5" />
+                  <span>新建人员</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {departmentSections.map((dept, deptIndex) => {
+                // When embedded in the unified Workbench and already scoped to a single node by the topbar NodePillSwitcher,
+                // omit the redundant duplicate node heading directly under topbar.
+                const hideRedundantDeptHeader =
+                  embedded
+                  && departmentSections.length === 1
+                  && normalizedExternalNodeSet !== null
+                  && normalizedExternalNodeSet.size === 1;
+                return (
+                <section
+                  key={dept.nodeId}
+                  data-testid={`team-dept-section-${dept.nodeId}`}
+                  className={`space-y-5 ${deptIndex > 0 ? 'border-t border-[var(--surface-hairline)] pt-6' : ''}`}
+                >
+                  {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount + offline pill */}
+                  {!hideRedundantDeptHeader && (
+                    <div className="flex items-center gap-2">
+                      <span
+                        data-testid={`team-dept-node-${dept.nodeId}`}
+                        className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none ${
+                          dept.isOffline
+                            ? 'bg-[var(--surface-bubble)] text-muted-foreground'
+                            : dept.isRemote
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                              : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                        }`}
+                      >
+                        {formatPlatformBadge(
+                          nodes.find((n) => normalizePeerId(n.id, selfPeerId) === dept.nodeId)?.platform,
+                          dept.isRemote,
+                        )}
+                      </span>
+                      <h2
+                        className={`truncate text-[16px] font-semibold ${
+                          dept.isOffline ? 'text-muted-foreground' : 'text-foreground'
+                        }`}
+                      >
+                        {dept.label}
+                      </h2>
+                      {dept.isOffline && (
+                        <span
+                          data-testid={`team-dept-offline-${dept.nodeId}`}
+                          className="shrink-0 rounded-sm bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground"
+                        >
+                          离线
+                        </span>
                       )}
-                    </span>
-                    <h2
-                      className={`truncate text-sm font-semibold ${
-                        dept.isOffline ? 'text-muted-foreground' : 'text-foreground'
-                      }`}
-                    >
-                      {dept.label}
-                    </h2>
-                    {dept.isOffline && (
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {dept.totalActive}
+                      </span>
+                    </div>
+                  )}
+
+                  {hideRedundantDeptHeader && dept.isOffline && (
+                    <div className="flex items-center gap-2">
                       <span
                         data-testid={`team-dept-offline-${dept.nodeId}`}
-                        className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                        className="shrink-0 rounded-sm bg-[var(--surface-bubble)] px-2 py-0.5 text-[11px] font-medium leading-none text-muted-foreground"
                       >
                         离线
                       </span>
-                    )}
-                    <span className="text-xs tabular-nums text-muted-foreground">
-                      {dept.totalActive}
-                    </span>
-                  </div>
-                )}
-
-                {/* Role groups inside this department (or compact empty state for 0-member online nodes) */}
-                {dept.roleGroups.length === 0 ? (
-                  <p
-                    data-testid={`team-dept-empty-${dept.nodeId}`}
-                    className="py-2 text-xs text-muted-foreground/75"
-                  >
-                    暂无成员
-                  </p>
-                ) : (
-                  <div className="space-y-5">
-                    {dept.roleGroups.map(([roleName, roleAgents]) => (
-                      <div
-                        key={`${dept.nodeId}:${roleName}`}
-                        data-testid={`team-role-section-${roleName}`}
-                        data-dept-id={dept.nodeId}
-                        className="space-y-2.5"
-                      >
-                        <div className="flex items-center gap-2">
-                          <h3 className="truncate text-xs font-medium text-muted-foreground">
-                            {roleName}
-                          </h3>
-                          <span className="text-xs tabular-nums text-muted-foreground/70">
-                            {roleAgents.length}
-                          </span>
-                        </div>
-
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                          {roleAgents.map((agent) => renderAgentCard(agent, false))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-              );
-            })}
-
-            {/* Bottom Collapsible Archived Agents Drawer (aligned with KanbanBoard) */}
-            {archivedAgents.length > 0 && (
-              <div className="mt-5 border-t border-[var(--surface-hairline)] pt-4">
-                <button
-                  type="button"
-                  data-testid="team-archived-toggle"
-                  aria-expanded={archivedExpanded}
-                  onClick={() => setArchivedExpanded((prev) => !prev)}
-                  className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-                >
-                  {archivedExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span>已归档</span>
-                  <span className="rounded-sm bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-                    {archivedAgents.length}
-                  </span>
-                </button>
-
-                {archivedExpanded && (
-                  <section
-                    data-testid="team-archived-section"
-                    className="mt-2.5"
-                  >
-                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                      {archivedAgents.map((agent) => renderAgentCard(agent, true))}
                     </div>
-                  </section>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+                  )}
+
+                  {/* Role groups inside this department (or compact empty state for 0-member online nodes) */}
+                  {dept.roleGroups.length === 0 ? (
+                    <p
+                      data-testid={`team-dept-empty-${dept.nodeId}`}
+                      className="py-2 text-xs text-muted-foreground/75"
+                    >
+                      暂无成员
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {dept.roleGroups.map(([roleName, roleAgents]) => (
+                        <div
+                          key={`${dept.nodeId}:${roleName}`}
+                          data-testid={`team-role-section-${roleName}`}
+                          data-dept-id={dept.nodeId}
+                          className="space-y-3"
+                        >
+                          <div className="flex min-h-[36px] items-center gap-2">
+                            <h3 className="truncate text-[18px] font-semibold leading-9 text-foreground">
+                              {roleName}
+                            </h3>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                            {roleAgents.map((agent) => renderAgentCard(agent, false))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+                );
+              })}
+
+              {/* Bottom Collapsible Archived Agents Row (`已归档` ... `N 人 >`) */}
+              {archivedAgents.length > 0 && (
+                <div className="mt-4 border-t border-[var(--surface-hairline)] pt-2">
+                  <button
+                    type="button"
+                    data-testid="team-archived-toggle"
+                    aria-expanded={archivedExpanded}
+                    onClick={() => setArchivedExpanded((prev) => !prev)}
+                    className="flex min-h-[49px] w-full items-center justify-between gap-2 px-1 text-[14.5px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  >
+                    <span>已归档</span>
+                    <span className="inline-flex items-center gap-1.5 text-[13px] tabular-nums text-muted-foreground">
+                      <span>{archivedAgents.length} 人</span>
+                      {archivedExpanded ? (
+                        <ChevronDown className="h-4 w-4 shrink-0" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0" />
+                      )}
+                    </span>
+                  </button>
+
+                  {archivedExpanded && (
+                    <section
+                      data-testid="team-archived-section"
+                      className="mt-3"
+                    >
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                        {archivedAgents.map((agent) => renderAgentCard(agent, true))}
+                      </div>
+                    </section>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Right-hand Agent Detail Drawer (Lane 3) */}

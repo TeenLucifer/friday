@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, MessageSquare, Pencil } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ChevronRight, Ellipsis, FileText, Pencil, Trash2 } from 'lucide-react';
 
 import {
   PokemonAvatar,
@@ -45,8 +45,9 @@ import {
 import { authenticatedFetch, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
-  formatPlatformBadge,
+  isCoordinatorTaskId,
   isRemoteNode,
+  normalizePathKey,
   normalizePeerId,
   withNodeApiPrefix,
 } from '@/shared/nodeRouting';
@@ -58,6 +59,7 @@ import type {
 import {
   FridaySelect,
   PixelBusyMatrix,
+  PixelTerminalIcon,
   type FridaySelectOption,
 } from '@/shared/ui';
 
@@ -157,11 +159,18 @@ export default function TaskDetailDrawer({
   const [editingRepos, setEditingRepos] = useState(false);
   const [savingRepos, setSavingRepos] = useState(false);
 
-  const [members, setMembers] = useState<TaskProjectMemberRecord[]>(() => task.members ?? []);
+  const memberSourceTaskId = isTopLevelProject
+    ? task.id
+    : (parentTask?.id ?? task.parentId ?? null);
+  const [members, setMembers] = useState<TaskProjectMemberRecord[]>(() =>
+    (isTopLevelProject ? (task.members ?? []) : (parentTask?.members ?? [])).filter((m) => !m.unboundAt),
+  );
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [fetchedAgents, setFetchedAgents] = useState<TaskAgentRecord[]>([]);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [memberActionBusy, setMemberActionBusy] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
   const [newSubtaskAssignee, setNewSubtaskAssignee] = useState('');
@@ -189,21 +198,42 @@ export default function TaskDetailDrawer({
     });
   }, []);
 
-  // Close drawer on Escape key (yield to nested avatar picker modal when open).
+  // Close drawer on Escape key (yield to open FridaySelect menus, overflow menu, or nested avatar picker modal).
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !avatarPickerOpen) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('[data-escape-layer="friday-select"]')) return;
+      if (moreMenuOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMoreMenuOpen(false);
+        return;
+      }
+      if (!avatarPickerOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [avatarPickerOpen, onClose]);
+  }, [avatarPickerOpen, moreMenuOpen, onClose]);
 
+  // Close overflow menu on outside pointer click.
   useEffect(() => {
-    if (!isTopLevelProject || isNodeOffline) return;
+    if (!moreMenuOpen) return undefined;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, [moreMenuOpen]);
+
+  // Fetch bound project members for BOTH top-level projects and subtasks (via parentTask.id) so P0-2 assignee pickers stay authoritative.
+  useEffect(() => {
+    if (!memberSourceTaskId || isNodeOffline) return;
     let cancelled = false;
-    void fetchTaskMembers(task.id, taskNodeId)
+    void fetchTaskMembers(memberSourceTaskId, taskNodeId)
       .then((fetched) => {
         if (!cancelled) {
           setMembers(fetched.filter((m) => !m.unboundAt));
@@ -216,7 +246,7 @@ export default function TaskDetailDrawer({
     return () => {
       cancelled = true;
     };
-  }, [isNodeOffline, isTopLevelProject, task.id, taskNodeId]);
+  }, [isNodeOffline, memberSourceTaskId, taskNodeId]);
 
   const ensureAgentsLoaded = useCallback(async () => {
     try {
@@ -283,10 +313,19 @@ export default function TaskDetailDrawer({
   const agentByCompositeKey = useMemo(() => {
     const map = new Map<string, TaskAgentRecord>();
     for (const agent of allAgents) {
-      map.set(makeMemberCompositeKey(agent.nodeId, agent.id), agent);
+      map.set(makeMemberCompositeKey(normalizePeerId(agent.nodeId, selfPeerId), agent.id), agent);
     }
     return map;
-  }, [allAgents]);
+  }, [allAgents, selfPeerId]);
+
+  const resolveSameNodeEmbeddedAgent = useCallback(
+    (member: TaskProjectMemberRecord, normalizedMemberNode: string) => {
+      if (!member.agent) return undefined;
+      const embeddedNode = normalizePeerId(member.agent.nodeId ?? member.agentNodeId, selfPeerId);
+      return embeddedNode === normalizedMemberNode ? member.agent : undefined;
+    },
+    [selfPeerId],
+  );
 
   const agentById = useMemo(() => {
     const map = new Map<string, TaskAgentRecord>();
@@ -304,8 +343,13 @@ export default function TaskDetailDrawer({
   );
 
   const boundMemberKeys = useMemo(
-    () => new Set(activeMembers.map((member) => makeMemberCompositeKey(member.agentNodeId, member.agentId))),
-    [activeMembers],
+    () =>
+      new Set(
+        activeMembers.map((member) =>
+          makeMemberCompositeKey(normalizePeerId(member.agentNodeId, selfPeerId), member.agentId),
+        ),
+      ),
+    [activeMembers, selfPeerId],
   );
 
   const unboundAgents = useMemo(
@@ -314,13 +358,17 @@ export default function TaskDetailDrawer({
         .filter(
           (agent) =>
             agent.status !== 'archived'
-            && !boundMemberKeys.has(makeMemberCompositeKey(agent.nodeId, agent.id)),
+            && !boundMemberKeys.has(
+              makeMemberCompositeKey(normalizePeerId(agent.nodeId, selfPeerId), agent.id),
+            ),
         )
         .sort(compareGroupedAgents),
-    [allAgents, boundMemberKeys],
+    [allAgents, boundMemberKeys, selfPeerId],
   );
 
-  // Candidates for subtask assignee dropdown: active agents + bound members, grouped by node and sorted by role.
+  // P0-2: Subtask assignee candidates MUST strictly contain ONLY active bound members of the current project,
+  // preserving each binding record's normalized `nodeId`, matching metadata strictly by canonical composite key
+  // (falling back only to same-node `member.agent` or `member.agentId`, NEVER cross-node `agentById`).
   const assigneeOptions = useMemo(() => {
     const collected: Array<{
       id: string;
@@ -332,38 +380,42 @@ export default function TaskDetailDrawer({
       avatarPokemonId: number | null;
     }> = [];
     const seen = new Set<string>();
-    const sourceMembers = isTopLevelProject ? activeMembers : (parentTask?.members ?? []);
-    for (const member of sourceMembers) {
-      const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-      if (member.unboundAt || seen.has(compositeKey)) continue;
+    for (const member of activeMembers) {
+      if (member.unboundAt) continue;
+      const normalizedMemberNode = normalizePeerId(member.agentNodeId, selfPeerId);
+      const compositeKey = makeMemberCompositeKey(normalizedMemberNode, member.agentId);
+      if (seen.has(compositeKey)) continue;
+      const fromPool = agentByCompositeKey.get(compositeKey);
+      const sameNodeEmbedded = resolveSameNodeEmbeddedAgent(member, normalizedMemberNode);
+      if (fromPool?.status === 'archived' || sameNodeEmbedded?.status === 'archived') continue;
       seen.add(compositeKey);
-      const fromPool = agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
       collected.push({
         id: member.agentId,
-        name: fromPool?.name ?? member.agent?.name ?? member.agentId,
-        role: fromPool?.role?.trim() || member.agent?.role?.trim() || '成员',
-        nodeId: fromPool?.nodeId ?? member.agent?.nodeId ?? member.agentNodeId,
-        nodeName: fromPool?.nodeName,
-        sessionId: fromPool?.sessionId ?? member.agent?.sessionId ?? null,
-        avatarPokemonId: fromPool?.avatarPokemonId ?? member.agent?.avatarPokemonId ?? null,
-      });
-    }
-    for (const agent of allAgents) {
-      const compositeKey = makeMemberCompositeKey(agent.nodeId, agent.id);
-      if (agent.status === 'archived' || seen.has(compositeKey)) continue;
-      seen.add(compositeKey);
-      collected.push({
-        id: agent.id,
-        name: agent.name,
-        role: agent.role?.trim() || '成员',
-        nodeId: agent.nodeId,
-        nodeName: agent.nodeName,
-        sessionId: agent.sessionId,
-        avatarPokemonId: agent.avatarPokemonId,
+        name: fromPool?.name ?? sameNodeEmbedded?.name ?? member.agentId,
+        role: fromPool?.role?.trim() || sameNodeEmbedded?.role?.trim() || '成员',
+        nodeId: normalizedMemberNode,
+        nodeName: fromPool?.nodeName ?? nodeNameById.get(normalizedMemberNode),
+        sessionId: fromPool?.sessionId ?? sameNodeEmbedded?.sessionId ?? null,
+        avatarPokemonId: fromPool?.avatarPokemonId ?? sameNodeEmbedded?.avatarPokemonId ?? null,
       });
     }
     return collected.sort(compareGroupedAgents);
-  }, [activeMembers, agentByCompositeKey, agentById, allAgents, isTopLevelProject, parentTask?.members]);
+  }, [activeMembers, agentByCompositeKey, nodeNameById, resolveSameNodeEmbeddedAgent, selfPeerId]);
+
+  // Also detect duplicate display names within the project's bound members so cross-node homonyms are always disambiguated.
+  const duplicateAssigneeNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const opt of assigneeOptions) {
+      const key = opt.name.trim();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const duplicates = new Set<string>(duplicateAgentNames);
+    for (const [name, count] of counts) {
+      if (count > 1) duplicates.add(name);
+    }
+    return duplicates;
+  }, [assigneeOptions, duplicateAgentNames]);
 
   const doneSubtasks = useMemo(
     () => subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length,
@@ -409,9 +461,12 @@ export default function TaskDetailDrawer({
       assigneeOptions.map((opt) => {
         const normalizedOptNode = normalizePeerId(opt.nodeId, selfPeerId);
         const resolvedNodeName = opt.nodeName?.trim() || nodeNameById.get(normalizedOptNode);
+        const displayName = duplicateAssigneeNames.has(opt.name.trim())
+          ? `${opt.name} (${resolveAgentNodeLabel(normalizedOptNode, resolvedNodeName)})`
+          : opt.name;
         return {
           value: makeMemberCompositeKey(normalizedOptNode, opt.id),
-          label: formatAgentOptionLabel(opt.name, normalizedOptNode, resolvedNodeName),
+          label: displayName,
           icon: (
             <PokemonAvatar
               taskId={opt.id}
@@ -420,7 +475,7 @@ export default function TaskDetailDrawer({
               label={opt.name}
               spec={resolvePokemonSpecById(opt.avatarPokemonId)}
               size="xs"
-              boxClassName="h-4 w-4"
+              boxClassName="h-5 w-5"
             />
           ),
           group: formatAgentNodeGroup(
@@ -431,7 +486,7 @@ export default function TaskDetailDrawer({
           badge: opt.role || undefined,
         };
       }),
-    [assigneeOptions, formatAgentOptionLabel, nodeNameById, platformByNodeId, selfPeerId],
+    [assigneeOptions, duplicateAssigneeNames, nodeNameById, platformByNodeId, resolveAgentNodeLabel, selfPeerId],
   );
 
   const taskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
@@ -522,12 +577,12 @@ export default function TaskDetailDrawer({
   const handleBindMember = async (targetSelectionKey: string) => {
     if (!targetSelectionKey || memberActionBusy) return;
     const parsed = parseMemberCompositeKey(targetSelectionKey);
-    const chosenAgent =
-      agentByCompositeKey.get(targetSelectionKey)
-      ?? (parsed.nodeId ? agentByCompositeKey.get(makeMemberCompositeKey(parsed.nodeId, parsed.agentId)) : undefined)
-      ?? agentById.get(parsed.agentId);
+    const normalizedParsedNode = parsed.nodeId ? normalizePeerId(parsed.nodeId, selfPeerId) : undefined;
+    const chosenAgent = normalizedParsedNode
+      ? agentByCompositeKey.get(makeMemberCompositeKey(normalizedParsedNode, parsed.agentId))
+      : agentById.get(parsed.agentId);
     const resolvedAgentId = chosenAgent?.id ?? parsed.agentId;
-    const resolvedAgentNodeId = chosenAgent?.nodeId ?? parsed.nodeId;
+    const resolvedAgentNodeId = normalizedParsedNode ?? chosenAgent?.nodeId;
     setMemberActionBusy(true);
     setActionError('');
     try {
@@ -661,8 +716,9 @@ export default function TaskDetailDrawer({
   };
 
   const handleOpenMemberTerminal = (member: TaskProjectMemberRecord) => {
-    const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-    const agent = agentByCompositeKey.get(compositeKey) ?? member.agent ?? agentById.get(member.agentId);
+    const normalizedNode = normalizePeerId(member.agentNodeId, selfPeerId);
+    const compositeKey = makeMemberCompositeKey(normalizedNode, member.agentId);
+    const agent = agentByCompositeKey.get(compositeKey) ?? resolveSameNodeEmbeddedAgent(member, normalizedNode);
     if (!agent?.sessionId) return;
     const preferredRepo = task.repos[0];
     workspaceActions.openTaskSession(
@@ -679,8 +735,9 @@ export default function TaskDetailDrawer({
 
   const handleStartMemberDm = async (member: TaskProjectMemberRecord) => {
     if (!groupChat) return;
-    const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-    const agent = agentByCompositeKey.get(compositeKey) ?? member.agent ?? agentById.get(member.agentId);
+    const normalizedNode = normalizePeerId(member.agentNodeId, selfPeerId);
+    const compositeKey = makeMemberCompositeKey(normalizedNode, member.agentId);
+    const agent = agentByCompositeKey.get(compositeKey) ?? resolveSameNodeEmbeddedAgent(member, normalizedNode);
     const channel = await groupChat.startDmChannel({
       toTaskId: task.id,
       toNodeId: member.agentNodeId || activeNodeId,
@@ -790,14 +847,118 @@ export default function TaskDetailDrawer({
   };
 
   const nodeLabel = nodeNameById.get(taskNodeId) || (isRemoteNode(taskNodeId, selfPeerId) ? taskNodeId : '本机');
-  const nodePlatformBadge = formatPlatformBadge(
-    platformByNodeId.get(taskNodeId),
-    isRemoteNode(taskNodeId, selfPeerId),
-  );
   const effectiveActiveTab =
     !isTopLevelProject && (activeTab === 'progress' || activeTab === 'members')
       ? 'overview'
       : activeTab;
+
+  const statusDisplayLabel = useMemo(() => {
+    const matched = statusSelectOptions.find((opt) => opt.value === effectiveDrawerStatus);
+    return matched?.label ?? (effectiveDrawerStatus === 'archived' ? '已归档' : '进行中');
+  }, [effectiveDrawerStatus, statusSelectOptions]);
+
+  const statusPillClass =
+    effectiveDrawerStatus === 'in_progress'
+      ? 'bg-primary/15 text-primary'
+      : effectiveDrawerStatus === 'in_review'
+        ? 'bg-amber-500/15 text-[#905800] dark:text-[#FFD16A]'
+        : effectiveDrawerStatus === 'done'
+          ? 'bg-emerald-500/15 text-[#007B56] dark:text-[#34D399]'
+          : 'bg-[var(--surface-active)] text-muted-foreground';
+
+  const leadMember = useMemo(() => {
+    const pm = activeMembers.find((m) => m.memberRole.toLowerCase() === 'pm');
+    const chosen = pm ?? activeMembers[0] ?? null;
+    if (!chosen) return null;
+    const normalizedNode = normalizePeerId(chosen.agentNodeId, selfPeerId);
+    const key = makeMemberCompositeKey(normalizedNode, chosen.agentId);
+    const poolAgent = agentByCompositeKey.get(key) ?? resolveSameNodeEmbeddedAgent(chosen, normalizedNode);
+    return {
+      agentId: chosen.agentId,
+      nodeId: normalizedNode,
+      name: poolAgent?.name ?? chosen.agentId,
+      sessionId: poolAgent?.sessionId ?? null,
+      avatarPokemonId: poolAgent?.avatarPokemonId ?? null,
+    };
+  }, [activeMembers, agentByCompositeKey, resolveSameNodeEmbeddedAgent, selfPeerId]);
+
+  const rootDocFiles = useMemo(() => {
+    const isCoordinator = isCoordinatorTaskId(task.id);
+    const seenPaths = new Set<string>();
+    const filtered = (task.files ?? []).filter((file) => {
+      const normalizedRel = (file.relativePath || file.name || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      if (!normalizedRel || normalizedRel.includes('/')) return false;
+      const lowerName = (file.name || normalizedRel).toLowerCase();
+      if (lowerName === 'task.yaml') return false;
+      if (!isCoordinator && lowerName === 'agents.md') return false;
+      const pathKey = normalizePathKey(file.path);
+      if (!pathKey || seenPaths.has(pathKey)) return false;
+      seenPaths.add(pathKey);
+      return true;
+    });
+    const getRank = (name: string) => {
+      const lower = name.toLowerCase();
+      if (lower === 'readme.md') return 0;
+      if (lower === 'summary.md') return 1;
+      return 2;
+    };
+    return filtered.sort((a, b) => getRank(a.name) - getRank(b.name) || a.name.localeCompare(b.name, 'zh-CN'));
+  }, [task.files, task.id]);
+
+  const subtaskTerminalTarget = useMemo(() => {
+    if (isTopLevelProject) return null;
+    const assigneeKey = resolveAssigneeCompositeValue(
+      task.assigneeAgentId,
+      task.assigneeNodeId,
+      taskNodeId,
+      selfPeerId,
+    );
+    const assignedAgent = assigneeKey ? agentByCompositeKey.get(assigneeKey) : undefined;
+    if (assignedAgent?.sessionId) {
+      return {
+        session: {
+          provider: (assignedAgent.provider || 'agy') as LLMProvider,
+          id: assignedAgent.sessionId,
+          label: assignedAgent.name,
+        },
+        nodeId: assignedAgent.nodeId || taskNodeId,
+      };
+    }
+    if (task.sessions[0]) {
+      return {
+        session: task.sessions[0],
+        nodeId: taskNodeId,
+      };
+    }
+    return null;
+  }, [agentByCompositeKey, isTopLevelProject, selfPeerId, task.assigneeAgentId, task.assigneeNodeId, task.sessions, taskNodeId]);
+
+  // Count bound members excluding the leading empty ("未指派") option so up to 6 members (7 total rows + group header)
+  // pass `menuMaxHeight={420}` to FridaySelect (never overriding max-height via `!max-h-*`), letting FridaySelect
+  // flip upward and clamp strictly to real viewport space on short viewports like 1280×720 / 1280×600.
+  const subtaskAssigneeMenuClass =
+    'p-3.5 [&_[role=option]]:min-h-[42px] [&_[role=option]]:text-[14px] [&_[role=option]]:pl-7';
+  const subtaskAssigneeMenuMaxHeight = assigneeOptions.length <= 6 ? 420 : 360;
+
+  const descriptionLines = useMemo(() => {
+    const raw = (task.description ?? '').trim();
+    if (!raw) return { proseLines: [] as string[], checklist: [] as Array<{ checked: boolean; text: string }> };
+    const proseLines: string[] = [];
+    const checklist: Array<{ checked: boolean; text: string }> = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const match = /^\s*[-*]\s+\[([ xX])\]\s+(.+)$/.exec(line);
+      if (match) {
+        checklist.push({ checked: match[1].toLowerCase() === 'x', text: match[2].trim() });
+      } else {
+        proseLines.push(line);
+      }
+    }
+    return { proseLines, checklist };
+  }, [task.description]);
+
+  const projectGroupTargetId = isTopLevelProject ? task.id : (parentTask?.id ?? task.id);
 
   return (
     <div
@@ -813,26 +974,28 @@ export default function TaskDetailDrawer({
         data-summary-page="project"
         className="flex h-full w-full flex-col overflow-hidden"
       >
-        {/* Full-Page Top Bar: single ← 返回 + optional inline parent breadcrumb + editable title + status/priority */}
-        <header className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+        {/* Full-Page Top Bar (`66px` matching 033 / 042) */}
+        <header className="flex h-[66px] shrink-0 items-center justify-between gap-4 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <button
               type="button"
               data-testid="task-detail-back-btn"
               aria-label="返回"
               onClick={onClose}
-              className="friday-gba-btn-secondary inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5 text-xs font-medium"
+              className="inline-flex shrink-0 items-center gap-1.5 text-[14px] font-medium text-primary transition-opacity hover:opacity-80"
             >
-              <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-              <span>返回</span>
+              <ArrowLeft className="h-4 w-4 shrink-0" />
+              <span>{isTopLevelProject ? '工作台' : '项目进度'}</span>
             </button>
 
+            <span aria-hidden="true" className="text-muted-foreground/50">/</span>
+
             {parentTask && (
-              <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+              <div className="flex shrink-0 items-center gap-1.5 text-[14px] text-muted-foreground">
                 <button
                   type="button"
                   onClick={() => onSelectTask(parentTask.id)}
-                  className="max-w-[160px] truncate rounded-sm px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  className="max-w-[180px] truncate rounded-sm px-1 py-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
                   {parentTask.title}
                 </button>
@@ -856,41 +1019,90 @@ export default function TaskDetailDrawer({
             />
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <FridaySelect
-              ariaLabel="切换详情状态"
-              data-testid="drawer-status-select"
-              size="sm"
-              disabled={isNodeOffline}
-              value={effectiveDrawerStatus}
-              options={statusSelectOptions}
-              onChange={(nextValue) => void onUpdateTaskStatus(task.id, nextValue as BoardTaskStatus)}
-            />
+          <div className="flex shrink-0 items-center gap-2.5">
+            {isTopLevelProject && (
+              <>
+                <FridaySelect
+                  ariaLabel="切换详情状态"
+                  data-testid="drawer-status-select"
+                  size="sm"
+                  disabled={isNodeOffline}
+                  value={effectiveDrawerStatus}
+                  options={statusSelectOptions}
+                  onChange={(nextValue) => void onUpdateTaskStatus(task.id, nextValue as BoardTaskStatus)}
+                />
 
-            <FridaySelect
-              ariaLabel="切换优先级"
-              data-testid="drawer-priority-select"
-              size="sm"
-              disabled={isNodeOffline}
-              value={task.priority}
-              options={prioritySelectOptions}
-              onChange={(nextValue) =>
-                void onUpdateTask(task.id, { priority: nextValue as WorkbenchTaskPriority })
-              }
-            />
+                <FridaySelect
+                  ariaLabel="切换优先级"
+                  data-testid="drawer-priority-select"
+                  size="sm"
+                  disabled={isNodeOffline}
+                  value={task.priority}
+                  options={prioritySelectOptions}
+                  onChange={(nextValue) =>
+                    void onUpdateTask(task.id, { priority: nextValue as WorkbenchTaskPriority })
+                  }
+                />
+              </>
+            )}
 
-            {!isTopLevelProject && (
-              <FridaySelect
-                ariaLabel="指派当前子任务负责人"
-                data-testid="drawer-task-assignee-select"
-                size="sm"
+            {!isTopLevelProject && subtaskTerminalTarget && (
+              <button
+                type="button"
+                data-testid="drawer-subtask-companion-terminal"
                 disabled={isNodeOffline}
-                value={resolveAssigneeCompositeValue(task.assigneeAgentId, task.assigneeNodeId, taskNodeId)}
-                options={taskAssigneeSelectOptions}
-                onChange={(nextValue) =>
-                  void onUpdateTask(task.id, decodeAssigneeCompositeValue(nextValue))
-                }
-              />
+                onClick={() => {
+                  workspaceActions.openTaskSession(
+                    subtaskTerminalTarget.session,
+                    task.repos[0] ?? parentTask?.repos[0],
+                    task.id,
+                    subtaskTerminalTarget.nodeId,
+                  );
+                }}
+                className="friday-gba-btn-secondary inline-flex h-9 items-center gap-1.5 px-3.5 text-[14px] font-medium disabled:opacity-45"
+              >
+                <PixelTerminalIcon className="h-3.5 w-3.5" />
+                <span>伴随终端</span>
+              </button>
+            )}
+
+            {!isFriday && (
+              <div ref={moreMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="task-detail-more-btn"
+                  aria-label="更多操作"
+                  aria-expanded={moreMenuOpen}
+                  onClick={() => setMoreMenuOpen((prev) => !prev)}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                >
+                  <Ellipsis className="h-4 w-4" />
+                </button>
+                {moreMenuOpen && (
+                  <div
+                    role="menu"
+                    data-testid="task-detail-more-menu"
+                    className="friday-gba-menu friday-gba-step-enter absolute right-0 top-full z-[9500] mt-1.5 min-w-[168px] p-2.5"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="drawer-delete-task-btn"
+                      disabled={isNodeOffline}
+                      title={isNodeOffline ? '离线只读' : undefined}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setClosePanelOpen(false);
+                        setDeleteConfirmOpen(true);
+                      }}
+                      className="flex min-h-[38px] w-full items-center gap-2 rounded-sm px-3 text-left text-[14px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isTopLevelProject ? '删除项目' : '删除子任务'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </header>
@@ -898,7 +1110,7 @@ export default function TaskDetailDrawer({
         {isNodeOffline && (
           <div
             data-testid="drawer-offline-readonly-banner"
-            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-6 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-6 py-1.5 text-[12px] font-medium text-amber-700 dark:text-amber-300"
           >
             离线只读 · 该项目所属机器当前离线，可浏览本地镜像与成员/子任务，上线后恢复编辑。
           </div>
@@ -910,124 +1122,326 @@ export default function TaskDetailDrawer({
           </div>
         )}
 
-        {/* Full-Page 2-Column GBA Summary Body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto grid w-full max-w-[1280px] grid-cols-1 gap-6 lg:grid-cols-[320px_minmax(0,1fr)]">
-            {/* Left Fixed Identity Card (~320px) */}
-            <aside className="friday-gba-card flex flex-col gap-4 self-start p-5">
-              <div className="flex items-start justify-between gap-2">
-                <span className="font-pixel rounded-sm bg-[var(--surface-active)] px-2 py-0.5 text-[10px] uppercase leading-none text-muted-foreground">
-                  {nodePlatformBadge}
-                </span>
-                <span className="truncate text-[11px] text-muted-foreground" title={nodeLabel}>
-                  {nodeLabel}
-                </span>
-              </div>
-
-              {isTopLevelProject && (
-                <div className="flex flex-col items-center gap-2.5 py-2 text-center">
-                  <button
-                    type="button"
-                    data-testid="task-detail-change-avatar"
-                    aria-label="更换项目头像"
-                    title={isNodeOffline ? '离线只读' : '点击更换项目/项目群头像'}
-                    disabled={savingAvatar || isNodeOffline}
-                    onClick={() => {
-                      if (isNodeOffline) return;
-                      setActionError('');
-                      setAvatarPickerOpen(true);
-                    }}
-                    className="group/avatar relative shrink-0 cursor-pointer rounded-sm transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:cursor-wait disabled:opacity-70"
-                  >
-                    <ProjectAvatar
-                      avatar={currentProjectAvatar}
-                      seed={task.id}
-                      size="lg"
-                      label={task.title}
-                    />
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
+        {/* Full-Page 2-Column GBA Summary Body: 1240px centered, 320px left card + 62px gap + 858px right column */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-9">
+          <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[62px] lg:grid-cols-[320px_minmax(0,1fr)]">
+            {/* Left Fixed Identity Card (320px, 26px padding) */}
+            <aside className="friday-gba-card flex flex-col self-start p-[26px]">
+              {isTopLevelProject ? (
+                <>
+                  {/* 033: Team preview / Project emblem trigger */}
+                  <div className="flex items-start">
+                    <button
+                      type="button"
+                      data-testid="task-detail-change-avatar"
+                      aria-label="更换项目头像"
+                      title={isNodeOffline ? '离线只读' : '点击更换项目/项目群头像'}
+                      disabled={savingAvatar || isNodeOffline}
+                      onClick={() => {
+                        if (isNodeOffline) return;
+                        setActionError('');
+                        setAvatarPickerOpen(true);
+                      }}
+                      className="group/avatar relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:cursor-wait disabled:opacity-70"
                     >
-                      {savingAvatar ? (
-                        <PixelBusyMatrix className="h-2.5 w-2.5" />
+                      {activeMembers.length > 0 && !currentProjectAvatar ? (
+                        <div className="grid grid-cols-2 gap-0.5">
+                          {activeMembers.slice(0, 4).map((member) => {
+                            const normalizedNode = normalizePeerId(member.agentNodeId, selfPeerId);
+                            const mKey = makeMemberCompositeKey(normalizedNode, member.agentId);
+                            const mAgent =
+                              agentByCompositeKey.get(mKey) ?? resolveSameNodeEmbeddedAgent(member, normalizedNode);
+                            return (
+                              <PokemonAvatar
+                                key={`${member.agentNodeId}:${member.agentId}`}
+                                taskId={member.agentId}
+                                nodeId={member.agentNodeId}
+                                sessionId={mAgent?.sessionId}
+                                label={mAgent?.name ?? member.agentId}
+                                spec={resolvePokemonSpecById(mAgent?.avatarPokemonId)}
+                                size="xs"
+                                boxClassName="h-5 w-5"
+                              />
+                            );
+                          })}
+                        </div>
                       ) : (
-                        <Pencil className="h-2.5 w-2.5" />
+                        <ProjectAvatar
+                          avatar={currentProjectAvatar}
+                          seed={task.id}
+                          size="md"
+                          label={task.title}
+                        />
                       )}
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
+                      >
+                        {savingAvatar ? (
+                          <PixelBusyMatrix className="h-2.5 w-2.5" />
+                        ) : (
+                          <Pencil className="h-2.5 w-2.5" />
+                        )}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Chinese Project Title */}
+                  <h2 className="mt-3 text-[20px] font-semibold leading-snug text-foreground">
+                    {task.title}
+                  </h2>
+
+                  {/* Status chip + Node name */}
+                  <div className="mt-2 flex items-center gap-2.5">
+                    <span className={`inline-flex items-center rounded-sm px-2 py-0.5 text-[12px] font-medium leading-none ${statusPillClass}`}>
+                      {statusDisplayLabel}
                     </span>
-                  </button>
-                  <div className="font-mono text-[11px] text-muted-foreground">{task.id}</div>
-                </div>
-              )}
+                    <span className="truncate text-[13px] text-muted-foreground" title={nodeLabel}>
+                      {nodeLabel}
+                    </span>
+                  </div>
 
-              {isTopLevelProject && (
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
-                    <div className="text-[10px] text-muted-foreground">进度</div>
-                    <div className="font-pixel mt-1 text-xs tabular-nums text-amber-600 dark:text-amber-300">
-                      {subtasks.length > 0 ? `${doneSubtasks}/${subtasks.length}` : '—'}
+                  {/* Structured Meta Rows: 负责人 / 仓库 / 已完成 */}
+                  <div className="mt-4 divide-y divide-[var(--surface-hairline)] text-[14px]">
+                    <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                      <span className="text-muted-foreground">负责人</span>
+                      {leadMember ? (
+                        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                          <PokemonAvatar
+                            taskId={leadMember.agentId}
+                            nodeId={leadMember.nodeId}
+                            sessionId={leadMember.sessionId}
+                            label={leadMember.name}
+                            spec={resolvePokemonSpecById(leadMember.avatarPokemonId)}
+                            size="xs"
+                            boxClassName="h-6 w-6"
+                          />
+                          <span className="truncate">{leadMember.name}</span>
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground">未指定</span>
+                      )}
+                    </div>
+
+                    <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                      <span className="text-muted-foreground">仓库</span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('artifacts')}
+                        className="min-w-0 truncate font-mono text-[13px] text-foreground transition-colors hover:text-primary"
+                        title={task.repos.join(', ') || '未关联仓库'}
+                      >
+                        {task.repos.length > 0 ? task.repos.join(', ') : '—'}
+                      </button>
+                    </div>
+
+                    <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                      <span className="text-muted-foreground">已完成</span>
+                      <span className="font-pixel text-[13px] tabular-nums text-[#905800] dark:text-[#FFD16A]">
+                        {subtasks.length > 0 ? `${doneSubtasks} / ${subtasks.length}` : '—'}
+                      </span>
                     </div>
                   </div>
-                  <div className="rounded-sm bg-[var(--surface-active)] px-3 py-2">
-                    <div className="text-[10px] text-muted-foreground">成员</div>
-                    <div className="font-pixel mt-1 text-xs tabular-nums text-foreground">
-                      {activeMembers.length}
-                    </div>
+
+                  {/* Primary + Edit side-by-side (2 cols) */}
+                  <div className="mt-5 grid grid-cols-2 gap-2.5">
+                    {groupChat && (
+                      <button
+                        type="button"
+                        data-testid="drawer-open-project-group"
+                        onClick={() => {
+                          void openProjectGroupChatChannel(groupChat, projectGroupTargetId, taskNodeId);
+                          onClose();
+                        }}
+                        className="friday-gba-btn-primary inline-flex h-10 items-center justify-center text-[14px] font-medium"
+                      >
+                        项目群
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="drawer-edit-project-btn"
+                      disabled={isNodeOffline}
+                      onClick={() => {
+                        setActiveTab('overview');
+                        setEditingDescription(true);
+                      }}
+                      className={`friday-gba-btn-secondary inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45 ${
+                        groupChat ? '' : 'col-span-2'
+                      }`}
+                    >
+                      编辑
+                    </button>
                   </div>
-                </div>
-              )}
 
-              {isTopLevelProject && groupChat && (
-                <button
-                  type="button"
-                  data-testid="drawer-open-project-group"
-                  onClick={() => {
-                    void openProjectGroupChatChannel(groupChat, task.id, taskNodeId);
-                    onClose();
-                  }}
-                  className="friday-gba-btn-primary inline-flex h-8 w-full items-center justify-center gap-1.5 text-xs font-medium"
-                >
-                  <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                  <span>进入项目群</span>
-                </button>
-              )}
+                  {/* Standalone Archive / Restore + Delete Confirm (triggered from ⋯ menu) */}
+                  {!isFriday && (
+                    <div className="mt-2">
+                      <TaskFooterActions
+                        taskId={task.id}
+                        taskTitle={task.title}
+                        isTopLevelProject={isTopLevelProject}
+                        safeStatus={safeStatus}
+                        deleteConfirmOpen={deleteConfirmOpen}
+                        deletingTask={deletingTask}
+                        closePanelOpen={closePanelOpen}
+                        closingMode={closingMode}
+                        readOnly={isNodeOffline}
+                        onOpenDeleteConfirm={() => {
+                          setClosePanelOpen(false);
+                          setDeleteConfirmOpen(true);
+                        }}
+                        onCancelDeleteConfirm={() => setDeleteConfirmOpen(false)}
+                        onConfirmDelete={() => void handleDeleteCurrentTask()}
+                        onOpenClosePanel={() => {
+                          setDeleteConfirmOpen(false);
+                          setClosePanelOpen(true);
+                        }}
+                        onCancelClosePanel={() => setClosePanelOpen(false)}
+                        onCloseProject={(mode) => void handleCloseProject(mode)}
+                        onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'in_progress')}
+                      />
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {/* 042: Subtask Identity Card */}
+                  <div className="font-pixel text-[14px] uppercase tracking-wider text-[#905800] dark:text-[#FFD16A]">
+                    TASK
+                  </div>
+                  <h2 className="mt-2 text-[20px] font-semibold leading-snug text-foreground">
+                    {task.title}
+                  </h2>
 
-              {!isFriday && (
-                <div className="border-t border-[var(--surface-hairline)] pt-3">
-                  <TaskFooterActions
-                    taskId={task.id}
-                    taskTitle={task.title}
-                    isTopLevelProject={isTopLevelProject}
-                    safeStatus={safeStatus}
-                    deleteConfirmOpen={deleteConfirmOpen}
-                    deletingTask={deletingTask}
-                    closePanelOpen={closePanelOpen}
-                    closingMode={closingMode}
-                    readOnly={isNodeOffline}
-                    onOpenDeleteConfirm={() => {
-                      setClosePanelOpen(false);
-                      setDeleteConfirmOpen(true);
-                    }}
-                    onCancelDeleteConfirm={() => setDeleteConfirmOpen(false)}
-                    onConfirmDelete={() => void handleDeleteCurrentTask()}
-                    onOpenClosePanel={() => {
-                      setDeleteConfirmOpen(false);
-                      setClosePanelOpen(true);
-                    }}
-                    onCancelClosePanel={() => setClosePanelOpen(false)}
-                    onCloseProject={(mode) => void handleCloseProject(mode)}
-                    onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'in_progress')}
-                  />
-                </div>
+                  <div className="mt-4 divide-y divide-[var(--surface-hairline)] text-[14px]">
+                    <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                      <span className="shrink-0 text-muted-foreground">状态</span>
+                      <FridaySelect
+                        ariaLabel="切换详情状态"
+                        data-testid="drawer-status-select"
+                        size="sm"
+                        disabled={isNodeOffline}
+                        value={effectiveDrawerStatus}
+                        options={statusSelectOptions}
+                        onChange={(nextValue) => void onUpdateTaskStatus(task.id, nextValue as BoardTaskStatus)}
+                      />
+                    </div>
+
+                    <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                      <span className="shrink-0 text-muted-foreground">优先级</span>
+                      <FridaySelect
+                        ariaLabel="切换优先级"
+                        data-testid="drawer-priority-select"
+                        size="sm"
+                        disabled={isNodeOffline}
+                        value={task.priority}
+                        options={prioritySelectOptions}
+                        onChange={(nextValue) =>
+                          void onUpdateTask(task.id, { priority: nextValue as WorkbenchTaskPriority })
+                        }
+                      />
+                    </div>
+
+                    <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                      <span className="shrink-0 text-muted-foreground">负责人</span>
+                      <FridaySelect
+                        ariaLabel="指派当前子任务负责人"
+                        data-testid="drawer-task-assignee-select"
+                        size="sm"
+                        disabled={isNodeOffline}
+                        value={resolveAssigneeCompositeValue(
+                          task.assigneeAgentId,
+                          task.assigneeNodeId,
+                          taskNodeId,
+                          selfPeerId,
+                        )}
+                        options={taskAssigneeSelectOptions}
+                        menuMaxHeight={subtaskAssigneeMenuMaxHeight}
+                        menuClassName={subtaskAssigneeMenuClass}
+                        onChange={(nextValue) =>
+                          void onUpdateTask(task.id, decodeAssigneeCompositeValue(nextValue))
+                        }
+                      />
+                    </div>
+
+                    {parentTask && (
+                      <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
+                        <span className="shrink-0 text-muted-foreground">所属项目</span>
+                        <button
+                          type="button"
+                          onClick={() => onSelectTask(parentTask.id)}
+                          className="inline-flex min-w-0 items-center gap-1 text-[13px] font-medium text-foreground transition-colors hover:text-primary"
+                        >
+                          <span className="truncate">{parentTask.title}</span>
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-5 grid grid-cols-2 gap-2.5">
+                    {groupChat && (
+                      <button
+                        type="button"
+                        data-testid="drawer-open-project-group"
+                        onClick={() => {
+                          void openProjectGroupChatChannel(groupChat, projectGroupTargetId, taskNodeId);
+                          onClose();
+                        }}
+                        className="friday-gba-btn-primary inline-flex h-10 items-center justify-center text-[14px] font-medium"
+                      >
+                        项目群
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="drawer-edit-project-btn"
+                      disabled={isNodeOffline}
+                      onClick={() => {
+                        setActiveTab('overview');
+                        setEditingDescription(true);
+                      }}
+                      className={`friday-gba-btn-secondary inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45 ${
+                        groupChat ? '' : 'col-span-2'
+                      }`}
+                    >
+                      编辑
+                    </button>
+                  </div>
+
+                  {deleteConfirmOpen && (
+                    <div className="mt-3">
+                      <TaskFooterActions
+                        taskId={task.id}
+                        taskTitle={task.title}
+                        isTopLevelProject={false}
+                        safeStatus={safeStatus}
+                        deleteConfirmOpen={deleteConfirmOpen}
+                        deletingTask={deletingTask}
+                        closePanelOpen={false}
+                        closingMode={null}
+                        readOnly={isNodeOffline}
+                        onOpenDeleteConfirm={() => setDeleteConfirmOpen(true)}
+                        onCancelDeleteConfirm={() => setDeleteConfirmOpen(false)}
+                        onConfirmDelete={() => void handleDeleteCurrentTask()}
+                        onOpenClosePanel={() => undefined}
+                        onCancelClosePanel={() => undefined}
+                        onCloseProject={() => undefined}
+                        onRestoreArchived={() => undefined}
+                      />
+                    </div>
+                  )}
+                </>
               )}
             </aside>
 
-            {/* Right 4-Tab Content Area: 说明 | 进度 | 产物 | 成员 */}
-            <div className="flex min-w-0 flex-col gap-4">
+            {/* Right 4-Tab Content Area (858px): 说明 | 进度 | 产物 | 成员 */}
+            <div className="flex min-w-0 flex-col">
               <div
                 role="tablist"
                 aria-label="项目详情页签"
-                className="flex items-center gap-1 border-b border-[var(--surface-hairline)]"
+                className="flex min-h-[51px] items-center gap-[26px] border-b border-[var(--surface-hairline)]"
               >
                 {(
                   [
@@ -1060,10 +1474,10 @@ export default function TaskDetailDrawer({
                         aria-selected={isActive}
                         data-testid={`task-summary-tab-${tab.id}`}
                         onClick={() => setActiveTab(tab.id)}
-                        className={`inline-flex h-9 items-center gap-1.5 border-b-2 px-3.5 text-xs font-medium transition-colors ${
+                        className={`relative inline-flex h-[51px] items-center gap-1.5 text-[15px] transition-colors ${
                           isActive
-                            ? 'border-primary text-foreground'
-                            : 'border-transparent text-muted-foreground hover:text-foreground'
+                            ? 'font-semibold text-foreground after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[3px] after:bg-primary'
+                            : 'font-normal text-muted-foreground hover:text-foreground'
                         }`}
                       >
                         <span>{tab.label}</span>
@@ -1071,8 +1485,8 @@ export default function TaskDetailDrawer({
                           <span
                             className={
                               tab.gold
-                                ? 'font-pixel text-[10px] tabular-nums text-amber-600 dark:text-amber-300'
-                                : 'text-[11px] tabular-nums text-muted-foreground'
+                                ? 'font-pixel text-[11px] tabular-nums text-[#905800] dark:text-[#FFD16A]'
+                                : 'text-[12px] tabular-nums text-muted-foreground'
                             }
                           >
                             {tab.badge}
@@ -1083,70 +1497,131 @@ export default function TaskDetailDrawer({
                   })}
               </div>
 
-              {/* Tab 1: 说明 */}
-              {effectiveActiveTab === 'overview' && (
-                <section data-testid="drawer-description-section" className="space-y-2 text-xs">
-                  <h4 className="text-[11px] font-semibold text-muted-foreground">项目说明</h4>
+              <div className="py-5">
+                {/* Tab 1: 说明 */}
+                {effectiveActiveTab === 'overview' && (
+                  <div className="space-y-5">
+                    <section data-testid="drawer-description-section" className="space-y-2.5">
+                      <h3 className="text-[18px] font-semibold text-foreground">工作目标</h3>
 
-                  {editingDescription ? (
-                    <div className="space-y-2">
-                      <textarea
-                        aria-label="编辑任务描述"
-                        rows={6}
-                        autoFocus
-                        value={descriptionDraft}
-                        onChange={(event) => setDescriptionDraft(event.target.value)}
-                        placeholder="添加描述…"
-                        className="friday-gba-input w-full px-3 py-2 text-xs"
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDescriptionDraft(task.description ?? '');
-                            setEditingDescription(false);
-                          }}
-                          className="friday-gba-btn-secondary px-3 py-1 text-[11px]"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={savingDescription}
-                          onClick={() => void handleSaveDescription()}
-                          className="friday-gba-btn-primary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
-                        >
-                          {savingDescription ? '保存中…' : '保存'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={isNodeOffline}
-                      onClick={() => {
-                        if (!isNodeOffline) setEditingDescription(true);
-                      }}
-                      className="friday-gba-card block w-full px-4 py-3 text-left text-xs leading-relaxed text-foreground/90 transition-colors disabled:cursor-default"
-                    >
-                      {task.description?.trim() ? (
-                        <span className="whitespace-pre-wrap">{task.description.trim()}</span>
+                      {editingDescription ? (
+                        <div className="space-y-2.5">
+                          <textarea
+                            aria-label="编辑任务描述"
+                            rows={6}
+                            autoFocus
+                            value={descriptionDraft}
+                            onChange={(event) => setDescriptionDraft(event.target.value)}
+                            placeholder="添加描述…"
+                            className="friday-gba-input w-full px-3.5 py-2.5 text-[15px] leading-[1.8]"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDescriptionDraft(task.description ?? '');
+                                setEditingDescription(false);
+                              }}
+                              className="friday-gba-btn-secondary h-9 px-4 text-[14px]"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingDescription}
+                              onClick={() => void handleSaveDescription()}
+                              className="friday-gba-btn-primary h-9 px-4 text-[14px] font-medium disabled:opacity-50"
+                            >
+                              {savingDescription ? '保存中…' : '保存'}
+                            </button>
+                          </div>
+                        </div>
                       ) : (
-                        <span className="text-muted-foreground/70">添加描述…</span>
+                        <button
+                          type="button"
+                          disabled={isNodeOffline}
+                          onClick={() => {
+                            if (!isNodeOffline) setEditingDescription(true);
+                          }}
+                          className="block w-full rounded-sm py-1 text-left text-[15px] leading-[1.8] text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-default disabled:hover:bg-transparent"
+                        >
+                          {task.description?.trim() ? (
+                            <span className="whitespace-pre-wrap">
+                              {descriptionLines.proseLines.join('\n').trim() || task.description.trim()}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground/70">添加描述…</span>
+                          )}
+                        </button>
                       )}
-                    </button>
-                  )}
-                </section>
-              )}
+                    </section>
 
-              {/* Tab 2: 进度 */}
-              {effectiveActiveTab === 'progress' && isTopLevelProject && (
-                <div className="text-xs">
+                    {!editingDescription && descriptionLines.checklist.length > 0 && (
+                      <section className="space-y-1.5">
+                        <h4 className="text-[16px] font-semibold text-foreground">验收要点</h4>
+                        <div className="divide-y divide-[var(--surface-hairline)]">
+                          {descriptionLines.checklist.map((item, idx) => (
+                            <div
+                              key={`${idx}-${item.text}`}
+                              className="flex min-h-[44px] items-center gap-2.5 text-[14.5px] text-foreground/90"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[2px] border text-[11px] ${
+                                  item.checked
+                                    ? 'border-primary bg-primary/15 text-primary'
+                                    : 'border-muted-foreground/45 text-transparent'
+                                }`}
+                              >
+                                ✓
+                              </span>
+                              <span className={item.checked ? 'text-muted-foreground line-through' : ''}>
+                                {item.text}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {rootDocFiles.length > 0 && (
+                      <section data-testid="drawer-overview-docs" className="space-y-1 pt-2">
+                        <h4 className="min-h-[36px] text-[18px] font-semibold leading-9 text-foreground">
+                          项目文档
+                        </h4>
+                        <div className="divide-y divide-[var(--surface-hairline)]">
+                          {rootDocFiles.map((file) => (
+                            <button
+                              key={file.path}
+                              type="button"
+                              title={file.relativePath || file.name}
+                              onClick={() => workspaceActions.openTaskFile(file.path, taskNodeId)}
+                              className="flex min-h-[49px] w-full items-center justify-between gap-3 px-1.5 text-left text-[14.5px] text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-2.5">
+                                <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                <span className="truncate font-mono">{file.name}</span>
+                              </span>
+                              <span className="inline-flex shrink-0 items-center gap-1 text-[13px] text-muted-foreground">
+                                <span>打开</span>
+                                <ChevronRight className="h-4 w-4" />
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </section>
+                    )}
+                  </div>
+                )}
+
+                {/* Tab 2: 进度 */}
+                {effectiveActiveTab === 'progress' && isTopLevelProject && (
                   <TaskSubtasksSection
                     parentRepos={task.repos}
                     subtasks={subtasks}
                     doneSubtasks={doneSubtasks}
                     activeNodeId={taskNodeId}
+                    selfPeerId={selfPeerId}
                     agentByCompositeKey={agentByCompositeKey}
                     agentById={agentById}
                     subtaskStatusOptions={subtaskStatusOptions}
@@ -1164,12 +1639,10 @@ export default function TaskDetailDrawer({
                     onNewSubtaskAssigneeChange={setNewSubtaskAssignee}
                     onCreateSubtask={(event) => void handleCreateSubtask(event)}
                   />
-                </div>
-              )}
+                )}
 
-              {/* Tab 3: 产物 */}
-              {effectiveActiveTab === 'artifacts' && (
-                <div className="text-xs">
+                {/* Tab 3: 产物 */}
+                {effectiveActiveTab === 'artifacts' && (
                   <TaskArtifactsSection
                     task={task}
                     taskNodeId={taskNodeId}
@@ -1193,12 +1666,10 @@ export default function TaskDetailDrawer({
                       onClose();
                     }}
                   />
-                </div>
-              )}
+                )}
 
-              {/* Tab 4: 成员 */}
-              {effectiveActiveTab === 'members' && isTopLevelProject && (
-                <div className="text-xs">
+                {/* Tab 4: 成员 */}
+                {effectiveActiveTab === 'members' && isTopLevelProject && (
                   <TaskMembersSection
                     activeMembers={activeMembers}
                     loadingMembers={loadingMembers}
@@ -1220,8 +1691,8 @@ export default function TaskDetailDrawer({
                     onStartMemberDm={(member) => void handleStartMemberDm(member)}
                     onUnbindMember={(member) => void handleUnbindMember(member)}
                   />
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         </div>

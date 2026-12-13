@@ -184,8 +184,8 @@ function SidebarActivityRail({
 
       <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />
 
-      {/* Upper 5 pixel navigation icons */}
-      <div className="flex w-full flex-1 flex-col items-center gap-2 py-2.5">
+      {/* Upper 5 pixel navigation icons (first item starts at y=70px, 51px vertical pitch = 40px + 11px gap) */}
+      <div className="flex w-full flex-1 flex-col items-center gap-[11px] pb-2.5 pt-[29px]">
         {groupChat && (
           <RailIconButton
             testId="rail-mode-chat"

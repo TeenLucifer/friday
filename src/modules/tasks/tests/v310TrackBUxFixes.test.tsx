@@ -163,7 +163,7 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     );
 
     const openGroupBtn = screen.getByTestId('drawer-open-project-group');
-    assert.ok(openGroupBtn.textContent?.includes('进入项目群'));
+    assert.ok(openGroupBtn.textContent?.includes('项目群'));
     fireEvent.click(openGroupBtn);
     assert.deepEqual(mockGroupChat.openGroupChat.mock.calls, [['project:proj-alpha']]);
     assert.equal(onClose.mock.calls.length, 1);
@@ -175,7 +175,8 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     assert.equal(onClose.mock.calls.length, 1);
 
     onClose.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'friday' }));
+    const docsReposSection = screen.getByTestId('drawer-docs-repos-section');
+    fireEvent.click(within(docsReposSection).getByRole('button', { name: 'friday' }));
     assert.equal(onToggleRepoByName.mock.calls.length, 1);
     assert.equal(onClose.mock.calls.length, 1);
   });

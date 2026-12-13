@@ -9,12 +9,12 @@ type SettingsRowProps = {
   className?: string;
 };
 
-/** Used by the settings module's appearance, browser-use and tasks tabs to lay out one labelled setting and its control. */
+/** Flat ~49px settings row aligned with the v3.4.3 GBA settings modal layout. */
 export default function SettingsRow({ label, description, children, className }: SettingsRowProps) {
   return (
-    <div className={cn('flex items-center justify-between gap-4 px-4 py-3.5', className)}>
+    <div className={cn('flex min-h-[49px] items-center justify-between gap-4 px-1 py-[9px]', className)}>
       <div className="min-w-0 flex-1">
-        <div className="text-sm font-medium text-foreground">{label}</div>
+        <div className="text-[14.5px] font-medium leading-snug text-foreground">{label}</div>
         {description && (
           <div className="mt-0.5 text-xs text-muted-foreground">{description}</div>
         )}

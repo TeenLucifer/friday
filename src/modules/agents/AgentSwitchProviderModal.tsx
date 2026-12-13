@@ -164,11 +164,19 @@ export default function AgentSwitchProviderModal({
     void loadAvailableProviders(false);
   }, [loadAvailableProviders, open]);
 
-  // Close on Escape when not submitting.
+  // Close on Escape when not submitting (yield first Escape to open FridaySelect menus).
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting) return;
+      if (
+        event.key !== 'Escape'
+        || event.defaultPrevented
+        || event.isComposing
+        || submitting
+        || Boolean(document.querySelector('[data-escape-layer="friday-select"]'))
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       onClose();

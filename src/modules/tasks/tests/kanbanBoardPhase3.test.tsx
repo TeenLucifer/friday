@@ -492,7 +492,7 @@ test('KanbanBoard renders flat project capsule grid (no swimlanes) with status p
   // 1. Flat project capsule grid renders without swimlane column boxes; legacy 'done' top-level project folds into bottom archived drawer.
   assert.equal(document.querySelectorAll('[data-kanban-column]').length, 0);
   const projectGrid = screen.getByTestId('kanban-project-grid');
-  assert.ok(projectGrid.className.includes('xl:grid-cols-3'));
+  assert.ok(projectGrid.className.includes('lg:grid-cols-2'));
   assert.equal(screen.getByTestId('kanban-card-status-proj-alpha').textContent?.trim(), '进行中');
   assert.equal(screen.getByTestId('kanban-card-status-proj-todo').textContent?.trim(), '待办');
   assert.equal(document.querySelector('[data-kanban-card="proj-legacy-done"]'), null);
@@ -505,7 +505,7 @@ test('KanbanBoard renders flat project capsule grid (no swimlanes) with status p
   // 2. Project card displays compact horizontal avatar-only member row (PM highlighted with gold ring, no text name) + subtask progress counter (1/2).
   const membersRow = screen.getByTestId('kanban-members-proj-alpha');
   assert.ok(membersRow.className.includes('flex-wrap'));
-  assert.ok(membersRow.className.includes('gap-1.5'));
+  assert.ok(membersRow.className.includes('gap-2.5'));
   const pmBadge = screen.getByTestId('kanban-member-badge-proj-alpha-_friday');
   assert.equal(pmBadge.getAttribute('data-member-role'), 'pm');
   assert.equal(pmBadge.getAttribute('title'), '星期五 (PM) · 点击打开终端');
@@ -764,10 +764,10 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   selectFridayOption('drawer-subtask-status-sub-1', 'in_progress');
   assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls.at(-1), ['sub-1', 'in_progress', 'local']);
 
-  selectFridayOption('drawer-subtask-assignee-sub-1', 'local:agent-qa');
+  selectFridayOption('drawer-subtask-assignee-sub-1', 'local:agent-new');
   assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
     'sub-1',
-    { assigneeAgentId: 'agent-qa', assigneeNodeId: 'local' },
+    { assigneeAgentId: 'agent-new', assigneeNodeId: 'local' },
     'local',
   ]);
 
@@ -819,14 +819,15 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     ['/Users/dev/workbench/tasks/proj-alpha/DESIGN.md', 'local'],
   ]);
 
-  // Bottom "删除项目" opens 2-step confirmation; cancel dismisses without deleting.
+  // Overflow "⋯ -> 删除项目" opens 2-step confirmation; cancel dismisses without deleting.
+  fireEvent.click(screen.getByTestId('task-detail-more-btn'));
   fireEvent.click(screen.getByTestId('drawer-delete-task-btn'));
   assert.ok(screen.getByTestId('drawer-delete-confirm'));
   fireEvent.click(screen.getByTestId('drawer-delete-cancel'));
   assert.equal(screen.queryByTestId('drawer-delete-confirm'), null);
   assert.equal(mockTasksContext.deleteTask.mock.calls.length, 0);
 
-  // Bottom "结项归档" triggers POST /api/tasks/proj-alpha/close with summarize_and_archive.
+  // Standalone "归档" triggers POST /api/tasks/proj-alpha/close with summarize_and_archive.
   fireEvent.click(screen.getByTestId('drawer-close-project-btn'));
   fireEvent.click(screen.getByTestId('drawer-close-summarize'));
   await waitFor(() => {
@@ -852,6 +853,7 @@ test('TaskDetailDrawer confirms project deletion via useTasks().deleteTask and c
 
   fireEvent.click(document.querySelector('[data-kanban-card="proj-del"]') as HTMLElement);
   const drawer = await screen.findByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('task-detail-more-btn'));
   fireEvent.click(within(drawer).getByTestId('drawer-delete-task-btn'));
   fireEvent.click(screen.getByTestId('drawer-delete-confirm-btn'));
 
@@ -1167,20 +1169,15 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   );
   fireEvent.keyDown(document, { key: 'Escape' });
 
-  // Subtask assignee dropdown in 进度 tab also groups by MAC -> WIN with Pokémon avatars + role badges.
+  // P0-2: With 0 bound members, subtask assignee dropdown MUST NOT leak unbound global agents!
   fireEvent.click(within(drawer).getByTestId('task-summary-tab-progress'));
   fireEvent.click(within(drawer).getByTestId('drawer-new-subtask-assignee-select'));
-  const assigneeMenu = screen.getByTestId('drawer-new-subtask-assignee-select-menu');
-  const assigneeGroups = Array.from(assigneeMenu.querySelectorAll('[data-select-group]')).map((el) =>
-    el.getAttribute('data-select-group'),
+  const emptyAssigneeMenu = screen.getByTestId('drawer-new-subtask-assignee-select-menu');
+  const emptyAssigneeValues = Array.from(emptyAssigneeMenu.querySelectorAll('[role="option"]')).map((el) =>
+    el.getAttribute('data-option-value'),
   );
-  assert.deepEqual(assigneeGroups, ['MAC · 测试用户的MacBook Air', 'WIN · Win工作机']);
-  const qaAssigneeOption = within(assigneeMenu).getByTestId('drawer-new-subtask-assignee-select-option-local:agent-mac-qa');
-  assert.equal(qaAssigneeOption.querySelector('[data-option-badge]')?.textContent, '项目验收');
-  assert.equal(
-    qaAssigneeOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
-    '133',
-  );
+  assert.deepEqual(emptyAssigneeValues, ['']);
+  fireEvent.keyDown(document, { key: 'Escape' });
 });
 
 test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previous PM) and toggles PM off cleanly', async () => {
@@ -1655,4 +1652,227 @@ test('KanbanBoard opens project summary on friday:open-workbench-detail and disp
   } finally {
     window.removeEventListener('friday:workbench-detail-return', onReturn);
   }
+});
+
+test('P0-2 + C09: subtask detail assignee dropdown strictly lists only bound parent project members and KanbanBoard supports keyboard Enter/Space + toolbar portal', async () => {
+  const boundMember = makeMember('proj-p02', SAMPLE_AGENTS[0]!, 'pm');
+  const proj = makeBoardTask({
+    id: 'proj-p02',
+    title: 'P0-2 验证项目',
+    status: 'in_progress',
+    members: [boundMember],
+  });
+  const sub = makeBoardTask({
+    id: 'sub-p02',
+    parentId: 'proj-p02',
+    title: '校验指派边界',
+    status: 'todo',
+  });
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).includes('/api/tasks/proj-p02/members')) {
+      return jsonResponse({ members: [boundMember] });
+    }
+    if (String(url).includes('/api/agents')) {
+      return jsonResponse({ agents: SAMPLE_AGENTS });
+    }
+    return jsonResponse({});
+  });
+  mockTasksContext = createContext([proj, sub]);
+
+  render(
+    <div data-testid="workbench-dock-panel">
+      <div id="friday-workbench-toolbar-actions" data-testid="kanban-portal-slot" />
+      <div data-testid="workbench-projects-board-section" data-active="true">
+        <KanbanBoard embedded />
+      </div>
+    </div>,
+  );
+
+  // C09: + 新建项目 portaled into #friday-workbench-toolbar-actions when active.
+  const slot = screen.getByTestId('kanban-portal-slot');
+  assert.ok(within(slot).getByRole('button', { name: '新建项目' }));
+
+  // C09: Keyboard Enter on focusable project card opens detail.
+  const card = document.querySelector('[data-kanban-card="proj-p02"]') as HTMLElement;
+  assert.equal(card.getAttribute('tabindex'), '0');
+  fireEvent.keyDown(card, { key: 'Enter' });
+
+  const drawer = await screen.findByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('task-summary-tab-progress'));
+  fireEvent.click(within(drawer).getByRole('button', { name: '校验指派边界' }));
+
+  // P0-2: Inside subtask detail (`042`), assignee dropdown MUST contain only 未指派 + bound member (_friday), NEVER unbound agent-dev / agent-qa / agent-new.
+  const assigneeTrigger = await screen.findByTestId('drawer-task-assignee-select');
+  fireEvent.click(assigneeTrigger);
+  const menu = screen.getByTestId('drawer-task-assignee-select-menu');
+  const optionValues = Array.from(menu.querySelectorAll('[role="option"]')).map((el) =>
+    el.getAttribute('data-option-value'),
+  );
+  assert.deepEqual(optionValues, ['', 'local:_friday']);
+});
+
+test('P0-2 cross-node isolation: preserves bound remote nodeId when global pool only has same-ID local agent, and distinguishes same-ID members across nodes in both 034 and 042', async () => {
+  // Case 1: Only `node-remote:_friday` is bound (no `member.agent` metadata), while global pool ONLY has `local:_friday` + unbound `local:agent-dev`.
+  const remoteOnlyMember: TaskProjectMemberRecord = {
+    projectNodeId: 'local',
+    projectId: 'proj-remote-only',
+    agentId: '_friday',
+    agentNodeId: 'node-remote',
+    memberRole: 'member',
+    joinedAt: '2026-04-01T00:00:00.000Z',
+    unboundAt: null,
+  };
+  const projRemoteOnly = makeBoardTask({
+    id: 'proj-remote-only',
+    title: '远端单绑定项目',
+    status: 'in_progress',
+    members: [remoteOnlyMember],
+  });
+  const subRemoteOnly = makeBoardTask({
+    id: 'sub-remote-only',
+    parentId: 'proj-remote-only',
+    title: '远端成员子任务',
+    status: 'todo',
+  });
+
+  // Case 2: Both `local:_friday` AND `node-remote:_friday` (same ID, different nodes) are bound on a project,
+  // with same-node `member.agent` metadata on the remote binding, while global pool ONLY has local agents.
+  const localFridayMember = makeMember('proj-dual-id', SAMPLE_AGENTS[0]!, 'pm');
+  const remoteFridayMember: TaskProjectMemberRecord = {
+    projectNodeId: 'local',
+    projectId: 'proj-dual-id',
+    agentId: '_friday',
+    agentNodeId: 'node-remote',
+    memberRole: 'member',
+    joinedAt: '2026-04-01T00:00:00.000Z',
+    unboundAt: null,
+    agent: {
+      id: '_friday',
+      nodeId: 'node-remote',
+      name: '远端星期五',
+      role: '远端总控',
+      provider: 'codex',
+      sessionId: 'sess-remote-friday',
+      avatarPokemonId: 386,
+      workspaceDir: 'D:/workbench/_friday',
+      launchCwd: 'D:/workbench/_friday',
+      status: 'active',
+    },
+  };
+  const projDual = makeBoardTask({
+    id: 'proj-dual-id',
+    title: '同ID跨节点项目',
+    status: 'in_progress',
+    members: [localFridayMember, remoteFridayMember],
+  });
+  const subDual = makeBoardTask({
+    id: 'sub-dual-id',
+    parentId: 'proj-dual-id',
+    title: '同ID双节点子任务',
+    status: 'todo',
+  });
+
+  const updateTaskMock = vi.fn(async () => undefined);
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    const raw = String(url);
+    if (raw.includes('/api/tasks/proj-remote-only/members')) {
+      return jsonResponse({ members: [remoteOnlyMember] });
+    }
+    if (raw.includes('/api/tasks/proj-dual-id/members')) {
+      return jsonResponse({ members: [localFridayMember, remoteFridayMember] });
+    }
+    if (raw.includes('/api/agents')) {
+      // Global pool intentionally has ONLY local agents (including `local:_friday`), NO `node-remote:_friday`.
+      return jsonResponse({ agents: [SAMPLE_AGENTS[0]!, SAMPLE_AGENTS[1]!] });
+    }
+    return jsonResponse({});
+  });
+  mockTasksContext = {
+    ...createContext([projRemoteOnly, subRemoteOnly, projDual, subDual]),
+    updateTask: updateTaskMock,
+  };
+
+  const { unmount } = render(<KanbanBoard embedded />);
+
+  // --- Verify Case 1 in `034` (project progress) ---
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-remote-only"]') as HTMLElement);
+  const drawer1 = await screen.findByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer1).getByTestId('task-summary-tab-progress'));
+
+  const rowSelect1 = await within(drawer1).findByTestId('drawer-subtask-assignee-sub-remote-only');
+  fireEvent.click(rowSelect1);
+  const rowMenu1 = screen.getByTestId('drawer-subtask-assignee-sub-remote-only-menu');
+  const rowOptions1 = Array.from(rowMenu1.querySelectorAll('[role="option"]'));
+  assert.deepEqual(
+    rowOptions1.map((el) => el.getAttribute('data-option-value')),
+    ['', 'node-remote:_friday'],
+  );
+  // Metadata fallback MUST NOT pull local `星期五` name; falls back to `_friday` ID.
+  assert.ok(rowOptions1[1]?.textContent?.includes('_friday'));
+  assert.equal(rowOptions1[1]?.textContent?.includes('星期五'), false);
+
+  // Selecting the remote member in `034` submits `assigneeNodeId: 'node-remote'`.
+  fireEvent.click(rowOptions1[1]!);
+  assert.deepEqual(updateTaskMock.mock.calls.at(-1), [
+    'sub-remote-only',
+    { assigneeAgentId: '_friday', assigneeNodeId: 'node-remote' },
+    'local',
+  ]);
+
+  // --- Verify Case 1 in `042` (subtask detail) ---
+  fireEvent.click(within(drawer1).getByRole('button', { name: '远端成员子任务' }));
+  const detailSelect1 = await screen.findByTestId('drawer-task-assignee-select');
+  fireEvent.click(detailSelect1);
+  const detailMenu1 = screen.getByTestId('drawer-task-assignee-select-menu');
+  const detailOptions1 = Array.from(detailMenu1.querySelectorAll('[role="option"]'));
+  assert.deepEqual(
+    detailOptions1.map((el) => el.getAttribute('data-option-value')),
+    ['', 'node-remote:_friday'],
+  );
+  assert.ok(detailOptions1[1]?.textContent?.includes('_friday'));
+  assert.equal(detailOptions1[1]?.textContent?.includes('星期五'), false);
+
+  fireEvent.click(detailOptions1[1]!);
+  assert.deepEqual(updateTaskMock.mock.calls.at(-1), [
+    'sub-remote-only',
+    { assigneeAgentId: '_friday', assigneeNodeId: 'node-remote' },
+    'local',
+  ]);
+
+  unmount();
+
+  // --- Verify Case 2 (same ID `_friday` on both `local` and `node-remote`) in `034` & `042` ---
+  render(<KanbanBoard embedded />);
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-dual-id"]') as HTMLElement);
+  const drawer2 = await screen.findByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer2).getByTestId('task-summary-tab-progress'));
+
+  const rowSelect2 = await within(drawer2).findByTestId('drawer-subtask-assignee-sub-dual-id');
+  fireEvent.click(rowSelect2);
+  const rowMenu2 = screen.getByTestId('drawer-subtask-assignee-sub-dual-id-menu');
+  const rowOptions2 = Array.from(rowMenu2.querySelectorAll('[role="option"]'));
+  assert.deepEqual(
+    rowOptions2.map((el) => el.getAttribute('data-option-value')),
+    ['', 'local:_friday', 'node-remote:_friday'],
+  );
+  assert.ok(rowOptions2[1]?.textContent?.includes('星期五'));
+  assert.ok(rowOptions2[2]?.textContent?.includes('远端星期五'));
+  fireEvent.click(rowOptions2[2]!);
+  assert.deepEqual(updateTaskMock.mock.calls.at(-1), [
+    'sub-dual-id',
+    { assigneeAgentId: '_friday', assigneeNodeId: 'node-remote' },
+    'local',
+  ]);
+
+  fireEvent.click(within(drawer2).getByRole('button', { name: '同ID双节点子任务' }));
+  const detailSelect2 = await screen.findByTestId('drawer-task-assignee-select');
+  fireEvent.click(detailSelect2);
+  const detailMenu2 = screen.getByTestId('drawer-task-assignee-select-menu');
+  const detailOptions2 = Array.from(detailMenu2.querySelectorAll('[role="option"]'));
+  assert.deepEqual(
+    detailOptions2.map((el) => el.getAttribute('data-option-value')),
+    ['', 'local:_friday', 'node-remote:_friday'],
+  );
+  assert.ok(detailOptions2[1]?.textContent?.includes('星期五'));
+  assert.ok(detailOptions2[2]?.textContent?.includes('远端星期五'));
 });

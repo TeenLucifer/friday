@@ -56,6 +56,9 @@ export function createSyncService(options: SyncServiceOptions) {
   const localOpListeners = new Set<(op: SyncOpRecord) => void>();
   const liveOpsListeners = new Set<(ops: SyncOpRecord[]) => void>();
   const opsAppliedListeners = new Set<(ops: SyncOpRecord[], meta: { isReplay: boolean }) => void>();
+  const missingBlobRequesters = new Set<
+    (sha256s: string[], requestOptions?: { force?: boolean }) => boolean | void
+  >();
 
   function getSelfPeerId(): string {
     return options.getSelfPeerId().trim();
@@ -136,18 +139,80 @@ export function createSyncService(options: SyncServiceOptions) {
     return delta <= liveWakeupFreshnessMs;
   }
 
-  function triggerMissingBlobPull(): void {
+  function recordBlobReadyAndEmit(sha256: string): { localChangeSeq: number; changedChannels: string[] } {
+    const recorded = repository.recordBlobReady(sha256);
+    emitDelta({
+      type: 'sync_delta',
+      localChangeSeq: recorded.localChangeSeq,
+      domains: ['blob', 'message'],
+      changedChannels: recorded.changedChannels,
+    });
+    return recorded;
+  }
+
+  function receivePushedBlob(
+    sha256: string,
+    buffer: Buffer,
+    mimeType?: string,
+  ): {
+    blob: ReturnType<SyncBlobStore['ingestPushedBlob']>['blob'];
+    alreadyReady: boolean;
+    localChangeSeq: number;
+    changedChannels: string[];
+  } {
+    const ingested = blobStore.ingestPushedBlob(sha256, buffer, mimeType, {
+      skipPrimaryCallback: true,
+    });
+    if (ingested.alreadyReady) {
+      return {
+        blob: ingested.blob,
+        alreadyReady: true,
+        localChangeSeq: repository.getLocalChangeSeq(),
+        changedChannels: [],
+      };
+    }
+    const recorded = recordBlobReadyAndEmit(ingested.blob.sha256);
+    return {
+      blob: ingested.blob,
+      alreadyReady: false,
+      localChangeSeq: recorded.localChangeSeq,
+      changedChannels: recorded.changedChannels,
+    };
+  }
+
+  function requestMissingBlobsFromConnectedPeers(
+    explicitSha256s?: readonly string[],
+    requestOptions?: { force?: boolean },
+  ): boolean {
+    if (missingBlobRequesters.size === 0) return false;
+    // Pass empty array when no explicit list is given so the WS sync manager can paginate through ALL
+    // missing/empty-shell rows in batches (skipping cooldown-deferred/unsourced entries without head-of-line blocking).
+    const hashes = explicitSha256s && explicitSha256s.length > 0
+      ? [...new Set(explicitSha256s.map((h) => h.trim().toLowerCase()).filter(Boolean))]
+      : [];
+    let sent = false;
+    for (const requester of [...missingBlobRequesters]) {
+      try {
+        if (requester(hashes, requestOptions) === true) {
+          sent = true;
+        }
+      } catch {
+        // Non-fatal WS blob_request error.
+      }
+    }
+    return sent;
+  }
+
+  function triggerMissingBlobPull(explicitSha256s?: readonly string[]): void {
+    // Always ask connected `/ws/group-sync` peers to push missing blobs (covers outbound-only NAT peers
+    // where this node cannot make a reverse HTTP GET back to the sender!).
+    requestMissingBlobsFromConnectedPeers(explicitSha256s);
+
     const peers = options.getOnlinePeers?.() ?? [];
     if (peers.length === 0) return;
     void blobStore
       .pullMissingBlobs(peers, (blob) => {
-        const { localChangeSeq, changedChannels } = repository.recordBlobReady(blob.sha256);
-        emitDelta({
-          type: 'sync_delta',
-          localChangeSeq,
-          domains: ['blob', 'message'],
-          changedChannels,
-        });
+        recordBlobReadyAndEmit(blob.sha256);
       })
       .catch(() => undefined);
   }
@@ -181,7 +246,7 @@ export function createSyncService(options: SyncServiceOptions) {
     }
 
     if (result.missingBlobs.length > 0) {
-      triggerMissingBlobPull();
+      triggerMissingBlobPull(result.missingBlobs.map((b) => b.sha256));
     }
 
     // Data-consistency hooks run for BOTH live_op AND sync_batch (never PTY wakeups!).
@@ -316,6 +381,15 @@ export function createSyncService(options: SyncServiceOptions) {
     };
   }
 
+  function onMissingBlobRequest(
+    requester: (sha256s: string[], requestOptions?: { force?: boolean }) => boolean | void,
+  ): () => void {
+    missingBlobRequesters.add(requester);
+    return () => {
+      missingBlobRequesters.delete(requester);
+    };
+  }
+
   return {
     repository,
     blobStore,
@@ -327,6 +401,9 @@ export function createSyncService(options: SyncServiceOptions) {
     emitLocalOp,
     publishSelfNodeMetadata,
     purgeUnpairedPeer,
+    recordBlobReadyAndEmit,
+    receivePushedBlob,
+    requestMissingBlobsFromConnectedPeers,
     triggerMissingBlobPull,
     getWatermarks,
     getOpsMissingForPeer,
@@ -335,6 +412,7 @@ export function createSyncService(options: SyncServiceOptions) {
     onLocalOpEmitted,
     onLiveOpsApplied,
     onOpsApplied,
+    onMissingBlobRequest,
   };
 }
 

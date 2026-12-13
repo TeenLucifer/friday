@@ -293,8 +293,8 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     });
 
     const grid = screen.getByTestId('quota-board-grid');
-    expect(grid.className).toContain('items-stretch');
-    expect(screen.getByTestId('quota-provider-section-agy-local').className).toContain('h-full');
+    expect(grid.className).toContain('items-start');
+    expect(screen.getByTestId('quota-provider-section-agy-local').className).not.toContain('h-full');
     expect(screen.queryByTestId('quota-platform-badge-agy-local')).toBeNull();
     expect(screen.getByText('该分组包含模型：Gemini 4 Neon')).toBeTruthy();
 

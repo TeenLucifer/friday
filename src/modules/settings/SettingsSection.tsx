@@ -9,12 +9,12 @@ type SettingsSectionProps = {
   className?: string;
 };
 
-/** Used by the settings module's appearance, browser-use, git, tasks and voice tabs to title a block of settings. */
+/** Section heading and flat row group inside the Settings modal. */
 export default function SettingsSection({ title, description, children, className }: SettingsSectionProps) {
   return (
-    <div className={cn('space-y-2.5', className)}>
-      <div>
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+    <div className={cn('space-y-1.5', className)}>
+      <div className="px-1">
+        <h3 className="flex min-h-[32px] items-center text-[18px] font-semibold tracking-tight text-foreground">
           {title}
         </h3>
         {description && (

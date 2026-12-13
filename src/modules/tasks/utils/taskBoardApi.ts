@@ -315,14 +315,21 @@ export function resolveAssigneeCompositeValue(
   assigneeAgentId: string | null | undefined,
   assigneeNodeId: string | null | undefined,
   fallbackNodeId?: string | null,
+  selfPeerId?: string | null,
 ): string {
   const trimmedAgentId = assigneeAgentId?.trim();
   if (!trimmedAgentId) return '';
   if (trimmedAgentId.includes(':')) {
     const parsed = parseMemberCompositeKey(trimmedAgentId);
-    return makeMemberCompositeKey(parsed.nodeId ?? fallbackNodeId, parsed.agentId);
+    return makeMemberCompositeKey(
+      normalizePeerId(parsed.nodeId ?? fallbackNodeId, selfPeerId),
+      parsed.agentId,
+    );
   }
-  return makeMemberCompositeKey(assigneeNodeId || fallbackNodeId, trimmedAgentId);
+  return makeMemberCompositeKey(
+    normalizePeerId(assigneeNodeId || fallbackNodeId, selfPeerId),
+    trimmedAgentId,
+  );
 }
 
 /** Decodes a composite FridaySelect assignee value (`peerId:agentId`) into `{ assigneeAgentId, assigneeNodeId }`. */

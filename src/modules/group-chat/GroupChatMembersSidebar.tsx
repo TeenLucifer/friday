@@ -37,6 +37,10 @@ import {
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import {
+  getPokemonAvatarForTask,
+  getPokemonEasterEggTitle,
+} from '@/modules/group-chat/pokemonAvatars';
 import type { DmPersonalContextInfo } from '@/modules/group-chat/GroupChatHeader';
 import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
 import {
@@ -1202,10 +1206,19 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           : getTaskStatusLabel(session.status);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
+    const resolvedPokemon = getPokemonAvatarForTask(
+      session.taskId,
+      session.nodeId,
+      session.displayName,
+      session.sessionId,
+      sessionAvatarId,
+    );
+    const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const { level, isMaxLevel, roleLabel } = resolveMemberDisplayMeta(session);
     const subtitleParts = [roleLabel, statusLabel].filter(Boolean);
     const rowTitle = [
       session.displayName,
+      easterEggTitle,
       level !== null ? `Lv.${level}` : null,
       statusLabel,
       providerTag,
@@ -1268,15 +1281,25 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
 
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center justify-between gap-1.5">
-              <span
-                className={`min-w-0 flex-1 truncate text-[13px] leading-tight ${
-                  isOffline
-                    ? 'font-normal text-muted-foreground'
-                    : 'font-medium text-foreground'
-                }`}
-              >
-                {session.displayName}
-              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span
+                  className={`min-w-0 truncate text-[13px] leading-tight ${
+                    isOffline
+                      ? 'font-normal text-muted-foreground'
+                      : 'font-medium text-foreground'
+                  }`}
+                >
+                  {session.displayName}
+                </span>
+                {easterEggTitle && (
+                  <span
+                    data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                    className="shrink-0 text-[10px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                  >
+                    {easterEggTitle}
+                  </span>
+                )}
+              </div>
               {level !== null && (
                 <span
                   data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
@@ -1405,6 +1428,14 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
+    const resolvedPokemon = getPokemonAvatarForTask(
+      session.taskId,
+      session.nodeId,
+      session.displayName,
+      session.sessionId,
+      sessionAvatarId,
+    );
+    const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const { level, isMaxLevel, roleLabel } = resolveMemberDisplayMeta(session);
     const subtitleParts = [
       nodeTag && roleLabel ? `${nodeTag} ${roleLabel}` : (roleLabel || nodeTag),
@@ -1412,6 +1443,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     ].filter(Boolean);
     const rowTitle = [
       session.displayName,
+      easterEggTitle,
       level !== null ? `Lv.${level}` : null,
       isPm ? 'PM' : null,
       statusLabel,
@@ -1438,15 +1470,25 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
 
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center justify-between gap-1.5">
-            <span
-              className={`min-w-0 flex-1 truncate text-[13px] leading-tight ${
-                isArchivedProjectGroup || isOffline
-                  ? 'font-normal text-muted-foreground'
-                  : 'font-medium text-foreground'
-              }`}
-            >
-              {session.displayName}
-            </span>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span
+                className={`min-w-0 truncate text-[13px] leading-tight ${
+                  isArchivedProjectGroup || isOffline
+                    ? 'font-normal text-muted-foreground'
+                    : 'font-medium text-foreground'
+                }`}
+              >
+                {session.displayName}
+              </span>
+              {easterEggTitle && (
+                <span
+                  data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                  className="shrink-0 text-[10px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                >
+                  {easterEggTitle}
+                </span>
+              )}
+            </div>
             {level !== null && (
               <span
                 data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}

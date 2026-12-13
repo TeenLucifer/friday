@@ -3,6 +3,12 @@ import type { ReactNode } from 'react';
 
 import type { ThemeMode } from '@/shared/types';
 import {
+  applyReducedMotionToDocument,
+  prefersReducedMotion,
+  readEffectiveReducedMotion,
+  readStoredReducedMotion,
+} from '@/shared/reducedMotion';
+import {
   readUserPreference,
   subscribeToUserPreferences,
   writeUserPreference,
@@ -13,6 +19,8 @@ type ThemeContextValue = {
   toggleDarkMode: () => void;
   themeMode: ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
+  reducedMotion: boolean;
+  setReducedMotion: (enabled: boolean) => void;
 };
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -58,6 +66,7 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
   // The resolved colour. It is not derivable from `themeMode` alone, because
   // under `system` it changes when the OS does, with no state change here.
   const [isDarkMode, setIsDarkMode] = useState(() => resolveIsDarkMode(readStoredThemeMode()));
+  const [reducedMotion, setReducedMotionState] = useState<boolean>(readEffectiveReducedMotion);
 
   // The theme now lives in auth.db, so a change made on another device (or in
   // another tab) arrives through the preference store rather than a re-render.
@@ -65,6 +74,10 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
     const storedMode = readStoredThemeMode();
     setThemeModeState(storedMode);
     setIsDarkMode(resolveIsDarkMode(storedMode));
+    const storedReduced = readStoredReducedMotion();
+    const nextReduced = storedReduced === null ? prefersReducedMotion() : storedReduced;
+    setReducedMotionState(nextReduced);
+    applyReducedMotionToDocument(storedReduced, nextReduced);
   }), []);
 
   // Applying the theme to the document and persisting it are deliberately
@@ -72,36 +85,32 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
   // theme had been fetched — writing this device's system default over the
   // theme the user actually chose on another one.
   useEffect(() => {
+    const targetThemeColor = isDarkMode ? '#0D0F14' : '#F4F5F7';
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
-
-      // Update iOS status bar style and theme color for dark mode
-      const statusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-      if (statusBarMeta) {
-        statusBarMeta.setAttribute('content', 'black-translucent');
-      }
-
-      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-      if (themeColorMeta) {
-        themeColorMeta.setAttribute('content', '#282a36'); // Dracula background.
-      }
     } else {
       document.documentElement.classList.remove('dark');
-
-      // Update iOS status bar style and theme color for light mode
-      const statusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-      if (statusBarMeta) {
-        statusBarMeta.setAttribute('content', 'default');
-      }
-
-      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-      if (themeColorMeta) {
-        themeColorMeta.setAttribute('content', '#f6f4ef'); // Light background color (warm cream)
-      }
     }
+
+    // Keep iOS Standalone PWA in edge-to-edge black-translucent mode for both light & dark themes
+    // so viewport-fit=cover never drops out of full-bleed rendering on theme toggle.
+    const statusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusBarMeta) {
+      statusBarMeta.setAttribute('content', 'black-translucent');
+    }
+
+    // Sync all theme-color meta tags (index.html declares both light & dark media variants).
+    const themeColorMetas = document.querySelectorAll('meta[name="theme-color"]');
+    themeColorMetas.forEach((meta) => {
+      meta.setAttribute('content', targetThemeColor);
+    });
   }, [isDarkMode]);
 
-  // Listen for system theme changes
+  useEffect(() => {
+    applyReducedMotionToDocument(readStoredReducedMotion(), reducedMotion);
+  }, [reducedMotion]);
+
+  // Listen for system theme & reduced-motion changes
   useEffect(() => {
     if (!window.matchMedia) return;
 
@@ -114,8 +123,26 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
       }
     };
 
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const handleMotionChange = (e: MediaQueryListEvent) => {
+      if (readStoredReducedMotion() === null) {
+        setReducedMotionState(e.matches);
+        applyReducedMotionToDocument(null, e.matches);
+      }
+    };
+
     mediaQuery.addEventListener('change', handleChange);
-    return () => mediaQuery.removeEventListener('change', handleChange);
+    motionQuery.addEventListener('change', handleMotionChange);
+    return () => {
+      mediaQuery.removeEventListener('change', handleChange);
+      motionQuery.removeEventListener('change', handleMotionChange);
+    };
+  }, []);
+
+  const setReducedMotion = useCallback((enabled: boolean) => {
+    writeUserPreference('reducedMotion', enabled);
+    setReducedMotionState(enabled);
+    applyReducedMotionToDocument(enabled, enabled);
   }, []);
 
   // The only writer: a theme is stored because the user picked it, never
@@ -140,8 +167,8 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
   // A fresh object here would re-render every consumer in the app on any
   // render of this provider, theme change or not.
   const value = useMemo<ThemeContextValue>(
-    () => ({ isDarkMode, toggleDarkMode, themeMode, setThemeMode }),
-    [isDarkMode, toggleDarkMode, themeMode, setThemeMode],
+    () => ({ isDarkMode, toggleDarkMode, themeMode, setThemeMode, reducedMotion, setReducedMotion }),
+    [isDarkMode, toggleDarkMode, themeMode, setThemeMode, reducedMotion, setReducedMotion],
   );
 
   return (

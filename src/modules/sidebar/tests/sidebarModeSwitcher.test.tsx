@@ -731,3 +731,23 @@ test('v3.4.1 Desktop Workbench preserves node groups while unifying visual token
   const brandBar = screen.getByTestId('sidebar-brand-bar');
   assert.equal(brandBar.className.includes('border-b'), false);
 });
+
+test('v3.4.3 C01: SidebarActivityRail aligns first item to y=70 (pt-[29px]) with 51px vertical pitch (gap-[11px])', () => {
+  render(
+    <SidebarActivityRail
+      activeMode="tasks"
+      sidebarVisible={false}
+      activeDockPanel="kanban"
+      onSelectMode={vi.fn()}
+      onNewTerminal={vi.fn()}
+      onToggleSidebar={vi.fn()}
+      onOpenSettings={vi.fn()}
+    />,
+  );
+
+  const tasksBtn = screen.getByTestId('rail-mode-tasks');
+  const iconContainer = tasksBtn.parentElement;
+  assert.ok(iconContainer);
+  assert.ok(iconContainer.className.includes('pt-[29px]'));
+  assert.ok(iconContainer.className.includes('gap-[11px]'));
+});

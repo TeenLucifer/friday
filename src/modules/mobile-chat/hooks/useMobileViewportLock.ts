@@ -2,14 +2,18 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 
 const KEYBOARD_OPEN_DELTA_PX = 100;
+const STANDALONE_SHORTFALL_MIN_PX = 20;
+const STANDALONE_SHORTFALL_MAX_PX = 80;
 
 const SAFE_BOTTOM_RESTING = 'max(10px, env(safe-area-inset-bottom))';
 
 export type MobileViewportLockState = {
-  /** Fixed root container style: full-bleed (`top/right/bottom/left: 0; height: auto`) at rest, synced to `visualViewport` only while keyboard is open. */
+  /** Fixed root container style: full-bleed at rest (compensating for iOS Standalone PWA short-ICB bug), synced to `visualViewport` while keyboard is open. */
   containerStyle: CSSProperties;
   /** True when the virtual keyboard shrinks `visualViewport.height` by more than 100px vs `window.innerHeight`. */
   keyboardOpen: boolean;
+  /** True when running inside an installed standalone PWA (`display-mode: standalone` or iOS `navigator.standalone`). */
+  isStandalonePwa: boolean;
   /** Latest measured visual viewport height in CSS px (null when `window.visualViewport` is unavailable). */
   viewportHeight: number | null;
   /** Latest measured visual viewport `offsetTop` in CSS px (prevents iOS Safari from pushing the header off-screen). */
@@ -20,32 +24,92 @@ type VisualViewportMetrics = {
   top: number;
   height: number | null;
   keyboardOpen: boolean;
+  isStandalonePwa: boolean;
+  standaloneFullHeight: number | null;
 };
+
+function detectStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  if (nav.standalone === true) return true;
+  try {
+    return Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * On iOS Standalone PWA (`viewport-fit=cover` + `black-translucent`), WebKit often sets the
+ * initial containing block (`window.innerHeight` and `position: fixed; bottom: 0`) to
+ * `screen.height - safe-area-inset-top` (~54-59pt shorter than the physical screen), leaving
+ * an empty band beneath the Home Indicator. Detect that exact status-bar shortfall and return
+ * the full physical viewport height in CSS px so the fixed shell covers 100% of the screen.
+ */
+function resolveStandaloneFullHeight(isStandalonePwa: boolean, keyboardOpen: boolean): number | null {
+  if (!isStandalonePwa || keyboardOpen || typeof window === 'undefined' || !window.screen) {
+    return null;
+  }
+  const sw = Number(window.screen.width) || 0;
+  const sh = Number(window.screen.height) || 0;
+  if (sw <= 0 || sh <= 0) return null;
+  const isLandscape = window.innerWidth > window.innerHeight;
+  const physicalWidth = Math.round(isLandscape ? Math.max(sw, sh) : Math.min(sw, sh));
+  const physicalHeight = Math.round(isLandscape ? Math.min(sw, sh) : Math.max(sw, sh));
+  // Guard against narrow desktop standalone PWA windows and iPad Split View / Stage Manager:
+  // only compensate for iOS short-ICB when the standalone window fills the full physical screen width.
+  if (Math.abs(Math.round(window.innerWidth) - physicalWidth) > 2) {
+    return null;
+  }
+  const innerH = Math.round(window.innerHeight);
+  const docClientH = typeof document !== 'undefined' ? Math.round(document.documentElement?.clientHeight || 0) : 0;
+  const effectiveLayoutHeight = docClientH > 0 && docClientH < innerH ? docClientH : innerH;
+  const shortfall = physicalHeight - effectiveLayoutHeight;
+  if (shortfall >= STANDALONE_SHORTFALL_MIN_PX && shortfall <= STANDALONE_SHORTFALL_MAX_PX) {
+    return physicalHeight;
+  }
+  return null;
+}
 
 function readVisualViewportMetrics(): VisualViewportMetrics {
   if (typeof window === 'undefined') {
-    return { top: 0, height: null, keyboardOpen: false };
+    return {
+      top: 0,
+      height: null,
+      keyboardOpen: false,
+      isStandalonePwa: false,
+      standaloneFullHeight: null,
+    };
   }
+  const isStandalonePwa = detectStandalonePwa();
   const vv = window.visualViewport;
   if (!vv) {
-    return { top: 0, height: null, keyboardOpen: false };
+    return {
+      top: 0,
+      height: null,
+      keyboardOpen: false,
+      isStandalonePwa,
+      standaloneFullHeight: resolveStandaloneFullHeight(isStandalonePwa, false),
+    };
   }
   const height = Math.max(0, Math.round(vv.height));
   const top = Math.max(0, Math.round(vv.offsetTop));
   const keyboardOpen = window.innerHeight - vv.height > KEYBOARD_OPEN_DELTA_PX;
-  return { top, height, keyboardOpen };
+  const standaloneFullHeight = resolveStandaloneFullHeight(isStandalonePwa, keyboardOpen);
+  return { top, height, keyboardOpen, isStandalonePwa, standaloneFullHeight };
 }
 
 /**
- * Locks `html, body` against background rubber-band scroll-through on mobile Web / iOS PWA
- * and synchronizes the root fixed shell's `top` & `height` via `requestAnimationFrame` on both
- * `visualViewport.resize` and `visualViewport.scroll`, zeroing bottom safe-area inset while the keyboard is open.
+ * Locks `html, body` against background rubber-band scroll-through on mobile Web / iOS PWA,
+ * aligns document root canvas colors to the mobile shell, compensates for the iOS Standalone PWA
+ * short-ICB bottom gap, and synchronizes the root fixed shell's `top` & `height` via
+ * `requestAnimationFrame` on both `visualViewport.resize` and `visualViewport.scroll`.
  */
 export function useMobileViewportLock(): MobileViewportLockState {
   const [metrics, setMetrics] = useState<VisualViewportMetrics>(readVisualViewportMetrics);
   const rafIdRef = useRef<number | null>(null);
 
-  // Lock document/body scroll-through while the mobile shell is mounted.
+  // Lock document/body scroll-through and apply seamless mobile canvas class while mounted.
   useEffect(() => {
     if (typeof document === 'undefined') return undefined;
     const html = document.documentElement;
@@ -56,18 +120,33 @@ export function useMobileViewportLock(): MobileViewportLockState {
     const prevBodyOverflow = body.style.overflow;
     const prevBodyOverscroll = body.style.overscrollBehavior;
 
+    html.classList.add('friday-mobile-shell');
     html.style.overflow = 'hidden';
     html.style.overscrollBehavior = 'none';
     body.style.overflow = 'hidden';
     body.style.overscrollBehavior = 'none';
 
     return () => {
+      html.classList.remove('friday-mobile-shell');
       html.style.overflow = prevHtmlOverflow;
       html.style.overscrollBehavior = prevHtmlOverscroll;
       body.style.overflow = prevBodyOverflow;
       body.style.overscrollBehavior = prevBodyOverscroll;
     };
   }, []);
+
+  // Extend html min-height when iOS Standalone PWA has a short layout viewport so backing canvas fills edge-to-edge.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const html = document.documentElement;
+    const prevMinHeight = html.style.minHeight;
+    if (metrics.standaloneFullHeight !== null) {
+      html.style.minHeight = `${metrics.standaloneFullHeight}px`;
+    }
+    return () => {
+      html.style.minHeight = prevMinHeight;
+    };
+  }, [metrics.standaloneFullHeight]);
 
   // Sync visualViewport height + offsetTop via rAF on resize & scroll.
   useEffect(() => {
@@ -77,7 +156,11 @@ export function useMobileViewportLock(): MobileViewportLockState {
       rafIdRef.current = null;
       const next = readVisualViewportMetrics();
       setMetrics((prev) =>
-        prev.top === next.top && prev.height === next.height && prev.keyboardOpen === next.keyboardOpen
+        prev.top === next.top
+        && prev.height === next.height
+        && prev.keyboardOpen === next.keyboardOpen
+        && prev.isStandalonePwa === next.isStandalonePwa
+        && prev.standaloneFullHeight === next.standaloneFullHeight
           ? prev
           : next,
       );
@@ -141,8 +224,24 @@ export function useMobileViewportLock(): MobileViewportLockState {
       return openStyle;
     }
 
-    // At rest (keyboard closed), anchor all four edges with `height: auto` so iOS standalone PWA
-    // extends cleanly behind the home indicator without locking to a shorter visualViewport height.
+    if (metrics.standaloneFullHeight !== null) {
+      // iOS Standalone PWA short-ICB compensation: fill the entire physical screen height down
+      // to the physical bottom edge behind the Home Indicator so no ~54-59pt black strip appears.
+      const standaloneStyle: CSSProperties & Record<string, string | number> = {
+        position: 'fixed',
+        top: 0,
+        right: 0,
+        bottom: 'auto',
+        left: 0,
+        height: `${metrics.standaloneFullHeight}px`,
+        '--friday-mobile-safe-bottom': SAFE_BOTTOM_RESTING,
+        '--friday-mobile-keyboard-open': '0',
+      };
+      return standaloneStyle;
+    }
+
+    // At rest (keyboard closed), anchor all four edges with `height: auto` so mobile Safari /
+    // modern PWA extends cleanly behind the home indicator without locking to a shorter visualViewport height.
     const restingStyle: CSSProperties & Record<string, string | number> = {
       position: 'fixed',
       top: 0,
@@ -154,11 +253,12 @@ export function useMobileViewportLock(): MobileViewportLockState {
       '--friday-mobile-keyboard-open': '0',
     };
     return restingStyle;
-  }, [metrics.height, metrics.keyboardOpen, metrics.top]);
+  }, [metrics.height, metrics.keyboardOpen, metrics.standaloneFullHeight, metrics.top]);
 
   return {
     containerStyle,
     keyboardOpen: metrics.keyboardOpen,
+    isStandalonePwa: metrics.isStandalonePwa,
     viewportHeight: metrics.height,
     viewportOffsetTop: metrics.top,
   };

@@ -386,12 +386,12 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-904')), false);
   assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-905')), false);
 
-  // Members sidebar: preserves exact custom Pokémon avatar IDs (#483 Dialga, #1 Bulbasaur) while decluttering easter-egg pills in v3.4.2.
+  // Members sidebar (C14): renders golden Pokémon Easter-egg titles by Pokédex ID (#483 时间神, #143 躺平之王) while omitting ordinary Pokémon (#1, #7).
   const winMemberRow = screen.getByTestId('chat-member-row-node-win-_friday-win-sess');
   assert.equal(winMemberRow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '483');
-  assert.equal(screen.queryByTestId('member-easter-egg-badge-node-win-_friday-win-sess'), null);
+  assert.equal(screen.getByTestId('member-easter-egg-badge-node-win-_friday-win-sess').textContent, '时间神');
   assert.equal(screen.queryByTestId('member-easter-egg-badge-node-linux-_friday-linux-sess'), null);
-  assert.equal(screen.queryByTestId('member-easter-egg-badge-local-proj-a-snorlax-sess'), null);
+  assert.equal(screen.getByTestId('member-easter-egg-badge-local-proj-a-snorlax-sess').textContent, '躺平之王');
   assert.equal(screen.queryByTestId('member-easter-egg-badge-local-proj-a-squirtle-sess'), null);
 
   // Mention menu (L2 GBA menu): keeps easter-egg searchability on candidate metadata while decluttering pills from rows.
@@ -408,6 +408,228 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-node-win:_friday:win-sess'), null);
   assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-local:_friday:mac-sess'), null);
   assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-local:proj-a:snorlax-sess'), null);
+});
+
+test('C14: GroupChatMembersSidebar renders golden Easter-egg titles by avatarPokemonId on both global and project group name rows while preserving Lv and truncation', () => {
+  const c14AgentIndex = buildAgentAvatarIndex([
+    {
+      id: 'arceus-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      name: '超长名字测试阿尔宙斯一号员工',
+      role: '总控',
+      sessionId: 'sess-493',
+      avatarPokemonId: 493,
+      level: 42,
+      alive: true,
+    },
+    {
+      id: 'mew-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      name: '验收官',
+      role: '验收',
+      sessionId: 'sess-151',
+      avatarPokemonId: 151,
+      level: 18,
+      alive: true,
+    },
+    {
+      id: 'deoxys-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      name: '异形测试员',
+      role: '视觉审查',
+      sessionId: 'sess-386',
+      avatarPokemonId: 386,
+      level: 100,
+      isMaxLevel: true,
+      alive: true,
+    },
+    {
+      id: 'ordinary-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      name: '普通杰尼龟',
+      role: '开发',
+      sessionId: 'sess-7',
+      avatarPokemonId: 7,
+      level: 5,
+      alive: true,
+    },
+  ]);
+
+  const c14Members: GroupMemberRecord[] = [
+    {
+      memberId: 'local:_friday:sess-493',
+      agentId: 'arceus-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-493',
+      provider: 'claude',
+      sessionLabel: 'arceus',
+      role: 'owner',
+      mentionHandle: '@超长名字测试阿尔宙斯一号员工',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'local:proj-c14:sess-151',
+      agentId: 'mew-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'proj-c14',
+      taskTitle: 'C14',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-151',
+      provider: 'codex',
+      sessionLabel: 'mew',
+      role: 'member',
+      mentionHandle: '@验收官',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'local:proj-c14:sess-386',
+      agentId: 'deoxys-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'proj-c14',
+      taskTitle: 'C14',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-386',
+      provider: 'codex',
+      sessionLabel: 'deoxys',
+      role: 'member',
+      mentionHandle: '@异形测试员',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'local:proj-c14:sess-7',
+      agentId: 'ordinary-agent',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'proj-c14',
+      taskTitle: 'C14',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-7',
+      provider: 'agy',
+      sessionLabel: 'squirtle',
+      role: 'member',
+      mentionHandle: '@普通杰尼龟',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+  ];
+
+  const globalChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-13T00:00:00.000Z',
+    updatedAt: '2026-12-13T00:00:00.000Z',
+    lastMessageSortKey: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const projectChannel: GroupChannelSummary = {
+    id: 'project:c14',
+    kind: 'group',
+    title: 'C14 项目群',
+    projectNodeId: 'local',
+    projectId: 'proj-c14',
+    participants: [
+      { key: 'agent:local:arceus-agent', kind: 'owner', nodeId: 'local', agentId: 'arceus-agent', taskId: '_friday', sessionId: 'sess-493', memberRole: 'pm', label: '超长名字测试阿尔宙斯一号员工', avatarPokemonId: 493 },
+      { key: 'agent:local:mew-agent', kind: 'task', nodeId: 'local', agentId: 'mew-agent', taskId: 'proj-c14', sessionId: 'sess-151', label: '验收官', avatarPokemonId: 151 },
+      { key: 'agent:local:deoxys-agent', kind: 'task', nodeId: 'local', agentId: 'deoxys-agent', taskId: 'proj-c14', sessionId: 'sess-386', label: '异形测试员', avatarPokemonId: 386 },
+      { key: 'agent:local:ordinary-agent', kind: 'task', nodeId: 'local', agentId: 'ordinary-agent', taskId: 'proj-c14', sessionId: 'sess-7', label: '普通杰尼龟', avatarPokemonId: 7 },
+    ],
+    createdAt: '2026-12-13T00:00:00.000Z',
+    updatedAt: '2026-12-13T00:00:00.000Z',
+    lastMessageSortKey: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const assertGoldRowBadges = () => {
+    const arceusBadge = screen.getByTestId('member-easter-egg-badge-local-_friday-sess-493');
+    assert.equal(arceusBadge.textContent, '创世神');
+    assert.ok(arceusBadge.className.includes('text-[#905800]'));
+    assert.ok(arceusBadge.className.includes('dark:text-[#FFD16A]'));
+    assert.ok(arceusBadge.className.includes('shrink-0'));
+    const arceusLv = screen.getByTestId('member-level-badge-local-_friday-sess-493');
+    assert.equal(arceusLv.textContent, 'Lv.42');
+    assert.ok(arceusLv.className.includes('shrink-0'));
+    const longNameEl = screen.getByText('超长名字测试阿尔宙斯一号员工');
+    assert.ok(longNameEl.className.includes('truncate'));
+
+    const mewBadge = screen.getByTestId('member-easter-egg-badge-local-proj-c14-sess-151');
+    assert.equal(mewBadge.textContent, '万灵之祖');
+    assert.ok(mewBadge.className.includes('dark:text-[#FFD16A]'));
+
+    const deoxysBadge = screen.getByTestId('member-easter-egg-badge-local-proj-c14-sess-386');
+    assert.equal(deoxysBadge.textContent, '外星人');
+    assert.equal(screen.getByTestId('member-level-badge-local-proj-c14-sess-386').textContent, 'Lv.100');
+
+    // Ordinary Pokémon (#7) renders no Easter-egg badge.
+    assert.equal(screen.queryByTestId('member-easter-egg-badge-local-proj-c14-sess-7'), null);
+  };
+
+  // 1. Global group sidebar
+  const { rerender } = render(
+    <GroupChatMembersSidebar
+      activeChannel={globalChannel}
+      members={c14Members}
+      unassignedTasks={[]}
+      nodes={[]}
+      agentAvatarIndex={c14AgentIndex}
+      isLoading={false}
+      onStartDm={async () => null}
+      onFocusTask={() => undefined}
+    />,
+  );
+  assertGoldRowBadges();
+
+  // 2. Project group sidebar
+  rerender(
+    <GroupChatMembersSidebar
+      activeChannel={projectChannel}
+      members={c14Members}
+      unassignedTasks={[]}
+      nodes={[]}
+      agentAvatarIndex={c14AgentIndex}
+      isLoading={false}
+      onStartDm={async () => null}
+      onFocusTask={() => undefined}
+    />,
+  );
+  assertGoldRowBadges();
 });
 
 test('PokemonAvatarPickerModal exposes #493 Arceus and all legendaries for search (including by Easter-egg title) and selection', () => {

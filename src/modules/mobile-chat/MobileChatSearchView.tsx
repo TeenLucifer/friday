@@ -117,42 +117,46 @@ function extractHitMedia(
   const files: string[] = [];
   const seen = new Set<string>();
   const nodeId = normalizePeerId(message.nodeId, selfPeerId);
+  const attachments = (message.attachments ?? []) as GroupMessageAttachment[];
 
-  for (const att of (message.attachments ?? []) as GroupMessageAttachment[]) {
-    if (!att) continue;
-    if (att.kind === 'image') {
-      const filename = att.filename?.trim() || att.name?.trim() || '图片';
-      const key = `att:${att.sha256 || att.filename || att.url || filename}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      images.push({
-        key,
-        filename,
-        nodeId: normalizePeerId(att.nodeId || nodeId, selfPeerId),
-        blobSha256: att.sha256 ?? null,
-        assetFilename:
-          att.filename?.trim()
-          || (att.originalPath ? extractCloudCliAssetImageFilename(att.originalPath) : null),
-        artifactPath: att.originalPath ?? null,
-      });
-    } else if (att.kind === 'file') {
-      const name = att.name?.trim() || att.path?.trim().split(/[\\/]/).pop() || '文件';
-      if (isImageArtifactPath(att.path || name)) {
-        const key = `fimg:${att.path || name}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          images.push({
-            key,
-            filename: name,
-            nodeId: normalizePeerId(att.nodeId || nodeId, selfPeerId),
-            assetFilename: extractCloudCliAssetImageFilename(att.path),
-            artifactPath: att.path,
-          });
+  if (attachments.length > 0) {
+    for (const att of attachments) {
+      if (!att) continue;
+      if (att.kind === 'image') {
+        const filename = att.filename?.trim() || att.name?.trim() || '图片';
+        const key = `att:${att.sha256 || att.filename || att.url || filename}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        images.push({
+          key,
+          filename,
+          nodeId: normalizePeerId(att.nodeId || nodeId, selfPeerId),
+          blobSha256: att.sha256 ?? null,
+          assetFilename:
+            att.filename?.trim()
+            || (att.originalPath ? extractCloudCliAssetImageFilename(att.originalPath) : null),
+          artifactPath: att.originalPath ?? null,
+        });
+      } else if (att.kind === 'file') {
+        const name = att.name?.trim() || att.path?.trim().split(/[\\/]/).pop() || '文件';
+        if (isImageArtifactPath(att.path || name)) {
+          const key = `fimg:${att.path || name}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            images.push({
+              key,
+              filename: name,
+              nodeId: normalizePeerId(att.nodeId || nodeId, selfPeerId),
+              assetFilename: extractCloudCliAssetImageFilename(att.path),
+              artifactPath: att.path,
+            });
+          }
+        } else if (!files.includes(name)) {
+          files.push(name);
         }
-      } else if (!files.includes(name)) {
-        files.push(name);
       }
     }
+    return { images, files };
   }
 
   for (const raw of message.artifacts ?? []) {

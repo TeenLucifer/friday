@@ -194,12 +194,12 @@ export const MobileChannelListView = memo(function MobileChannelListView({
     <div
       data-testid="mobile-channel-list-view"
       aria-hidden={!visible}
-      className={`${visible ? 'flex' : 'hidden'} h-full w-full flex-col bg-[#F7F8FA] text-foreground dark:bg-[#0D0F14]`}
+      className={`${visible ? 'flex' : 'hidden'} h-full w-full flex-col bg-[#F4F5F7] text-foreground dark:bg-[#0D0F14]`}
     >
       {/* Single minimalist top bar (48px + safe-area-inset-top) — zero borders, zero online green dot */}
       <header
         data-testid="mobile-list-header"
-        className="shrink-0 bg-[#F7F8FA]/95 backdrop-blur-md dark:bg-[#0D0F14]/95"
+        className="shrink-0 bg-[#F4F5F7]/95 backdrop-blur-md dark:bg-[#0D0F14]/95"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center justify-between px-4">

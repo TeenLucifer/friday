@@ -381,24 +381,24 @@ test('Main group groups members strictly by node (local first, coordinator pinne
   assert.equal(screen.getByTestId('chat-members-node-platform-node-linux').textContent, 'LINUX');
   assert.equal(screen.getByTestId('chat-members-node-platform-node-win').textContent, 'WIN');
 
-  // Local group: coordinator '星期五 · high' (canonical name, NOT bare 'high') pinned first, then busy '工程 1 号' (deduplicated!), then offline '工程 2 号'.
+  // Local group: coordinator '星期五 · high' (canonical name, NOT bare 'high') pinned first with C14 golden #493 title, then busy '工程 1 号' (deduplicated!), then offline '工程 2 号'.
   const localGroup = screen.getByTestId('chat-members-node-group-local');
   const localRows = within(localGroup).getAllByTestId(/^chat-member-row-/);
   assert.equal(localRows.length, 3);
   assert.ok(localRows[0]!.textContent?.includes('星期五 · high'));
-  assert.equal(localRows[0]!.textContent?.includes('创世神'), false);
+  assert.ok(localRows[0]!.textContent?.includes('创世神'));
   assert.ok(localRows[1]!.textContent?.includes('工程 1 号'));
   assert.equal(localRows[1]!.getAttribute('data-member-status'), 'busy');
   assert.ok(localRows[2]!.textContent?.includes('工程 2 号'));
   assert.equal(localRows[2]!.getAttribute('data-member-status'), 'offline');
 
-  // Win group: coordinator '星期五 · Win' pinned above online 'Win 工程 4 号' (decluttered easter-egg badge in v3.4.2).
+  // Win group: coordinator '星期五 · Win' pinned above online 'Win 工程 4 号' (#383 Groudon -> 不会飞).
   const winGroup = screen.getByTestId('chat-members-node-group-node-win');
   const winRows = within(winGroup).getAllByTestId(/^chat-member-row-/);
   assert.equal(winRows.length, 2);
   assert.ok(winRows[0]!.textContent?.includes('星期五 · Win'));
   assert.ok(winRows[1]!.textContent?.includes('Win 工程 4 号'));
-  assert.equal(winRows[1]!.textContent?.includes('不会飞'), false);
+  assert.ok(winRows[1]!.textContent?.includes('不会飞'));
 
   // Left-clicking row opens full-page agent profile; right-clicking -> 打开终端 opens terminal; hover DM triggers onStartDm.
   const detailEvents: Array<Record<string, unknown>> = [];
