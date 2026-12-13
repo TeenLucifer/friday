@@ -23,6 +23,7 @@ import {
   ensurePiSessionFileInitialized,
   FRIDAY_PI_SESSION_ID_ENV,
   getProviderAdapter,
+  normalizeSupportedAgentProvider,
   OPENCODE_CONFIG_ENV,
   readAgyConversationSummary,
   resolvePiSessionFilePath,
@@ -55,6 +56,7 @@ import {
 import {
   buildShellCommand,
   clampTerminalDimension,
+  isSafeAgentId,
   readBoolean,
   resolvePlainShellLaunch,
   resolveWindowsPowerShellPath,
@@ -75,7 +77,6 @@ export const PINNED_COORDINATOR_TASK_ID = COORDINATOR_TASK_ID;
 export const DEFAULT_DISPATCH_BUSY_GRACE_MS = 4000;
 
 const USER_TYPING_RECENT_WINDOW_MS = 15_000;
-const USER_TYPING_UNSUBMITTED_MAX_MS = 60_000;
 const OUTPUT_COALESCE_WINDOW_MS = 8;
 const OUTPUT_COALESCE_MAX_WAIT_MS = 28;
 const OUTPUT_COALESCE_MAX_BYTES = 64 * 1024;
@@ -129,6 +130,7 @@ export type PtySessionEntry = {
   externalLockDetected: boolean;
   externalLockNotified: boolean;
   hibernating: boolean;
+  exited: boolean;
   tuiStarted: boolean;
   onSessionBound?: (sessionId: string) => void;
   onDataHooks: Set<(chunk: string) => void>;
@@ -428,8 +430,18 @@ function enqueueShellOutput(session: PtySessionEntry, outputData: string): void 
   session.syncCoalescer.push(outputData);
 }
 
-export function bindProviderSession(session: PtySessionEntry, nativeId: string): void {
+export function bindProviderSession(
+  session: PtySessionEntry,
+  nativeId: string,
+  options?: { allowRebind?: boolean },
+): void {
   if (session.providerSessionId === nativeId) return;
+  if (session.providerSessionId && session.agentId && !options?.allowRebind) {
+    // Single-session invariant for agent-owned PTYs: once first-bound, late or spurious
+    // session IDs must not silently rebind the live PTY unless explicitly permitted (e.g.
+    // verified Claude v2.1.337 transcript drift).
+    return;
+  }
   if (session.providerSessionId) session.busyStartedAt = null;
   session.providerSessionId = nativeId;
   session.sessionId = nativeId;
@@ -572,6 +584,144 @@ function normalizeSessionLookupId(value: string | null | undefined): string | nu
   return trimmed ? trimmed.toLowerCase() : null;
 }
 
+function normalizeComparableProvider(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return '';
+  return normalizeSupportedAgentProvider(trimmed) ?? trimmed;
+}
+
+export type VerifiedShellAgent = {
+  id: string;
+  nodeId: string;
+  role: string;
+  provider: string;
+  sessionId: string | null;
+  workspaceDir: string | null;
+  launchCwd: string | null;
+  model: string | null;
+  reasoningEffort: string | null;
+};
+
+export type VerifyShellAgentResult =
+  | { status: 'absent' }
+  | { status: 'verified'; agent: VerifiedShellAgent }
+  | {
+      status: 'rejected';
+      reason:
+        | 'invalid_id'
+        | 'not_found'
+        | 'archived'
+        | 'node_mismatch'
+        | 'provider_mismatch'
+        | 'cwd_mismatch';
+    };
+
+/**
+ * Verifies an explicit `/shell` `init` agent identity against the local node's authoritative
+ * agent record (target node, active status, current engine, and working directory) before
+ * attaching to or spawning a managed PTY. Never guesses an agent by directory alone.
+ */
+export function verifyAgentIdentityForShellInit(options: {
+  agentId: string | null | undefined;
+  provider: string;
+  projectPath: string;
+  requestedNodeId?: string | null;
+  requestedSessionIds?: Array<string | null | undefined>;
+  localNodeId?: string | null;
+  getAgentById?: ShellWebSocketDependencies['getAgentById'];
+}): VerifyShellAgentResult {
+  const cleanAgentId = typeof options.agentId === 'string' ? options.agentId.trim() : '';
+  if (!cleanAgentId) {
+    return { status: 'absent' };
+  }
+  if (!isSafeAgentId(cleanAgentId)) {
+    return { status: 'rejected', reason: 'invalid_id' };
+  }
+
+  const localNodeId = options.localNodeId?.trim() || resolveLocalSelfPeerIdForPty();
+  const requestedNodeId = typeof options.requestedNodeId === 'string' ? options.requestedNodeId.trim() : '';
+  if (
+    requestedNodeId
+    && requestedNodeId !== 'local'
+    && requestedNodeId !== 'hub'
+    && requestedNodeId !== localNodeId
+  ) {
+    return { status: 'rejected', reason: 'node_mismatch' };
+  }
+
+  let agentRecord: ReturnType<NonNullable<ShellWebSocketDependencies['getAgentById']>> = null;
+  try {
+    agentRecord = options.getAgentById
+      ? options.getAgentById(cleanAgentId)
+      : workbenchAgentsDb.getAgent(cleanAgentId);
+  } catch {
+    agentRecord = null;
+  }
+
+  if (!agentRecord || !agentRecord.id?.trim()) {
+    return { status: 'rejected', reason: 'not_found' };
+  }
+  if (agentRecord.status?.trim().toLowerCase() === 'archived') {
+    return { status: 'rejected', reason: 'archived' };
+  }
+
+  const agentNodeId = agentRecord.nodeId?.trim() || '';
+  if (!agentNodeId || (agentNodeId !== 'local' && agentNodeId !== localNodeId)) {
+    return { status: 'rejected', reason: 'node_mismatch' };
+  }
+
+  const requestedProvider = normalizeComparableProvider(options.provider);
+  const agentProvider = normalizeComparableProvider(agentRecord.provider);
+  if (agentProvider && requestedProvider && agentProvider !== requestedProvider) {
+    return { status: 'rejected', reason: 'provider_mismatch' };
+  }
+
+  const normalizedSessionId =
+    typeof agentRecord.sessionId === 'string' && agentRecord.sessionId.trim()
+      ? agentRecord.sessionId.trim()
+      : null;
+  const hasMatchingAuthoritativeSession = Boolean(
+    normalizedSessionId
+    && (options.requestedSessionIds ?? []).some(
+      (candidate) =>
+        typeof candidate === 'string'
+        && candidate.trim().toLowerCase() === normalizedSessionId.toLowerCase(),
+    ),
+  );
+
+  // Enforce strict cwd matching on unbound cold starts to prevent spawning fresh processes in
+  // unrelated directories, while allowing already-bound authoritative session entry points
+  // (e.g. home stage, profile modal, kanban/task drawer, or moved legacy directories) to pass
+  // through to Priority 1 live reattach / Priority 2 fallbackDir.
+  const allowedDirs = [agentRecord.launchCwd, agentRecord.workspaceDir]
+    .map((dir) => normalizePathForAgentLookup(dir))
+    .filter(Boolean);
+  const requestedDir = normalizePathForAgentLookup(options.projectPath);
+  if (
+    !hasMatchingAuthoritativeSession
+    && allowedDirs.length > 0
+    && (!requestedDir || !allowedDirs.includes(requestedDir))
+  ) {
+    return { status: 'rejected', reason: 'cwd_mismatch' };
+  }
+
+  return {
+    status: 'verified',
+    agent: {
+      id: agentRecord.id.trim(),
+      nodeId: agentNodeId === 'local' ? localNodeId : agentNodeId,
+      role: agentRecord.role?.trim() || (agentRecord.id.trim() === COORDINATOR_TASK_ID ? '总控' : 'member'),
+      provider: agentProvider || requestedProvider,
+      sessionId: normalizedSessionId,
+      workspaceDir: agentRecord.workspaceDir?.trim() || null,
+      launchCwd: agentRecord.launchCwd?.trim() || null,
+      model: agentRecord.model?.trim() || null,
+      reasoningEffort: agentRecord.reasoningEffort?.trim() || null,
+    },
+  };
+}
+
 /**
  * Finds an active managed PTY in `ptySessionsMap` by provider and any matching session ID
  * (app ID, native provider ID, or pending pre-allocated Claude UUID), independent of `cwd` or key format.
@@ -587,9 +737,11 @@ export function findManagedPtyBySessionId(
   );
   if (normalizedCandidates.size === 0) return null;
 
+  const targetProvider = normalizeComparableProvider(provider);
   for (const entry of ptySessionsMap.entries()) {
     const [, session] = entry;
-    if (session.provider !== provider) continue;
+    if (session.exited || session.hibernating) continue;
+    if (normalizeComparableProvider(session.provider) !== targetProvider) continue;
     const sessionIds = [
       normalizeSessionLookupId(session.providerSessionId),
       normalizeSessionLookupId(session.sessionId),
@@ -600,6 +752,76 @@ export function findManagedPtyBySessionId(
     }
   }
   return null;
+}
+
+/**
+ * Finds an active (non-exited, non-hibernating, non-externally-locked) managed PTY owned by a
+ * verified local agent matching exact `(agentId, provider, cwd)` and compatible session state.
+ * Prioritizes exact session match, then recently woken/dispatched unbound PTYs (e.g. engine-switch
+ * auto-wake before the CLI emits its first session ID). Never guesses by directory alone.
+ */
+export function findManagedPtyByVerifiedAgent(options: {
+  agentId: string;
+  provider: string;
+  projectPath: string;
+  allowedDirs?: Array<string | null | undefined>;
+  expectedSessionId?: string | null;
+}): [string, PtySessionEntry] | null {
+  const cleanAgentId = options.agentId.trim();
+  const targetProvider = normalizeComparableProvider(options.provider);
+  if (!cleanAgentId || !targetProvider || targetProvider === 'plain-shell') return null;
+
+  const requestedDir = normalizePathForAgentLookup(options.projectPath);
+  const allowedDirSet = new Set(
+    [options.projectPath, ...(options.allowedDirs ?? [])]
+      .map((dir) => normalizePathForAgentLookup(dir))
+      .filter(Boolean),
+  );
+  const expectedSid = normalizeSessionLookupId(options.expectedSessionId);
+
+  let bestEntry: [string, PtySessionEntry] | null = null;
+  let bestScore = -1;
+
+  for (const entry of ptySessionsMap.entries()) {
+    const [, session] = entry;
+    if (session.exited || session.hibernating || session.externalLockDetected) continue;
+    if (normalizeComparableProvider(session.provider) !== targetProvider) continue;
+    if (session.agentId?.trim() !== cleanAgentId) continue;
+
+    const sessionDir = normalizePathForAgentLookup(session.projectPath);
+    if (allowedDirSet.size > 0 && !allowedDirSet.has(sessionDir)) continue;
+
+    const entrySids = [
+      normalizeSessionLookupId(session.providerSessionId),
+      normalizeSessionLookupId(session.sessionId),
+      normalizeSessionLookupId(session.pendingClaudeSessionId),
+    ].filter((value): value is string => value !== null);
+
+    let score = 0;
+    if (expectedSid) {
+      if (entrySids.includes(expectedSid)) {
+        score = 300;
+      } else {
+        // Authoritative session is already bound to a different ID; do not attach to an unrelated session.
+        continue;
+      }
+    } else if (entrySids.length > 0) {
+      // Live PTY just bound a native sessionId in memory before DB/client caught up.
+      score = 200;
+    } else {
+      // Live unbound PTY (e.g. just-woken handoff Codex/AGY/Claude waiting for initial session ID).
+      score = session.pendingInjection || session.lastDispatchedAt !== null ? 250 : 150;
+    }
+
+    const tieBreaker = session.lastDispatchedAt ?? session.createdAt;
+    const totalScore = score * 1e13 + tieBreaker;
+    if (totalScore > bestScore) {
+      bestScore = totalScore;
+      bestEntry = entry;
+    }
+  }
+
+  return bestEntry;
 }
 
 /**
@@ -644,22 +866,19 @@ export function applyBrowserUserInputState(
 
 /**
  * Reports whether the user is actively typing or holds unsubmitted text in a live PTY.
- * Auto-expires unsubmitted locks after 60s so a half-typed abandoned prompt never blocks wakeups forever.
+ * Unsubmitted drafts remain protected until explicitly submitted (`\r`/`\n`) or cleared (`Ctrl+C`/`Ctrl+U`)
+ * so an idle pause never causes background dispatch to overwrite or submit a user's unfinished input.
  */
 export function isUserTypingActive(
-  state: { lastUserInputAt: number | null; hasUnsubmittedUserInput: boolean },
+  state: { lastUserInputAt?: number | null; hasUnsubmittedUserInput?: boolean },
   now = Date.now(),
 ): boolean {
-  if (state.lastUserInputAt === null) return false;
-  const elapsed = now - state.lastUserInputAt;
-  if (elapsed < 0) return true;
-  if (elapsed >= USER_TYPING_UNSUBMITTED_MAX_MS) {
-    state.hasUnsubmittedUserInput = false;
-    return false;
-  }
   if (state.hasUnsubmittedUserInput) {
     return true;
   }
+  if (state.lastUserInputAt === null || state.lastUserInputAt === undefined) return false;
+  const elapsed = now - state.lastUserInputAt;
+  if (elapsed < 0) return true;
   return elapsed < USER_TYPING_RECENT_WINDOW_MS;
 }
 
@@ -878,6 +1097,7 @@ export function resolveAuthoritativeAgentForShell(options: {
   provider?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  isSyntheticTaskFallback?: boolean;
 } | null {
   const peerId = options.peerId?.trim() || resolveLocalSelfPeerIdForPty();
   const candidateProvider = options.provider?.trim() || '';
@@ -1004,6 +1224,7 @@ function resolveActorIdentityForManagedPty(options: {
   provider?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  isSyntheticTaskFallback?: boolean;
 } | null {
   const peerId = resolveLocalSelfPeerIdForPty();
   const explicitAgentId = options.agentId?.trim() || '';
@@ -1062,12 +1283,17 @@ function resolveActorIdentityForManagedPty(options: {
         }
         return { peerId, agentId: COORDINATOR_TASK_ID, role: '总控' };
       }
-      return { peerId, agentId: candidateTaskId, role: 'member' };
+      return { peerId, agentId: candidateTaskId, role: 'member', isSyntheticTaskFallback: true };
     }
   } catch {
     if (explicitAgentId || candidateTaskId) {
       const id = explicitAgentId || candidateTaskId;
-      return { peerId, agentId: id, role: id === COORDINATOR_TASK_ID ? '总控' : 'member' };
+      return {
+        peerId,
+        agentId: id,
+        role: id === COORDINATOR_TASK_ID ? '总控' : 'member',
+        isSyntheticTaskFallback: !explicitAgentId && id !== COORDINATOR_TASK_ID,
+      };
     }
   }
 
@@ -1115,7 +1341,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       resolveAgentForShell: dependencies.resolveAgentForShell,
     });
     if (actorIdentity) {
-      effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
+      if (!actorIdentity.isSyntheticTaskFallback) {
+        effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
+      }
       effectiveTaskId = effectiveTaskId || actorIdentity.agentId;
       // Resolve persisted model & reasoningEffort for this agent (only when provider matches).
       try {
@@ -1328,6 +1556,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     externalLockDetected: false,
     externalLockNotified: false,
     hibernating: false,
+    exited: false,
     tuiStarted: false,
     onSessionBound,
     onDataHooks: new Set(),
@@ -1392,7 +1621,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
         console.log(
           `[INFO] PTY rebound drifted Claude session ptyKey=${ptyKey} from=${previousId} to=${realSessionId}`,
         );
-        bindProviderSession(sessionEntry, realSessionId);
+        bindProviderSession(sessionEntry, realSessionId, { allowRebind: true });
       },
     });
     sessionEntry.checkClaudeSessionDrift = driftTracker.checkNow;
@@ -1474,7 +1703,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
           session.sessionIdPrefix = prefix;
           const nativeId = prefix.length === 36 ? prefix : dependencies.resolveCodexSessionIdPrefix?.(prefix);
           if (nativeId) bindProviderSession(session, nativeId);
-          else if (session.providerSessionId && !session.providerSessionId.startsWith(prefix)) {
+          else if (!session.agentId && session.providerSessionId && !session.providerSessionId.startsWith(prefix)) {
             session.providerSessionId = null;
             session.sessionId = null;
             session.busyStartedAt = null;
@@ -1573,6 +1802,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     if (session && session.pty !== shellProcess) {
       return;
     }
+    if (session) {
+      session.exited = true;
+    }
     if (session?.hibernating) {
       return;
     }
@@ -1639,13 +1871,44 @@ export function findReusableUnboundDispatchPty(
   taskId: string,
   provider: string,
   resolvedCwd: string,
+  agentId?: string | null,
 ): [string, PtySessionEntry] | null {
   const targetCwdKey = normalizeDirectoryCompareKey(resolvedCwd);
+  const targetProvider = normalizeComparableProvider(provider);
+  const cleanAgentId = agentId?.trim() || null;
+
+  if (cleanAgentId) {
+    let bestEntry: [string, PtySessionEntry] | null = null;
+    let bestScore = -1;
+    for (const entry of ptySessionsMap.entries()) {
+      const [, session] = entry;
+      if (session.exited || session.hibernating || session.externalLockDetected) continue;
+      if (normalizeComparableProvider(session.provider) !== targetProvider) continue;
+      if (session.agentId?.trim() !== cleanAgentId) continue;
+      if (normalizeDirectoryCompareKey(session.projectPath) !== targetCwdKey) continue;
+
+      const sameTaskBonus = session.taskId === taskId ? 100 : 0;
+      const unboundBonus = !session.providerSessionId && !session.sessionId ? 50 : 0;
+      const tieBreaker = session.lastDispatchedAt ?? session.createdAt;
+      const totalScore = (sameTaskBonus + unboundBonus) * 1e13 + tieBreaker;
+      if (totalScore > bestScore) {
+        bestScore = totalScore;
+        bestEntry = entry;
+      }
+    }
+    return bestEntry;
+  }
+
   for (const entry of ptySessionsMap.entries()) {
     const [, session] = entry;
+    if (session.agentId?.trim()) {
+      continue;
+    }
     if (
-      session.taskId === taskId
-      && session.provider === provider
+      !session.exited
+      && !session.hibernating
+      && session.taskId === taskId
+      && normalizeComparableProvider(session.provider) === targetProvider
       && isUnboundHeadlessSession(session)
       && !session.externalLockDetected
       && normalizeDirectoryCompareKey(session.projectPath) === targetCwdKey

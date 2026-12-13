@@ -142,7 +142,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     const archivedAgentIds = new Set<string>();
     const activeAgents: ReturnType<WorkbenchAgentsRepository['listAgents']> = [];
     try {
-      localAgents = agentsRepository.listAgents({ includeArchived: true });
+      localAgents = agentsRepository.listAgents({ nodeId, includeArchived: true });
       const activeSessionIds = new Set<string>();
       for (const agent of localAgents) {
         const sid = agent.sessionId?.trim().toLowerCase();

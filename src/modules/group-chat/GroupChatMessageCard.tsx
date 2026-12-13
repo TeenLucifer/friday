@@ -88,6 +88,7 @@ import type { GroupMessage } from '@/shared/types';
 
 export type OpenMessageTerminalTarget = {
   taskId: string;
+  agentId?: string | null;
   nodeId: string;
   sessionId?: string | null;
   provider?: string | null;
@@ -1229,6 +1230,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     if (onOpenTerminal) {
       onOpenTerminal({
         taskId: dmTaskId,
+        agentId: messageAgentId || authoritativeAgentMeta?.id || null,
         nodeId: targetNodeId,
         sessionId: message.sessionId ?? null,
         provider: message.provider ?? null,

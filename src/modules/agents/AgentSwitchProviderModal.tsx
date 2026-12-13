@@ -62,6 +62,20 @@ type BusyConfirmSnapshot = {
   reasoningEffort: string;
 };
 
+type CachedProviderProbes = {
+  probes: AgentProviderProbeWithModels[];
+  cachedAt: number;
+};
+
+// Module-level per-node probe cache so reopening the switch-engine modal renders cached
+// engines & model dropdowns immediately while silently refreshing in the background.
+const availableProvidersCacheByNode = new Map<string, CachedProviderProbes>();
+
+/** Test-only helper to clear the per-node available-provider probe cache between unit tests. */
+export function __resetAvailableProvidersCacheForTests(): void {
+  availableProvidersCacheByNode.clear();
+}
+
 /** Modal for hot-swapping an Agent's underlying coding CLI engine with automatic silent handoff & busy-interrupt confirmation. */
 export default function AgentSwitchProviderModal({
   open,
@@ -83,7 +97,10 @@ export default function AgentSwitchProviderModal({
   const currentProvider = (agent.provider ?? 'agy').trim().toLowerCase();
 
   const [probes, setProbes] = useState<AgentProviderProbeWithModels[]>([]);
+  const probesRef = useRef<AgentProviderProbeWithModels[]>(probes);
+  probesRef.current = probes;
   const [loadingProbes, setLoadingProbes] = useState(false);
+  const [silentRefreshing, setSilentRefreshing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [targetProvider, setTargetProvider] = useState<SupportedAgentProvider | null>(null);
   const targetProviderRef = useRef<SupportedAgentProvider | null>(targetProvider);
@@ -98,15 +115,26 @@ export default function AgentSwitchProviderModal({
   const wasOpenRef = useRef(false);
 
   const loadAvailableProviders = useCallback(
-    async (refresh = false, preferredTarget?: SupportedAgentProvider | null) => {
+    async (
+      refresh = false,
+      preferredTarget?: SupportedAgentProvider | null,
+      options?: { silent?: boolean },
+    ) => {
+      const silent = Boolean(options?.silent);
       if (nodeOffline) {
         setLoadingProbes(false);
+        setSilentRefreshing(false);
         return;
       }
       const seq = ++probeSeqRef.current;
-      setLoadingProbes(true);
-      setProbeError(null);
-      setBusyConfirm(null);
+      if (silent) {
+        setSilentRefreshing(true);
+      } else {
+        setSilentRefreshing(false);
+        setLoadingProbes(true);
+        setProbeError(null);
+        setBusyConfirm(null);
+      }
       try {
         const response = await api.providers.available(
           isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
@@ -114,13 +142,20 @@ export default function AgentSwitchProviderModal({
         );
         if (probeSeqRef.current !== seq) return;
         if (!response?.ok) {
-          setProbeError(`检测节点可用引擎失败（HTTP ${response?.status ?? 'ERR'}）`);
+          if (!silent || probesRef.current.length === 0) {
+            setProbeError(`检测节点可用引擎失败（HTTP ${response?.status ?? 'ERR'}）`);
+          }
           return;
         }
         const payload = await response.json().catch(() => null);
         if (probeSeqRef.current !== seq) return;
         const { probes: normalized } = normalizeProviderProbeList(payload);
+        availableProvidersCacheByNode.set(targetNode, {
+          probes: normalized,
+          cachedAt: Date.now(),
+        });
         setProbes(normalized);
+        setProbeError(null);
 
         const usableTargets = normalized.filter(
           (entry) =>
@@ -139,10 +174,16 @@ export default function AgentSwitchProviderModal({
         }
       } catch (err) {
         if (probeSeqRef.current !== seq) return;
-        setProbeError(err instanceof Error ? err.message : '无法获取当前节点的引擎列表');
+        if (!silent || probesRef.current.length === 0) {
+          setProbeError(err instanceof Error ? err.message : '无法获取当前节点的引擎列表');
+        }
       } finally {
         if (probeSeqRef.current === seq) {
-          setLoadingProbes(false);
+          if (silent) {
+            setSilentRefreshing(false);
+          } else {
+            setLoadingProbes(false);
+          }
         }
       }
     },
@@ -151,19 +192,58 @@ export default function AgentSwitchProviderModal({
 
   // Initialize form state ONLY on open: false -> true transitions so background live-status
   // updates (alive/busy flips) never wipe the user's selected engine or 409 confirm state.
+  // When per-node cache hits, render cached engines & dropdowns immediately and silently refresh in background.
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
+    const justClosed = !open && wasOpenRef.current;
     wasOpenRef.current = open;
+    if (justClosed) {
+      probeSeqRef.current += 1;
+      setLoadingProbes(false);
+      setSilentRefreshing(false);
+      return;
+    }
     if (!justOpened) return;
 
     setBusyConfirm(null);
     setErrorMessage(null);
-    setProbes([]);
-    setTargetProvider(null);
+    setProbeError(null);
     setTargetModel('');
     setTargetReasoningEffort('');
-    void loadAvailableProviders(false, null);
-  }, [loadAvailableProviders, open]);
+
+    if (nodeOffline) {
+      setProbes([]);
+      setTargetProvider(null);
+      targetProviderRef.current = null;
+      setLoadingProbes(false);
+      setSilentRefreshing(false);
+      return;
+    }
+
+    const cached = availableProvidersCacheByNode.get(targetNode);
+    if (cached && cached.probes.length > 0) {
+      const usableTargets = cached.probes.filter(
+        (entry) =>
+          entry.installed
+          && entry.supportsManagedAgent
+          && entry.provider !== currentProvider,
+      );
+      const initialTarget = usableTargets[0]?.provider ?? null;
+      probesRef.current = cached.probes;
+      setProbes(cached.probes);
+      setTargetProvider(initialTarget);
+      targetProviderRef.current = initialTarget;
+      setLoadingProbes(false);
+      void loadAvailableProviders(false, initialTarget, { silent: true });
+    } else {
+      probesRef.current = [];
+      setProbes([]);
+      setTargetProvider(null);
+      targetProviderRef.current = null;
+      setSilentRefreshing(false);
+      void loadAvailableProviders(false, null, { silent: false });
+    }
+  }, [currentProvider, loadAvailableProviders, nodeOffline, open, targetNode]);
 
   // Close on Escape when not submitting (yield first Escape to open FridaySelect menus).
   useEffect(() => {
@@ -335,6 +415,19 @@ export default function AgentSwitchProviderModal({
       const result = agentsCtx
         ? await agentsCtx.switchAgentProvider(agent.id, payload, targetNode)
         : await submitSwitchAgentProvider(agent.id, payload, targetNode, selfPeerId);
+      if (!agentsCtx && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('friday:agents-changed', {
+            detail: {
+              agentId: agent.id,
+              nodeId: targetNode,
+              provider: result.agent?.provider,
+              sessionId: result.agent?.sessionId ?? null,
+              previousSessionId: result.switchResult?.archivedSessionId ?? null,
+            },
+          }),
+        );
+      }
       onSwitched?.(result);
       onClose();
     } catch (err) {
@@ -433,7 +526,7 @@ export default function AgentSwitchProviderModal({
                   onClick={() => void loadAvailableProviders(true)}
                   className="inline-flex h-6 w-6 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loadingProbes ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingProbes || silentRefreshing ? 'animate-spin' : ''}`} />
                 </button>
               </div>
 

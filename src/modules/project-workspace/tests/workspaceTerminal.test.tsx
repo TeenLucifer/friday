@@ -78,3 +78,29 @@ test('uses session.provider when __provider is absent so codex/claude sessions n
   rerender(view(0, claudeSession, true));
   expect(shellProps()).toMatchObject({ provider: 'claude', session: claudeSession });
 });
+
+test('forwards agentId to StandaloneShell for member tabs and strips it for plain shells', () => {
+  const { rerender } = render(
+    <WorkspaceTerminal
+      project={project}
+      session={null}
+      newSessionTrigger={1}
+      isActive={true}
+      initialProvider="codex"
+      agentId="mew-qa-a"
+    />,
+  );
+  expect(shellProps().agentId).toBe('mew-qa-a');
+
+  rerender(
+    <WorkspaceTerminal
+      project={project}
+      session={null}
+      newSessionTrigger={1}
+      isActive={true}
+      isPlainShell={true}
+      agentId="mew-qa-a"
+    />,
+  );
+  expect(shellProps().agentId).toBeUndefined();
+});

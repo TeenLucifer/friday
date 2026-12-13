@@ -163,6 +163,10 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
       />,
     );
 
+    const backdrop = screen.getByTestId('task-detail-drawer-backdrop');
+    // v3.5.2: Outer fixed backdrop stays opaque/stationary (no friday-gba-page-enter) so top bar never jumps 66px/8px.
+    assert.equal(backdrop.className.includes('friday-gba-page-enter'), false);
+
     const openGroupBtn = screen.getByTestId('drawer-open-project-group');
     assert.ok(openGroupBtn.textContent?.includes('项目群'));
     fireEvent.click(openGroupBtn);

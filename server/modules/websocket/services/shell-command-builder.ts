@@ -28,6 +28,8 @@ export type ShellIncomingMessage = {
   projectPath?: string;
   sessionId?: string;
   terminalId?: string;
+  agentId?: string | null;
+  nodeId?: string | null;
   hasSession?: boolean;
   provider?: string;
   initialCommand?: string;
@@ -95,6 +97,38 @@ export type ShellWebSocketDependencies = {
     model?: string | null;
     reasoningEffort?: string | null;
   } | null;
+  /** Resolves this server node's authoritative peerId for `/shell` init identity checks (overrideable in tests). */
+  getLocalNodeId?: () => string;
+  /** Looks up a persisted agent record by ID for `/shell` init identity verification (overrideable in tests). */
+  getAgentById?: (agentId: string) => {
+    id: string;
+    nodeId?: string | null;
+    status?: string | null;
+    provider?: string | null;
+    sessionId?: string | null;
+    workspaceDir?: string | null;
+    launchCwd?: string | null;
+    role?: string | null;
+    model?: string | null;
+    reasoningEffort?: string | null;
+  } | null;
+  /** Optional pending-handoff repository override for `/shell` interactive handoff tests. */
+  handoffAgentsRepository?: {
+    getPendingHandoff: (agentId: string) => {
+      pendingHandoffPath: string | null;
+      pendingHandoffAttempts: number;
+    };
+    consumePendingHandoff: (
+      agentId: string,
+      maxAttempts?: number,
+    ) => { consumed: boolean; handoffPath: string | null; attempts: number };
+    clearPendingHandoff: (agentId: string) => boolean;
+    getAgent: (agentId: string) => {
+      id: string;
+      name?: string | null;
+      workspaceDir?: string | null;
+    } | null;
+  };
   /** Reads Claude Code's real-time session busy state from `~/.claude/sessions/` (overrideable in tests). */
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   /** Reads Pi's real-time session busy state from `~/.cloudcli/runtime-status/pi-<pid>.json` (overrideable in tests). */
@@ -142,6 +176,12 @@ export type ShellLaunch = {
 };
 
 export const SAFE_SESSION_ID_PATTERN = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9_.\-:]{0,127}$/;
+export const SAFE_AGENT_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,79}$/;
+
+/** Validates a local/remote agent ID (aligned with `AGENT_ID_PATTERN`, allowing leading `_` such as `_friday`). */
+export function isSafeAgentId(value: string): boolean {
+  return SAFE_AGENT_ID_PATTERN.test(value) && !value.includes('..');
+}
 export const SHELL_URL_PARSE_BUFFER_LIMIT = 4096;
 export const MAX_ANNOUNCED_AUTH_URLS = 200;
 

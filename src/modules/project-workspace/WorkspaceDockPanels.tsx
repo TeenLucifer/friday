@@ -53,6 +53,7 @@ export type TerminalDockParams = {
   newSessionTrigger: number;
   terminalId: string;
   nodeId?: string;
+  agentId?: string;
   initialProvider?: LLMProvider;
   isPlainShell?: boolean;
   taskId?: string;
@@ -317,7 +318,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         }}
         className={
           activePage === 'projects'
-            ? 'friday-gba-page-enter min-h-0 flex-1 overflow-y-auto px-6 py-5'
+            ? 'min-h-0 flex-1 overflow-y-auto px-6 py-5'
             : 'hidden'
         }
       >
@@ -977,6 +978,7 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
               newSessionTrigger={params.newSessionTrigger}
               initialTerminalId={params.terminalId}
               nodeId={params.nodeId}
+              agentId={params.agentId}
               initialProvider={params.initialProvider}
               isPlainShell={false}
               onSessionIdentified={handleSessionIdentified}

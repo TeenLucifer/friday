@@ -5,13 +5,14 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { buildAgentAvatarIndex, GroupChatPanel } from '@/modules/group-chat';
 import { publishAgentsSnapshot } from '@/shared/api';
-import type { GroupChannelSummary } from '@/shared/types';
+import type { GroupChannelSummary, GroupMessage } from '@/shared/types';
 
 const mockOpenTaskSession = vi.fn();
 const mockLaunchTaskTerminal = vi.fn();
 const mockSetFocusedTask = vi.fn();
 let mockActiveChannel: GroupChannelSummary;
 let mockAgentAvatarIndex = buildAgentAvatarIndex([]);
+let mockMessages: GroupMessage[] = [];
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
@@ -96,8 +97,8 @@ vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) 
       channels: [mockActiveChannel],
       activeChannelId: mockActiveChannel.id,
       activeChannel: mockActiveChannel,
-      messagesByChannel: { [mockActiveChannel.id]: [] },
-      messages: [],
+      messagesByChannel: { [mockActiveChannel.id]: mockMessages },
+      messages: mockMessages,
       hasMore: false,
       isLoading: false,
       isLoadingMembers: false,
@@ -136,6 +137,7 @@ beforeEach(() => {
   mockOpenTaskSession.mockReset();
   mockLaunchTaskTerminal.mockReset();
   mockSetFocusedTask.mockReset();
+  mockMessages = [];
 
   const palkiaAgent = {
     id: 'agent-2037e8',
@@ -377,4 +379,122 @@ test('named agent with active sessionId and personal launchCwd/workspaceDir open
     'task-management',
     'local',
   ]);
+});
+
+test('v3.5.2: after engine switch, clicking historical message avatar or stale member sidebar row opens authoritative new provider/session (never resurrects archived CLI)', () => {
+  const mewSwitchedAgent = {
+    id: 'utopia-miniprogram-pm',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: '梦幻',
+    role: '产品经理',
+    avatarPokemonId: 151,
+    provider: 'agy' as const,
+    sessionId: 'new-agy-session-999',
+    workspaceDir: '/workbench/agents/utopia-miniprogram-pm',
+    launchCwd: '/workbench/agents/utopia-miniprogram-pm',
+    status: 'active' as const,
+    alive: true,
+    busy: false,
+    projects: [
+      { projectId: 'task-management', projectTitle: 'Agent 任务管理系统', projectStatus: 'in_progress', role: 'member' },
+    ],
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-13T15:50:00.000Z',
+  };
+  publishAgentsSnapshot([mewSwitchedAgent as never]);
+  mockAgentAvatarIndex = buildAgentAvatarIndex([mewSwitchedAgent as never]);
+
+  // Channel participant snapshot AND historical message still carry pre-switch claude sessionId/provider!
+  mockActiveChannel = {
+    id: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    projectStatus: 'in_progress',
+    participants: [
+      {
+        key: 'agent:local:utopia-miniprogram-pm',
+        kind: 'task',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'utopia-miniprogram-pm',
+        agentId: 'utopia-miniprogram-pm',
+        sessionId: 'old-claude-session-111',
+        label: '梦幻',
+      },
+    ],
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-13T15:50:00.000Z',
+    lastMessageSortKey: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+  mockMessages = [
+    {
+      msgUid: 'msg-old-claude-1',
+      sortKey: '1797148000000_0000_local:1',
+      channelId: mockActiveChannel.id,
+      senderType: 'member',
+      senderName: '梦幻',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-management',
+      taskTitle: null,
+      agentId: 'utopia-miniprogram-pm',
+      sessionId: 'old-claude-session-111',
+      provider: 'claude',
+      avatarPokemonId: 151,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '切换引擎前发的旧消息',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-13T15:00:00.000Z',
+    },
+  ];
+
+  const firstRender = render(<GroupChatPanel isActive />);
+
+  // 1. Clicking historical message avatar (even when message.taskId is the projectId, not agentId)
+  // MUST open authoritative new AGY session, NOT old claude session.
+  const avatarButton = screen.getByTestId('group-message-avatar-terminal-msg-old-claude-1');
+  fireEvent.click(avatarButton);
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[0]?.[0], {
+    provider: 'agy',
+    id: 'new-agy-session-999',
+    label: '梦幻',
+  });
+
+  // 2. Right members sidebar click MUST also open authoritative new AGY session, NOT stale participant snapshot.
+  const memberRow = screen.getByTestId('chat-member-row-local-utopia-miniprogram-pm-old-claude-session-111');
+  fireEvent.contextMenu(memberRow);
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('打开终端'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 2);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[1]?.[0], {
+    provider: 'agy',
+    id: 'new-agy-session-999',
+    label: '梦幻',
+  });
+
+  // 3. When switched agent has sessionId=null (not woken yet), clicking old message avatar launches fresh AGY terminal (never resurrects old-claude-session-111).
+  firstRender.unmount();
+  mockOpenTaskSession.mockClear();
+  mockLaunchTaskTerminal.mockClear();
+  const mewFreshUnwoken = { ...mewSwitchedAgent, sessionId: null, alive: false };
+  publishAgentsSnapshot([mewFreshUnwoken as never]);
+  mockAgentAvatarIndex = buildAgentAvatarIndex([mewFreshUnwoken as never]);
+
+  render(<GroupChatPanel isActive />);
+  fireEvent.click(screen.getByTestId('group-message-avatar-terminal-msg-old-claude-1'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 0);
+  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
+  assert.equal(mockLaunchTaskTerminal.mock.calls[0]?.[0]?.provider, 'agy');
+  assert.equal(mockLaunchTaskTerminal.mock.calls[0]?.[0]?.agentId, 'utopia-miniprogram-pm');
 });

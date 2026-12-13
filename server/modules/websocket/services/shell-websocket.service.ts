@@ -18,11 +18,14 @@ import {
   clearPendingOutput,
   evictHotPtys,
   findManagedPtyBySessionId,
+  findManagedPtyByVerifiedAgent,
+  isUserTypingActive,
   killPtyProcessTree,
   ptySessionsMap,
   resolveAuthoritativeAgentForShell,
   sendExternalLockFrame,
   spawnManagedPtyEntry,
+  verifyAgentIdentityForShellInit,
   type PtySessionEntry,
 } from '@/modules/websocket/services/pty-pool.service.js';
 import {
@@ -31,6 +34,7 @@ import {
   SHELL_URL_PARSE_BUFFER_LIMIT,
   clampTerminalDimension,
   extractUrlsFromText,
+  isSafeAgentId,
   normalizeDetectedUrl,
   parseShellMessage,
   readBoolean,
@@ -235,14 +239,16 @@ export function maybeScheduleInteractivePendingHandoff(options: {
   agentId: string | null | undefined;
   provider: string;
   ws: WebSocket;
-  agentsRepository?: Pick<
-    typeof workbenchAgentsDb,
-    'getPendingHandoff' | 'consumePendingHandoff' | 'clearPendingHandoff' | 'getAgent'
-  >;
+  agentsRepository?: ShellWebSocketDependencies['handoffAgentsRepository'];
   timing?: { readySettleMs?: number; submitDelayMs?: number; pasteChunkDelayMs?: number; maxWaitMs?: number };
 }): boolean {
   const cleanAgentId = options.agentId?.trim();
-  if (!cleanAgentId || options.sessionEntry.pendingInjection || options.sessionEntry.externalLockDetected) {
+  if (
+    !cleanAgentId
+    || options.sessionEntry.pendingInjection
+    || options.sessionEntry.externalLockDetected
+    || isUserTypingActive(options.sessionEntry)
+  ) {
     return false;
   }
   const repo = options.agentsRepository ?? workbenchAgentsDb;
@@ -255,29 +261,37 @@ export function maybeScheduleInteractivePendingHandoff(options: {
       repo.clearPendingHandoff(cleanAgentId);
       return false;
     }
-    const consumed = repo.consumePendingHandoff(cleanAgentId, 1);
-    if (!consumed.consumed || !consumed.handoffPath) {
-      return false;
-    }
-    const agentRow = repo.getAgent(cleanAgentId);
-    const filenameMatch = path.basename(consumed.handoffPath).match(/^handoff-\d+-([a-z0-9_-]+)\.md$/i);
-    const fromProvider = filenameMatch?.[1] || 'previous-engine';
-    const handoffPrompt = buildSilentHandoffPrompt({
-      agentName: agentRow?.name || cleanAgentId,
-      fromProvider,
-      targetProvider: options.provider,
-      handoffPath: consumed.handoffPath,
-    });
     if (options.ws.readyState === WebSocket.OPEN) {
       options.ws.send(
         JSON.stringify({
           type: 'output',
-          data: `\x1b[36m[FRIDAY] 检测到引擎切换交接摘要（${path.basename(consumed.handoffPath)}），终端就绪后将自动加载上下文...\x1b[0m\r\n`,
+          data: `\x1b[36m[FRIDAY] 检测到引擎切换交接摘要（${path.basename(pending.pendingHandoffPath)}），终端就绪后将自动加载上下文...\x1b[0m\r\n`,
         }),
       );
     }
     options.sessionEntry.lastDispatchedAt = Date.now();
-    schedulePromptInjectionWhenReady(options.sessionEntry, handoffPrompt, options.timing);
+    // Defer `consumePendingHandoff` into the readiness resolver so pre-delivery aborts (exit,
+    // hibernate, external lock, forceRestart) or active typing pauses never swallow the handoff.
+    schedulePromptInjectionWhenReady(
+      options.sessionEntry,
+      () => {
+        const consumed = repo.consumePendingHandoff(cleanAgentId, 1);
+        if (!consumed.consumed || !consumed.handoffPath || !fs.existsSync(consumed.handoffPath)) {
+          return null;
+        }
+        const agentRow = repo.getAgent(cleanAgentId);
+        const filenameMatch = path.basename(consumed.handoffPath).match(/^handoff-\d+-([a-z0-9_-]+)\.md$/i);
+        const fromProvider = filenameMatch?.[1] || 'previous-engine';
+        return buildSilentHandoffPrompt({
+          agentName: agentRow?.name || cleanAgentId,
+          fromProvider,
+          targetProvider: options.provider,
+          handoffPath: consumed.handoffPath,
+          workspaceDir: agentRow?.workspaceDir ?? null,
+        });
+      },
+      options.timing,
+    );
     return true;
   } catch {
     // Best-effort: isolated tests without initialized DB skip pending handoff cleanly.
@@ -307,12 +321,25 @@ export function handleShellConnection(
         if (ptySessionKey) return;
         const sessionId = readString(data.sessionId) || null;
         const terminalId = readString(data.terminalId) || null;
+        const requestedAgentId = readString(data.agentId) || null;
+        const requestedNodeId = readString(data.nodeId) || null;
         if (terminalId && !SAFE_SESSION_ID_PATTERN.test(terminalId)) {
           ws.send(JSON.stringify({ type: 'error', message: 'Invalid terminal ID' }));
           return;
         }
         if (sessionId && !SAFE_SESSION_ID_PATTERN.test(sessionId)) {
           ws.send(JSON.stringify({ type: 'error', message: 'Invalid session ID' }));
+          return;
+        }
+        if (requestedAgentId && !isSafeAgentId(requestedAgentId)) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'AGENT_IDENTITY_MISMATCH',
+              reason: 'invalid_id',
+              message: 'Invalid agent ID',
+            }),
+          );
           return;
         }
         const hasSession = readBoolean(data.hasSession);
@@ -348,6 +375,104 @@ export function handleShellConnection(
             ? `_cmd_${Buffer.from(initialCommand).toString('base64')}`
             : '';
 
+        const agentVerification =
+          !isPlainShell && !isLoginCommand && requestedAgentId
+            ? verifyAgentIdentityForShellInit({
+                agentId: requestedAgentId,
+                provider,
+                projectPath,
+                requestedNodeId,
+                requestedSessionIds: [resumeSessionId, sessionId],
+                localNodeId: dependencies.getLocalNodeId?.(),
+                getAgentById: dependencies.getAgentById,
+              })
+            : ({ status: 'absent' } as const);
+
+        if (agentVerification.status === 'rejected') {
+          console.warn(
+            `[WARN] Shell websocket init rejected agentId=${requestedAgentId} provider=${provider} reason=${agentVerification.reason}`,
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'AGENT_IDENTITY_MISMATCH',
+              reason: agentVerification.reason,
+              message: `Invalid agent shell identity (${agentVerification.reason})`,
+            }),
+          );
+          return;
+        }
+
+        const verifiedAgent = agentVerification.status === 'verified' ? agentVerification.agent : null;
+        let effectiveSessionId = sessionId;
+        let effectiveHasSession = hasSession;
+        let effectiveResumeSessionId = resumeSessionId;
+        let effectiveMessage = data;
+        let verifiedLivePtyMatch: [string, PtySessionEntry] | null = null;
+
+        if (verifiedAgent) {
+          const authoritativeSid =
+            verifiedAgent.sessionId && SAFE_SESSION_ID_PATTERN.test(verifiedAgent.sessionId)
+              ? verifiedAgent.sessionId
+              : null;
+
+          if (!sessionId) {
+            if (authoritativeSid) {
+              effectiveSessionId = authoritativeSid;
+              effectiveHasSession = true;
+              effectiveMessage = {
+                ...data,
+                sessionId: authoritativeSid,
+                hasSession: true,
+                trackNewSession: false,
+              };
+              effectiveResumeSessionId = resolveResumeSessionId(effectiveMessage, dependencies);
+            }
+          } else if (authoritativeSid) {
+            const matchesAuthoritative =
+              authoritativeSid.toLowerCase() === sessionId.toLowerCase()
+              || (Boolean(resumeSessionId) && authoritativeSid.toLowerCase() === resumeSessionId.toLowerCase());
+            if (!matchesAuthoritative) {
+              console.warn(
+                `[WARN] Shell websocket init rejected stale/mismatched sessionId agentId=${verifiedAgent.id} requested=${sessionId} authoritative=${authoritativeSid}`,
+              );
+              ws.send(
+                JSON.stringify({
+                  type: 'error',
+                  code: 'AGENT_IDENTITY_MISMATCH',
+                  reason: 'session_mismatch',
+                  message: 'Invalid agent shell identity (session_mismatch)',
+                }),
+              );
+              return;
+            }
+          } else {
+            // DB sessionId is still null: accept an explicit sessionId ONLY if a live PTY owned by
+            // this verified agent already carries that exact sessionId in memory (narrow bind window).
+            verifiedLivePtyMatch = findManagedPtyByVerifiedAgent({
+              agentId: verifiedAgent.id,
+              provider,
+              projectPath,
+              allowedDirs: [verifiedAgent.launchCwd, verifiedAgent.workspaceDir],
+              expectedSessionId: effectiveResumeSessionId || sessionId,
+            });
+            if (!verifiedLivePtyMatch) {
+              console.warn(
+                `[WARN] Shell websocket init rejected unbound agent session mismatch agentId=${verifiedAgent.id} requested=${sessionId}`,
+              );
+              ws.send(
+                JSON.stringify({
+                  type: 'error',
+                  code: 'AGENT_IDENTITY_MISMATCH',
+                  reason: 'session_mismatch',
+                  message: 'Invalid agent shell identity (session_mismatch)',
+                }),
+              );
+              return;
+            }
+          }
+        }
+
         const attachExistingSession = (targetKey: string, targetSession: PtySessionEntry): void => {
           ptySessionKey = targetKey;
           shellProcess = targetSession.pty;
@@ -365,8 +490,9 @@ export function handleShellConnection(
             }),
           );
           sendClaudeColorScheme(ws, targetSession.claudeColorScheme);
-          if (targetSession.providerSessionId) {
-            ws.send(JSON.stringify({ type: 'session', sessionId: targetSession.providerSessionId, provider }));
+          const boundSessionId = targetSession.providerSessionId ?? targetSession.sessionId;
+          if (boundSessionId) {
+            ws.send(JSON.stringify({ type: 'session', sessionId: boundSessionId, provider }));
           }
           if (!isPlainShell && !isLoginCommand && targetSession.agentId) {
             maybeScheduleInteractivePendingHandoff({
@@ -374,15 +500,37 @@ export function handleShellConnection(
               agentId: targetSession.agentId,
               provider,
               ws,
+              agentsRepository: dependencies.handoffAgentsRepository,
             });
           }
         };
 
-        const lookupIds = [resumeSessionId, sessionId].filter((value): value is string => Boolean(value));
-        let retainedMatch: [string, PtySessionEntry] | null = null;
-        if (!isPlainShell && hasSession && lookupIds.length > 0) {
-          if (provider === 'codex' && resumeSessionId) bindIndexedCodexShellSession(resumeSessionId);
-          retainedMatch = findManagedPtyBySessionId(provider, lookupIds);
+        const lookupIds = [effectiveResumeSessionId, effectiveSessionId].filter(
+          (value): value is string => Boolean(value),
+        );
+        let retainedMatch: [string, PtySessionEntry] | null = verifiedLivePtyMatch;
+        if (!retainedMatch && !isPlainShell && effectiveHasSession && lookupIds.length > 0) {
+          if (provider === 'codex' && effectiveResumeSessionId) {
+            bindIndexedCodexShellSession(effectiveResumeSessionId);
+          }
+          const sessionMatch = findManagedPtyBySessionId(provider, lookupIds);
+          if (
+            sessionMatch
+            && (!verifiedAgent
+              || !sessionMatch[1].agentId
+              || sessionMatch[1].agentId.trim() === verifiedAgent.id)
+          ) {
+            retainedMatch = sessionMatch;
+          }
+        }
+        if (!retainedMatch && !isPlainShell && !isLoginCommand && verifiedAgent) {
+          retainedMatch = findManagedPtyByVerifiedAgent({
+            agentId: verifiedAgent.id,
+            provider,
+            projectPath,
+            allowedDirs: [verifiedAgent.launchCwd, verifiedAgent.workspaceDir],
+            expectedSessionId: effectiveSessionId,
+          });
         }
 
         // Priority 1: Reattach an already-running managed PTY in memory before validating
@@ -397,9 +545,9 @@ export function handleShellConnection(
             retainedMatch = null;
           } else if (
             !(
-              resumeSessionId
+              effectiveResumeSessionId
               && retainedSession.providerSessionId
-              && retainedSession.providerSessionId !== resumeSessionId
+              && retainedSession.providerSessionId !== effectiveResumeSessionId
             )
           ) {
             attachExistingSession(retainedKey, retainedSession);
@@ -408,16 +556,37 @@ export function handleShellConnection(
         }
 
         // Priority 2: Cold launch (or restart/mismatch) requires a valid existing directory.
-        // If the requested projectPath no longer exists for an agent session, safely fall back
-        // to the persisted agent's valid launchCwd / workspaceDir.
+        // For a verified bound agent whose caller passed a generic entry dir (e.g. workbench root
+        // or a moved legacy path), resolve to the agent's own valid launchCwd / workspaceDir.
         let resolvedProjectPath = path.resolve(projectPath);
         let displayProjectPath = projectPath;
+        if (!isPlainShell && verifiedAgent) {
+          const agentDirs = [verifiedAgent.launchCwd, verifiedAgent.workspaceDir]
+            .map((dir) => (typeof dir === 'string' && dir.trim() && path.isAbsolute(dir.trim()) ? path.resolve(dir.trim()) : null))
+            .filter((dir): dir is string => Boolean(dir));
+          const requestedNorm =
+            os.platform() === 'win32' ? resolvedProjectPath.toLowerCase() : resolvedProjectPath;
+          const matchesAgentDir = agentDirs.some(
+            (dir) => (os.platform() === 'win32' ? dir.toLowerCase() : dir) === requestedNorm,
+          );
+          if (agentDirs.length > 0 && !matchesAgentDir) {
+            const preferredAgentDir = agentDirs.find((dir) => isExistingDirectory(dir));
+            if (preferredAgentDir) {
+              resolvedProjectPath = preferredAgentDir;
+              displayProjectPath = preferredAgentDir;
+            }
+          }
+        }
         if (!isExistingDirectory(resolvedProjectPath)) {
           let fallbackDir: string | null = null;
           if (!isPlainShell && lookupIds.length > 0) {
             const resolveFallbackDirs =
               dependencies.resolveAgentFallbackDirectories ?? defaultResolveAgentFallbackDirectories;
-            const candidates = resolveFallbackDirs(provider, lookupIds);
+            const candidates = [
+              verifiedAgent?.launchCwd,
+              verifiedAgent?.workspaceDir,
+              ...resolveFallbackDirs(provider, lookupIds),
+            ];
             for (const candidate of candidates) {
               const trimmedCandidate = typeof candidate === 'string' ? candidate.trim() : '';
               if (!trimmedCandidate || !path.isAbsolute(trimmedCandidate)) continue;
@@ -442,7 +611,9 @@ export function handleShellConnection(
         }
 
         const normalizedKeyPath = os.platform() === 'win32' ? resolvedProjectPath.toLowerCase() : resolvedProjectPath;
-        const computedSessionKey = `${normalizedKeyPath}_${provider}_${sessionId ?? terminalId ?? 'default'}${commandSuffix}`;
+        const keySessionSegment =
+          effectiveSessionId ?? terminalId ?? (verifiedAgent ? `agent-${verifiedAgent.id}` : 'default');
+        const computedSessionKey = `${normalizedKeyPath}_${provider}_${keySessionSegment}${commandSuffix}`;
         ptySessionKey = retainedMatch ? retainedMatch[0] : computedSessionKey;
 
         if (isLoginCommand || forceRestart) {
@@ -462,6 +633,9 @@ export function handleShellConnection(
 
         let existingSession =
           isLoginCommand || forceRestart ? null : ptySessionsMap.get(ptySessionKey);
+        if (existingSession?.exited || existingSession?.hibernating) {
+          existingSession = null;
+        }
         if (existingSession?.externalLockDetected) {
           cleanupSessionResources(existingSession);
           killPtyProcessTree(existingSession.pty);
@@ -470,9 +644,18 @@ export function handleShellConnection(
         }
         if (
           existingSession
-          && resumeSessionId
+          && verifiedAgent
+          && existingSession.agentId
+          && existingSession.agentId.trim() !== verifiedAgent.id
+        ) {
+          ptySessionKey = `${ptySessionKey}_agent-${verifiedAgent.id}_${Date.now()}`;
+          existingSession = null;
+        }
+        if (
+          existingSession
+          && effectiveResumeSessionId
           && existingSession.providerSessionId
-          && existingSession.providerSessionId !== resumeSessionId
+          && existingSession.providerSessionId !== effectiveResumeSessionId
         ) {
           ptySessionKey = `${ptySessionKey}_${Date.now()}`;
           existingSession = null;
@@ -482,12 +665,12 @@ export function handleShellConnection(
           return;
         }
 
-        if (!isPlainShell && provider === 'agy' && hasSession && resumeSessionId && !forceRestart) {
+        if (!isPlainShell && provider === 'agy' && effectiveHasSession && effectiveResumeSessionId && !forceRestart) {
           const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
-          const externalSummary = readAgySummary(resumeSessionId);
+          const externalSummary = readAgySummary(effectiveResumeSessionId);
           if (externalSummary?.status === 'running') {
             ptySessionKey = null;
-            sendExternalLockFrame(ws, 'agy', resumeSessionId, externalSummary);
+            sendExternalLockFrame(ws, 'agy', effectiveResumeSessionId, externalSummary);
             return;
           }
         }
@@ -499,21 +682,30 @@ export function handleShellConnection(
 
         const currentKey = ptySessionKey;
         const authoritativeAgent = !isPlainShell
-          ? resolveAuthoritativeAgentForShell({
-              provider,
-              sessionIds: lookupIds,
-              projectPath: resolvedProjectPath,
-              resolveAgentForShell: dependencies.resolveAgentForShell,
-            })
+          ? verifiedAgent
+            ? {
+                peerId: verifiedAgent.nodeId,
+                agentId: verifiedAgent.id,
+                role: verifiedAgent.role,
+                provider: verifiedAgent.provider,
+                model: verifiedAgent.model,
+                reasoningEffort: verifiedAgent.reasoningEffort,
+              }
+            : resolveAuthoritativeAgentForShell({
+                provider,
+                sessionIds: lookupIds,
+                projectPath: resolvedProjectPath,
+                resolveAgentForShell: dependencies.resolveAgentForShell,
+              })
           : null;
         const { sessionEntry, claudeColorScheme } = spawnManagedPtyEntry({
           ptyKey: currentKey,
-          message: data,
+          message: effectiveMessage,
           resolvedProjectPath,
           displayProjectPath,
           provider,
-          sessionId,
-          resumeSessionId,
+          sessionId: effectiveSessionId,
+          resumeSessionId: effectiveResumeSessionId,
           colorScheme,
           isLoginCommand,
           ws,
@@ -590,8 +782,8 @@ export function handleShellConnection(
         if (!isPlainShell) {
           const providerName = resolveInteractiveProviderDisplayName(provider);
           welcomeMsg =
-            hasSession && resumeSessionId
-              ? `\x1b[36mResuming ${providerName} session ${resumeSessionId} in: ${displayProjectPath}\x1b[0m\r\n`
+            effectiveHasSession && effectiveResumeSessionId
+              ? `\x1b[36mResuming ${providerName} session ${effectiveResumeSessionId} in: ${displayProjectPath}\x1b[0m\r\n`
               : `\x1b[36mStarting new ${providerName} session in: ${displayProjectPath}\x1b[0m\r\n`;
         }
 
@@ -602,12 +794,16 @@ export function handleShellConnection(
           }),
         );
         sendClaudeColorScheme(ws, claudeColorScheme);
+        if (!isPlainShell && verifiedAgent && effectiveSessionId && !sessionId) {
+          ws.send(JSON.stringify({ type: 'session', sessionId: effectiveSessionId, provider }));
+        }
         if (!isPlainShell && !isLoginCommand && authoritativeAgent?.agentId) {
           maybeScheduleInteractivePendingHandoff({
             sessionEntry,
             agentId: authoritativeAgent.agentId,
             provider,
             ws,
+            agentsRepository: dependencies.handoffAgentsRepository,
           });
         }
         return;

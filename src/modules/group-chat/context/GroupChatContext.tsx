@@ -1248,10 +1248,14 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     scheduleNotificationDismiss(notification.id);
   }, [scheduleNotificationDismiss]);
 
+  const avatarRefreshSeqRef = useRef(0);
+  const membersRefreshSeqRef = useRef(0);
+
   useEffect(() => {
     if (typeof subscribeAgentsSnapshot !== 'function') return undefined;
     return subscribeAgentsSnapshot((agents) => {
       if (Array.isArray(agents)) {
+        avatarRefreshSeqRef.current += 1;
         setAgentAvatarIndex(buildAgentAvatarIndex(agents as unknown as AgentAvatarSourceRecord[]));
       }
     });
@@ -1262,17 +1266,21 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     if (!options?.force) {
       const freshSnapshot = typeof getFreshAgentsSnapshot === 'function' ? getFreshAgentsSnapshot() : null;
       if (freshSnapshot) {
+        avatarRefreshSeqRef.current += 1;
         setAgentAvatarIndex(buildAgentAvatarIndex(freshSnapshot as unknown as AgentAvatarSourceRecord[]));
         return;
       }
     }
     if (typeof api.agents?.list !== 'function') return;
+    const seq = ++avatarRefreshSeqRef.current;
     try {
       const response = await api.agents.list({ scope: 'all', includeArchived: true });
+      if (avatarRefreshSeqRef.current !== seq || unmountedRef.current) return;
       if (!response || !response.ok) return;
       const contentType = response.headers?.get?.('content-type') ?? '';
       if (contentType && !contentType.includes('json')) return;
       const data = await readApiJson<{ agents?: AgentAvatarSourceRecord[] }>(response);
+      if (avatarRefreshSeqRef.current !== seq || unmountedRef.current) return;
       if (Array.isArray(data?.agents)) {
         setAgentAvatarIndex(buildAgentAvatarIndex(data.agents));
       }
@@ -1325,13 +1333,16 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const refreshMembers = useCallback(async (options?: { silent?: boolean }) => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
     if (typeof api.groupChat.listMembers !== 'function') return;
+    const seq = ++membersRefreshSeqRef.current;
     const silent = Boolean(options?.silent);
     if (!silent) {
       setIsLoadingMembers(true);
     }
     try {
       const response = await api.groupChat.listMembers({ scope: 'all', includeDone: false });
+      if (membersRefreshSeqRef.current !== seq || unmountedRef.current) return;
       const data = await readApiJson<GroupMembersPayload>(response);
+      if (membersRefreshSeqRef.current !== seq || unmountedRef.current) return;
       const nextMembers = Array.isArray(data.members) ? data.members : [];
       const nextUnassigned = Array.isArray(data.unassignedTasks) ? data.unassignedTasks : [];
       const nextNodes = Array.isArray(data.nodes) ? data.nodes : [];
@@ -1344,8 +1355,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     } catch {
       // Non-fatal: keep last known members list.
     } finally {
-      setHasCompletedInitialMembersLoad(true);
-      if (!silent) {
+      if (membersRefreshSeqRef.current === seq) {
+        setHasCompletedInitialMembersLoad(true);
         setIsLoadingMembers(false);
       }
     }

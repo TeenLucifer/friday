@@ -46,6 +46,7 @@ type UseShellConnectionOptions = {
   initialCommandRef: MutableRefObject<string | null | undefined>;
   terminalIdRef?: MutableRefObject<string | undefined>;
   nodeIdRef?: MutableRefObject<string | undefined>;
+  agentIdRef?: MutableRefObject<string | undefined>;
   providerRef?: MutableRefObject<LLMProvider | undefined>;
   onSessionIdentifiedRef?: MutableRefObject<((sessionId: string, provider: string) => void) | undefined>;
   isPlainShellRef: MutableRefObject<boolean>;
@@ -83,6 +84,7 @@ export function useShellConnection({
   initialCommandRef,
   terminalIdRef,
   nodeIdRef,
+  agentIdRef,
   providerRef,
   onSessionIdentifiedRef,
   isPlainShellRef,
@@ -420,12 +422,17 @@ export function useShellConnection({
           }
           const forceRestart = forceRestartOnInitRef.current;
           forceRestartOnInitRef.current = false;
+          const resolvedAgentId =
+            !isPlainShellRef.current && !initialCommandRef.current
+              ? (agentIdRef?.current?.trim() || undefined)
+              : undefined;
 
           sendSocketMessage(socket, {
             type: 'init',
             projectPath: currentProject.fullPath || currentProject.path || '',
             sessionId: isPlainShellRef.current ? null : selectedSessionRef.current?.id || null,
             terminalId: terminalIdRef?.current,
+            ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
             hasSession: isPlainShellRef.current ? false : Boolean(selectedSessionRef.current),
             provider: isPlainShellRef.current
               ? 'plain-shell'
@@ -483,6 +490,7 @@ export function useShellConnection({
       }
     },
     [
+      agentIdRef,
       bypassPermissionsRef,
       fitAddonRef,
       handleSocketMessage,

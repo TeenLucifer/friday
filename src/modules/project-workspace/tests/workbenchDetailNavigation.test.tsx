@@ -315,6 +315,8 @@ describe('Cross-page workbench detail navigation (cold start, warm start & retur
 
     const projectsPane = screen.getByTestId('workbench-projects-board-section');
     const teamPane = screen.getByTestId('workbench-team-board-section');
+    // v3.5.2: Remove `friday-gba-page-enter` ONLY from projects board pane (preventing fixed TaskDetailDrawer hijack) while keeping team pane transition intact.
+    expect(projectsPane.className).not.toContain('friday-gba-page-enter');
     const searchInput = screen.getByTestId('workbench-search-input') as HTMLInputElement;
 
     fireEvent.change(searchInput, { target: { value: '卡咪龟' } });
@@ -324,6 +326,7 @@ describe('Cross-page workbench detail navigation (cold start, warm start & retur
     // Switch to 人员 tab
     fireEvent.click(screen.getByTestId('workbench-tab-team'));
     expect(screen.getByTestId('workbench-dock-panel').getAttribute('data-active-page')).toBe('team');
+    expect(teamPane.className).toContain('friday-gba-page-enter');
     expect(searchInput.value).toBe('卡咪龟');
     teamPane.scrollTop = 180;
     fireEvent.scroll(teamPane);

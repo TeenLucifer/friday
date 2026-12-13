@@ -105,8 +105,11 @@ export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]
     const firstProject = Array.isArray(agent.projects)
       ? agent.projects.find((project) => Boolean(project?.projectId?.trim()))
       : undefined;
-    const isAlive = Boolean(agent.alive);
-    const isBusy = isAlive && Boolean(agent.busy);
+    const isAlive = typeof agent.alive === 'boolean' ? agent.alive : undefined;
+    const isBusy =
+      typeof agent.busy === 'boolean'
+        ? (isAlive === false ? false : agent.busy)
+        : undefined;
     const meta: AuthoritativeAgentMeta = {
       id: cleanId || '',
       nodeId: normNode,

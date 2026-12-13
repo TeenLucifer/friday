@@ -4,6 +4,10 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import {
+  buildAgentAvatarIndex,
+  hydrateMembersWithAgentAvatarIndex,
+} from '@/modules/group-chat/agentAvatarIndex';
+import {
   CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY,
   CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY,
   DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH,
@@ -343,7 +347,9 @@ test('GroupChatMembersSidebar supports left-edge drag resize, clamping, localSto
 });
 
 test('Main group groups members strictly by node (local first, coordinator pinned, deduplicated, no fragmented project headers) and persists collapse state in localStorage', () => {
-  const onStartDm = vi.fn(async () => null);
+  const onStartDm = vi.fn(
+    async (_target: { toAgentId?: string; toSessionId?: string; toNodeId?: string }) => null,
+  );
   const onOpenTerminal = vi.fn();
 
   const firstRender = render(
@@ -488,4 +494,950 @@ test('Archived project group renders 历史成员 heading without redundant read
   assert.equal(screen.getByTestId('project-group-members-heading').textContent, '历史成员 2');
   assert.equal(screen.queryByTestId('project-group-members-readonly-badge'), null);
   assert.equal(screen.queryByTestId('chat-members-online-count'), null);
+});
+
+test('v3.5.2: busy member rows omit 「输入中…」 and extra separator dot in both main group and project group while preserving avatar busy badge, role, PM, level, and dormant labels', () => {
+  const busyMembers: GroupMemberRecord[] = [
+    {
+      ...SAMPLE_MEMBERS[0],
+      agentId: 'friday-high',
+      busy: true,
+      alive: true,
+    },
+    {
+      ...SAMPLE_MEMBERS[1],
+      agentId: 'eng-1',
+      busy: true,
+      alive: true,
+    },
+    {
+      ...SAMPLE_MEMBERS[3],
+      agentId: 'eng-2',
+      busy: false,
+      alive: false,
+    },
+  ];
+  const avatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'friday-high',
+      nodeId: 'local',
+      name: '阿尔宙斯',
+      sessionId: 'sess-friday',
+      role: '总控',
+      provider: 'claude',
+      avatarPokemonId: 493,
+      level: 45,
+      alive: true,
+      busy: true,
+    },
+    {
+      id: 'eng-1',
+      nodeId: 'local',
+      name: '工程 1 号',
+      sessionId: 'sess-eng1',
+      role: '工程全栈',
+      provider: 'codex',
+      avatarPokemonId: 8,
+      level: 40,
+      alive: true,
+      busy: true,
+    },
+    {
+      id: 'eng-2',
+      nodeId: 'local',
+      name: '工程 2 号',
+      sessionId: 'sess-eng2',
+      role: '工程全栈',
+      provider: 'codex',
+      avatarPokemonId: 25,
+      level: 31,
+      alive: false,
+      busy: false,
+    },
+  ]);
+
+  // 1. Main group (`renderSessionRow`): busy rows omit 「输入中…」 in subtitle & title while keeping busy avatar, role, level, and dormant label.
+  const mainView = render(
+    <GroupChatMembersSidebar
+      activeChannel={makeMainGroupChannel()}
+      members={busyMembers}
+      unassignedTasks={[]}
+      nodes={SAMPLE_NODES}
+      agentAvatarIndex={avatarIndex}
+      isLoading={false}
+      onStartDm={vi.fn(async () => null)}
+      onFocusTask={vi.fn()}
+    />,
+  );
+  const mainBusyRow = screen.getByTestId('chat-member-row-local-task-management-sess-eng1');
+  assert.equal(mainBusyRow.getAttribute('data-member-status'), 'busy');
+  assert.equal(mainBusyRow.textContent?.includes('输入中'), false);
+  assert.equal(mainBusyRow.textContent?.includes('工程全栈'), true);
+  assert.equal(mainBusyRow.textContent?.includes('Lv.40'), true);
+  assert.equal(mainBusyRow.textContent?.includes(' · '), false);
+  assert.equal((mainBusyRow.getAttribute('title') ?? '').includes('输入中'), false);
+  assert.ok(mainBusyRow.querySelector('[data-avatar-status="busy"]'));
+  const mainDormantRow = screen.getByTestId('chat-member-row-local-task-management-sess-eng2');
+  assert.equal(mainDormantRow.textContent?.includes('休眠'), true);
+  mainView.unmount();
+
+  // 2. Project group (`renderProjectMemberRow`): busy rows omit 「输入中…」 in subtitle & title while keeping busy avatar, PM, role, level, and dormant label.
+  const projectChannelWithPmAndDormant: GroupChannelSummary = {
+    ...makeProjectGroupChannel(),
+    participants: [
+      {
+        ...makeProjectGroupChannel().participants[0],
+        agentId: 'friday-high',
+        memberRole: 'pm',
+      },
+      {
+        ...makeProjectGroupChannel().participants[1],
+        agentId: 'eng-1',
+        memberRole: 'member',
+      },
+      {
+        key: 'session:local:task-management:sess-eng2',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook Air',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        agentId: 'eng-2',
+        memberRole: 'member',
+        sessionId: 'sess-eng2',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+  };
+  render(
+    <GroupChatMembersSidebar
+      activeChannel={projectChannelWithPmAndDormant}
+      members={busyMembers}
+      unassignedTasks={[]}
+      nodes={SAMPLE_NODES}
+      agentAvatarIndex={avatarIndex}
+      isLoading={false}
+      onStartDm={vi.fn(async () => null)}
+      onFocusTask={vi.fn()}
+    />,
+  );
+  const projectPmRow = screen.getByTestId('chat-member-row-local-_friday-sess-friday');
+  assert.equal(projectPmRow.getAttribute('data-member-status'), 'busy');
+  assert.equal(projectPmRow.textContent?.includes('输入中'), false);
+  assert.equal(projectPmRow.textContent?.includes('总控'), true);
+  assert.equal(projectPmRow.textContent?.includes('PM'), true);
+  assert.equal(projectPmRow.textContent?.includes('Lv.45'), true);
+  assert.equal((projectPmRow.getAttribute('title') ?? '').includes('输入中'), false);
+  assert.equal((projectPmRow.getAttribute('title') ?? '').includes('PM'), true);
+  assert.ok(projectPmRow.querySelector('[data-avatar-status="busy"]'));
+
+  const projectEngRow = screen.getByTestId('chat-member-row-local-task-management-sess-eng1');
+  assert.equal(projectEngRow.getAttribute('data-member-status'), 'busy');
+  assert.equal(projectEngRow.textContent?.includes('输入中'), false);
+  assert.equal(projectEngRow.textContent?.includes('工程全栈'), true);
+  assert.equal(projectEngRow.textContent?.includes('Lv.40'), true);
+  assert.equal((projectEngRow.getAttribute('title') ?? '').includes('输入中'), false);
+  assert.ok(projectEngRow.querySelector('[data-avatar-status="busy"]'));
+
+  const projectDormantRow = screen.getByTestId('chat-member-row-local-task-management-sess-eng2');
+  assert.equal(projectDormantRow.textContent?.includes('休眠'), true);
+  assert.equal((projectDormantRow.getAttribute('title') ?? '').includes('休眠'), true);
+});
+
+test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing identical displayName, still merges duplicate snapshots of same (nodeId, agentId), isolates cross-node namesakes, routes click & context menu accurately, and keeps busy dot without 「输入中…」', () => {
+  const sameNameMembers: GroupMemberRecord[] = [
+    // Local coordinator
+    makeMember({
+      memberId: 'local:_friday:sess-friday',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      role: 'owner',
+      agentId: 'friday-high',
+      agentRole: '总控',
+      avatarPokemonId: 493,
+      sessionId: 'sess-friday',
+      sessionLabel: '阿尔宙斯',
+      provider: 'claude',
+      alive: true,
+      busy: false,
+      repos: [],
+    }),
+    // Local active agent A (busy) + duplicate stale offline snapshot for same agentId (must merge keeping busy)
+    makeMember({
+      memberId: 'local:task-management:sess-dup-a',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      agentId: 'qa-dup-a',
+      agentRole: '前端工程',
+      avatarPokemonId: 1,
+      sessionId: 'sess-dup-a',
+      sessionLabel: '同名测试',
+      provider: 'codex',
+      alive: true,
+      busy: true,
+      repos: ['friday'],
+    }),
+    makeMember({
+      memberId: 'local:old-task:sess-dup-a-stale',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'old-task',
+      taskTitle: '旧项目',
+      role: 'member',
+      agentId: 'qa-dup-a',
+      agentRole: '前端工程',
+      avatarPokemonId: 1,
+      sessionId: 'sess-dup-a-stale',
+      sessionLabel: '同名测试',
+      provider: 'agy',
+      alive: false,
+      busy: false,
+      repos: [],
+    }),
+    // Local active agent B with identical displayName ('同名测试') and distinct agentId (MUST NOT be swallowed)
+    makeMember({
+      memberId: 'local:task-management:sess-dup-b',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      agentId: 'qa-dup-b',
+      agentRole: '后端工程',
+      avatarPokemonId: 4,
+      sessionId: 'sess-dup-b',
+      sessionLabel: '同名测试',
+      provider: 'claude',
+      alive: true,
+      busy: false,
+      repos: ['friday'],
+    }),
+    // Remote Win active agent with identical displayName ('同名测试') (cross-node unaffected)
+    makeMember({
+      memberId: 'node-win:task-management:sess-dup-win',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      agentId: 'qa-dup-win',
+      agentRole: '测试验收',
+      avatarPokemonId: 7,
+      sessionId: 'sess-dup-win',
+      sessionLabel: '同名测试',
+      provider: 'codex',
+      alive: true,
+      busy: true,
+      repos: [],
+    }),
+  ];
+
+  const avatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'friday-high',
+      nodeId: 'local',
+      name: '阿尔宙斯',
+      sessionId: 'sess-friday',
+      role: '总控',
+      provider: 'claude',
+      avatarPokemonId: 493,
+      level: 45,
+      alive: true,
+      busy: false,
+    },
+    {
+      id: 'qa-dup-a',
+      nodeId: 'local',
+      name: '同名测试',
+      sessionId: 'sess-dup-a',
+      role: '前端工程',
+      provider: 'codex',
+      avatarPokemonId: 1,
+      level: 12,
+      alive: true,
+      busy: true,
+    },
+    {
+      id: 'qa-dup-b',
+      nodeId: 'local',
+      name: '同名测试',
+      sessionId: 'sess-dup-b',
+      role: '后端工程',
+      provider: 'claude',
+      avatarPokemonId: 4,
+      level: 18,
+      alive: true,
+      busy: false,
+    },
+    {
+      id: 'qa-dup-win',
+      nodeId: 'node-win',
+      name: '同名测试',
+      sessionId: 'sess-dup-win',
+      role: '测试验收',
+      provider: 'codex',
+      avatarPokemonId: 7,
+      level: 20,
+      alive: true,
+      busy: true,
+    },
+  ]);
+
+  const onStartDm = vi.fn(
+    async (_target: { toAgentId?: string; toSessionId?: string; toNodeId?: string }) => null,
+  );
+  const onOpenTerminal = vi.fn();
+
+  render(
+    <GroupChatMembersSidebar
+      activeChannel={makeMainGroupChannel()}
+      members={sameNameMembers}
+      unassignedTasks={[]}
+      nodes={SAMPLE_NODES}
+      agentAvatarIndex={avatarIndex}
+      isLoading={false}
+      onStartDm={onStartDm}
+      onOpenTerminal={onOpenTerminal}
+      onFocusTask={vi.fn()}
+    />,
+  );
+
+  // Local group must keep coordinator + BOTH distinct same-name agents (3 rows total; stale duplicate of qa-dup-a merged).
+  const localGroup = screen.getByTestId('chat-members-node-group-local');
+  const localRows = within(localGroup).getAllByTestId(/^chat-member-row-/);
+  assert.equal(localRows.length, 3);
+  const rowA = screen.getByTestId('chat-member-row-local-task-management-sess-dup-a');
+  const rowB = screen.getByTestId('chat-member-row-local-task-management-sess-dup-b');
+  assert.equal(screen.queryByTestId('chat-member-row-local-old-task-sess-dup-a-stale'), null);
+
+  // Busy dot preserved & 「输入中…」 omitted on busy same-name rows.
+  assert.equal(rowA.getAttribute('data-member-status'), 'busy');
+  assert.ok(rowA.querySelector('[data-avatar-status="busy"]'));
+  assert.equal(rowA.textContent?.includes('输入中'), false);
+  assert.equal((rowA.getAttribute('title') ?? '').includes('输入中'), false);
+  assert.equal(rowA.textContent?.includes('前端工程'), true);
+  assert.equal(rowA.textContent?.includes('Lv.12'), true);
+
+  assert.equal(rowB.getAttribute('data-member-status'), 'idle');
+  assert.equal(rowB.textContent?.includes('后端工程'), true);
+  assert.equal(rowB.textContent?.includes('Lv.18'), true);
+
+  // Cross-node namesake preserved independently in node-win group with busy dot and no 「输入中…」.
+  const winGroup = screen.getByTestId('chat-members-node-group-node-win');
+  const winRows = within(winGroup).getAllByTestId(/^chat-member-row-/);
+  assert.equal(winRows.length, 1);
+  const rowWin = screen.getByTestId('chat-member-row-node-win-task-management-sess-dup-win');
+  assert.equal(rowWin.getAttribute('data-member-status'), 'busy');
+  assert.ok(rowWin.querySelector('[data-avatar-status="busy"]'));
+  assert.equal(rowWin.textContent?.includes('输入中'), false);
+
+  // Left-click on each namesake opens THAT SPECIFIC agent's profile.
+  const detailEvents: Array<Record<string, unknown>> = [];
+  const onDetail = (e: Event) => detailEvents.push((e as CustomEvent<Record<string, unknown>>).detail);
+  window.addEventListener('friday:open-workbench-detail', onDetail);
+  try {
+    fireEvent.click(within(rowA).getByRole('button', { name: '查看 同名测试 员工档案' }));
+    fireEvent.click(within(rowB).getByRole('button', { name: '查看 同名测试 员工档案' }));
+    fireEvent.click(within(rowWin).getByRole('button', { name: '查看 同名测试 员工档案' }));
+  } finally {
+    window.removeEventListener('friday:open-workbench-detail', onDetail);
+  }
+  assert.deepEqual(
+    detailEvents.map((e) => ({ kind: e.kind, id: e.id, nodeId: e.nodeId })),
+    [
+      { kind: 'agent', id: 'qa-dup-a', nodeId: 'local' },
+      { kind: 'agent', id: 'qa-dup-b', nodeId: 'local' },
+      { kind: 'agent', id: 'qa-dup-win', nodeId: 'node-win' },
+    ],
+  );
+
+  // Right-click context menu on each namesake routes 打开终端 & 发起单聊 to THAT SPECIFIC agent.
+  fireEvent.contextMenu(rowA, { clientX: 200, clientY: 160 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+  fireEvent.contextMenu(rowB, { clientX: 200, clientY: 200 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+  fireEvent.contextMenu(rowWin, { clientX: 200, clientY: 240 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+  assert.deepEqual(
+    onOpenTerminal.mock.calls.map((c) => ({
+      agentId: c[0]?.agentId,
+      sessionId: c[0]?.sessionId,
+      nodeId: c[0]?.nodeId,
+    })),
+    [
+      { agentId: 'qa-dup-a', sessionId: 'sess-dup-a', nodeId: 'local' },
+      { agentId: 'qa-dup-b', sessionId: 'sess-dup-b', nodeId: 'local' },
+      { agentId: 'qa-dup-win', sessionId: 'sess-dup-win', nodeId: 'node-win' },
+    ],
+  );
+
+  fireEvent.contextMenu(rowA, { clientX: 200, clientY: 160 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '发起单聊' }));
+  fireEvent.contextMenu(rowB, { clientX: 200, clientY: 200 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '发起单聊' }));
+  assert.deepEqual(
+    onStartDm.mock.calls.map((c) => ({
+      toAgentId: c[0]?.toAgentId,
+      toSessionId: c[0]?.toSessionId,
+      toNodeId: c[0]?.toNodeId,
+    })),
+    [
+      { toAgentId: 'qa-dup-a', toSessionId: 'sess-dup-a', toNodeId: 'local' },
+      { toAgentId: 'qa-dup-b', toSessionId: 'sess-dup-b', toNodeId: 'local' },
+    ],
+  );
+});
+
+test('v3.5.2 (v3-5-2-drnr): preserves case-sensitive agentIds (qa-A vs qa-a) on the same node and prevents busy legacy rows of superseded sessions from overwriting live agent session/identity', () => {
+  const members: GroupMemberRecord[] = [
+    // Two distinct same-name agents on the same node whose IDs differ only by letter case.
+    makeMember({
+      memberId: 'local:task-management:sess-upper',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      agentId: 'qa-A',
+      agentRole: '前端工程',
+      avatarPokemonId: 1,
+      sessionId: 'sess-upper',
+      sessionLabel: '同名大小写',
+      provider: 'codex',
+      alive: true,
+      busy: false,
+      repos: [],
+    }),
+    makeMember({
+      memberId: 'local:task-management:new',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      agentId: 'qa-a',
+      agentRole: '后端工程',
+      avatarPokemonId: 4,
+      sessionId: 'new',
+      sessionLabel: '同名大小写',
+      provider: 'codex',
+      alive: true,
+      busy: false,
+      repos: [],
+    }),
+    // Superseded offline AGY snapshot for qa-a.
+    makeMember({
+      memberId: 'local:task-management:old',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      agentId: 'qa-a',
+      agentRole: '后端工程',
+      avatarPokemonId: 4,
+      sessionId: 'old',
+      sessionLabel: '同名大小写',
+      provider: 'agy',
+      alive: false,
+      busy: false,
+      repos: [],
+    }),
+    // Agentless legacy busy record carrying the superseded `old` sessionId — MUST NOT overwrite `qa-a + new` or spawn a ghost row.
+    makeMember({
+      memberId: 'local:legacy-task:old',
+      nodeId: 'local',
+      nodeName: 'MacBook Air',
+      taskId: 'legacy-task',
+      taskTitle: '旧任务',
+      role: 'member',
+      sessionId: 'old',
+      sessionLabel: '同名大小写',
+      provider: 'agy',
+      alive: true,
+      busy: true,
+      repos: [],
+    }),
+  ];
+
+  const avatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'qa-A',
+      nodeId: 'local',
+      name: '同名大小写',
+      sessionId: 'sess-upper',
+      role: '前端工程',
+      provider: 'codex',
+      avatarPokemonId: 1,
+      level: 10,
+      alive: true,
+      busy: false,
+    },
+    {
+      id: 'qa-a',
+      nodeId: 'local',
+      name: '同名大小写',
+      sessionId: 'new',
+      role: '后端工程',
+      provider: 'codex',
+      avatarPokemonId: 4,
+      level: 11,
+      alive: true,
+      busy: false,
+    },
+  ]);
+
+  const onStartDm = vi.fn(
+    async (_target: { toAgentId?: string; toSessionId?: string; toNodeId?: string }) => null,
+  );
+  const onOpenTerminal = vi.fn();
+
+  render(
+    <GroupChatMembersSidebar
+      activeChannel={makeMainGroupChannel()}
+      members={members}
+      unassignedTasks={[]}
+      nodes={SAMPLE_NODES}
+      agentAvatarIndex={avatarIndex}
+      isLoading={false}
+      onStartDm={onStartDm}
+      onOpenTerminal={onOpenTerminal}
+      onFocusTask={vi.fn()}
+    />,
+  );
+
+  // Exactly 2 rows (qa-A and qa-a); superseded `old` neither overwrites `qa-a` nor spawns a 3rd ghost row.
+  const rows = screen.getAllByTestId(/^chat-member-row-/);
+  assert.equal(rows.length, 2);
+  const upperRow = screen.getByTestId('chat-member-row-local-task-management-sess-upper');
+  const lowerRow = screen.getByTestId('chat-member-row-local-task-management-new');
+  assert.equal(screen.queryByTestId('chat-member-row-local-legacy-task-old'), null);
+  assert.equal(lowerRow.getAttribute('data-member-status'), 'idle');
+
+  // Right-click terminal & DM confirm exact case-sensitive IDs and live `new` session preserved.
+  for (const row of [upperRow, lowerRow]) {
+    fireEvent.contextMenu(row, { clientX: 180, clientY: 160 });
+    fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+    fireEvent.contextMenu(row, { clientX: 180, clientY: 180 });
+    fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '发起单聊' }));
+  }
+
+  assert.deepEqual(
+    onOpenTerminal.mock.calls.map((c) => [c[0]?.agentId, c[0]?.sessionId, c[0]?.provider]),
+    [
+      ['qa-A', 'sess-upper', 'codex'],
+      ['qa-a', 'new', 'codex'],
+    ],
+  );
+  assert.deepEqual(
+    onStartDm.mock.calls.map((c) => [c[0]?.toAgentId, c[0]?.toSessionId]),
+    [
+      ['qa-A', 'sess-upper'],
+      ['qa-a', 'new'],
+    ],
+  );
+});
+
+test('v3.5.2 (v3-5-2-drnr round 2): after hydrateMembersWithAgentAvatarIndex, authoritative (provider, sessionId) strictly outranks busy stale/mismatched snapshots across all 3 hydration paths and pre-bind empty sessions', () => {
+  const boundAvatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'qa-a',
+      nodeId: 'local',
+      name: '同名测试',
+      sessionId: 'new',
+      role: '后端工程',
+      provider: 'codex',
+      avatarPokemonId: 4,
+      level: 11,
+      alive: true,
+      busy: false,
+    },
+  ]);
+
+  const currentBoundRow = makeMember({
+    memberId: 'local:lab:new',
+    nodeId: 'local',
+    nodeName: 'MacBook Air',
+    taskId: 'lab',
+    taskTitle: 'Lab 项目',
+    role: 'member',
+    agentId: 'qa-a',
+    agentRole: '后端工程',
+    avatarPokemonId: 4,
+    sessionId: 'new',
+    sessionLabel: '同名测试',
+    provider: 'codex',
+    alive: true,
+    busy: false,
+    repos: [],
+  });
+
+  const scenarios: Array<{ label: string; rawMembers: GroupMemberRecord[] }> = [
+    {
+      label: '1. agentless busy row matching sessionId=new but mismatched provider=agy / taskId=legacy',
+      rawMembers: [
+        makeMember({
+          memberId: 'local:legacy:new',
+          nodeId: 'local',
+          nodeName: 'MacBook Air',
+          taskId: 'legacy',
+          taskTitle: '历史项目',
+          role: 'member',
+          sessionId: 'new',
+          sessionLabel: '同名测试',
+          provider: 'agy',
+          alive: true,
+          busy: true,
+          repos: [],
+        }),
+        currentBoundRow,
+      ],
+    },
+    {
+      label: '2. agentless busy row with old sessionId and taskId=qa-a alongside offline old snapshot',
+      rawMembers: [
+        makeMember({
+          memberId: 'local:qa-a:old',
+          nodeId: 'local',
+          nodeName: 'MacBook Air',
+          taskId: 'qa-a',
+          taskTitle: '同名测试',
+          role: 'member',
+          sessionId: 'old',
+          sessionLabel: '同名测试',
+          provider: 'agy',
+          alive: true,
+          busy: true,
+          repos: [],
+        }),
+        makeMember({
+          memberId: 'local:qa-a:old',
+          nodeId: 'local',
+          nodeName: 'MacBook Air',
+          taskId: 'qa-a',
+          taskTitle: '同名测试',
+          role: 'member',
+          agentId: 'qa-a',
+          sessionId: 'old',
+          sessionLabel: '同名测试',
+          provider: 'agy',
+          alive: false,
+          busy: false,
+          repos: [],
+        }),
+        currentBoundRow,
+      ],
+    },
+    {
+      label: '3. explicit qa-a busy row with stale sessionId=old and provider=agy',
+      rawMembers: [
+        makeMember({
+          memberId: 'local:lab:old',
+          nodeId: 'local',
+          nodeName: 'MacBook Air',
+          taskId: 'lab',
+          taskTitle: 'Lab 项目',
+          role: 'member',
+          agentId: 'qa-a',
+          sessionId: 'old',
+          sessionLabel: '同名测试',
+          provider: 'agy',
+          alive: true,
+          busy: true,
+          repos: [],
+        }),
+        currentBoundRow,
+      ],
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const hydrated = hydrateMembersWithAgentAvatarIndex(scenario.rawMembers, boundAvatarIndex);
+    const onStartDm = vi.fn(
+      async (_target: { toAgentId?: string; toMemberId?: string; toSessionId?: string; toNodeId?: string }) => null,
+    );
+    const onOpenTerminal = vi.fn();
+
+    const view = render(
+      <GroupChatMembersSidebar
+        activeChannel={makeMainGroupChannel()}
+        members={hydrated}
+        unassignedTasks={[]}
+        nodes={SAMPLE_NODES}
+        agentAvatarIndex={boundAvatarIndex}
+        isLoading={false}
+        onStartDm={onStartDm}
+        onOpenTerminal={onOpenTerminal}
+        onFocusTask={vi.fn()}
+      />,
+    );
+
+    const rows = screen.getAllByTestId(/^chat-member-row-/);
+    assert.equal(rows.length, 1, scenario.label);
+    const row = rows[0]!;
+    fireEvent.contextMenu(row, { clientX: 180, clientY: 160 });
+    fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+    fireEvent.contextMenu(row, { clientX: 180, clientY: 180 });
+    fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '发起单聊' }));
+
+    assert.deepEqual(
+      [onOpenTerminal.mock.calls[0]?.[0]?.sessionId, onOpenTerminal.mock.calls[0]?.[0]?.provider, onOpenTerminal.mock.calls[0]?.[0]?.taskId],
+      ['new', 'codex', 'lab'],
+      scenario.label,
+    );
+    assert.deepEqual(
+      [onStartDm.mock.calls[0]?.[0]?.toAgentId, onStartDm.mock.calls[0]?.[0]?.toMemberId, onStartDm.mock.calls[0]?.[0]?.toSessionId],
+      ['qa-a', 'local:lab:new', 'new'],
+      scenario.label,
+    );
+    view.unmount();
+  }
+
+  // 4. Pre-binding empty session after engine switch (`authMeta.sessionId === null`, `provider === 'codex'`):
+  // stale busy AGY `old` row must NOT overwrite the empty-session Codex row.
+  const preBindAvatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'qa-a',
+      nodeId: 'local',
+      name: '同名测试',
+      sessionId: null,
+      role: '后端工程',
+      provider: 'codex',
+      avatarPokemonId: 4,
+      level: 11,
+      alive: false,
+      busy: false,
+    },
+  ]);
+  const preBindHydrated = hydrateMembersWithAgentAvatarIndex(
+    [
+      makeMember({
+        memberId: 'local:lab:old',
+        nodeId: 'local',
+        nodeName: 'MacBook Air',
+        taskId: 'lab',
+        taskTitle: 'Lab 项目',
+        role: 'member',
+        agentId: 'qa-a',
+        sessionId: 'old',
+        sessionLabel: '同名测试',
+        provider: 'agy',
+        alive: true,
+        busy: true,
+        repos: [],
+      }),
+      makeMember({
+        memberId: 'local:lab',
+        nodeId: 'local',
+        nodeName: 'MacBook Air',
+        taskId: 'lab',
+        taskTitle: 'Lab 项目',
+        role: 'member',
+        agentId: 'qa-a',
+        sessionId: null,
+        sessionLabel: '同名测试',
+        provider: 'codex',
+        alive: false,
+        busy: false,
+        repos: [],
+      }),
+    ],
+    preBindAvatarIndex,
+  );
+
+  const onPreBindDm = vi.fn(
+    async (_target: { toAgentId?: string; toMemberId?: string; toSessionId?: string; toNodeId?: string }) => null,
+  );
+  const onPreBindTerm = vi.fn();
+  render(
+    <GroupChatMembersSidebar
+      activeChannel={makeMainGroupChannel()}
+      members={preBindHydrated}
+      unassignedTasks={[]}
+      nodes={SAMPLE_NODES}
+      agentAvatarIndex={preBindAvatarIndex}
+      isLoading={false}
+      onStartDm={onPreBindDm}
+      onOpenTerminal={onPreBindTerm}
+      onFocusTask={vi.fn()}
+    />,
+  );
+  const preBindRows = screen.getAllByTestId(/^chat-member-row-/);
+  assert.equal(preBindRows.length, 1);
+  fireEvent.contextMenu(preBindRows[0]!, { clientX: 180, clientY: 160 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+  fireEvent.contextMenu(preBindRows[0]!, { clientX: 180, clientY: 180 });
+  fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '发起单聊' }));
+  assert.deepEqual(
+    [onPreBindTerm.mock.calls[0]?.[0]?.sessionId, onPreBindTerm.mock.calls[0]?.[0]?.provider, onPreBindTerm.mock.calls[0]?.[0]?.taskId],
+    [null, 'codex', 'lab'],
+  );
+  assert.deepEqual(
+    [onPreBindDm.mock.calls[0]?.[0]?.toAgentId, onPreBindDm.mock.calls[0]?.[0]?.toMemberId, onPreBindDm.mock.calls[0]?.[0]?.toSessionId],
+    ['qa-a', 'agent:local:qa-a', undefined],
+  );
+});
+
+test('v3.5.2 (v3-5-2-drnr solo stale row): reconciles targets and respects explicit alive=true / alive=false / omitted alive + offline node priority', () => {
+  const cases: Array<{
+    label: string;
+    authSessionId: string | null;
+    authAlive?: boolean;
+    authBusy?: boolean;
+    nodeId?: string;
+    nodes?: GroupMemberNodeStatus[];
+    expectedStatus: 'busy' | 'idle' | 'offline';
+    expectDormantText?: boolean;
+  }> = [
+    {
+      label: 'omitted alive (unbound null) -> fallback item.alive=true, clear stale busy -> idle',
+      authSessionId: null,
+      expectedStatus: 'idle',
+    },
+    {
+      label: 'omitted alive (bound new) -> fallback item.alive=true, clear stale busy -> idle',
+      authSessionId: 'new',
+      expectedStatus: 'idle',
+    },
+    {
+      label: 'explicit alive=false, busy=false (unbound null) -> dormant (offline + 休眠)',
+      authSessionId: null,
+      authAlive: false,
+      authBusy: false,
+      expectedStatus: 'offline',
+      expectDormantText: true,
+    },
+    {
+      label: 'explicit alive=false, busy=false (bound new) -> dormant (offline + 休眠)',
+      authSessionId: 'new',
+      authAlive: false,
+      authBusy: false,
+      expectedStatus: 'offline',
+      expectDormantText: true,
+    },
+    {
+      label: 'explicit alive=true, busy=false (bound new) -> idle',
+      authSessionId: 'new',
+      authAlive: true,
+      authBusy: false,
+      expectedStatus: 'idle',
+    },
+    {
+      label: 'explicit alive=true, busy=true (bound new) -> busy (with avatar dot, no 输入中…)',
+      authSessionId: 'new',
+      authAlive: true,
+      authBusy: true,
+      expectedStatus: 'busy',
+    },
+    {
+      label: 'offline remote node always wins over explicit alive=true, busy=true',
+      authSessionId: 'new',
+      authAlive: true,
+      authBusy: true,
+      nodeId: 'node-win',
+      nodes: [
+        SAMPLE_NODES[0]!,
+        { ...SAMPLE_NODES[1]!, reachable: false },
+      ],
+      expectedStatus: 'offline',
+    },
+  ];
+
+  for (const tc of cases) {
+    const nodeId = tc.nodeId ?? 'local';
+    const meta = buildAgentAvatarIndex([
+      {
+        id: 'qa-a',
+        name: '同名',
+        nodeId,
+        provider: 'codex',
+        sessionId: tc.authSessionId,
+        ...(tc.authAlive !== undefined ? { alive: tc.authAlive } : {}),
+        ...(tc.authBusy !== undefined ? { busy: tc.authBusy } : {}),
+        projects: [{ projectId: 'lab', projectTitle: '实验' }],
+      },
+    ]);
+    const staleOnly = hydrateMembersWithAgentAvatarIndex(
+      [
+        makeMember({
+          memberId: `${nodeId}:lab:old`,
+          nodeId,
+          nodeName: nodeId === 'local' ? 'MacBook Air' : 'Win工作机',
+          taskId: 'lab',
+          taskTitle: '实验',
+          role: 'member',
+          agentId: 'qa-a',
+          agentRole: '项目验收',
+          sessionId: 'old',
+          sessionLabel: '同名',
+          provider: 'agy',
+          alive: true,
+          busy: true,
+          repos: [],
+        }),
+      ],
+      meta,
+    );
+
+    const onStartDm = vi.fn(
+      async (_target: { toAgentId?: string; toMemberId?: string; toSessionId?: string; toTaskId?: string }) => null,
+    );
+    const onOpenTerminal = vi.fn();
+
+    const view = render(
+      <GroupChatMembersSidebar
+        activeChannel={makeMainGroupChannel()}
+        members={staleOnly}
+        unassignedTasks={[]}
+        nodes={tc.nodes ?? SAMPLE_NODES}
+        agentAvatarIndex={meta}
+        isLoading={false}
+        onStartDm={onStartDm}
+        onOpenTerminal={onOpenTerminal}
+        onFocusTask={vi.fn()}
+      />,
+    );
+
+    const rows = screen.getAllByTestId(/^chat-member-row-/);
+    assert.equal(rows.length, 1, tc.label);
+    const row = rows[0]!;
+    assert.equal(row.getAttribute('data-member-status'), tc.expectedStatus, tc.label);
+    assert.equal(row.textContent?.includes('输入中'), false, tc.label);
+    if (tc.expectDormantText) {
+      assert.equal(row.textContent?.includes('休眠'), true, tc.label);
+    }
+    if (tc.expectedStatus === 'busy') {
+      assert.ok(row.querySelector('[data-avatar-status="busy"]'), tc.label);
+    } else {
+      assert.equal(row.querySelector('[data-avatar-status="busy"]'), null, tc.label);
+    }
+
+    if (nodeId === 'local') {
+      fireEvent.contextMenu(row, { clientX: 200, clientY: 160 });
+      fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '打开终端' }));
+      fireEvent.contextMenu(row, { clientX: 200, clientY: 180 });
+      fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByRole('menuitem', { name: '发起单聊' }));
+
+      const expectedMemberId = tc.authSessionId ? `${nodeId}:lab:${tc.authSessionId}` : `agent:${nodeId}:qa-a`;
+      const t = onOpenTerminal.mock.calls[0]?.[0];
+      const d = onStartDm.mock.calls[0]?.[0];
+      assert.deepEqual(
+        [t?.agentId, t?.sessionId, t?.provider, t?.taskId, t?.memberId],
+        ['qa-a', tc.authSessionId, 'codex', 'lab', expectedMemberId],
+        tc.label,
+      );
+      assert.deepEqual(
+        [d?.toAgentId, d?.toSessionId, d?.toTaskId, d?.toMemberId],
+        ['qa-a', tc.authSessionId ?? undefined, 'lab', expectedMemberId],
+        tc.label,
+      );
+    }
+    view.unmount();
+  }
 });

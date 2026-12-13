@@ -893,6 +893,190 @@ test('AgentsProvider auto-refreshes when friday:agents-changed event fires', asy
   });
 });
 
+test('v3.5.2: AgentsProvider drops out-of-order stale refreshAgents response so old AGY roster never overwrites newer Codex state', async () => {
+  const staleAgent: AgentRecord = {
+    ...SAMPLE_AGENTS[1]!,
+    provider: 'agy',
+    sessionId: 'old-agy',
+  };
+  const freshAgent: AgentRecord = {
+    ...SAMPLE_AGENTS[1]!,
+    provider: 'codex',
+    sessionId: 'new-codex',
+  };
+
+  let callIndex = 0;
+  let releaseHeldStale: ((res: Response) => void) | null = null;
+  mockAgentsList.mockImplementation(async () => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      return makeJsonResponse({ agents: [SAMPLE_AGENTS[0]!, staleAgent] });
+    }
+    if (callIndex === 2) {
+      return new Promise<Response>((resolve) => {
+        releaseHeldStale = resolve;
+      });
+    }
+    return makeJsonResponse({ agents: [SAMPLE_AGENTS[0]!, freshAgent] });
+  });
+
+  function ProbeAgentState() {
+    const { agents } = useAgents();
+    const target = agents.find((a) => a.id === staleAgent.id);
+    return (
+      <div data-testid="race-probe-state">
+        {target ? `${target.provider}/${target.sessionId ?? ''}` : 'missing'}
+      </div>
+    );
+  }
+
+  render(
+    <AgentsProvider>
+      <ProbeAgentState />
+    </AgentsProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('race-probe-state').textContent, 'agy/old-agy');
+  });
+
+  // Trigger held request #2 (unrelated invalidation while server still had old AGY).
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('friday:agents-changed', { detail: { agentId: 'other-agent' } }));
+  });
+  await waitFor(() => {
+    assert.ok(releaseHeldStale !== null);
+  });
+
+  // Trigger newer request #3 (after engine switch to Codex) -> resolves FIRST!
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent('friday:agents-changed', {
+        detail: {
+          nodeId: 'local',
+          agentId: staleAgent.id,
+          provider: 'codex',
+          sessionId: 'new-codex',
+          previousSessionId: 'old-agy',
+        },
+      }),
+    );
+  });
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('race-probe-state').textContent, 'codex/new-codex');
+  });
+
+  // Release held stale request #2 late -> MUST be dropped so roster stays on `codex/new-codex`!
+  await act(async () => {
+    releaseHeldStale?.(makeJsonResponse({ agents: [SAMPLE_AGENTS[0]!, staleAgent] }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(screen.getByTestId('race-probe-state').textContent, 'codex/new-codex');
+});
+
+test('v3.5.2: in-flight refreshAgents merges another member progression update without losing switched session or sticking isLoading=true', async () => {
+  const agentA: AgentRecord = {
+    ...SAMPLE_AGENTS[0]!,
+    exp: 100,
+  };
+  const agentB: AgentRecord = {
+    ...SAMPLE_AGENTS[1]!,
+    provider: 'agy',
+    sessionId: 'old-agy',
+  };
+
+  let releaseRefresh: ((res: Response) => void) | null = null;
+  const capturedBox: { current: ReturnType<typeof useAgents> | null } = { current: null };
+
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: [agentA, agentB] }));
+
+  function Probe({ onCtx }: { onCtx: (val: ReturnType<typeof useAgents>) => void }) {
+    const val = useAgents();
+    useEffect(() => {
+      onCtx(val);
+    });
+    return null;
+  }
+
+  render(
+    <AgentsProvider>
+      <Probe
+        onCtx={(val) => {
+          capturedBox.current = val;
+        }}
+      />
+    </AgentsProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(capturedBox.current?.agents.some((item) => item.id === agentB.id));
+    assert.equal(capturedBox.current?.isLoading, false);
+  });
+
+  mockAgentsList.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        releaseRefresh = resolve;
+      }),
+  );
+
+  let refreshPromise: Promise<AgentRecord[]> | null = null;
+  await act(async () => {
+    refreshPromise = capturedBox.current!.refreshAgents();
+  });
+
+  // While full roster refresh is in flight:
+  // 1) Agent A gains exp=732;
+  // 2) A late progression push for the SAME switching agent B arrives carrying stale `sessionId: 'old-agy'` + exp=888.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent('friday:agent-progression-updated', {
+        detail: { nodeId: agentA.nodeId, agentId: agentA.id, exp: 732 },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent('friday:agent-progression-updated', {
+        detail: { nodeId: agentB.nodeId, agentId: agentB.id, sessionId: 'old-agy', exp: 888 },
+      }),
+    );
+  });
+
+  // Full roster refresh returns with old exp for A and switched Codex session for B.
+  await act(async () => {
+    releaseRefresh?.(
+      makeJsonResponse({
+        agents: [agentA, { ...agentB, provider: 'codex', sessionId: 'new-codex', exp: 500 }],
+      }),
+    );
+    await refreshPromise;
+  });
+
+  assert.equal(capturedBox.current!.isLoading, false);
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentA.id)?.exp, 732);
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentB.id)?.provider, 'codex');
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentB.id)?.sessionId, 'new-codex');
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentB.id)?.exp, 888);
+
+  // Even AFTER refresh completes, late progression frames for B carrying stale `old-agy` or `null`
+  // MUST update progression fields ONLY and NEVER overwrite `sessionId: 'new-codex'`.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent('friday:agent-progression-updated', {
+        detail: { nodeId: agentB.nodeId, agentId: agentB.id, sessionId: 'old-agy', exp: 910 },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent('friday:agent-progression-updated', {
+        detail: { nodeId: agentB.nodeId, agentId: agentB.id, sessionId: null, exp: 920 },
+      }),
+    );
+  });
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentB.id)?.provider, 'codex');
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentB.id)?.sessionId, 'new-codex');
+  assert.equal(capturedBox.current!.agents.find((item) => item.id === agentB.id)?.exp, 920);
+});
+
 test('TeamBoard renders minimalist single-row toolbar, department/role headers without empty banners, and slimmed agent cards', async () => {
   mockBusySessionIds = new Set(['sess-fe']);
   const enrichedAgents: AgentRecord[] = [

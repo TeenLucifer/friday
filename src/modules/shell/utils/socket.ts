@@ -5,6 +5,7 @@ type ShellInitMessage = {
   projectPath: string;
   sessionId: string | null;
   terminalId?: string;
+  agentId?: string;
   hasSession: boolean;
   provider: string;
   cols: number;

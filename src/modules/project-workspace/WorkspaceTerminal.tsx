@@ -16,6 +16,7 @@ type WorkspaceTerminalProps = {
   newSessionTrigger: number;
   initialTerminalId?: string;
   nodeId?: string;
+  agentId?: string;
   initialProvider?: LLMProvider;
   isPlainShell?: boolean;
   command?: string | null;
@@ -34,6 +35,7 @@ export default function WorkspaceTerminal({
   newSessionTrigger,
   initialTerminalId,
   nodeId,
+  agentId,
   initialProvider,
   isPlainShell = false,
   command = null,
@@ -93,6 +95,7 @@ export default function WorkspaceTerminal({
           session={isPlainShell ? null : session}
           terminalId={terminalId}
           nodeId={nodeId}
+          agentId={isPlainShell ? undefined : agentId}
           provider={isPlainShell ? undefined : (resolvedSessionProvider ?? provider)}
           command={command}
           isPlainShell={isPlainShell}

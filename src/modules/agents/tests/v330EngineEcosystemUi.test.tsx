@@ -120,6 +120,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
 });
 
 const {
+  __resetAvailableProvidersCacheForTests,
   AgentCreateModal,
   AgentDetailDrawer,
   AgentsProvider,
@@ -163,6 +164,7 @@ const FULL_PROBES: ProviderInstallProbe[] = [
 ];
 
 beforeEach(() => {
+  __resetAvailableProvidersCacheForTests();
   setCurrentSelfPeerId('node-mac');
   mockNodesState = [
     { id: 'node-mac', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
@@ -1164,5 +1166,115 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
     expect((screen.getByTestId('switch-provider-option-claude') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId('switch-provider-option-codex').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  test('v3.5.2 AgentSwitchProviderModal: per-node cache renders engines & dropdowns immediately on reopen while silently refreshing in background, isolates nodes, and keeps manual refresh explicit guard', async () => {
+    const bgRefreshHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    const manualRefreshHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let macCallCount = 0;
+
+    const initialMacPayload = {
+      success: true,
+      data: {
+        probedAt: '2026-12-13T15:50:00.000Z',
+        cached: false,
+        providers: [
+          { provider: 'agy', installed: true, supportsManagedAgent: true, models: [] },
+          {
+            provider: 'claude',
+            installed: true,
+            supportsManagedAgent: true,
+            models: [{ id: 'claude-sonnet', label: 'Claude Sonnet', supportedReasoningEfforts: ['high'] }],
+          },
+          {
+            provider: 'codex',
+            installed: true,
+            supportsManagedAgent: true,
+            models: [{ id: 'gpt-5.4', label: 'GPT-5.4', supportedReasoningEfforts: ['medium'] }],
+          },
+          { provider: 'opencode', installed: false, supportsManagedAgent: true, models: [] },
+          { provider: 'pi', installed: false, supportsManagedAgent: true, models: [] },
+          { provider: 'gemini', installed: false, supportsManagedAgent: true, models: [] },
+        ],
+      },
+    };
+
+    const refreshedMacPayload = {
+      success: true,
+      data: {
+        probedAt: '2026-12-13T15:51:00.000Z',
+        cached: false,
+        providers: initialMacPayload.data.providers.map((p) =>
+          p.provider === 'opencode' ? { ...p, installed: true } : p,
+        ),
+      },
+    };
+
+    mockProvidersAvailable.mockImplementation(async (nodeId?: string, opts?: { refresh?: boolean }) => {
+      if (nodeId === 'node-win') {
+        // Never resolves immediately so we can assert node-win does NOT inherit node-mac cache!
+        return new Promise<Response>(() => {});
+      }
+      macCallCount += 1;
+      if (macCallCount === 1) {
+        return jsonResponse(initialMacPayload);
+      }
+      if (macCallCount === 2 && !opts?.refresh) {
+        return new Promise<Response>((resolve) => {
+          bgRefreshHolder.resolve = resolve;
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        manualRefreshHolder.resolve = resolve;
+      });
+    });
+
+    const agentMac = makeAgent({ id: 'agent-cache', nodeId: 'node-mac', provider: 'agy' });
+    const first = render(<AgentSwitchProviderModal open agent={agentMac} onClose={vi.fn()} />);
+
+    // 1. First open populates cache on `node-mac`.
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(macCallCount).toBe(1);
+    first.unmount();
+
+    // 2. Second open on `node-mac` hits cache -> engines, model dropdown & submit are IMMEDIATELY enabled (zero `检测中…`),
+    // while background silent refresh is still pending!
+    const second = render(<AgentSwitchProviderModal open agent={agentMac} onClose={vi.fn()} />);
+    expect(macCallCount).toBe(2);
+    expect(screen.getByTestId('switch-provider-option-claude').getAttribute('aria-pressed')).toBe('true');
+    expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByTestId('switch-provider-model-select').textContent).not.toContain('检测中…');
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('switch-provider-option-opencode') as HTMLButtonElement).disabled).toBe(true);
+
+    // Background silent refresh resolves -> newly installed `opencode` becomes enabled without disrupting selection.
+    bgRefreshHolder.resolve?.(jsonResponse(refreshedMacPayload));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-option-opencode') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.getByTestId('switch-provider-option-claude').getAttribute('aria-pressed')).toBe('true');
+
+    // 3. Clicking manual refresh icon STILL enforces explicit probe guard (disables submit + shows `检测中…`)!
+    fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId('switch-provider-model-select').textContent).toContain('检测中…');
+    manualRefreshHolder.resolve?.(jsonResponse(refreshedMacPayload));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    second.unmount();
+
+    // 4. Opening on a DIFFERENT node (`node-win`) MUST NOT reuse `node-mac`'s cache.
+    render(
+      <AgentSwitchProviderModal
+        open
+        agent={makeAgent({ id: 'agent-win', nodeId: 'node-win', provider: 'agy' })}
+        onClose={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId('switch-provider-model-select').textContent).toContain('检测中…');
   });
 });

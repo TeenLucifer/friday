@@ -12,8 +12,11 @@ import { createAgentsRouter } from '@/modules/agents/agents.routes.js';
 import { createAgentsService } from '@/modules/agents/agents.service.js';
 import {
   createAdapterHandoffDigestExtractor,
+  extractHandoffDigest,
   HANDOFF_END_MARKER,
   HANDOFF_START_MARKER,
+  hasRawConversationRecords,
+  parseProviderTranscriptTurns,
 } from '@/modules/agents/services/handoff-extractor.service.js';
 import { isManagedRulesMirrorContent } from '@/modules/agents/services/rules-sync.service.js';
 import {
@@ -543,6 +546,527 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       db.close();
       await fs.rm(root, { recursive: true, force: true });
       await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v3.5.2 Track A: real AGY transcript parsing, empty-extraction hard warning & raw fallback', () => {
+  it('parses real AGY USER_INPUT / PLANNER_RESPONSE JSONL, strips wrappers & pure thinking/tool_calls steps, and cleans Codex environment_context', async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-agy-transcript-'));
+    try {
+      const sessionId = 'agy-real-sess-001';
+      const transcriptDir = path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs');
+      await fs.mkdir(transcriptDir, { recursive: true });
+      const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
+
+      const realAgyLines = [
+        JSON.stringify({
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:00Z',
+          content: [
+            '<USER_REQUEST>',
+            '[项目群新消息 · Agent 任务管理系统 · 项目群 (project:abc) · 共 1 条] 请审阅以下项目群消息（唤醒规则：正文手打 @名字 仅作展示）',
+            '项目目录：`/Users/dev/workbench/tasks/task-management` · 关联仓库：`friday`',
+            '本群成员结构化 ID（写入 mentions 数组才唤醒）：阿尔宙斯=`agent:node-1:friday-high`',
+            '- [15:00] [阿尔宙斯] 请修复 AGY 历史会话交接提取问题',
+            '</USER_REQUEST>',
+            '<ADDITIONAL_METADATA>',
+            'The current local time is: 2026-12-13T15:00:00+08:00.',
+            '</ADDITIONAL_METADATA>',
+            '<USER_SETTINGS_CHANGE>should_not_leak</USER_SETTINGS_CHANGE>',
+          ].join('\n'),
+        }),
+        // Pure thinking + tool_calls step (no content, no response) -> MUST be skipped
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:02Z',
+          thinking: 'HIDDEN_THINKING_ONLY_STEP',
+          tool_calls: [{ name: 'read_file', args: { Path: '"server/handoff.ts"' } }],
+        }),
+        // GENERIC raw tool output -> MUST be skipped
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:03Z',
+          content: 'RAW_GENERIC_STDOUT_DUMP_MUST_NOT_APPEAR',
+        }),
+        // CHECKPOINT compaction -> MUST be skipped
+        JSON.stringify({
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:04Z',
+          content: 'RAW_CHECKPOINT_DUMP_MUST_NOT_APPEAR',
+        }),
+        // SYSTEM_MESSAGE -> MUST be skipped
+        JSON.stringify({
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:05Z',
+          content: 'RAW_SYSTEM_MESSAGE_MUST_NOT_APPEAR',
+        }),
+        // ERROR_MESSAGE -> MUST be skipped
+        JSON.stringify({
+          step_index: 5,
+          source: 'SYSTEM',
+          type: 'ERROR_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:06Z',
+          error: 'HTTP 503 transient',
+        }),
+        // Valid PLANNER_RESPONSE with `content` + `thinking` + `tool_calls`
+        JSON.stringify({
+          step_index: 6,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:00:08Z',
+          thinking: 'SECRET_ASSISTANT_THOUGHT_MUST_DROP',
+          content: '已定位到 AGY transcript.jsonl 使用 USER_INPUT 与 PLANNER_RESPONSE 结构，正在补齐解析器。',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm run typecheck"' } }],
+        }),
+        // Second user input without wake header
+        JSON.stringify({
+          step_index: 7,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-13T07:01:00Z',
+          content: '<USER_REQUEST>\n顺便确认一下 response 字段兼容性\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>',
+        }),
+        // Valid PLANNER_RESPONSE using `response` field instead of `content`
+        JSON.stringify({
+          step_index: 8,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:01:05Z',
+          response: '已兼容 content 与 response 两个字段，并跳过纯工具调用步骤。',
+        }),
+        // PLANNER_RESPONSE with empty-string `content` must fall back to `response`
+        JSON.stringify({
+          step_index: 9,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:01:06Z',
+          content: '',
+          response: '空串回退正文',
+        }),
+        // PLANNER_RESPONSE with null `content` must fall back to `response`
+        JSON.stringify({
+          step_index: 10,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:01:07Z',
+          content: null,
+          response: '空值回退正文',
+        }),
+        // PLANNER_RESPONSE where BOTH `content` and `response` have text must keep ONLY `content`
+        JSON.stringify({
+          step_index: 11,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-13T07:01:08Z',
+          content: '主内容优先保留',
+          response: 'SECONDARY_RESPONSE_MUST_NOT_LEAK',
+        }),
+      ].join('\n');
+
+      await fs.writeFile(transcriptPath, `${realAgyLines}\n`, 'utf8');
+
+      const digest = await extractHandoffDigest({
+        agentId: 'utopia-miniprogram-pm',
+        agentName: '梦幻',
+        fromProvider: 'agy',
+        targetProvider: 'claude',
+        sessionId,
+        homeDir: fakeHome,
+        env: {},
+      });
+
+      assert.equal(digest.sourceTranscriptPath, transcriptPath);
+      assert.equal(digest.extractionWarning, null);
+      assert.equal(digest.rawConversationDetected, true);
+      assert.equal(digest.totalTurnsParsed, 4);
+      assert.equal(digest.turnsExtracted, 4);
+
+      assert.ok(digest.markdown.includes('请修复 AGY 历史会话交接提取问题'));
+      assert.ok(digest.markdown.includes('已定位到 AGY transcript.jsonl 使用 USER_INPUT 与 PLANNER_RESPONSE 结构'));
+      assert.ok(digest.markdown.includes('顺便确认一下 response 字段兼容性'));
+      assert.ok(digest.markdown.includes('已兼容 content 与 response 两个字段'));
+      assert.ok(digest.markdown.includes('空串回退正文'));
+      assert.ok(digest.markdown.includes('空值回退正文'));
+      assert.ok(digest.markdown.includes('主内容优先保留'));
+      assert.ok(!digest.markdown.includes('SECONDARY_RESPONSE_MUST_NOT_LEAK'));
+      assert.ok(digest.markdown.includes('run_command(npm run typecheck)'));
+      assert.ok(!digest.markdown.includes('<USER_REQUEST>'));
+      assert.ok(!digest.markdown.includes('<ADDITIONAL_METADATA>'));
+      assert.ok(!digest.markdown.includes('should_not_leak'));
+      assert.ok(!digest.markdown.includes('本群成员结构化 ID'));
+      assert.ok(!digest.markdown.includes('HIDDEN_THINKING_ONLY_STEP'));
+      assert.ok(!digest.markdown.includes('SECRET_ASSISTANT_THOUGHT_MUST_DROP'));
+      assert.ok(!digest.markdown.includes('RAW_GENERIC_STDOUT_DUMP_MUST_NOT_APPEAR'));
+      assert.ok(!digest.markdown.includes('RAW_CHECKPOINT_DUMP_MUST_NOT_APPEAR'));
+      assert.ok(!digest.markdown.includes('RAW_SYSTEM_MESSAGE_MUST_NOT_APPEAR'));
+      assert.ok(!digest.markdown.includes('read_file(server/handoff.ts)'), 'Pure tool_calls PLANNER_RESPONSE must be skipped');
+      assert.ok(!digest.markdown.includes('无可用最近对话轮次'));
+
+      // Codex: leading `<environment_context>` user item must be stripped so real user turn becomes Turn 1
+      const codexRaw = [
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '排查 Codex 断连问题' }],
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: '已完成 Codex 断连定位。' }],
+          },
+        }),
+      ].join('\n');
+      const codexTurns = parseProviderTranscriptTurns('codex', codexRaw);
+      assert.equal(codexTurns.length, 2);
+      assert.equal(codexTurns[0].role, 'user');
+      assert.equal(codexTurns[0].text, '排查 Codex 断连问题');
+      assert.equal(codexTurns[1].text, '已完成 Codex 断连定位。');
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('raises hard warning and attaches raw transcript path when non-empty raw conversation yields 0 extracted turns, and includes summary + raw + AGENTS/memory paths on success', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-switch-v352-'));
+    const { db, agentsRepository, tasksRepository } = createTestEnvDb();
+    try {
+      // 1. Metadata-only file must NOT trigger false warning
+      const metaOnly = [
+        JSON.stringify({ type: 'session', version: 3, id: 'pi-meta-only' }),
+        JSON.stringify({ type: 'model_change', model: 'claude-sonnet' }),
+      ].join('\n');
+      assert.equal(hasRawConversationRecords(metaOnly), false);
+
+      // 2. Non-empty raw file with unrecognized conversation records MUST trigger hard warning
+      const unparseableRawPath = path.join(root, 'raw-unrecognized-transcript.jsonl');
+      await fs.writeFile(
+        unparseableRawPath,
+        [
+          JSON.stringify({ type: 'FUTURE_USER_EVENT', prompt: '继续完成发布验收' }),
+          JSON.stringify({ type: 'FUTURE_BOT_EVENT', body: '好的，马上检查' }),
+        ].join('\n'),
+        'utf8',
+      );
+      const failedDigest = await extractHandoffDigest({
+        agentId: 'eng-warn',
+        agentName: '告警测试员',
+        fromProvider: 'agy',
+        targetProvider: 'claude',
+        sessionId: 'sess-unrecognized',
+        transcriptPath: unparseableRawPath,
+      });
+      assert.equal(failedDigest.turnsExtracted, 0);
+      assert.equal(failedDigest.rawConversationDetected, true);
+      assert.ok(failedDigest.extractionWarning, 'Non-empty raw conversation yielding 0 turns must raise extractionWarning');
+      assert.ok(failedDigest.markdown.includes('## 提取告警'));
+      assert.ok(failedDigest.markdown.includes(unparseableRawPath));
+      assert.ok(!failedDigest.markdown.includes('（无可用最近对话轮次。）'));
+
+      // 3. End-to-end switchAgentProvider with empty-extraction warning:
+      // must NOT pretend handoffGenerated=true, must expose warning + raw path, and inject both into silent prompt.
+      const validRawPath = path.join(root, 'raw-valid-agy-transcript.jsonl');
+      await fs.writeFile(
+        validRawPath,
+        [
+          JSON.stringify({
+            type: 'USER_INPUT',
+            created_at: '2026-12-13T07:10:00Z',
+            content: '<USER_REQUEST>\n实现 v3.5.2 交接修复\n</USER_REQUEST>',
+          }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-12-13T07:10:05Z',
+            content: '已修复 AGY 解析器并补齐测试。',
+          }),
+        ].join('\n'),
+        'utf8',
+      );
+
+      const dispatchedPrompts: string[] = [];
+      const service = createAgentsService({
+        workbenchRoot: root,
+        nodeId: 'node-local-test',
+        agentsRepository,
+        tasksRepository,
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        switchFlushDelayMs: 0,
+        isProviderInstalled: () => true,
+        stopManagedPtysForAgent: async () => ({ stoppedCount: 0, ptyKeys: [] }),
+        extractHandoff: async (input) =>
+          extractHandoffDigest({
+            ...input,
+            transcriptPath: input.sessionId === 'sess-broken-schema' ? unparseableRawPath : validRawPath,
+          }),
+        dispatchPty: (input) => {
+          dispatchedPrompts.push(input.prompt);
+          return {
+            status: 'created',
+            ptyKey: `pty-${dispatchedPrompts.length}`,
+            sessionId: `sess-new-${dispatchedPrompts.length}`,
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+      });
+
+      await service.createAgent({
+        id: 'eng-warn',
+        name: '告警测试员',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-broken-schema',
+        skipSessionBootstrap: true,
+      });
+
+      const warnRes = await service.switchAgentProvider('eng-warn', {
+        targetProvider: 'claude',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      assert.ok(warnRes.handoffExtractionWarning);
+      assert.equal(warnRes.switchResult.handoffGenerated, false, 'Empty extraction failure must never pretend success');
+      assert.equal(warnRes.switchResult.handoffExtractionWarning, warnRes.handoffExtractionWarning);
+      assert.equal(warnRes.sourceTranscriptPath, unparseableRawPath);
+      assert.equal(warnRes.switchResult.sourceTranscriptPath, unparseableRawPath);
+      assert.equal(warnRes.wakeDispatched, true);
+      assert.equal(dispatchedPrompts.length, 1);
+      assert.ok(dispatchedPrompts[0].includes('交接摘要提取告警'));
+      assert.ok(dispatchedPrompts[0].includes(unparseableRawPath));
+      assert.ok(dispatchedPrompts[0].includes(path.join(warnRes.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(dispatchedPrompts[0].includes(path.join(warnRes.agent.workspaceDir, 'memory.md')));
+
+      // 4. End-to-end switchAgentProvider on valid AGY transcript:
+      // prompt MUST include handoff summary path + raw transcript path + AGENTS.md + memory.md absolute paths.
+      await service.createAgent({
+        id: 'eng-ok',
+        name: '成功测试员',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-valid-agy',
+        skipSessionBootstrap: true,
+      });
+
+      const okRes = await service.switchAgentProvider('eng-ok', {
+        targetProvider: 'claude',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      assert.equal(okRes.handoffExtractionWarning, null);
+      assert.equal(okRes.switchResult.handoffGenerated, true);
+      assert.equal(okRes.switchResult.handoffTurnCount, 2);
+      assert.equal(okRes.sourceTranscriptPath, validRawPath);
+      assert.ok(okRes.handoffPath);
+      assert.equal(dispatchedPrompts.length, 2);
+      assert.ok(!dispatchedPrompts[1].includes('交接摘要提取告警'));
+      assert.ok(dispatchedPrompts[1].includes(okRes.handoffPath));
+      assert.ok(dispatchedPrompts[1].includes(validRawPath));
+      assert.ok(dispatchedPrompts[1].includes(path.join(okRes.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(dispatchedPrompts[1].includes(path.join(okRes.agent.workspaceDir, 'memory.md')));
+    } finally {
+      db.close();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restores pending_handoff as retryable (attempts=0) when wakeForHandoff hits a busy/typing PTY or aborts before delivery', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-switch-busy-restore-'));
+    const { db, agentsRepository, tasksRepository } = createTestEnvDb();
+    const validRawPath = path.join(root, 'raw-busy-restore-transcript.jsonl');
+    await fs.writeFile(
+      validRawPath,
+      [
+        JSON.stringify({ type: 'USER_INPUT', userInput: { items: [{ text: '继续修单测' }] } }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', plannerResponse: { response: '好的，准备验证。' } }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    let dispatchMode: 'busy' | 'abort-async' = 'busy';
+    let capturedOnAborted: (() => void) | undefined;
+    const service = createAgentsService({
+      workbenchRoot: root,
+      nodeId: 'node-local-test',
+      agentsRepository,
+      tasksRepository,
+      broadcast: () => undefined,
+      listAllPtySnapshots: () => [],
+      switchFlushDelayMs: 0,
+      isProviderInstalled: () => true,
+      stopManagedPtysForAgent: async () => ({ stoppedCount: 0, ptyKeys: [] }),
+      extractHandoff: async (input) =>
+        extractHandoffDigest({
+          ...input,
+          transcriptPath: validRawPath,
+        }),
+      dispatchPty: (input) => {
+        capturedOnAborted = input.onInjectionAborted;
+        return {
+          status: dispatchMode === 'busy' ? 'busy' : 'created',
+          ptyKey: 'existing-typing-pty',
+          sessionId: null,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+    });
+
+    try {
+      await service.createAgent({
+        id: 'eng-busy-restore',
+        name: '打字保护员',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-busy-restore',
+        skipSessionBootstrap: true,
+      });
+
+      const res = await service.switchAgentProvider('eng-busy-restore', {
+        targetProvider: 'codex',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      assert.equal(res.wakeDispatched, false);
+      assert.ok(res.handoffPath);
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-busy-restore'), {
+        pendingHandoffPath: res.handoffPath,
+        pendingHandoffAttempts: 0,
+      });
+
+      // Async pre-delivery abort (created -> PTY exits/hibernates/restarts before writing) also restores pending_handoff
+      dispatchMode = 'abort-async';
+      await service.createAgent({
+        id: 'eng-async-abort',
+        name: '异步恢复员',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-async-abort',
+        skipSessionBootstrap: true,
+      });
+      const asyncRes = await service.switchAgentProvider('eng-async-abort', {
+        targetProvider: 'codex',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      assert.equal(asyncRes.wakeDispatched, true);
+      assert.ok(asyncRes.handoffPath);
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-async-abort'), {
+        pendingHandoffPath: null,
+        pendingHandoffAttempts: 1,
+      });
+      assert.equal(typeof capturedOnAborted, 'function');
+      capturedOnAborted?.();
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-async-abort'), {
+        pendingHandoffPath: asyncRes.handoffPath,
+        pendingHandoffAttempts: 0,
+      });
+
+      // Late abort from an older switch batch MUST NOT overwrite a newer switch batch (even back to the same provider)
+      await service.createAgent({
+        id: 'eng-batch-pin',
+        name: '批次隔离员',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-batch-1',
+        skipSessionBootstrap: true,
+      });
+      const batch1Res = await service.switchAgentProvider('eng-batch-pin', {
+        targetProvider: 'codex',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      const staleBatch1Abort = capturedOnAborted;
+      assert.ok(batch1Res.handoffPath);
+
+      // Case A: Newer switch batch has NO extractable summary (claude -> codex with sessionId=null):
+      // stale abort from batch 1 MUST NOT resurrect batch 1's old handoff!
+      await service.switchAgentProvider('eng-batch-pin', {
+        targetProvider: 'claude',
+        generateHandoff: false,
+        wakeForHandoff: false,
+      });
+      const batchNoSummaryRes = await service.switchAgentProvider('eng-batch-pin', {
+        targetProvider: 'codex',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      assert.equal(batchNoSummaryRes.handoffPath, null);
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-batch-pin'), {
+        pendingHandoffPath: null,
+        pendingHandoffAttempts: 0,
+      });
+      staleBatch1Abort?.();
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-batch-pin'), {
+        pendingHandoffPath: null,
+        pendingHandoffAttempts: 0,
+      });
+
+      // Case B: Newer switch batch HAS a new extractable summary (claude with session -> codex):
+      // stale abort from batch 1 MUST NOT overwrite or alter batch 3's new handoff state!
+      await service.switchAgentProvider('eng-batch-pin', {
+        targetProvider: 'claude',
+        generateHandoff: false,
+        wakeForHandoff: false,
+      });
+      agentsRepository.updateAgent('eng-batch-pin', {
+        sessionId: 'sess-batch-2',
+        updatedAt: new Date().toISOString(),
+      });
+      const batch3Res = await service.switchAgentProvider('eng-batch-pin', {
+        targetProvider: 'codex',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+      assert.ok(batch3Res.handoffPath);
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-batch-pin'), {
+        pendingHandoffPath: null,
+        pendingHandoffAttempts: 1,
+      });
+      staleBatch1Abort?.();
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-batch-pin'), {
+        pendingHandoffPath: null,
+        pendingHandoffAttempts: 1,
+      });
+      assert.notEqual(batch1Res.handoffPath, batch3Res.handoffPath);
+    } finally {
+      db.close();
+      await fs.rm(root, { recursive: true, force: true });
     }
   });
 });

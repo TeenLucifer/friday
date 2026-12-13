@@ -46,6 +46,8 @@ vi.mock('@/shared/api', () => ({
     getFiles: vi.fn(),
     browseFilesystem: vi.fn(),
   },
+  getFreshAgentsSnapshot: () => [],
+  subscribeAgentsSnapshot: () => () => undefined,
 }));
 
 vi.mock('@/modules/nodes', () => ({

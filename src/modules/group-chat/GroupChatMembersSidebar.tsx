@@ -15,6 +15,7 @@ import {
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
+  type AuthoritativeAgentMeta,
 } from '@/modules/group-chat/agentAvatarIndex';
 import {
   formatOwnerDisplayName,
@@ -463,38 +464,146 @@ function resolveNodePlatformBadge(
   return formatPlatformBadge(undefined, isRemote);
 }
 
-function memberPriorityScore(item: SessionMemberItem): number {
+function hasExplicitAuthoritativeBinding(
+  authMeta: AuthoritativeAgentMeta | null | undefined,
+): boolean {
+  if (!authMeta) return false;
+  return Boolean(authMeta.sessionId?.trim() || authMeta.provider?.trim());
+}
+
+function matchesAuthoritativeBinding(
+  item: SessionMemberItem,
+  authMeta: AuthoritativeAgentMeta | null | undefined,
+): boolean {
+  if (!authMeta || !hasExplicitAuthoritativeBinding(authMeta)) return true;
+  const authSession = authMeta.sessionId?.trim().toLowerCase() || null;
+  const itemSession = item.sessionId?.trim().toLowerCase() || null;
+  if (authSession !== null ? itemSession !== authSession : itemSession !== null) {
+    return false;
+  }
+  const authProvider = authMeta.provider?.trim().toLowerCase() || null;
+  const itemProvider = item.provider?.trim().toLowerCase() || null;
+  if (authProvider !== null && itemProvider !== null && itemProvider !== authProvider) {
+    return false;
+  }
+  return true;
+}
+
+function reconcileWithAuthoritativeMeta(
+  item: SessionMemberItem,
+  authMeta: AuthoritativeAgentMeta | null | undefined,
+  nodeOffline: boolean,
+): SessionMemberItem {
+  if (!authMeta || !hasExplicitAuthoritativeBinding(authMeta) || matchesAuthoritativeBinding(item, authMeta)) {
+    return item;
+  }
+  const authSessionId = authMeta.sessionId?.trim() || null;
+  const authProvider = authMeta.provider?.trim() || item.provider;
+  const authTaskId = authMeta.primaryProjectId?.trim() || item.taskId;
+  const authTaskTitle = authMeta.primaryProjectTitle?.trim() || item.taskTitle;
+  const authMemberId = authSessionId
+    ? `${item.nodeId}:${authTaskId}:${authSessionId}`
+    : `agent:${item.nodeId}:${authMeta.id}`;
+  const nextAlive = nodeOffline
+    ? false
+    : typeof authMeta.alive === 'boolean'
+      ? authMeta.alive
+      : item.alive;
+  const nextBusy = !nodeOffline && nextAlive && Boolean(authMeta.busy);
+  const nextStatus: SessionMemberItem['status'] = nextBusy ? 'busy' : nextAlive ? 'idle' : 'offline';
+  return {
+    ...item,
+    sessionId: authSessionId,
+    provider: authProvider,
+    taskId: authTaskId,
+    taskTitle: authTaskTitle,
+    memberId: authMemberId,
+    isUnassignedTask: !authSessionId,
+    alive: nextAlive,
+    busy: nextBusy,
+    status: nextStatus,
+  };
+}
+
+function memberPriorityScore(
+  item: SessionMemberItem,
+  authMeta?: AuthoritativeAgentMeta | null,
+): number {
   let score = taskStatusRank(item.status) * 100;
   if (item.isOwner) score += 20;
   if (item.sessionId) score += 10;
   if (item.agentId) score += 5;
+
+  if (authMeta) {
+    const authSession = authMeta.sessionId?.trim().toLowerCase() || null;
+    const itemSession = item.sessionId?.trim().toLowerCase() || null;
+    if (authSession !== null) {
+      if (itemSession === authSession) {
+        score += 10_000;
+      }
+    } else if (itemSession === null) {
+      // Authoritative agent explicitly has an empty session (e.g. post-engine-switch before first bind):
+      // prefer the empty-session row over any stale pre-switch session snapshot.
+      score += 10_000;
+    }
+
+    const authProvider = authMeta.provider?.trim().toLowerCase() || null;
+    const itemProvider = item.provider?.trim().toLowerCase() || null;
+    if (authProvider !== null) {
+      if (itemProvider === authProvider) {
+        score += 5_000;
+      } else if (itemProvider === null) {
+        score += 1_000;
+      }
+    }
+
+    const authProjectId = authMeta.primaryProjectId?.trim().toLowerCase() || null;
+    if (authProjectId && item.taskId.trim().toLowerCase() === authProjectId) {
+      score += 1_000;
+    }
+  }
+
   return score;
 }
 
 function pickHigherPriorityMember(
   existing: SessionMemberItem,
   candidate: SessionMemberItem,
+  authMeta?: AuthoritativeAgentMeta | null,
 ): SessionMemberItem {
-  const existingScore = memberPriorityScore(existing);
-  const candidateScore = memberPriorityScore(candidate);
-  if (candidateScore > existingScore) {
-    return {
-      ...candidate,
-      agentId: candidate.agentId || existing.agentId,
-      isOwner: candidate.isOwner || existing.isOwner,
-    };
-  }
+  const existingScore = memberPriorityScore(existing, authMeta);
+  const candidateScore = memberPriorityScore(candidate, authMeta);
+  const winner = candidateScore > existingScore ? candidate : existing;
+  const loser = candidateScore > existingScore ? existing : candidate;
+
+  // Only when both snapshots belong to the exact same authoritative (provider, sessionId) binding
+  // may a non-winning snapshot contribute higher live status without replacing identity/target fields.
+  const canShareLiveStatus =
+    Boolean(authMeta)
+    && matchesAuthoritativeBinding(winner, authMeta)
+    && matchesAuthoritativeBinding(loser, authMeta)
+    && taskStatusRank(loser.status) > taskStatusRank(winner.status);
+
   return {
-    ...existing,
-    agentId: existing.agentId || candidate.agentId,
-    isOwner: existing.isOwner || candidate.isOwner,
+    ...winner,
+    agentId: winner.agentId || loser.agentId,
+    isOwner: winner.isOwner || loser.isOwner,
+    ...(canShareLiveStatus
+      ? {
+          status: loser.status,
+          alive: winner.alive || loser.alive,
+          busy: winner.busy || loser.busy,
+        }
+      : {}),
   };
 }
 
 /**
  * Builds deduplicated node-grouped member roster for the main work group:
  * - Groups strictly by `nodeId` (`local` first, then remote nodes sorted by display name).
- * - Deduplicates by `agentId` and by normalized `displayName` within each node.
+ * - Deduplicates authoritative snapshots by `(nodeId, agentId)` without merging distinct `agentId`s
+ *   that share the same `displayName`; legacy agentless rows only fold into matching sessions/owners
+ *   or deduplicate among themselves.
  * - Sorts within each node: coordinators (`owner` / `_friday` / `总控`) first -> online/busy -> offline.
  */
 function buildGlobalNodeGroups(
@@ -665,32 +774,123 @@ function buildGlobalNodeGroups(
   const groups: GlobalNodeMemberGroup[] = [];
 
   for (const [nodeId, rawItems] of rawByNode.entries()) {
-    // Pass 1: deduplicate by agentId within this node.
+    // Pass 1: deduplicate authoritative snapshots by exact (case-sensitive) agentId within this node.
+    // Distinct agentIds on the same node (including case-differing IDs like `qa-A` vs `qa-a`) MUST NOT be merged.
+    // When authoritative agent metadata exists, binding-matched (sessionId + provider) snapshots strictly outrank
+    // stale or mismatched-provider snapshots even if the stale snapshot still reports `busy`.
     const byAgentId = new Map<string, SessionMemberItem>();
+    const authMetaByAgentKey = new Map<string, AuthoritativeAgentMeta | null>();
+    const seenSessionIdsByAgent = new Map<string, Set<string>>();
+    let ownerAgentKey: string | null = null;
     const withoutAgentId: SessionMemberItem[] = [];
     for (const item of rawItems) {
       if (item.agentId) {
-        const key = item.agentId.toLowerCase();
+        const key = item.agentId;
+        let agentAuthMeta = authMetaByAgentKey.get(key);
+        if (agentAuthMeta === undefined) {
+          agentAuthMeta = lookupAuthoritativeAgentMeta({ nodeId, agentId: key }, agentAvatarIndex);
+          authMetaByAgentKey.set(key, agentAuthMeta);
+        }
         const existing = byAgentId.get(key);
-        byAgentId.set(key, existing ? pickHigherPriorityMember(existing, item) : item);
+        const merged = existing
+          ? pickHigherPriorityMember(existing, item, agentAuthMeta)
+          : item;
+        byAgentId.set(key, merged);
+        if (item.sessionId) {
+          const seen = seenSessionIdsByAgent.get(key) ?? new Set<string>();
+          seen.add(item.sessionId.toLowerCase());
+          seenSessionIdsByAgent.set(key, seen);
+        }
+        if (merged.isOwner && !ownerAgentKey) {
+          ownerAgentKey = key;
+        }
       } else {
         withoutAgentId.push(item);
       }
     }
 
-    // Pass 2: deduplicate by normalized displayName within this node.
-    const byDisplayName = new Map<string, SessionMemberItem>();
-    for (const item of [...byAgentId.values(), ...withoutAgentId]) {
-      const nameKey = item.displayName.trim().toLowerCase();
-      const existing = byDisplayName.get(nameKey);
-      byDisplayName.set(nameKey, existing ? pickHigherPriorityMember(existing, item) : item);
+    const nodeIsOffline = isRemoteNodeOffline(nodeId, offlineRemoteNodeIds);
+    // Reconcile any agent whose surviving snapshot still mismatches explicit authoritative binding
+    // (e.g., when only a stale pre-switch roster row arrived before the refreshed current row).
+    for (const [agentKey, merged] of byAgentId.entries()) {
+      const reconciled = reconcileWithAuthoritativeMeta(
+        merged,
+        authMetaByAgentKey.get(agentKey),
+        nodeIsOffline,
+      );
+      if (reconciled !== merged) {
+        byAgentId.set(agentKey, reconciled);
+      }
     }
 
-    const deduped = Array.from(byDisplayName.values()).sort((a, b) => {
+    // Index only the winning authoritative sessionId per agent; track eliminated sessionIds separately
+    // so stale agentless snapshots for a superseded session can never overwrite or duplicate a live agent.
+    const activeSessionIdToAgentKey = new Map<string, string>();
+    for (const [agentKey, merged] of byAgentId.entries()) {
+      if (merged.sessionId) {
+        activeSessionIdToAgentKey.set(merged.sessionId.toLowerCase(), agentKey);
+      }
+    }
+    const supersededSessionIds = new Set<string>();
+    for (const seenSessions of seenSessionIdsByAgent.values()) {
+      for (const sid of seenSessions) {
+        if (!activeSessionIdToAgentKey.has(sid)) {
+          supersededSessionIds.add(sid);
+        }
+      }
+    }
+
+    // Pass 2: fold legacy agentless rows without touching distinct agentId entries or overwriting authoritative bindings.
+    const legacyByKey = new Map<string, SessionMemberItem>();
+    for (const item of withoutAgentId) {
+      const normalizedSessionId = item.sessionId?.toLowerCase() ?? null;
+      if (normalizedSessionId && supersededSessionIds.has(normalizedSessionId)) {
+        continue;
+      }
+      const matchedAgentKey = normalizedSessionId
+        ? activeSessionIdToAgentKey.get(normalizedSessionId)
+        : (item.isOwner && ownerAgentKey ? ownerAgentKey : undefined);
+      if (matchedAgentKey) {
+        const existingAgent = byAgentId.get(matchedAgentKey);
+        if (existingAgent) {
+          const agentAuthMeta = authMetaByAgentKey.get(matchedAgentKey) ?? null;
+          const providerCompatible =
+            !existingAgent.provider
+            || !item.provider
+            || existingAgent.provider.trim().toLowerCase() === item.provider.trim().toLowerCase();
+          // Keep the authoritative agent's identity, sessionId, provider, taskId, and memberId intact;
+          // only upgrade live status when the legacy row matches the exact active binding.
+          if (
+            normalizedSessionId
+            && existingAgent.sessionId?.toLowerCase() === normalizedSessionId
+            && providerCompatible
+            && matchesAuthoritativeBinding(item, agentAuthMeta)
+            && taskStatusRank(item.status) > taskStatusRank(existingAgent.status)
+          ) {
+            byAgentId.set(matchedAgentKey, {
+              ...existingAgent,
+              status: item.status,
+              alive: existingAgent.alive || item.alive,
+              busy: existingAgent.busy || item.busy,
+            });
+          }
+          continue;
+        }
+      }
+      const legacyKey = normalizedSessionId
+        ? `session:${normalizedSessionId}`
+        : `task:${item.taskId.toLowerCase()}:${item.displayName.trim().toLowerCase()}`;
+      const existingLegacy = legacyByKey.get(legacyKey);
+      legacyByKey.set(legacyKey, existingLegacy ? pickHigherPriorityMember(existingLegacy, item) : item);
+    }
+
+    const deduped = [...byAgentId.values(), ...legacyByKey.values()].sort((a, b) => {
       if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
       const rankDiff = taskStatusRank(b.status) - taskStatusRank(a.status);
       if (rankDiff !== 0) return rankDiff;
-      return a.displayName.localeCompare(b.displayName, 'zh-CN');
+      const nameDiff = a.displayName.localeCompare(b.displayName, 'zh-CN');
+      if (nameDiff !== 0) return nameDiff;
+      return (a.agentId ?? a.key).localeCompare(b.agentId ?? b.key);
     });
 
     if (deduped.length === 0) continue;
@@ -1199,11 +1399,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const effectiveStatus = nodeOffline ? 'offline' : session.status;
     const statusLabel = nodeOffline
       ? '离线'
-      : effectiveStatus === 'busy'
-        ? '输入中…'
-        : effectiveStatus === 'idle'
-          ? null
-          : getTaskStatusLabel(session.status);
+      : effectiveStatus === 'busy' || effectiveStatus === 'idle'
+        ? null
+        : getTaskStatusLabel(session.status);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
     const resolvedPokemon = getPokemonAvatarForTask(
@@ -1419,11 +1617,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const effectiveStatus = isNodeOffline ? 'offline' : session.status;
     const statusLabel = isNodeOffline
       ? '离线'
-      : effectiveStatus === 'busy'
-        ? '输入中…'
-        : effectiveStatus === 'idle'
-          ? null
-          : getTaskStatusLabel(session.status);
+      : effectiveStatus === 'busy' || effectiveStatus === 'idle'
+        ? null
+        : getTaskStatusLabel(session.status);
     const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);

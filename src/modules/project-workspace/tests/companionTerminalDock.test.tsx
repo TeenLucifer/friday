@@ -6,12 +6,14 @@ import CompanionTerminalDockHost, {
   type CompanionDockMode,
   FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
 } from '@/modules/project-workspace/CompanionTerminalDockHost';
+import { api, publishAgentsSnapshot } from '@/shared/api';
 
 const harness = vi.hoisted(() => ({
   mountCount: 0,
   unmountCount: 0,
   killSpies: new Map<string, ReturnType<typeof vi.fn>>(),
   lastAutoFocus: new Map<string, boolean>(),
+  latestBindCallback: null as ((sessionId: string, provider: string) => void) | null,
   nodes: [
     { id: 'local', displayName: 'MacBook Air', status: 'online' as const, isLocal: true },
     { id: 'node-linux', displayName: '小新 Linux', status: 'online' as const, isLocal: false },
@@ -31,18 +33,25 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
   default: function MockCompanionTerminal({
     session,
     initialTerminalId,
+    agentId,
+    initialProvider,
     isActive,
     autoFocusOnActivate,
+    onSessionIdentified,
     onRegisterKill,
   }: {
     session?: { id: string } | null;
     initialTerminalId?: string;
+    agentId?: string;
+    initialProvider?: string;
     isActive: boolean;
     autoFocusOnActivate?: boolean;
+    onSessionIdentified?: (sessionId: string, provider: string) => void;
     onRegisterKill?: (kill: () => void) => () => void;
   }) {
     const key = initialTerminalId ?? 'unknown';
     harness.lastAutoFocus.set(key, Boolean(autoFocusOnActivate));
+    harness.latestBindCallback = onSessionIdentified ?? null;
     useEffect(() => {
       harness.mountCount += 1;
       const spy = vi.fn();
@@ -56,7 +65,9 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
     return (
       <div
         data-testid={`mock-companion-term-${key}`}
+        data-agent-id={agentId ?? ''}
         data-session={session?.id ?? ''}
+        data-provider={initialProvider ?? ''}
         data-active={isActive ? 'true' : 'false'}
         data-autofocus={autoFocusOnActivate ? 'true' : 'false'}
       />
@@ -229,5 +240,422 @@ describe('CompanionTerminalDockHost (v3.4.2 Scheme A)', () => {
     });
     expect(harness.mountCount).toBe(1);
     expect(document.querySelectorAll('[data-session="current"]')).toHaveLength(1);
+  });
+
+  test('v3.5.2: replaces or closes stale companion agent tab on friday:agents-changed and live agents snapshot updates (never resurrects archived CLI)', () => {
+    publishAgentsSnapshot([]);
+    render(<TestWrapper />);
+
+    // 1. Open old Claude session tab for `utopia-miniprogram-pm`.
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            taskId: 'utopia-miniprogram-pm',
+            agentId: 'utopia-miniprogram-pm',
+            sessionId: 'old-claude-1',
+            provider: 'claude',
+            label: '梦幻',
+            focus: false,
+          },
+        }),
+      );
+    });
+    expect(document.querySelector('[data-session="old-claude-1"]')?.getAttribute('data-provider')).toBe('claude');
+    expect(document.querySelectorAll('[data-testid^="companion-tab-"]')).toHaveLength(1);
+
+    // 2. Engine switch emits `friday:agents-changed` with new AGY provider & new session -> replaces tab in-place!
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('friday:agents-changed', {
+          detail: {
+            agentId: 'utopia-miniprogram-pm',
+            nodeId: 'local',
+            provider: 'agy',
+            sessionId: 'new-agy-2',
+            previousSessionId: 'old-claude-1',
+          },
+        }),
+      );
+    });
+    expect(document.querySelector('[data-session="old-claude-1"]')).toBeNull();
+    const replacedTerm = document.querySelector('[data-session="new-agy-2"]');
+    expect(replacedTerm).toBeTruthy();
+    expect(replacedTerm?.getAttribute('data-provider')).toBe('agy');
+    expect(replacedTerm?.getAttribute('data-active')).toBe('true');
+    expect(document.querySelectorAll('[data-testid^="companion-tab-"]')).toHaveLength(1);
+
+    // 3. Subsequent snapshot update switches engine to codex with sessionId=null (not woken yet) -> auto-closes stale tab & collapses drawer!
+    act(() => {
+      publishAgentsSnapshot([
+        {
+          id: 'utopia-miniprogram-pm',
+          nodeId: 'local',
+          name: '梦幻',
+          provider: 'codex',
+          sessionId: null,
+        } as never,
+      ]);
+    });
+    expect(document.querySelector('[data-session="new-agy-2"]')).toBeNull();
+    expect(document.querySelectorAll('[data-testid^="companion-tab-"]')).toHaveLength(0);
+    expect(screen.getByTestId('companion-terminal-dock').getAttribute('data-open')).toBe('false');
+    publishAgentsSnapshot([]);
+  });
+
+  test('v3.5.2: opening a switched engine/session for an agent evicts any leftover stale tab for the same agent', () => {
+    render(<TestWrapper />);
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            agentId: 'agent-1',
+            sessionId: 'old-claude',
+            provider: 'claude',
+            label: '梦幻',
+          },
+        }),
+      );
+    });
+    expect(document.querySelectorAll('[data-testid^="companion-tab-"]')).toHaveLength(1);
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            agentId: 'agent-1',
+            sessionId: 'new-agy',
+            provider: 'agy',
+            label: '梦幻',
+          },
+        }),
+      );
+    });
+    expect(document.querySelector('[data-session="old-claude"]')).toBeNull();
+    expect(document.querySelector('[data-session="new-agy"]')?.getAttribute('data-provider')).toBe('agy');
+    expect(document.querySelectorAll('[data-testid^="companion-tab-"]')).toHaveLength(1);
+  });
+
+  test('v3.5.2 QA race guard: late old snapshot, unrelated invalidation, and cold-start first bind never roll back Codex to stale AGY, while legitimate later switch back to AGY still succeeds', async () => {
+    const oldAgent = {
+      nodeId: 'local',
+      id: 'qa-person',
+      name: '同一个人',
+      provider: 'agy',
+      sessionId: 'old-agy',
+    };
+    const openQa = (agentId?: string, sessionId?: string, provider: 'agy' | 'codex' = 'agy', taskId = 'prj') => {
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: { nodeId: 'local', agentId, taskId, sessionId, provider, label: '同一个人' },
+          }),
+        );
+      });
+    };
+    const changeQa = (
+      sessionId: string | null,
+      provider: 'agy' | 'codex' = 'codex',
+      previousSessionId: string | null = oldAgent.sessionId,
+    ) => {
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent('friday:agents-changed', {
+            detail: { agentId: oldAgent.id, nodeId: oldAgent.nodeId, previousSessionId, sessionId, provider },
+          }),
+        );
+      });
+    };
+    const summary = () =>
+      Array.from(document.querySelectorAll('[data-testid^="mock-companion-term-"]')).map(
+        (el) => `${el.getAttribute('data-provider')}/${el.getAttribute('data-session')}`,
+      );
+
+    // Case 1 + Case 2 + legitimate later switch back to AGY (both snapshot & explicit).
+    publishAgentsSnapshot([oldAgent as never]);
+    const r1 = render(<TestWrapper />);
+    openQa(oldAgent.id, oldAgent.sessionId);
+    changeQa('new-codex', 'codex', 'old-agy');
+    expect(summary()).toEqual(['codex/new-codex']);
+
+    // Late stale snapshot carrying `old-agy` MUST be ignored.
+    act(() => publishAgentsSnapshot([oldAgent as never]));
+    expect(summary()).toEqual(['codex/new-codex']);
+
+    // Unrelated invalidation-only `friday:agents-changed` MUST NOT replay cached AGY.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('friday:agents-changed', { detail: { agentId: 'other-person' } }));
+    });
+    expect(summary()).toEqual(['codex/new-codex']);
+
+    // Once snapshot catches up to `codex/new-codex`, a subsequent legitimate switch back to AGY works via snapshot AND explicit event.
+    act(() => publishAgentsSnapshot([{ ...oldAgent, provider: 'codex', sessionId: 'new-codex' } as never]));
+    expect(summary()).toEqual(['codex/new-codex']);
+    act(() => publishAgentsSnapshot([{ ...oldAgent, provider: 'agy', sessionId: 'fresh-agy-2' } as never]));
+    expect(summary()).toEqual(['agy/fresh-agy-2']);
+    changeQa('fresh-codex-3', 'codex', 'fresh-agy-2');
+    expect(summary()).toEqual(['codex/fresh-codex-3']);
+    r1.unmount();
+
+    // Case 3: Cold-start first binding keeps live Codex mounted when snapshot cache still holds old AGY.
+    const updateSpy = vi.spyOn(api.agents, 'update').mockResolvedValue({ ok: true } as Response);
+    try {
+      publishAgentsSnapshot([oldAgent as never]);
+      const r2 = render(<TestWrapper />);
+      openQa(oldAgent.id, oldAgent.sessionId);
+      changeQa(null, 'codex', 'old-agy');
+      expect(summary()).toEqual([]);
+
+      openQa(oldAgent.id, undefined, 'codex');
+      expect(summary()).toEqual(['codex/']);
+      const mountBeforeBind = harness.mountCount;
+
+      await act(async () => {
+        harness.latestBindCallback?.('new-codex', 'codex');
+        await Promise.resolve();
+      });
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(summary()).toEqual(['codex/']);
+      expect(harness.mountCount).toBe(mountBeforeBind);
+
+      // Even a late stale snapshot after cold first bind MUST NOT clobber live Codex.
+      act(() => publishAgentsSnapshot([oldAgent as never]));
+      expect(summary()).toEqual(['codex/']);
+      expect(harness.mountCount).toBe(mountBeforeBind);
+      r2.unmount();
+    } finally {
+      updateSpy.mockRestore();
+      publishAgentsSnapshot([]);
+    }
+
+    // Case 4: No agentId + projectId tab still follows explicit `previousSessionId` event AND ignores subsequent late snapshot.
+    publishAgentsSnapshot([]);
+    const r3 = render(<TestWrapper />);
+    openQa(undefined, oldAgent.sessionId, 'agy', 'prj');
+    changeQa('new-codex', 'codex', 'old-agy');
+    expect(summary()).toEqual(['codex/new-codex']);
+    act(() => publishAgentsSnapshot([oldAgent as never]));
+    expect(summary()).toEqual(['codex/new-codex']);
+    r3.unmount();
+    publishAgentsSnapshot([]);
+  });
+
+  test('passes agentId only for member tabs, adopts first-bound session without remount, and isolates distinct agents sharing the same cwd', () => {
+    publishAgentsSnapshot([]);
+    const { unmount } = render(<TestWrapper />);
+    const sharedCwd = '/tmp/shared-workspace';
+
+    // 1. Open cold-start member tabs for two distinct agents in the SAME cwd + a plain Shell.
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            agentId: 'mew-qa-a',
+            taskId: 'proj-shared',
+            provider: 'codex',
+            cwd: sharedCwd,
+            label: 'Mew A',
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            agentId: 'mew-qa-b',
+            taskId: 'proj-shared',
+            provider: 'codex',
+            cwd: sharedCwd,
+            label: 'Mew B',
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            isPlainShell: true,
+            cwd: sharedCwd,
+            label: 'Shell 1',
+          },
+        }),
+      );
+    });
+
+    const panes = () => Array.from(document.querySelectorAll('[data-testid^="mock-companion-term-"]'));
+    expect(panes().map((el) => el.getAttribute('data-agent-id'))).toEqual(['mew-qa-a', 'mew-qa-b', '']);
+    const mountsAfterInitialOpen = harness.mountCount;
+    const unmountsAfterInitialOpen = harness.unmountCount;
+
+    // 2. Roster snapshot delivers mew-qa-a's first bound sessionId BEFORE WS session frame ->
+    //    backfills boundSessionId in place without remounting and without affecting mew-qa-b.
+    act(() => {
+      publishAgentsSnapshot([
+        { nodeId: 'local', id: 'mew-qa-a', name: 'Mew A', provider: 'codex', sessionId: 'codex-sid-a' } as never,
+        { nodeId: 'local', id: 'mew-qa-b', name: 'Mew B', provider: 'codex', sessionId: null } as never,
+      ]);
+    });
+    expect(harness.mountCount).toBe(mountsAfterInitialOpen);
+    expect(harness.unmountCount).toBe(unmountsAfterInitialOpen);
+
+    // Clicking mew-qa-a again with the newly bound sessionId reuses the SAME mounted tab (no reopen).
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            agentId: 'mew-qa-a',
+            taskId: 'proj-shared',
+            provider: 'codex',
+            sessionId: 'codex-sid-a',
+            cwd: sharedCwd,
+            label: 'Mew A',
+          },
+        }),
+      );
+    });
+    expect(harness.mountCount).toBe(mountsAfterInitialOpen);
+    expect(harness.unmountCount).toBe(unmountsAfterInitialOpen);
+    expect(panes().find((el) => el.getAttribute('data-agent-id') === 'mew-qa-a')?.getAttribute('data-active')).toBe('true');
+
+    // 3. Even before any snapshot or WS frame for mew-qa-b, clicking mew-qa-b with its newly bound
+    //    sessionId adopts mew-qa-b's live cold tab in place (no remount, no duplicate).
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+          detail: {
+            nodeId: 'local',
+            agentId: 'mew-qa-b',
+            taskId: 'proj-shared',
+            provider: 'codex',
+            sessionId: 'codex-sid-b',
+            cwd: sharedCwd,
+            label: 'Mew B',
+          },
+        }),
+      );
+    });
+    expect(harness.mountCount).toBe(mountsAfterInitialOpen);
+    expect(harness.unmountCount).toBe(unmountsAfterInitialOpen);
+    expect(panes().find((el) => el.getAttribute('data-agent-id') === 'mew-qa-b')?.getAttribute('data-active')).toBe('true');
+
+    // 4. Cross-agent guard: a mismatched event for mew-qa-b carrying mew-qa-a's previousSessionId
+    //    NEVER evicts or hijacks mew-qa-a's live tab!
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('friday:agents-changed', {
+          detail: {
+            agentId: 'mew-qa-b',
+            nodeId: 'local',
+            provider: 'claude',
+            sessionId: null,
+            previousSessionId: 'codex-sid-a',
+          },
+        }),
+      );
+    });
+    expect(panes().map((el) => el.getAttribute('data-agent-id'))).toEqual(['mew-qa-a', '']);
+    expect(harness.unmountCount).toBe(unmountsAfterInitialOpen + 1); // Only mew-qa-b closed; mew-qa-a untouched!
+
+    unmount();
+    publishAgentsSnapshot([]);
+  });
+
+  test('ignores late competing sessionId after first bind so a stray session frame never rebinds the agent', async () => {
+    const updateSpy = vi.spyOn(api.agents, 'update').mockResolvedValue({ ok: true } as Response);
+    try {
+      publishAgentsSnapshot([
+        { nodeId: 'local', id: 'mew-qa-a', name: 'Mew A', provider: 'codex', sessionId: null } as never,
+      ]);
+      const { unmount } = render(<TestWrapper />);
+
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: {
+              nodeId: 'local',
+              agentId: 'mew-qa-a',
+              taskId: 'proj-a',
+              provider: 'codex',
+              cwd: '/tmp/wb/agents/mew-qa-a',
+              label: 'Mew A',
+            },
+          }),
+        );
+      });
+      const mountBeforeBind = harness.mountCount;
+
+      // First bind succeeds once -> binds `codex-handoff-1`.
+      await act(async () => {
+        harness.latestBindCallback?.('codex-handoff-1', 'codex');
+        await Promise.resolve();
+      });
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        'mew-qa-a',
+        { sessionId: 'codex-handoff-1', provider: 'codex', launchCwd: '/tmp/wb/agents/mew-qa-a' },
+        undefined,
+      );
+
+      // Late competing session frame arrives on the same tab -> MUST NOT overwrite or call update again!
+      await act(async () => {
+        harness.latestBindCallback?.('codex-stray-2', 'codex');
+        await Promise.resolve();
+      });
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(harness.mountCount).toBe(mountBeforeBind);
+
+      // Re-opening with `codex-handoff-1` still focuses the original tab without remounting.
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: {
+              nodeId: 'local',
+              agentId: 'mew-qa-a',
+              taskId: 'proj-a',
+              provider: 'codex',
+              sessionId: 'codex-handoff-1',
+              cwd: '/tmp/wb/agents/mew-qa-a',
+              label: 'Mew A',
+            },
+          }),
+        );
+      });
+      expect(harness.mountCount).toBe(mountBeforeBind);
+      unmount();
+
+      // Case B: Authoritative live snapshot ALREADY holds `codex-handoff-1` when a cold tab emits a stray ID -> blocked!
+      publishAgentsSnapshot([
+        { nodeId: 'local', id: 'mew-qa-a', name: 'Mew A', provider: 'codex', sessionId: 'codex-handoff-1' } as never,
+      ]);
+      const r2 = render(<TestWrapper />);
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: {
+              nodeId: 'local',
+              agentId: 'mew-qa-a',
+              taskId: 'proj-a',
+              provider: 'codex',
+              cwd: '/tmp/wb/agents/mew-qa-a',
+              label: 'Mew A',
+            },
+          }),
+        );
+      });
+      await act(async () => {
+        harness.latestBindCallback?.('codex-stray-3', 'codex');
+        await Promise.resolve();
+      });
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      r2.unmount();
+    } finally {
+      updateSpy.mockRestore();
+      publishAgentsSnapshot([]);
+    }
   });
 });

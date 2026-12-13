@@ -16,6 +16,7 @@ type UseShellRuntimeOptions = {
   selectedSession: ProjectSession | null | undefined;
   terminalId?: string;
   nodeId?: string;
+  agentId?: string;
   provider?: LLMProvider;
   onSessionIdentified?: (sessionId: string, provider: string) => void;
   initialCommand: string | null | undefined;
@@ -56,6 +57,7 @@ export function useShellRuntime({
   selectedSession,
   terminalId,
   nodeId,
+  agentId,
   provider,
   onSessionIdentified,
   initialCommand,
@@ -80,6 +82,7 @@ export function useShellRuntime({
   const initialCommandRef = useRef(initialCommand);
   const terminalIdRef = useRef(terminalId);
   const nodeIdRef = useRef(nodeId);
+  const agentIdRef = useRef(agentId);
   const providerRef = useRef(provider);
   const onSessionIdentifiedRef = useRef(onSessionIdentified);
   const isPlainShellRef = useRef(isPlainShell);
@@ -96,13 +99,14 @@ export function useShellRuntime({
     initialCommandRef.current = initialCommand;
     terminalIdRef.current = terminalId;
     nodeIdRef.current = nodeId;
+    agentIdRef.current = agentId;
     providerRef.current = provider;
     onSessionIdentifiedRef.current = onSessionIdentified;
     isPlainShellRef.current = isPlainShell;
     bypassPermissionsRef.current = bypassPermissions;
     isDarkModeRef.current = isDarkMode;
     onProcessCompleteRef.current = onProcessComplete;
-  }, [selectedProject, selectedSession, initialCommand, terminalId, nodeId, provider, onSessionIdentified, isPlainShell, bypassPermissions, isDarkMode, onProcessComplete]);
+  }, [selectedProject, selectedSession, initialCommand, terminalId, nodeId, agentId, provider, onSessionIdentified, isPlainShell, bypassPermissions, isDarkMode, onProcessComplete]);
 
   const closeSocket = useCallback(() => {
     const activeSocket = wsRef.current;
@@ -166,6 +170,7 @@ export function useShellRuntime({
     initialCommandRef,
     terminalIdRef,
     nodeIdRef,
+    agentIdRef,
     providerRef,
     onSessionIdentifiedRef,
     isPlainShellRef,

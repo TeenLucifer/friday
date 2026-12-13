@@ -194,4 +194,80 @@ describe('frontend DEC 2026 sync coalescing and session.provider init handling',
       'historyend',
     ]);
   });
+
+  test('useShellConnection forwards optional agentId in /shell init for member terminals (including _friday) and omits it for plain Shell, login/command, and anonymous terminals', () => {
+    const makeTerminal = () =>
+      ({
+        cols: 120,
+        rows: 32,
+        options: { disableStdin: false },
+        element: { clientWidth: 800, clientHeight: 400, style: { visibility: '' } },
+        write: vi.fn(),
+        resize: vi.fn(),
+        refresh: vi.fn(),
+        scrollToBottom: vi.fn(),
+        reset: vi.fn(),
+      }) as unknown as Terminal;
+    const fitAddon = { fit: vi.fn() } as unknown as FitAddon;
+    const project: Project = { projectId: 'p1', displayName: 'mew-qa-a', fullPath: '/tmp/wb/agents/mew-qa-a' };
+
+    const openInitFrame = (opts: {
+      agentId?: string;
+      isPlainShell?: boolean;
+      initialCommand?: string | null;
+      provider?: 'codex' | 'claude' | 'agy';
+    }) => {
+      const before = MockWebSocket.instances.length;
+      const hook = renderHook(() => useShellConnection({
+        wsRef: { current: null },
+        terminalRef: { current: makeTerminal() },
+        fitAddonRef: { current: fitAddon },
+        selectedProjectRef: { current: project },
+        selectedSessionRef: { current: null },
+        initialCommandRef: { current: opts.initialCommand ?? null },
+        agentIdRef: { current: opts.agentId },
+        providerRef: { current: opts.provider ?? 'codex' },
+        isPlainShellRef: { current: Boolean(opts.isPlainShell) },
+        bypassPermissionsRef: { current: false },
+        isDarkModeRef: { current: false },
+        onProcessCompleteRef: { current: null },
+        isInitialized: true,
+        autoConnect: true,
+        isActive: true,
+        closeSocket: vi.fn(),
+        clearTerminalScreen: vi.fn(),
+      }));
+      const socket = MockWebSocket.instances[before];
+      act(() => {
+        socket.emitOpen();
+      });
+      const frame = JSON.parse(socket.sent[0]) as Record<string, unknown>;
+      hook.unmount();
+      return frame;
+    };
+
+    // 1. Cold-start member terminal sends trimmed agentId.
+    const memberFrame = openInitFrame({ agentId: ' mew-qa-a ', provider: 'codex' });
+    expect(memberFrame.agentId).toBe('mew-qa-a');
+    expect(memberFrame.sessionId).toBeNull();
+    expect(memberFrame.hasSession).toBe(false);
+    expect(memberFrame.trackNewSession).toBe(true);
+
+    // 2. Underscore-prefixed coordinator ID (`_friday`) is preserved verbatim.
+    const coordinatorFrame = openInitFrame({ agentId: '_friday', provider: 'agy' });
+    expect(coordinatorFrame.agentId).toBe('_friday');
+
+    // 3. Plain Shell NEVER sends agentId even if a stale ref holds one.
+    const plainShellFrame = openInitFrame({ agentId: 'mew-qa-a', isPlainShell: true });
+    expect('agentId' in plainShellFrame).toBe(false);
+    expect(plainShellFrame.isPlainShell).toBe(true);
+
+    // 4. Login / initialCommand terminal NEVER sends agentId.
+    const loginFrame = openInitFrame({ agentId: 'mew-qa-a', initialCommand: 'codex auth login' });
+    expect('agentId' in loginFrame).toBe(false);
+
+    // 5. Anonymous terminal (missing or blank agentId) omits agentId key.
+    const anonFrame = openInitFrame({ agentId: '   ', provider: 'codex' });
+    expect('agentId' in anonFrame).toBe(false);
+  });
 });

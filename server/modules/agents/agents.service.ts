@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import type { Stats } from 'node:fs';
+import { existsSync, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -295,6 +295,8 @@ export type SwitchAgentProviderSummary = {
   handoffGenerated: boolean;
   handoffBytes: number;
   handoffTurnCount: number;
+  handoffExtractionWarning: string | null;
+  sourceTranscriptPath: string | null;
   wakeDispatched: boolean;
   historyId: string;
 };
@@ -307,6 +309,8 @@ export type SwitchAgentProviderResult = {
   handoffPath: string | null;
   handoffFilename: string | null;
   handoffByteLength: number;
+  handoffExtractionWarning: string | null;
+  sourceTranscriptPath: string | null;
   rulesMirrorFilename: string | null;
   rulesMirrorBackupFilename: string | null;
   historyRecord: AgentSessionHistoryItem | null;
@@ -1422,6 +1426,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const isCommandAvailable = options.isCommandAvailable ?? ((commands: readonly string[]) => isCommandInPath(commands));
   const probeProviders = options.probeProviders ?? probeAvailableProviders;
   const switchingAgentIds = new Set<string>();
+  const latestSwitchBatchByAgent = new Map<string, string>();
   const switchFlushDelayMs =
     typeof options.switchFlushDelayMs === 'number' && options.switchFlushDelayMs >= 0
       ? options.switchFlushDelayMs
@@ -3090,6 +3095,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       let persistedHandoffFilename: string | null = null;
       let handoffByteLength = 0;
       let handoffTurnCount = 0;
+      let handoffExtractionWarning: string | null = null;
       let flushedExpTokens = 0;
       let resolvedTranscriptPath: string | null = null;
       let historyRecord: AgentSessionHistoryItem | null = null;
@@ -3110,6 +3116,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
               });
               resolvedTranscriptPath = digest.sourceTranscriptPath ?? digest.transcriptPath;
               handoffTurnCount = digest.turnCountIncluded ?? digest.turnsExtracted;
+              handoffExtractionWarning = digest.extractionWarning?.trim() || null;
               markdown = digest.markdown;
             } else {
               const adapterDigest = previousAdapter
@@ -3123,6 +3130,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
               if (adapterDigest) {
                 resolvedTranscriptPath = adapterDigest.sourceTranscriptPath;
                 handoffTurnCount = adapterDigest.turnCountIncluded;
+                const maybeWarning = (adapterDigest as { extractionWarning?: string | null }).extractionWarning;
+                handoffExtractionWarning = typeof maybeWarning === 'string' && maybeWarning.trim()
+                  ? maybeWarning.trim()
+                  : null;
                 markdown = adapterDigest.markdown;
               } else {
                 const resolvedPath =
@@ -3139,8 +3150,14 @@ export function createAgentsService(options: AgentsServiceOptions) {
                 });
                 resolvedTranscriptPath = digest.sourceTranscriptPath;
                 handoffTurnCount = digest.turnCountIncluded;
+                handoffExtractionWarning = digest.extractionWarning?.trim() || null;
                 markdown = digest.markdown;
               }
+            }
+            if (handoffExtractionWarning) {
+              console.warn(
+                `[WARN] Handoff digest extraction warning for agent "${safeId}" (${previousProvider} -> ${targetProvider}, session=${previousSessionId}): ${handoffExtractionWarning}`,
+              );
             }
             const persisted = await writeHandoffDigestFile({
               workspaceDir,
@@ -3151,9 +3168,19 @@ export function createAgentsService(options: AgentsServiceOptions) {
             persistedHandoffFilename = persisted.filename;
             handoffByteLength = persisted.byteLength;
           } catch (error) {
+            const errMsg = error instanceof Error ? error.message : String(error);
+            handoffExtractionWarning = `历史会话交接摘要提取异常（${errMsg}），请直接只读参考旧引擎原始会话文件末尾上下文。`;
+            if (!resolvedTranscriptPath) {
+              resolvedTranscriptPath =
+                (await previousAdapter?.resolveTranscriptPath(previousSessionId, workspaceDir).catch(() => null))
+                ?? (await resolveProviderTranscriptPath({
+                  provider: previousProvider,
+                  sessionId: previousSessionId,
+                }).catch(() => null));
+            }
             console.warn(
               `[WARN] Handoff digest extraction failed for agent "${safeId}" (${previousProvider} -> ${targetProvider}):`,
-              error instanceof Error ? error.message : String(error),
+              errMsg,
             );
           }
         } else {
@@ -3206,6 +3233,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
       // Step 6: Clean up old provider private MCP artifacts & atomically update DB.
       await cleanupOldProviderMcpArtifacts(previousProvider, safeId);
+      const switchBatchId = crypto.randomUUID();
+      latestSwitchBatchByAgent.set(safeId, switchBatchId);
       const nowIso = new Date().toISOString();
       agentsRepository.updateAgent(safeId, {
         provider: targetProvider,
@@ -3256,6 +3285,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
             fromProvider: previousProvider,
             targetProvider,
             handoffPath: silentHandoffPath,
+            sourceTranscriptPath: resolvedTranscriptPath,
+            extractionWarning: handoffExtractionWarning,
             workspaceDir,
           });
           let lastBoundSessionId: string | null = null;
@@ -3280,6 +3311,43 @@ export function createAgentsService(options: AgentsServiceOptions) {
               // Best-effort session binding persistence.
             }
           };
+          let handoffRestored = false;
+          const restorePendingHandoffIfStillApplicable = (): void => {
+            if (handoffRestored || !silentHandoffPath || typeof agentsRepository.setPendingHandoff !== 'function') {
+              return;
+            }
+            if (latestSwitchBatchByAgent.get(safeId) !== switchBatchId) {
+              return;
+            }
+            try {
+              const current = agentsRepository.getAgent(safeId);
+              if (
+                !current
+                || current.status !== 'active'
+                || current.provider !== targetProvider
+                || current.sessionId?.trim()
+              ) {
+                return;
+              }
+              if (!existsSync(silentHandoffPath)) {
+                return;
+              }
+              const existingPending =
+                typeof agentsRepository.getPendingHandoff === 'function'
+                  ? agentsRepository.getPendingHandoff(safeId)
+                  : null;
+              if (existingPending?.pendingHandoffPath && existingPending.pendingHandoffPath !== silentHandoffPath) {
+                return;
+              }
+              if (existingPending?.pendingHandoffPath === null && existingPending.pendingHandoffAttempts === 0) {
+                return;
+              }
+              handoffRestored = true;
+              agentsRepository.setPendingHandoff(safeId, silentHandoffPath, 0);
+            } catch {
+              // Best-effort restore so an undelivered handoff stays retryable.
+            }
+          };
           try {
             const dispatchResult = dispatchPty({
               taskId: dispatchTaskId,
@@ -3290,6 +3358,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
               bypassPermissions: true,
               skipPendingHandoff: true,
               onSessionBound: persistSilentBoundSession,
+              onInjectionAborted: restorePendingHandoffIfStillApplicable,
             });
             if (dispatchResult.sessionId?.trim()) {
               persistSilentBoundSession(dispatchResult.sessionId);
@@ -3300,6 +3369,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
               `[WARN] Silent handoff wake failed for agent "${safeId}" (${targetProvider}):`,
               error instanceof Error ? error.message : String(error),
             );
+          }
+          if (!wakeDispatched) {
+            restorePendingHandoffIfStillApplicable();
           }
         }
       }
@@ -3312,6 +3384,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
         handoffPath: persistedHandoffPath,
         handoffFilename: persistedHandoffFilename,
         handoffByteLength,
+        handoffExtractionWarning,
+        sourceTranscriptPath: resolvedTranscriptPath,
         rulesMirrorFilename: rulesSyncResult.synced ? rulesSyncResult.mirrorFilename : null,
         rulesMirrorBackupFilename: rulesSyncResult.backupPath ? path.basename(rulesSyncResult.backupPath) : null,
         historyRecord,
@@ -3321,9 +3395,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
           toProvider: targetProvider,
           archivedSessionId: previousSessionId,
           flushedExpTokens,
-          handoffGenerated: Boolean(persistedHandoffPath),
+          handoffGenerated: Boolean(persistedHandoffPath) && !handoffExtractionWarning,
           handoffBytes: handoffByteLength,
           handoffTurnCount,
+          handoffExtractionWarning,
+          sourceTranscriptPath: resolvedTranscriptPath,
           wakeDispatched,
           historyId: historyRecord?.id ?? '',
         },

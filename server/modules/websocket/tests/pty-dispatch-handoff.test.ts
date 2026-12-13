@@ -375,6 +375,28 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
     } as unknown as NonNullable<ReturnType<typeof ptySessionsMap.get>>;
 
     try {
+      // 1. Pre-ready abort (e.g. PTY exits / restarts before TUI prompt ready) must NOT swallow pending handoff
+      const scheduledBeforeAbort = maybeScheduleInteractivePendingHandoff({
+        sessionEntry: mockSession,
+        agentId: 'eng-shell-handoff',
+        provider: 'gemini',
+        ws: fakeWs,
+        agentsRepository,
+        timing: { readySettleMs: 50, submitDelayMs: 0, pasteChunkDelayMs: 0, maxWaitMs: 5000 },
+      });
+      assert.equal(scheduledBeforeAbort, true);
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-shell-handoff'), {
+        pendingHandoffPath: handoffFile,
+        pendingHandoffAttempts: 0,
+      });
+      mockSession.cancelPendingInjection?.();
+      assert.equal(mockSession.pendingInjection, false);
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-shell-handoff'), {
+        pendingHandoffPath: handoffFile,
+        pendingHandoffAttempts: 0,
+      });
+
+      // 2. Retry after abort: consumes lazily ONLY when TUI becomes ready and writes once
       const scheduled = maybeScheduleInteractivePendingHandoff({
         sessionEntry: mockSession,
         agentId: 'eng-shell-handoff',
@@ -386,8 +408,8 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
       assert.equal(scheduled, true);
       assert.ok(sentFrames.join('').includes('检测到引擎切换交接摘要'));
       assert.deepEqual(agentsRepository.getPendingHandoff('eng-shell-handoff'), {
-        pendingHandoffPath: null,
-        pendingHandoffAttempts: 1,
+        pendingHandoffPath: handoffFile,
+        pendingHandoffAttempts: 0,
       });
 
       // Emit ready prompt on Gemini TUI
@@ -397,6 +419,10 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
       assert.ok(pasted.includes(HANDOFF_START_MARKER));
       assert.ok(pasted.includes(handoffFile));
       assert.ok(pasted.includes('memory.md'));
+      assert.deepEqual(agentsRepository.getPendingHandoff('eng-shell-handoff'), {
+        pendingHandoffPath: null,
+        pendingHandoffAttempts: 1,
+      });
 
       // Second interactive attach must NOT inject again
       mockSession.pendingInjection = false;

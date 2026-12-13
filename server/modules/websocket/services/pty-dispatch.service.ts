@@ -157,6 +157,8 @@ export type DispatchManagedPtyInput = {
   skipPendingHandoff?: boolean;
   /** Optional dependency override for consuming pending handoff state in isolated tests. */
   consumePendingHandoff?: ConsumePendingHandoffFn;
+  /** Optional callback invoked if a queued injection aborts before writing to the PTY (e.g. exit/hibernate/lock/restart). */
+  onInjectionAborted?: () => void;
 };
 
 export type DispatchManagedPtyResult = {
@@ -372,7 +374,7 @@ function injectBracketedPastePrompt(
   session: PtySessionEntry,
   prompt: string,
   timing?: DispatchManagedPtyTiming | number,
-  options?: { isColdStart?: boolean },
+  options?: { isColdStart?: boolean; onAbortedBeforeWrite?: () => void },
 ): () => void {
   session.cancelPostSubmitNudge?.();
   const resolvedTiming =
@@ -389,8 +391,20 @@ function injectBracketedPastePrompt(
   const chunks = splitBracketedPasteChunks(prompt, pasteChunkChars);
 
   let cancelled = false;
+  let wroteFirstChunk = false;
+  let abortedNotified = false;
   let chunkTimer: ReturnType<typeof setTimeout> | null = null;
   let submitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const notifyAbortedBeforeWrite = () => {
+    if (wroteFirstChunk || abortedNotified) return;
+    abortedNotified = true;
+    try {
+      options?.onAbortedBeforeWrite?.();
+    } catch {
+      // Best-effort abort callback must never break cleanup.
+    }
+  };
 
   const finishInjection = () => {
     if (session.cancelPendingInjection === cancel) {
@@ -410,6 +424,7 @@ function injectBracketedPastePrompt(
       submitTimer = null;
     }
     finishInjection();
+    notifyAbortedBeforeWrite();
   };
 
   session.pendingInjection = true;
@@ -417,11 +432,22 @@ function injectBracketedPastePrompt(
 
   const sendEnter = () => {
     submitTimer = null;
-    if (cancelled || session.externalLockDetected) {
+    if (
+      cancelled
+      || session.externalLockDetected
+      || session.exited
+      || session.hibernating
+      || isUserTypingActive(session)
+    ) {
       finishInjection();
       return;
     }
-    session.pty.write('\r');
+    try {
+      session.pty.write('\r');
+    } catch {
+      finishInjection();
+      return;
+    }
     const completedAt = Date.now();
     session.lastDispatchedAt = completedAt;
     session.lastInjectionCompletedAt = completedAt;
@@ -440,7 +466,13 @@ function injectBracketedPastePrompt(
   };
 
   const scheduleEnter = () => {
-    if (cancelled || session.externalLockDetected) {
+    if (
+      cancelled
+      || session.externalLockDetected
+      || session.exited
+      || session.hibernating
+      || isUserTypingActive(session)
+    ) {
       finishInjection();
       return;
     }
@@ -454,11 +486,25 @@ function injectBracketedPastePrompt(
 
   const writeChunkAt = (index: number) => {
     chunkTimer = null;
-    if (cancelled || session.externalLockDetected) {
+    if (
+      cancelled
+      || session.externalLockDetected
+      || session.exited
+      || session.hibernating
+      || isUserTypingActive(session)
+    ) {
       finishInjection();
+      notifyAbortedBeforeWrite();
       return;
     }
-    session.pty.write(chunks[index]);
+    try {
+      session.pty.write(chunks[index]);
+      wroteFirstChunk = true;
+    } catch {
+      finishInjection();
+      notifyAbortedBeforeWrite();
+      return;
+    }
     if (index + 1 < chunks.length) {
       if (pasteChunkDelayMs <= 0) {
         writeChunkAt(index + 1);
@@ -477,9 +523,11 @@ function injectBracketedPastePrompt(
 
 export function schedulePromptInjectionWhenReady(
   session: PtySessionEntry,
-  prompt: string,
+  promptOrResolver: string | (() => string | null),
   timing?: DispatchManagedPtyTiming,
+  options?: { onAborted?: () => void },
 ): void {
+  const USER_TYPING_DEFER_POLL_MS = 200;
   const normalizedProvider = session.provider.trim().toLowerCase();
   const isAgy = normalizedProvider === 'agy';
   const isClaude = normalizedProvider === 'claude';
@@ -515,7 +563,9 @@ export function schedulePromptInjectionWhenReady(
           : DEFAULT_DISPATCH_MAX_WAIT_MS);
 
   let done = false;
+  let abortedNotified = false;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferTimer: ReturnType<typeof setTimeout> | null = null;
   let trustConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   let modalStepTimer: ReturnType<typeof setTimeout> | null = null;
   let maxTimer: ReturnType<typeof setTimeout> | null = null;
@@ -531,10 +581,24 @@ export function schedulePromptInjectionWhenReady(
   let claudeModalDismissing = false;
   let claudeWaitingForPostModalPrompt = false;
 
+  const notifyAborted = () => {
+    if (abortedNotified) return;
+    abortedNotified = true;
+    try {
+      options?.onAborted?.();
+    } catch {
+      // Best-effort abort callback must never break PTY lifecycle.
+    }
+  };
+
   const cleanupTimersAndHook = () => {
     if (settleTimer) {
       clearTimeout(settleTimer);
       settleTimer = null;
+    }
+    if (deferTimer) {
+      clearTimeout(deferTimer);
+      deferTimer = null;
     }
     if (trustConfirmTimer) {
       clearTimeout(trustConfirmTimer);
@@ -553,16 +617,54 @@ export function schedulePromptInjectionWhenReady(
 
   const triggerInjection = () => {
     if (done) return;
+    if (deferTimer) {
+      clearTimeout(deferTimer);
+      deferTimer = null;
+    }
+    if (session.externalLockDetected || session.exited || session.hibernating) {
+      done = true;
+      cleanupTimersAndHook();
+      if (session.cancelPendingInjection === cancel) {
+        session.cancelPendingInjection = undefined;
+      }
+      session.pendingInjection = false;
+      notifyAborted();
+      return;
+    }
+    if (isUserTypingActive(session) || session.busyStartedAt != null) {
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (maxTimer) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+      deferTimer = setTimeout(triggerInjection, USER_TYPING_DEFER_POLL_MS);
+      deferTimer.unref?.();
+      return;
+    }
     done = true;
     cleanupTimersAndHook();
     if (session.cancelPendingInjection === cancel) {
       session.cancelPendingInjection = undefined;
     }
-    if (session.externalLockDetected) {
+    let resolvedPrompt: string | null = null;
+    try {
+      resolvedPrompt = typeof promptOrResolver === 'function' ? promptOrResolver() : promptOrResolver;
+    } catch {
+      session.pendingInjection = false;
+      notifyAborted();
+      return;
+    }
+    if (!resolvedPrompt) {
       session.pendingInjection = false;
       return;
     }
-    cancelSubmit = injectBracketedPastePrompt(session, prompt, effectiveTiming, { isColdStart: true });
+    cancelSubmit = injectBracketedPastePrompt(session, resolvedPrompt, effectiveTiming, {
+      isColdStart: true,
+      onAbortedBeforeWrite: notifyAborted,
+    });
   };
 
   const scheduleReadyInjection = (overrideDelayMs?: number) => {
@@ -602,7 +704,7 @@ export function schedulePromptInjectionWhenReady(
         const confirmDelay = Math.min(200, Math.max(0, readySettleMs));
         const sendTrustEnter = () => {
           trustConfirmTimer = null;
-          if (!done && !session.externalLockDetected) {
+          if (!done && !session.externalLockDetected && !isUserTypingActive(session)) {
             session.pty.write('\r');
           }
         };
@@ -656,7 +758,7 @@ export function schedulePromptInjectionWhenReady(
         const confirmDelay = Math.min(200, Math.max(0, readySettleMs));
         const sendTrustEnter = () => {
           trustConfirmTimer = null;
-          if (!done && !session.externalLockDetected) {
+          if (!done && !session.externalLockDetected && !isUserTypingActive(session)) {
             session.pty.write('\r');
           }
           claudeModalDismissing = false;
@@ -682,14 +784,14 @@ export function schedulePromptInjectionWhenReady(
         const stepDelay = Math.min(120, Math.max(0, readySettleMs));
         const sendSelectKeepBypass = () => {
           modalStepTimer = null;
-          if (done || session.externalLockDetected) {
+          if (done || session.externalLockDetected || isUserTypingActive(session)) {
             claudeModalDismissing = false;
             return;
           }
           session.pty.write('\x1b[B');
           const sendEnter = () => {
             modalStepTimer = null;
-            if (!done && !session.externalLockDetected) {
+            if (!done && !session.externalLockDetected && !isUserTypingActive(session)) {
               session.pty.write('\r');
             }
             claudeModalDismissing = false;
@@ -824,6 +926,7 @@ export function schedulePromptInjectionWhenReady(
     cleanupTimersAndHook();
     session.pendingInjection = false;
     session.cancelPendingInjection = undefined;
+    notifyAborted();
   };
 
   session.pendingInjection = true;
@@ -936,10 +1039,17 @@ export function dispatchManagedPtySession(
       bindIndexedCodexShellSession(resolvedResumeId);
     }
     const existing = findManagedPtyBySessionId(input.provider, lookupIds);
-    if (existing && !existing[1].externalLockDetected) {
+    const cleanInputAgentId = input.agentId?.trim() || null;
+    const existingAgentId = existing?.[1].agentId?.trim() || null;
+    if (
+      existing
+      && !existing[1].externalLockDetected
+      && (!cleanInputAgentId || !existingAgentId || existingAgentId === cleanInputAgentId)
+    ) {
       const [existingKey, existingSession] = existing;
       if (
-        isManagedPtyBusy(existingSession, {
+        isUserTypingActive(existingSession)
+        || isManagedPtyBusy(existingSession, {
           readAgySummary,
           readClaudeSessionBusy: readClaudeBusy,
           busyGraceMs: input.timing?.busyGraceMs,
@@ -966,7 +1076,9 @@ export function dispatchManagedPtySession(
       const dispatchedAt = Date.now();
       existingSession.lastDispatchedAt = dispatchedAt;
       const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
-      injectBracketedPastePrompt(existingSession, effectivePrompt, input.timing);
+      injectBracketedPastePrompt(existingSession, effectivePrompt, input.timing, {
+        onAbortedBeforeWrite: input.onInjectionAborted,
+      });
       return logDispatchOutcome({
         status: 'reused',
         ptyKey: existingKey,
@@ -992,11 +1104,14 @@ export function dispatchManagedPtySession(
       }
     }
   } else {
-    const unbound = findReusableUnboundDispatchPty(input.taskId, input.provider, resolvedCwd);
+    const unbound = findReusableUnboundDispatchPty(input.taskId, input.provider, resolvedCwd, input.agentId);
     if (unbound) {
       const [unboundKey, unboundSession] = unbound;
+      const existingBoundSid =
+        unboundSession.providerSessionId ?? unboundSession.sessionId ?? unboundSession.pendingClaudeSessionId ?? null;
       if (
-        isManagedPtyBusy(unboundSession, {
+        isUserTypingActive(unboundSession)
+        || isManagedPtyBusy(unboundSession, {
           readAgySummary,
           readClaudeSessionBusy: readClaudeBusy,
           busyGraceMs: input.timing?.busyGraceMs,
@@ -1005,26 +1120,56 @@ export function dispatchManagedPtySession(
         return logDispatchOutcome({
           status: 'busy',
           ptyKey: unboundKey,
-          sessionId: null,
+          sessionId: existingBoundSid,
           provider: input.provider,
           cwd: unboundSession.projectPath,
         });
       }
 
       if (input.onSessionBound) {
-        unboundSession.onSessionBound = input.onSessionBound;
+        if (unboundSession.providerSessionId) {
+          try {
+            input.onSessionBound(unboundSession.providerSessionId);
+          } catch {
+            // Best-effort callback.
+          }
+        } else if (!unboundSession.onSessionBound) {
+          unboundSession.onSessionBound = input.onSessionBound;
+        } else if (unboundSession.onSessionBound !== input.onSessionBound) {
+          const prev = unboundSession.onSessionBound;
+          const next = input.onSessionBound;
+          unboundSession.onSessionBound = (sid) => {
+            try {
+              prev(sid);
+            } catch {
+              // Best-effort callback.
+            }
+            next(sid);
+          };
+        }
       }
       if (input.agentId?.trim() && !unboundSession.agentId) {
         unboundSession.agentId = input.agentId.trim();
       }
       const dispatchedAt = Date.now();
       unboundSession.lastDispatchedAt = dispatchedAt;
-      const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
-      injectBracketedPastePrompt(unboundSession, effectivePrompt, input.timing);
+      if (!unboundSession.tuiStarted && unboundSession.lastInjectionCompletedAt === null) {
+        schedulePromptInjectionWhenReady(
+          unboundSession,
+          () => resolvePromptWithLazyHandoff(input, prompt),
+          input.timing,
+          { onAborted: input.onInjectionAborted },
+        );
+      } else {
+        const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
+        injectBracketedPastePrompt(unboundSession, effectivePrompt, input.timing, {
+          onAbortedBeforeWrite: input.onInjectionAborted,
+        });
+      }
       return logDispatchOutcome({
         status: 'reused',
         ptyKey: unboundKey,
-        sessionId: null,
+        sessionId: existingBoundSid,
         provider: input.provider,
         cwd: unboundSession.projectPath,
         dispatchedAt: unboundSession.lastDispatchedAt ?? dispatchedAt,
@@ -1110,8 +1255,12 @@ export function dispatchManagedPtySession(
 
   const dispatchedAt = Date.now();
   sessionEntry.lastDispatchedAt = dispatchedAt;
-  const effectivePrompt = resolvePromptWithLazyHandoff(input, prompt);
-  schedulePromptInjectionWhenReady(sessionEntry, effectivePrompt, input.timing);
+  schedulePromptInjectionWhenReady(
+    sessionEntry,
+    () => resolvePromptWithLazyHandoff(input, prompt),
+    input.timing,
+    { onAborted: input.onInjectionAborted },
+  );
 
   return logDispatchOutcome({
     status: 'created',

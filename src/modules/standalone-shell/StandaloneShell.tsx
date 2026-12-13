@@ -10,6 +10,7 @@ type StandaloneShellProps = {
   session?: ProjectSession | null;
   terminalId?: string;
   nodeId?: string;
+  agentId?: string;
   provider?: LLMProvider;
   onSessionIdentified?: (sessionId: string, provider: string) => void;
   onRegisterKill?: (kill: () => void) => () => void;
@@ -34,6 +35,7 @@ export default function StandaloneShell({
   session = null,
   terminalId,
   nodeId,
+  agentId,
   provider,
   onSessionIdentified,
   onRegisterKill,
@@ -82,6 +84,7 @@ export default function StandaloneShell({
           selectedSession={session}
           terminalId={terminalId}
           nodeId={nodeId}
+          agentId={shouldUsePlainShell ? undefined : agentId}
           provider={provider}
           onSessionIdentified={onSessionIdentified}
           onRegisterKill={onRegisterKill}

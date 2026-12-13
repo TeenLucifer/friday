@@ -1572,7 +1572,7 @@ test('POSIX login zsh launched by resolvePlainShellLaunch loads user .zshenv, .z
   }
 });
 
-test('applyBrowserUserInputState and isUserTypingActive protect unsubmitted input, ignore terminal replies, and expire safely', () => {
+test('applyBrowserUserInputState and isUserTypingActive preserve unsubmitted drafts until submitted or cleared, ignore terminal replies, and expire post-submit window safely', () => {
   const state: { lastUserInputAt: number | null; hasUnsubmittedUserInput: boolean } = {
     lastUserInputAt: null,
     hasUnsubmittedUserInput: false,
@@ -1588,14 +1588,13 @@ test('applyBrowserUserInputState and isUserTypingActive protect unsubmitted inpu
   assert.equal(state.lastUserInputAt, null);
   assert.equal(isUserTypingActive(state, t0 + 20), false);
 
-  // Typing partial text marks unsubmitted input active beyond 15s and up to 60s.
+  // Typing partial text keeps unsubmitted draft protected indefinitely (even past 60s) until submitted or cleared.
   applyBrowserUserInputState(state, '请帮我查一下', t0 + 1_000);
   assert.equal(state.hasUnsubmittedUserInput, true);
   assert.equal(isUserTypingActive(state, t0 + 25_000), true);
-
-  // Auto-expires after 60s idle so an abandoned prompt never permanently blocks wakeups.
-  assert.equal(isUserTypingActive(state, t0 + 61_000), false);
-  assert.equal(state.hasUnsubmittedUserInput, false);
+  assert.equal(isUserTypingActive(state, t0 + 65_000), true);
+  assert.equal(isUserTypingActive(state, t0 + 600_000), true);
+  assert.equal(state.hasUnsubmittedUserInput, true);
 
   // Typing then pressing Enter clears unsubmitted lock; 15s grace window applies then clears.
   applyBrowserUserInputState(state, '继续执行', t0 + 70_000);
@@ -1605,11 +1604,12 @@ test('applyBrowserUserInputState and isUserTypingActive protect unsubmitted inpu
   assert.equal(isUserTypingActive(state, t0 + 80_000), true);
   assert.equal(isUserTypingActive(state, t0 + 87_001), false);
 
-  // Ctrl+C (\x03) and Ctrl+U (\x15) also clear unsubmitted input.
+  // Ctrl+C (\x03) and Ctrl+U (\x15) also clear unsubmitted input, allowing dispatch after the 15s grace window.
   applyBrowserUserInputState(state, 'half typed', t0 + 90_000);
   assert.equal(state.hasUnsubmittedUserInput, true);
   applyBrowserUserInputState(state, '\x15', t0 + 91_000);
   assert.equal(state.hasUnsubmittedUserInput, false);
+  assert.equal(isUserTypingActive(state, t0 + 106_001), false);
 });
 
 test('createClaudeSessionBusyReader reads <pid>.json first, falls back to live sessionId scan, ignores dead PIDs, and honors short TTL cache', () => {

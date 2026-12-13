@@ -70,6 +70,10 @@ export type HandoffDigestResult = {
   transcriptPath: string | null;
   turnsExtracted: number;
   totalTurnsParsed: number;
+  /** Explicit warning when a non-empty raw transcript contained conversation data but yielded 0 turns or failed to read. */
+  extractionWarning?: string | null;
+  /** True when the raw transcript file on disk contained conversation records. */
+  rawConversationDetected?: boolean;
 };
 
 export type PersistHandoffFileResult = {
@@ -96,8 +100,12 @@ const THINKING_TAG_REGEX = /<(?:thinking|thought|reasoning)>[\s\S]*?<\/(?:thinki
 const NESTED_HANDOFF_BLOCK_REGEX =
   /<!--\s*friday:handoff:start\s*-->[\s\S]*?<!--\s*friday:handoff:end\s*-->/gi;
 
-const WAKE_HEADER_REGEX = /^\[(?:(?:总)?(?:项目群|工作群)|单聊|私聊|飞书)(?:新消息|\s*·)/;
+const WAKE_HEADER_REGEX = /^\[(?:总群|(?:总)?(?:项目群|工作群)|单聊|私聊|飞书)(?:新消息|\s*·)/;
 const WAKE_MESSAGE_LINE_REGEX = /^-\s*(?:\[(?:\d{4}-)?(?:\d{2}-\d{2}\s+)?\d{2}:\d{2}\]\s*)?\[[^\]]+\]/;
+const AGY_USER_REQUEST_BLOCK_REGEX = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/gi;
+const AGY_METADATA_TAIL_REGEX =
+  /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>[\s\S]*?(?:<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>|$)/gi;
+const CODEX_ENV_CONTEXT_REGEX = /<environment_context>[\s\S]*?<\/environment_context>/gi;
 
 function normalizeSafeSessionId(raw: string | null | undefined): string | null {
   const clean = (raw ?? '').trim();
@@ -144,6 +152,31 @@ export function stripNestedHandoffAndThinking(text: string): string {
   return text
     .replace(NESTED_HANDOFF_BLOCK_REGEX, '')
     .replace(THINKING_TAG_REGEX, '')
+    .trim();
+}
+
+/**
+ * Strips AGY `USER_INPUT` XML wrappers (`<USER_REQUEST>...</USER_REQUEST>`,
+ * `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, `<SYSTEM_MESSAGE>`) so the underlying
+ * user prompt or FRIDAY wake template can be cleanly extracted.
+ */
+export function stripAgyUserRequestWrapper(text: string): string {
+  if (!text) return '';
+  const withoutMetadataTail = text.replace(AGY_METADATA_TAIL_REGEX, '').trim();
+  const outerMatch = /^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/i.exec(withoutMetadataTail);
+  if (outerMatch) {
+    return outerMatch[1]?.trim() ?? '';
+  }
+  const matches: string[] = [];
+  for (const match of withoutMetadataTail.matchAll(AGY_USER_REQUEST_BLOCK_REGEX)) {
+    const body = match[1]?.trim();
+    if (body) matches.push(body);
+  }
+  if (matches.length > 0) {
+    return matches.join('\n\n').trim();
+  }
+  return withoutMetadataTail
+    .replace(/<\/?USER_REQUEST>/gi, '')
     .trim();
 }
 
@@ -248,7 +281,18 @@ function extractKeyToolArg(rawInput: unknown): string {
   for (const key of priorityKeys) {
     const val = obj[key];
     if (typeof val === 'string' && val.trim()) {
-      return compactSingleLine(val, 70);
+      let cleanVal = val.trim();
+      if (cleanVal.length >= 2 && cleanVal.startsWith('"') && cleanVal.endsWith('"')) {
+        try {
+          const parsed = JSON.parse(cleanVal) as unknown;
+          if (typeof parsed === 'string' && parsed.trim()) {
+            cleanVal = parsed.trim();
+          }
+        } catch {
+          // Keep original string if not JSON-quoted.
+        }
+      }
+      return compactSingleLine(cleanVal, 70);
     }
   }
   return '';
@@ -454,7 +498,172 @@ function appendTurn(turns: HandoffTurn[], candidate: HandoffTurn): void {
   });
 }
 
-/** Parses Claude Code / AGY / Pi / OpenCode-JSONL transcripts into normalized turns. */
+function extractAgyToolCallSummaries(
+  rawToolCalls: unknown,
+  toolStatusById: ReadonlyMap<string, 'ok' | 'error'>,
+): string[] {
+  if (!Array.isArray(rawToolCalls) || rawToolCalls.length === 0) return [];
+  const summaries: string[] = [];
+  for (const rawCall of rawToolCalls) {
+    if (!rawCall || typeof rawCall !== 'object' || Array.isArray(rawCall)) continue;
+    const call = rawCall as Record<string, unknown>;
+    const name = String(call.name ?? call.toolName ?? call.tool ?? '').trim();
+    if (!name) continue;
+    const callId = typeof call.id === 'string' ? call.id : typeof call.call_id === 'string' ? call.call_id : '';
+    const args = call.args ?? call.input ?? call.arguments;
+    summaries.push(formatToolSummary(name, args, callId ? toolStatusById.get(callId) : undefined));
+    if (summaries.length >= MAX_TOOLS_PER_TURN) break;
+  }
+  return summaries;
+}
+
+/**
+ * Parses AGY CLI `transcript.jsonl` (real `USER_INPUT` / `PLANNER_RESPONSE` / `GENERIC` /
+ * `CHECKPOINT` / `SYSTEM_MESSAGE` / `ERROR_MESSAGE` records, plus backward-compatible
+ * generic `role: user|assistant` JSONL entries).
+ */
+function parseAgyTranscript(raw: string): HandoffTurn[] {
+  const entries = parseJsonlEntries(raw);
+  const toolStatusById = collectToolResultStatusesFromJsonl(entries);
+  const turns: HandoffTurn[] = [];
+
+  for (const entry of entries) {
+    const type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+    const timestamp =
+      typeof entry.created_at === 'string'
+        ? entry.created_at
+        : typeof entry.timestamp === 'string'
+          ? entry.timestamp
+          : undefined;
+
+    if (
+      type === 'generic'
+      || type === 'checkpoint'
+      || type === 'system_message'
+      || type === 'error_message'
+      || type === 'thinking'
+      || type === 'redacted_thinking'
+      || type === 'reasoning'
+      || type === 'thought'
+      || type === 'system'
+      || type === 'progress'
+      || type === 'file-history-snapshot'
+      || type === 'session'
+      || type === 'model_change'
+      || type === 'thinking_level_change'
+      || type === 'tool_result'
+    ) {
+      continue;
+    }
+
+    if (entry.isMeta === true || entry.isSidechain === true) {
+      continue;
+    }
+
+    if (type === 'user_input') {
+      let unwrapped = '';
+      for (const candidateSource of [entry.content, entry.text]) {
+        if (candidateSource === undefined || candidateSource === null) continue;
+        const { textParts } = extractTextAndToolsFromContentBlocks(candidateSource, toolStatusById);
+        const stripped = stripAgyUserRequestWrapper(textParts.join('\n'));
+        if (sanitizeTurnText('user', stripped)) {
+          unwrapped = stripped;
+          break;
+        }
+      }
+      if (!unwrapped) {
+        continue;
+      }
+      appendTurn(turns, {
+        role: 'user',
+        text: unwrapped,
+        toolSummaries: [],
+        timestamp,
+      });
+      continue;
+    }
+
+    if (type === 'planner_response') {
+      // Only `PLANNER_RESPONSE` steps with actual `content` or `response` count as valid replies;
+      // pure `thinking` / `tool_calls` steps are skipped so they never pollute or drown out real answers.
+      // Fall back to `response` whenever `content` yields no usable sanitized text (null, empty, or
+      // thinking-only), and keep only `content` when both contain valid text.
+      let cleanReply = '';
+      let blockTools: string[] = [];
+      for (const candidateSource of [entry.content, entry.response]) {
+        if (candidateSource === undefined || candidateSource === null) continue;
+        const extracted = extractTextAndToolsFromContentBlocks(candidateSource, toolStatusById);
+        const sanitized = sanitizeTurnText('assistant', extracted.textParts.join('\n'));
+        if (sanitized) {
+          cleanReply = sanitized;
+          blockTools = extracted.toolSummaries;
+          break;
+        }
+      }
+      if (!cleanReply) {
+        continue;
+      }
+      const callTools = extractAgyToolCallSummaries(entry.tool_calls, toolStatusById);
+      const mergedTools = [...blockTools, ...callTools].slice(0, MAX_TOOLS_PER_TURN);
+      appendTurn(turns, {
+        role: 'assistant',
+        text: cleanReply,
+        toolSummaries: mergedTools,
+        timestamp,
+      });
+      continue;
+    }
+
+    // Legacy / generic AGY JSONL fallback (`role: 'user' | 'assistant'` or top-level `tool_use`).
+    if (type === 'tool_use' || type === 'tool_call') {
+      const toolId = typeof entry.id === 'string' ? entry.id : typeof entry.tool_use_id === 'string' ? entry.tool_use_id : '';
+      const summary = formatToolSummary(
+        String(entry.name ?? entry.toolName ?? 'tool'),
+        entry.input ?? entry.arguments ?? entry.args,
+        toolId ? toolStatusById.get(toolId) : undefined,
+      );
+      appendTurn(turns, { role: 'assistant', text: '', toolSummaries: [summary], timestamp });
+      continue;
+    }
+
+    const messageObj = entry.message && typeof entry.message === 'object'
+      ? (entry.message as Record<string, unknown>)
+      : entry.info && typeof entry.info === 'object'
+        ? (entry.info as Record<string, unknown>)
+        : null;
+
+    const rawRole = String(messageObj?.role ?? entry.role ?? type).toLowerCase();
+    const role: 'user' | 'assistant' | null =
+      rawRole === 'user'
+        ? 'user'
+        : rawRole === 'assistant' || rawRole === 'model' || rawRole === 'gemini'
+          ? 'assistant'
+          : null;
+    if (!role) continue;
+
+    const contentSource =
+      entry.parts !== undefined
+        ? entry.parts
+        : messageObj?.content !== undefined
+          ? messageObj.content
+          : entry.content !== undefined
+            ? entry.content
+            : entry.text;
+
+    const { textParts, toolSummaries } = extractTextAndToolsFromContentBlocks(contentSource, toolStatusById);
+    const rawText = textParts.join('\n');
+    appendTurn(turns, {
+      role,
+      text: role === 'user' ? stripAgyUserRequestWrapper(rawText) : rawText,
+      toolSummaries,
+      timestamp,
+    });
+  }
+
+  return turns;
+}
+
+/** Parses Claude Code / Pi / OpenCode-JSONL transcripts into normalized turns. */
 function parseGenericJsonlTranscript(raw: string, provider: HandoffProviderId): HandoffTurn[] {
   const entries = parseJsonlEntries(raw);
   const toolStatusById = collectToolResultStatusesFromJsonl(entries);
@@ -567,9 +776,13 @@ function parseCodexTranscript(raw: string): HandoffTurn[] {
         if (rawRole !== 'user' && rawRole !== 'assistant') continue;
         sawResponseItemMessages = true;
         const { textParts, toolSummaries } = extractTextAndToolsFromContentBlocks(payload.content, toolStatusById);
+        const joinedText = textParts.join('\n');
+        const cleanedText = rawRole === 'user'
+          ? joinedText.replace(CODEX_ENV_CONTEXT_REGEX, '').trim()
+          : joinedText;
         appendTurn(turns, {
           role: rawRole,
-          text: textParts.join('\n'),
+          text: cleanedText,
           toolSummaries,
           timestamp,
         });
@@ -713,13 +926,14 @@ export function parseProviderTranscriptTurns(provider: string, rawContent: strin
   const normalized = normalizeProvider(provider);
   if (!normalized || !rawContent.trim()) return [];
   switch (normalized) {
+    case 'agy':
+      return parseAgyTranscript(rawContent);
     case 'codex':
       return parseCodexTranscript(rawContent);
     case 'gemini':
       return parseGeminiTranscript(rawContent);
     case 'opencode':
       return parseOpenCodeTranscript(rawContent);
-    case 'agy':
     case 'claude':
     case 'pi':
       return parseGenericJsonlTranscript(rawContent, normalized);
@@ -1085,6 +1299,215 @@ function truncateUtf8ToByteLimit(text: string, maxBytes: number): string {
   return `${text.slice(0, low).trimEnd()}${suffix}`;
 }
 
+const NON_CONVERSATION_JSONL_TYPES = new Set([
+  'session',
+  'session_meta',
+  'model_change',
+  'thinking_level_change',
+  'file-history-snapshot',
+  'token_usage_record',
+  'world_state',
+  'turn_context',
+  'queue-operation',
+  'custom-title',
+  'last-prompt',
+  'mode',
+  'progress',
+  'system',
+  'system_message',
+  'checkpoint',
+  'generic',
+  'error_message',
+  'thinking',
+  'redacted_thinking',
+  'reasoning',
+  'thought',
+  'tool_result',
+  'attachment',
+  'compacted',
+]);
+
+const CONVERSATION_ROLE_VALUES = new Set([
+  'user',
+  'assistant',
+  'model',
+  'gemini',
+  'human',
+  'ai',
+]);
+
+function hasNonEmptyTextValue(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) {
+    return value.some((item) => {
+      if (typeof item === 'string') return item.trim().length > 0;
+      if (!item || typeof item !== 'object') return false;
+      const obj = item as Record<string, unknown>;
+      return (
+        hasNonEmptyTextValue(obj.text)
+        || hasNonEmptyTextValue(obj.content)
+        || hasNonEmptyTextValue(obj.response)
+        || hasNonEmptyTextValue(obj.message)
+      );
+    });
+  }
+  return false;
+}
+
+/**
+ * Inspects a raw transcript payload when structured parsing yielded 0 turns to determine
+ * whether the file actually contained real conversation records (so we raise a hard warning
+ * instead of silently claiming a clean empty handoff).
+ */
+export function hasRawConversationRecords(rawContent: string): boolean {
+  const trimmed = rawContent.trim();
+  if (!trimmed) return false;
+
+  // 1. Single-document JSON transcripts (Gemini, OpenCode JSON, custom JSON).
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.some((item) => item && typeof item === 'object' && hasNonEmptyTextValue(Object.values(item as Record<string, unknown>)));
+      }
+      if (parsed && typeof parsed === 'object') {
+        const root = parsed as Record<string, unknown>;
+        for (const listKey of ['messages', 'turns', 'history', 'conversation', 'events']) {
+          const list = root[listKey];
+          if (Array.isArray(list) && list.length > 0) {
+            return list.some((item) => {
+              if (!item || typeof item !== 'object') return false;
+              const obj = item as Record<string, unknown>;
+              const info = obj.info && typeof obj.info === 'object' ? (obj.info as Record<string, unknown>) : null;
+              const role = String(info?.role ?? obj.role ?? obj.type ?? '').trim().toLowerCase();
+              return (
+                CONVERSATION_ROLE_VALUES.has(role)
+                || hasNonEmptyTextValue(obj.content)
+                || hasNonEmptyTextValue(obj.text)
+                || hasNonEmptyTextValue(obj.parts)
+                || hasNonEmptyTextValue(obj.response)
+                || hasNonEmptyTextValue(obj.message)
+              );
+            });
+          }
+        }
+      }
+    } catch {
+      // Not a single JSON document; fall through to JSONL inspection.
+    }
+  }
+
+  // 2. JSONL transcripts.
+  const entries = parseJsonlEntries(trimmed);
+  if (entries.length === 0) {
+    // Non-empty non-JSON / corrupted transcript text should still trigger an explicit warning.
+    return true;
+  }
+
+  for (const entry of entries) {
+    if (entry.isMeta === true || entry.isSidechain === true) continue;
+    const type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+    if (type && NON_CONVERSATION_JSONL_TYPES.has(type)) continue;
+
+    if (type === 'planner_response') {
+      if (hasNonEmptyTextValue(entry.content) || hasNonEmptyTextValue(entry.response)) {
+        return true;
+      }
+      continue;
+    }
+
+    if (type === 'user_input') {
+      if (hasNonEmptyTextValue(entry.content) || hasNonEmptyTextValue(entry.text)) {
+        return true;
+      }
+      continue;
+    }
+
+    if (type === 'response_item' && entry.payload && typeof entry.payload === 'object') {
+      const payload = entry.payload as Record<string, unknown>;
+      const pType = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : '';
+      const pRole = typeof payload.role === 'string' ? payload.role.trim().toLowerCase() : '';
+      if (pType === 'message' && (pRole === 'user' || pRole === 'assistant')) {
+        const rawText = extractTextAndToolsFromContentBlocks(payload.content, new Map()).textParts.join('\n');
+        if (rawText.replace(CODEX_ENV_CONTEXT_REGEX, '').trim().length > 0) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    if (type === 'event_msg' && entry.payload && typeof entry.payload === 'object') {
+      const payload = entry.payload as Record<string, unknown>;
+      const pType = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : '';
+      if ((pType === 'user_message' || pType === 'agent_message') && hasNonEmptyTextValue(payload.message)) {
+        return true;
+      }
+      continue;
+    }
+
+    const messageObj = entry.message && typeof entry.message === 'object'
+      ? (entry.message as Record<string, unknown>)
+      : entry.info && typeof entry.info === 'object'
+        ? (entry.info as Record<string, unknown>)
+        : null;
+    const role = String(messageObj?.role ?? entry.role ?? entry.speaker ?? entry.author ?? '').trim().toLowerCase();
+    if (
+      CONVERSATION_ROLE_VALUES.has(role)
+      && (
+        hasNonEmptyTextValue(messageObj?.content)
+        || hasNonEmptyTextValue(entry.content)
+        || hasNonEmptyTextValue(entry.text)
+        || hasNonEmptyTextValue(entry.parts)
+        || hasNonEmptyTextValue(entry.response)
+        || hasNonEmptyTextValue(entry.body)
+      )
+    ) {
+      return true;
+    }
+
+    if (
+      hasNonEmptyTextValue(entry.content)
+      || hasNonEmptyTextValue(entry.text)
+      || hasNonEmptyTextValue(entry.response)
+      || hasNonEmptyTextValue(entry.prompt)
+      || hasNonEmptyTextValue(entry.body)
+      || hasNonEmptyTextValue(entry.parts)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function countOpenCodeSqliteMessages(dbPath: string, sessionId: string): number {
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const row = db
+      .prepare('SELECT COUNT(*) AS cnt FROM message WHERE session_id = ?')
+      .get(sessionId) as { cnt?: number } | undefined;
+    return typeof row?.cnt === 'number' ? row.cnt : 0;
+  } catch {
+    return 0;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
+}
+
+async function countOpenCodeMessageDirFiles(dirPath: string): Promise<number> {
+  try {
+    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    return entries.filter((e) => e.isFile() && e.name.endsWith('.json')).length;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Formats normalized turns into a deterministic Markdown handoff digest guaranteed to stay
  * within `HANDOFF_MAX_BYTES` (12 KB UTF-8), preserving the earliest user objective plus the
@@ -1098,6 +1521,7 @@ export function buildHandoffDigestMarkdown(options: {
   sessionId: string;
   transcriptPath?: string | null;
   turns: readonly HandoffTurn[];
+  extractionWarning?: string | null;
   generatedAtIso?: string;
   maxBytes?: number;
   recentTurns?: number;
@@ -1107,9 +1531,21 @@ export function buildHandoffDigestMarkdown(options: {
   const generatedAt = options.generatedAtIso ?? new Date().toISOString();
   const firstUserTurn = options.turns.find((t) => t.role === 'user' && t.text.trim().length > 0) ?? null;
   const recentCandidates = options.turns.slice(-maxRecentTurns);
-  const rawTranscriptDisplay = options.transcriptPath?.trim()
-    ? `\`${options.transcriptPath.trim()}\``
-    : 'N/A';
+  const cleanTranscriptPath = options.transcriptPath?.trim() || null;
+  const rawTranscriptDisplay = cleanTranscriptPath ? `\`${cleanTranscriptPath}\`` : 'N/A';
+  const cleanExtractionWarning = options.extractionWarning?.trim() || null;
+
+  const warningBlock = cleanExtractionWarning
+    ? [
+        '## 提取告警',
+        '',
+        `> ⚠️ ${cleanExtractionWarning}`,
+        ...(cleanTranscriptPath
+          ? [`> 请直接只读查阅旧引擎原始会话文件末尾上下文：\`${cleanTranscriptPath}\``]
+          : []),
+        '',
+      ]
+    : [];
 
   const headerLines = [
     `# Session Handoff Digest (${options.fromProvider} -> ${options.targetProvider ?? 'next-engine'})`,
@@ -1120,6 +1556,7 @@ export function buildHandoffDigestMarkdown(options: {
     `- **Generated At**: ${generatedAt}`,
     `- Raw Transcript (read on demand only): ${rawTranscriptDisplay}`,
     '',
+    ...warningBlock,
     '## 初始任务目标',
     '',
     firstUserTurn
@@ -1143,7 +1580,9 @@ export function buildHandoffDigestMarkdown(options: {
   const renderWithSlice = (turnsSlice: readonly HandoffTurn[]): string => {
     const body = turnsSlice.length > 0
       ? turnsSlice.map((turn, idx) => formatTurnBlock(turn, idx)).join('\n\n')
-      : '（无可用最近对话轮次。）';
+      : cleanExtractionWarning
+        ? `（提取失败告警：未能从非空原始会话中解析出对话轮次，请直接只读查阅原始会话文件 ${rawTranscriptDisplay} 末尾上下文。）`
+        : '（无可用最近对话轮次。）';
     const raw = `${headerLines.join('\n')}${body}${footer}`;
     return redactHandoffSecrets(raw);
   };
@@ -1189,21 +1628,51 @@ export async function extractHandoffDigest(
       });
 
   let turns: HandoffTurn[] = [];
+  let rawConversationDetected = false;
+  let extractionWarning: string | null = null;
+
   if (transcriptPath) {
     try {
       if (provider === 'opencode' && transcriptPath.endsWith('.db')) {
         turns = parseOpenCodeSqliteTurns(transcriptPath, input.sessionId);
+        if (turns.length === 0) {
+          rawConversationDetected = countOpenCodeSqliteMessages(transcriptPath, input.sessionId) > 0;
+        } else {
+          rawConversationDetected = true;
+        }
       } else {
         const stat = await fs.stat(transcriptPath);
         if (stat.isDirectory() && provider === 'opencode') {
           turns = await parseOpenCodeMessageDirTurns(transcriptPath);
+          if (turns.length === 0) {
+            rawConversationDetected = (await countOpenCodeMessageDirFiles(transcriptPath)) > 0;
+          } else {
+            rawConversationDetected = true;
+          }
         } else {
           const rawContent = await readBoundedFileTail(transcriptPath, MAX_TRANSCRIPT_READ_BYTES);
           turns = parseProviderTranscriptTurns(input.fromProvider, rawContent);
+          rawConversationDetected =
+            turns.length > 0
+            || hasRawConversationRecords(rawContent)
+            || stat.size > MAX_TRANSCRIPT_READ_BYTES;
         }
       }
-    } catch {
+      if (turns.length === 0 && rawConversationDetected) {
+        extractionWarning =
+          `旧引擎（${provider}）原始会话文件非空且包含对话记录，但未能提取出有效对话轮次，已附原始会话路径供新引擎直接读取末尾上下文。`;
+        console.warn(
+          `[WARN] Handoff transcript extraction returned 0 turns for non-empty conversation (${provider}, session=${input.sessionId}, path=${transcriptPath})`,
+        );
+      }
+    } catch (error) {
       turns = [];
+      extractionWarning =
+        `读取旧引擎（${provider}）原始会话文件失败（${error instanceof Error ? error.message : String(error)}），已附原始会话路径供按需排查。`;
+      console.warn(
+        `[WARN] Failed to read transcript during handoff extraction (${provider}, session=${input.sessionId}, path=${transcriptPath}):`,
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 
@@ -1215,6 +1684,7 @@ export async function extractHandoffDigest(
     sessionId: input.sessionId,
     transcriptPath,
     turns,
+    extractionWarning,
     generatedAtIso: (input.now ? input.now() : new Date()).toISOString(),
     maxBytes: input.maxBytes,
     recentTurns: input.recentTurns,
@@ -1232,6 +1702,8 @@ export async function extractHandoffDigest(
     transcriptPath,
     turnsExtracted: built.turnsExtracted,
     totalTurnsParsed: turns.length,
+    extractionWarning,
+    rawConversationDetected,
   };
 }
 
@@ -1263,15 +1735,7 @@ export function createAdapterHandoffDigestExtractor(): HandoffDigestExtractorFn 
       maxBytes: options.maxBytes,
       recentTurns: options.recentTurns,
     });
-    return {
-      provider: digest.provider,
-      sessionId: digest.sessionId,
-      sourceTranscriptPath: digest.sourceTranscriptPath,
-      turnCountIncluded: digest.turnCountIncluded,
-      bytes: digest.bytes,
-      truncated: digest.truncated,
-      markdown: digest.markdown,
-    };
+    return digest;
   };
 }
 
@@ -1368,25 +1832,45 @@ export function buildSilentHandoffPrompt(options: {
   fromProvider: string;
   targetProvider: string;
   handoffPath?: string | null;
+  sourceTranscriptPath?: string | null;
+  extractionWarning?: string | null;
   workspaceDir?: string | null;
 }): string {
   const cleanHandoffPath = options.handoffPath?.trim() || null;
+  const cleanSourceTranscriptPath = options.sourceTranscriptPath?.trim() || null;
+  const cleanExtractionWarning = options.extractionWarning?.trim() || null;
   const cleanWorkspaceDir = options.workspaceDir?.trim() || null;
   const agentsMdPath = cleanWorkspaceDir ? path.join(cleanWorkspaceDir, 'AGENTS.md') : 'AGENTS.md';
   const memoryMdPath = cleanWorkspaceDir ? path.join(cleanWorkspaceDir, 'memory.md') : 'memory.md';
 
-  const readingLines = cleanHandoffPath
-    ? [
-        '请依次读取以下文件以完整恢复上下文：',
-        `- 上一引擎历史会话交接摘要：\`${cleanHandoffPath}\``,
-        `- 个人角色与规范：\`${agentsMdPath}\``,
-        `- 个人长期记忆：\`${memoryMdPath}\``,
-      ]
-    : [
-        '上一引擎暂无可提取的历史会话摘要，请依次读取以下文件熟悉角色职责与历史沉淀：',
-        `- 个人角色与规范：\`${agentsMdPath}\``,
-        `- 个人长期记忆：\`${memoryMdPath}\``,
-      ];
+  const readingLines: string[] = [];
+  if (cleanExtractionWarning) {
+    readingLines.push(`⚠️ 交接摘要提取告警：${cleanExtractionWarning}`);
+    readingLines.push('请按以下顺序恢复上下文（严禁忽略旧引擎原始会话末尾内容）：');
+    if (cleanSourceTranscriptPath) {
+      readingLines.push(`- 旧引擎原始会话文件（只读参考，请直接读取末尾上下文）：\`${cleanSourceTranscriptPath}\``);
+    }
+    if (cleanHandoffPath) {
+      readingLines.push(`- 交接摘要文件（提取不完整，仅供参考）：\`${cleanHandoffPath}\``);
+    }
+    readingLines.push(`- 个人角色与规范：\`${agentsMdPath}\``);
+    readingLines.push(`- 个人长期记忆：\`${memoryMdPath}\``);
+  } else if (cleanHandoffPath) {
+    readingLines.push('请依次读取以下文件以完整恢复上下文：');
+    readingLines.push(`- 上一引擎历史会话交接摘要：\`${cleanHandoffPath}\``);
+    if (cleanSourceTranscriptPath) {
+      readingLines.push(`- 旧引擎原始会话文件（只读按需参考）：\`${cleanSourceTranscriptPath}\``);
+    }
+    readingLines.push(`- 个人角色与规范：\`${agentsMdPath}\``);
+    readingLines.push(`- 个人长期记忆：\`${memoryMdPath}\``);
+  } else {
+    readingLines.push('上一引擎暂无可提取的历史会话摘要，请依次读取以下文件熟悉角色职责与历史沉淀：');
+    if (cleanSourceTranscriptPath) {
+      readingLines.push(`- 旧引擎原始会话文件（只读按需参考）：\`${cleanSourceTranscriptPath}\``);
+    }
+    readingLines.push(`- 个人角色与规范：\`${agentsMdPath}\``);
+    readingLines.push(`- 个人长期记忆：\`${memoryMdPath}\``);
+  }
 
   return [
     HANDOFF_START_MARKER,
@@ -1405,13 +1889,23 @@ export function buildSilentHandoffPrompt(options: {
  * Prepends a concise lazy handoff preamble to the first real wakeup or interactive prompt
  * after an engine switch (`wakeForHandoff: false`). Idempotent when markers already exist.
  */
-export function prependLazyHandoffPrompt(prompt: string, handoffPath: string): string {
+export function prependLazyHandoffPrompt(
+  prompt: string,
+  handoffPath: string,
+  options?: { sourceTranscriptPath?: string | null; extractionWarning?: string | null },
+): string {
   if (!handoffPath.trim() || prompt.includes(HANDOFF_START_MARKER)) {
     return prompt;
   }
+  const cleanSourceTranscriptPath = options?.sourceTranscriptPath?.trim() || null;
+  const cleanWarning = options?.extractionWarning?.trim() || null;
   const preamble = [
     HANDOFF_START_MARKER,
+    ...(cleanWarning ? [`⚠️ 交接摘要提取告警：${cleanWarning}`] : []),
     `[交接上下文提示] 你刚刚切换至新引擎，开始处理下方请求前请先阅读历史会话交接摘要：\`${handoffPath}\`。`,
+    ...(cleanSourceTranscriptPath
+      ? [`- 旧引擎原始会话文件（只读参考）：\`${cleanSourceTranscriptPath}\``]
+      : []),
     '请仅将其作为背景参考（涉及代码与仓库状态以当前磁盘实际为准，切勿重复执行已完成的操作）；若有长期有效的决策、偏好或避坑规范，请顺手合并沉淀进个人 `memory.md`。',
     HANDOFF_END_MARKER,
   ].join('\n');

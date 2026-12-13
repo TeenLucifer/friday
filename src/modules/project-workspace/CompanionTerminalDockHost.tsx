@@ -18,7 +18,11 @@ import {
 import { useNodes } from '@/modules/nodes';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
 import type { TerminalFileLinkTarget } from '@/modules/standalone-shell';
-import { api as cloudcliApi } from '@/shared/api';
+import {
+  api as cloudcliApi,
+  getFreshAgentsSnapshot,
+  subscribeAgentsSnapshot,
+} from '@/shared/api';
 import { isLocalNode, isRemoteNode, normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
 import type { LLMProvider, Project, ProjectSession } from '@/shared/types';
 import { ConfirmDialog, PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
@@ -158,6 +162,7 @@ const CompanionTerminalPane = memo(function CompanionTerminalPane({
         newSessionTrigger={tab.session ? 0 : 1}
         initialTerminalId={tab.terminalId}
         nodeId={tab.nodeId}
+        agentId={tab.isPlainShell ? undefined : tab.agentId}
         initialProvider={tab.provider}
         isPlainShell={tab.isPlainShell}
         command={tab.command ?? null}
@@ -175,16 +180,64 @@ function matchesExistingAgentTab(
   normalizedNode: string,
   detail: OpenCompanionTerminalDetail,
   selfPeerId: string,
+  resolvedAgentId?: string,
+  supersededSessionIds?: ReadonlySet<string>,
 ): boolean {
   if (tab.isPlainShell) return false;
   if (normalizePeerId(tab.nodeId, selfPeerId) !== normalizedNode) return false;
   const requestedSessionId = detail.sessionId?.trim();
+  const requestedProvider = detail.provider ? toSupportedProvider(detail.provider) : null;
+  const tabProvider = tab.provider ? toSupportedProvider(tab.provider) : null;
+  const targetAgentId = detail.agentId?.trim() || resolvedAgentId?.trim();
   if (requestedSessionId) {
-    // When an explicit sessionId is requested, match ONLY on that exact sessionId (initial or cold-bound) so
-    // resetting/switching an agent's session opens the new bound session instead of stale preview.
-    return tab.session?.id === requestedSessionId || tab.boundSessionId === requestedSessionId;
+    // Never cross-match tabs belonging to two different known agents.
+    if (targetAgentId && tab.agentId && tab.agentId !== targetAgentId) {
+      return false;
+    }
+    // Explicit sessionId uniquely identifies the session: re-selecting the same session under a
+    // resolved provider focuses without duplicating, while switching to a new sessionId opens fresh.
+    if (tab.session?.id === requestedSessionId || tab.boundSessionId === requestedSessionId) {
+      return true;
+    }
+    // A cold-start tab for the exact same agent & compatible provider adopts its first bound
+    // session in place instead of evicting & reopening the live PTY.
+    const tabHasSession = Boolean(tab.session?.id || tab.boundSessionId);
+    if (
+      !tabHasSession
+      && targetAgentId
+      && tab.agentId === targetAgentId
+      && (!requestedProvider || !tabProvider || requestedProvider === tabProvider)
+      && !supersededSessionIds?.has(requestedSessionId)
+    ) {
+      return true;
+    }
+    return false;
   }
-  return Boolean(detail.agentId && tab.agentId === detail.agentId);
+  if (requestedProvider && tabProvider && requestedProvider !== tabProvider) {
+    return false;
+  }
+  return Boolean(targetAgentId && tab.agentId === targetAgentId);
+}
+
+type AgentIdentitySnapshot = {
+  id: string;
+  nodeId?: string | null;
+  provider?: string | null;
+  sessionId?: string | null;
+  name?: string | null;
+  previousSessionId?: string | null;
+};
+
+type ConfirmedAgentState = {
+  provider: LLMProvider | null;
+  sessionId: string | null;
+  supersededSessionIds: Set<string>;
+  supersededProvider: LLMProvider | null;
+  awaitingSnapshotCatchup: boolean;
+};
+
+function makeConfirmedAgentKey(nodeId: string, agentId: string): string {
+  return `${nodeId}:${agentId}`;
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -290,8 +343,11 @@ function CompanionTerminalDockHost({
 
   const sectionRef = useRef<HTMLElement | null>(null);
   const tabsRef = useRef(tabs);
+  const activeTabIdRef = useRef(activeTabId);
   const openRef = useRef(open);
   const dockModeRef = useRef(dockMode);
+  const liveAgentsRef = useRef<AgentIdentitySnapshot[]>([]);
+  const confirmedAgentStateRef = useRef<Map<string, ConfirmedAgentState>>(new Map());
   const killRegistryRef = useRef<Map<string, () => void>>(new Map());
   const seqRef = useRef(0);
   const addMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -306,6 +362,10 @@ function CompanionTerminalDockHost({
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
+
+  useEffect(() => {
+    activeTabIdRef.current = activeTabId;
+  }, [activeTabId]);
 
   useEffect(() => {
     openRef.current = open;
@@ -446,36 +506,153 @@ function CompanionTerminalDockHost({
     };
   }, []);
 
+  const recordConfirmedAgentTransition = useCallback(
+    (params: {
+      nodeId: string;
+      agentId: string;
+      provider: LLMProvider | null;
+      sessionId: string | null;
+      previousSessionId?: string | null;
+      previousProvider?: LLMProvider | null;
+    }) => {
+      const normalizedNode = normalizePeerId(params.nodeId, selfPeerId);
+      const cleanAgentId = params.agentId.trim();
+      if (!cleanAgentId) return;
+      const key = makeConfirmedAgentKey(normalizedNode, cleanAgentId);
+      const existing = confirmedAgentStateRef.current.get(key);
+      const cachedLive = liveAgentsRef.current.find(
+        (candidate) =>
+          candidate.id === cleanAgentId
+          && normalizePeerId(candidate.nodeId, selfPeerId) === normalizedNode,
+      );
+      const supersededSessionIds = new Set<string>(existing?.supersededSessionIds ?? []);
+      const cleanNewSession = params.sessionId?.trim() || null;
+
+      const addSuperseded = (raw?: string | null) => {
+        const clean = raw?.trim();
+        if (clean && clean !== cleanNewSession) {
+          supersededSessionIds.add(clean);
+        }
+      };
+      addSuperseded(params.previousSessionId);
+      addSuperseded(existing?.sessionId);
+      addSuperseded(cachedLive?.sessionId);
+      if (cleanNewSession) {
+        supersededSessionIds.delete(cleanNewSession);
+      }
+
+      const priorProvider =
+        params.previousProvider
+        ?? existing?.provider
+        ?? (cachedLive?.provider ? toSupportedProvider(cachedLive.provider) : null);
+      const supersededProvider =
+        priorProvider && params.provider && priorProvider !== params.provider
+          ? priorProvider
+          : null;
+
+      confirmedAgentStateRef.current.set(key, {
+        provider: params.provider,
+        sessionId: cleanNewSession,
+        supersededSessionIds,
+        supersededProvider,
+        awaitingSnapshotCatchup: true,
+      });
+
+      // Keep local liveAgentsRef synchronized so subsequent openOrFocusTab lookups see the new state immediately.
+      if (cachedLive) {
+        liveAgentsRef.current = liveAgentsRef.current.map((candidate) =>
+          candidate.id === cleanAgentId
+          && normalizePeerId(candidate.nodeId, selfPeerId) === normalizedNode
+            ? {
+                ...candidate,
+                provider: params.provider ?? candidate.provider,
+                sessionId: cleanNewSession,
+              }
+            : candidate,
+        );
+      }
+    },
+    [selfPeerId],
+  );
+
   // Bind cold-started agent terminal sessions back to the tab & `api.agents.update` so re-opening reuses the session
   // without mutating `tab.session` (which would change `<StandaloneShell key>` and remount the live PTY).
+  // Once first-bound (either on this tab or in authoritative agent state for the same provider), late/competing
+  // session IDs are ignored so a stray process can never overwrite the agent's bound session.
   const handleTabSessionBound = useCallback(
     (tabId: string, sessionId: string, provider: string) => {
+      const cleanSessionId = sessionId.trim();
+      if (!cleanSessionId) return;
       const targetTab = tabsRef.current.find((t) => t.id === tabId);
       if (!targetTab) return;
-      const previousSessionId = targetTab.boundSessionId ?? targetTab.session?.id ?? null;
+      const previousSessionId = targetTab.boundSessionId?.trim() || targetTab.session?.id?.trim() || null;
       const supportedProvider = toSupportedProvider(provider, targetTab.provider ?? 'claude');
+
+      if (previousSessionId && previousSessionId !== cleanSessionId) {
+        return;
+      }
+
+      if (targetTab.agentId) {
+        const boundAgentId = targetTab.agentId;
+        const targetNodeId = normalizePeerId(targetTab.nodeId, selfPeerId);
+        const confirmed = confirmedAgentStateRef.current.get(makeConfirmedAgentKey(targetNodeId, boundAgentId));
+        if (confirmed?.supersededSessionIds.has(cleanSessionId)) {
+          return;
+        }
+        const confirmedBoundSession =
+          confirmed?.sessionId?.trim()
+          && (!confirmed.provider || confirmed.provider === supportedProvider)
+            ? confirmed.sessionId.trim()
+            : null;
+        if (confirmedBoundSession && confirmedBoundSession !== cleanSessionId) {
+          return;
+        }
+        const liveMatch = liveAgentsRef.current.find(
+          (candidate) =>
+            candidate.id === boundAgentId
+            && normalizePeerId(candidate.nodeId, selfPeerId) === targetNodeId,
+        );
+        const liveProvider = liveMatch?.provider ? toSupportedProvider(liveMatch.provider) : null;
+        const liveBoundSession =
+          liveMatch?.sessionId?.trim()
+          && liveProvider === supportedProvider
+            ? liveMatch.sessionId.trim()
+            : null;
+        if (liveBoundSession && liveBoundSession !== cleanSessionId) {
+          return;
+        }
+      }
+
       tabsRef.current = tabsRef.current.map((t) =>
         t.id === tabId
-          ? { ...t, boundSessionId: sessionId, provider: supportedProvider }
+          ? { ...t, boundSessionId: cleanSessionId, provider: supportedProvider }
           : t,
       );
       setTabs((prev) =>
         prev.map((t) =>
           t.id === tabId
-            ? { ...t, boundSessionId: sessionId, provider: supportedProvider }
+            ? { ...t, boundSessionId: cleanSessionId, provider: supportedProvider }
             : t,
         ),
       );
 
-      if (targetTab.agentId && previousSessionId !== sessionId) {
+      if (targetTab.agentId && previousSessionId !== cleanSessionId) {
         const boundAgentId = targetTab.agentId;
         const boundCwd = targetTab.cwd;
         const targetNodeId = normalizePeerId(targetTab.nodeId, selfPeerId);
+        recordConfirmedAgentTransition({
+          nodeId: targetNodeId,
+          agentId: boundAgentId,
+          provider: supportedProvider,
+          sessionId: cleanSessionId,
+          previousSessionId,
+          previousProvider: targetTab.provider ?? null,
+        });
         void cloudcliApi.agents
           .update(
             boundAgentId,
             {
-              sessionId,
+              sessionId: cleanSessionId,
               provider: supportedProvider,
               ...(boundCwd ? { launchCwd: boundCwd } : {}),
             },
@@ -493,7 +670,7 @@ function CompanionTerminalDockHost({
           });
       }
     },
-    [selfPeerId],
+    [recordConfirmedAgentTransition, selfPeerId],
   );
 
   const openOrFocusTab = useCallback(
@@ -525,12 +702,66 @@ function CompanionTerminalDockHost({
         }
       }
 
-      // Re-use existing tab when targeting the same node + explicit sessionId (or same agentId when sessionId omitted).
+      const authMeta = !isPlainShell
+        ? lookupAuthoritativeAgentMeta(
+            {
+              nodeId: normalizedNode,
+              agentId: detail.agentId,
+              taskId: detail.taskId,
+              sessionId: trimmedSessionId,
+            },
+            agentAvatarIndex,
+          )
+        : null;
+      const matchedLiveAgent = !isPlainShell
+        ? liveAgentsRef.current.find((candidate) => {
+            if (normalizePeerId(candidate.nodeId, selfPeerId) !== normalizedNode) return false;
+            const reqAgentId = detail.agentId?.trim();
+            if (reqAgentId && candidate.id === reqAgentId) return true;
+            if (trimmedSessionId && candidate.sessionId?.trim() === trimmedSessionId) return true;
+            if (!reqAgentId && detail.taskId?.trim() && candidate.id === detail.taskId.trim()) return true;
+            return false;
+          }) ?? null
+        : null;
+      const resolvedAgentId = !isPlainShell
+        ? (detail.agentId?.trim() || authMeta?.id?.trim() || matchedLiveAgent?.id?.trim() || undefined)
+        : undefined;
+
+      const confirmedForTarget = resolvedAgentId
+        ? confirmedAgentStateRef.current.get(makeConfirmedAgentKey(normalizedNode, resolvedAgentId))
+        : undefined;
+
+      // Re-use existing tab when targeting the same node + compatible provider + explicit sessionId (or same agentId).
       if (!isPlainShell) {
         const existing = tabsRef.current.find((tab) =>
-          matchesExistingAgentTab(tab, normalizedNode, detail, selfPeerId),
+          matchesExistingAgentTab(
+            tab,
+            normalizedNode,
+            detail,
+            selfPeerId,
+            resolvedAgentId,
+            confirmedForTarget?.supersededSessionIds,
+          ),
         );
         if (existing) {
+          const shouldBackfillBoundSession = Boolean(
+            trimmedSessionId && !existing.session?.id && !existing.boundSessionId,
+          );
+          const shouldBackfillAgentId = Boolean(resolvedAgentId && !existing.agentId);
+          if (shouldBackfillBoundSession || shouldBackfillAgentId) {
+            const patchExisting = (list: CompanionTerminalTab[]) =>
+              list.map((tab) =>
+                tab.id === existing.id
+                  ? {
+                      ...tab,
+                      ...(shouldBackfillBoundSession ? { boundSessionId: trimmedSessionId } : {}),
+                      ...(shouldBackfillAgentId ? { agentId: resolvedAgentId } : {}),
+                    }
+                  : tab,
+              );
+            tabsRef.current = patchExisting(tabsRef.current);
+            setTabs(patchExisting);
+          }
           setActiveTabId(existing.id);
           if (detail.dockMode) onDockModeChange(detail.dockMode);
           onOpenChange(true);
@@ -544,7 +775,7 @@ function CompanionTerminalDockHost({
         ? `editor:${normalizedNode}:${editorSyncSessionId}`
         : isPlainShell
           ? `shell:${normalizedNode}:${terminalId}`
-          : `agent:${normalizedNode}:${detail.agentId || 'session'}:${trimmedSessionId || terminalId}`;
+          : `agent:${normalizedNode}:${resolvedAgentId || 'session'}:${trimmedSessionId || terminalId}`;
       const resolvedNodeProj = !detail.project && !detail.cwd?.trim()
         ? resolveNodeProject?.(normalizedNode) ?? null
         : null;
@@ -563,24 +794,13 @@ function CompanionTerminalDockHost({
       const defaultShellLabel = nodeInfo && !nodeInfo.isLocal
         ? `Shell · ${nodeInfo.displayName}`
         : `Shell ${tabsRef.current.filter((t) => t.isPlainShell).length + 1}`;
-      const authMeta = !isPlainShell
-        ? lookupAuthoritativeAgentMeta(
-            {
-              nodeId: normalizedNode,
-              agentId: detail.agentId,
-              taskId: detail.taskId,
-              sessionId: trimmedSessionId,
-            },
-            agentAvatarIndex,
-          )
-        : null;
       const resolvedAvatarId =
         detail.avatarPokemonId
         ?? (!isPlainShell
           ? lookupAuthoritativeAvatarPokemonId(
               {
                 nodeId: normalizedNode,
-                agentId: detail.agentId,
+                agentId: resolvedAgentId,
                 taskId: detail.taskId,
                 sessionId: trimmedSessionId,
               },
@@ -590,7 +810,8 @@ function CompanionTerminalDockHost({
       const label =
         detail.label?.trim()
         || authMeta?.name?.trim()
-        || (isPlainShell ? defaultShellLabel : detail.agentId || '终端');
+        || matchedLiveAgent?.name?.trim()
+        || (isPlainShell ? defaultShellLabel : resolvedAgentId || '终端');
       const session: ProjectSession | null = detail.session
         ? {
             ...detail.session,
@@ -619,7 +840,7 @@ function CompanionTerminalDockHost({
         isPlainShell,
         provider: detail.provider,
         taskId: detail.taskId,
-        agentId: detail.agentId,
+        agentId: resolvedAgentId,
         cwd: detail.cwd?.trim() || undefined,
         avatarPokemonId: resolvedAvatarId ?? null,
         label,
@@ -629,17 +850,46 @@ function CompanionTerminalDockHost({
         ...(detail.command ? { command: detail.command } : {}),
       };
 
+      const isStaleDuplicateForSameAgent = (tab: CompanionTerminalTab): boolean =>
+        Boolean(
+          !isPlainShell
+          && resolvedAgentId
+          && !tab.isPlainShell
+          && !tab.editorSyncSessionId
+          && tab.agentId === resolvedAgentId
+          && normalizePeerId(tab.nodeId, selfPeerId) === normalizedNode,
+        );
+
+      for (const tab of tabsRef.current) {
+        if (isStaleDuplicateForSameAgent(tab)) {
+          killRegistryRef.current.delete(tab.id);
+        }
+      }
+
       // Update tabsRef synchronously so rapid same-batch opens deduplicate immediately
-      // without waiting for post-render useEffect, and guard inside setTabs updater as well.
-      tabsRef.current = [...tabsRef.current, nextTab];
+      // without waiting for post-render useEffect, and evict any stale tab for the same agent.
+      const nextList = [...tabsRef.current.filter((tab) => !isStaleDuplicateForSameAgent(tab)), nextTab];
+      tabsRef.current = nextList;
       setTabs((prev) => {
         if (editorSyncSessionId && prev.some((tab) => tab.editorSyncSessionId === editorSyncSessionId)) {
           return prev;
         }
-        if (!isPlainShell && prev.some((tab) => matchesExistingAgentTab(tab, normalizedNode, detail, selfPeerId))) {
+        if (
+          !isPlainShell
+          && prev.some((tab) =>
+            matchesExistingAgentTab(
+              tab,
+              normalizedNode,
+              detail,
+              selfPeerId,
+              resolvedAgentId,
+              confirmedForTarget?.supersededSessionIds,
+            ),
+          )
+        ) {
           return prev;
         }
-        return [...prev, nextTab];
+        return [...prev.filter((tab) => !isStaleDuplicateForSameAgent(tab)), nextTab];
       });
       setActiveTabId(id);
       if (detail.dockMode) {
@@ -659,6 +909,345 @@ function CompanionTerminalDockHost({
       selfPeerId,
     ],
   );
+
+  // Reconcile open companion agent tabs whenever an agent's authoritative provider or sessionId changes
+  // (e.g. engine switch via `AgentSwitchProviderModal` or cross-node sync), replacing in-place when a
+  // new session is ready or auto-closing when uninitialized so archived CLI tabs never resurrect.
+  // Protects confirmed switches and cold-start bindings against late stale snapshots while allowing
+  // subsequent legitimate engine switches (including switching back to a prior provider) seamlessly.
+  const reconcileTabsWithUpdates = useCallback(
+    (updates: readonly AgentIdentitySnapshot[], source: 'explicit-event' | 'snapshot') => {
+      if (updates.length === 0) return;
+
+      // Record confirmed transitions for explicit events even if no tab is currently open,
+      // and advance/guard snapshot catch-up state per `(nodeId, agentId)`.
+      const effectiveUpdates: AgentIdentitySnapshot[] = [];
+      for (const u of updates) {
+        const cleanId = u.id?.trim();
+        const updateNode = normalizePeerId(u.nodeId, selfPeerId);
+        const nextProvider = u.provider ? toSupportedProvider(u.provider) : null;
+        const hasSessionField = u.sessionId !== undefined;
+        const nextSessionId = hasSessionField ? (u.sessionId?.trim() || null) : undefined;
+
+        if (source === 'explicit-event') {
+          if (cleanId) {
+            const matchingOpenTab = tabsRef.current.find(
+              (t) =>
+                !t.isPlainShell
+                && !t.editorSyncSessionId
+                && normalizePeerId(t.nodeId, selfPeerId) === updateNode
+                && (t.agentId === cleanId
+                  || (!t.agentId && t.taskId === cleanId)
+                  || Boolean(
+                    u.previousSessionId?.trim()
+                    && (t.boundSessionId?.trim() || t.session?.id?.trim()) === u.previousSessionId.trim(),
+                  )),
+            );
+            recordConfirmedAgentTransition({
+              nodeId: updateNode,
+              agentId: cleanId,
+              provider: nextProvider ?? matchingOpenTab?.provider ?? null,
+              sessionId: nextSessionId !== undefined
+                ? nextSessionId
+                : (matchingOpenTab?.boundSessionId?.trim() || matchingOpenTab?.session?.id?.trim() || null),
+              previousSessionId:
+                u.previousSessionId?.trim()
+                || matchingOpenTab?.boundSessionId?.trim()
+                || matchingOpenTab?.session?.id?.trim()
+                || null,
+              previousProvider: matchingOpenTab?.provider ?? null,
+            });
+          }
+          effectiveUpdates.push(u);
+          continue;
+        }
+
+        // Snapshot path: drop stale snapshots that still carry a superseded sessionId or pre-switch provider.
+        if (cleanId) {
+          const key = makeConfirmedAgentKey(updateNode, cleanId);
+          const confirmed = confirmedAgentStateRef.current.get(key);
+          if (confirmed) {
+            if (nextSessionId && confirmed.supersededSessionIds.has(nextSessionId)) {
+              // Late snapshot still pointing to an explicitly archived/superseded session -> ignore!
+              continue;
+            }
+            const providerMatchesConfirmed = !confirmed.provider || !nextProvider || nextProvider === confirmed.provider;
+            const sessionMatchesConfirmed =
+              confirmed.sessionId === null
+                ? nextSessionId === null
+                : nextSessionId === confirmed.sessionId;
+            if (providerMatchesConfirmed && sessionMatchesConfirmed) {
+              // Snapshot caught up to our confirmed state; lift catch-up hold so future switches apply freely.
+              confirmed.awaitingSnapshotCatchup = false;
+              confirmed.supersededProvider = null;
+            } else if (
+              confirmed.awaitingSnapshotCatchup
+              && !nextSessionId
+              && confirmed.supersededProvider
+              && nextProvider === confirmed.supersededProvider
+            ) {
+              // Late pre-switch sessionless snapshot for the old provider before catch-up -> ignore!
+              continue;
+            } else if (
+              nextSessionId
+              && !confirmed.supersededSessionIds.has(nextSessionId)
+            ) {
+              // Legitimate newer state from another client/node (brand-new non-superseded sessionId) -> accept and advance!
+              confirmed.provider = nextProvider ?? confirmed.provider;
+              confirmed.sessionId = nextSessionId;
+              confirmed.awaitingSnapshotCatchup = false;
+              confirmed.supersededProvider = null;
+            } else if (!confirmed.awaitingSnapshotCatchup) {
+              // Post-catchup legitimate switch (e.g. switched back to prior provider with sessionId=null) -> accept!
+              if (confirmed.sessionId && confirmed.sessionId !== nextSessionId) {
+                confirmed.supersededSessionIds.add(confirmed.sessionId);
+              }
+              confirmed.provider = nextProvider ?? confirmed.provider;
+              confirmed.sessionId = nextSessionId ?? null;
+              confirmed.supersededProvider = null;
+            }
+          }
+        }
+        effectiveUpdates.push(u);
+      }
+
+      if (effectiveUpdates.length === 0 || tabsRef.current.length === 0) return;
+
+      const currentTabs = tabsRef.current;
+      let mutated = false;
+      let nextActiveId = activeTabIdRef.current;
+      const nextTabs: CompanionTerminalTab[] = [];
+
+      for (let tabIndex = 0; tabIndex < currentTabs.length; tabIndex += 1) {
+        const tab = currentTabs[tabIndex];
+        if (tab.isPlainShell || tab.editorSyncSessionId) {
+          nextTabs.push(tab);
+          continue;
+        }
+        const tabNode = normalizePeerId(tab.nodeId, selfPeerId);
+        const tabSessionId = tab.boundSessionId?.trim() || tab.session?.id?.trim() || null;
+        const tabProvider = tab.provider ? toSupportedProvider(tab.provider) : null;
+        const matched = effectiveUpdates.find((u) => {
+          const updateNode = u.nodeId ? normalizePeerId(u.nodeId, selfPeerId) : null;
+          if (updateNode && updateNode !== tabNode) return false;
+          const cleanId = u.id?.trim();
+          if (cleanId && tab.agentId && tab.agentId !== cleanId) return false;
+          if (cleanId && tab.agentId && tab.agentId === cleanId) return true;
+          if (cleanId && !tab.agentId && tab.taskId && tab.taskId === cleanId) return true;
+          if (!tab.agentId && tabSessionId && u.sessionId?.trim() === tabSessionId) return true;
+          const prevSess = u.previousSessionId?.trim();
+          if (prevSess && tabSessionId && prevSess === tabSessionId) return true;
+          return false;
+        });
+
+        if (!matched) {
+          nextTabs.push(tab);
+          continue;
+        }
+
+        const nextProvider = matched.provider ? toSupportedProvider(matched.provider) : null;
+        const hasAuthoritativeSessionField = matched.sessionId !== undefined;
+        const nextSessionId = hasAuthoritativeSessionField
+          ? (matched.sessionId?.trim() || null)
+          : tabSessionId;
+        const providerChanged = Boolean(nextProvider && tabProvider && nextProvider !== tabProvider);
+        const sessionChanged = Boolean(nextSessionId && tabSessionId && nextSessionId !== tabSessionId);
+        const previousSessionInvalidated = Boolean(
+          matched.previousSessionId?.trim()
+          && tabSessionId
+          && matched.previousSessionId.trim() === tabSessionId
+          && nextSessionId !== tabSessionId,
+        );
+        const isStale = providerChanged || sessionChanged || previousSessionInvalidated;
+
+        if (!isStale) {
+          // Backfill resolved `agentId` (if opened via sessionId only) and first-bound `boundSessionId`
+          // (if a cold-start tab just received its authoritative sessionId) without mutating `tab.session`
+          // so the live `<StandaloneShell>` never remounts.
+          const nextBackfillAgentId = !tab.agentId && matched.id?.trim() ? matched.id.trim() : null;
+          const nextBackfillBoundSession = !tabSessionId && nextSessionId ? nextSessionId : null;
+          if (nextBackfillAgentId || nextBackfillBoundSession) {
+            mutated = true;
+            nextTabs.push({
+              ...tab,
+              ...(nextBackfillAgentId ? { agentId: nextBackfillAgentId } : {}),
+              ...(nextBackfillBoundSession ? { boundSessionId: nextBackfillBoundSession } : {}),
+            });
+          } else {
+            nextTabs.push(tab);
+          }
+          continue;
+        }
+
+        mutated = true;
+        killRegistryRef.current.delete(tab.id);
+
+        if (nextSessionId) {
+          seqRef.current += 1;
+          const resolvedAgentId = tab.agentId || matched.id?.trim() || undefined;
+          const nextEffectiveProvider = nextProvider ?? tab.provider;
+          const nextLabel = matched.name?.trim() || tab.label;
+          const replacementId = `agent:${tabNode}:${resolvedAgentId || 'session'}:${nextSessionId}`;
+          if (
+            nextTabs.some((existing) => existing.id === replacementId)
+            || currentTabs.some((existing, idx) => idx > tabIndex && existing.id === replacementId)
+          ) {
+            if (nextActiveId === tab.id) {
+              nextActiveId = replacementId;
+            }
+            continue;
+          }
+          const replacementTerminalId = `companion-${Date.now()}-${seqRef.current}`;
+          const replacementTab: CompanionTerminalTab = {
+            ...tab,
+            id: replacementId,
+            terminalId: replacementTerminalId,
+            agentId: resolvedAgentId,
+            provider: nextEffectiveProvider,
+            label: nextLabel,
+            boundSessionId: undefined,
+            session: {
+              ...(tab.session ?? {
+                id: nextSessionId,
+                title: nextLabel,
+                summary: nextLabel,
+              }),
+              id: nextSessionId,
+              title: nextLabel,
+              summary: nextLabel,
+              provider: nextEffectiveProvider,
+              __provider: nextEffectiveProvider,
+            },
+          };
+          nextTabs.push(replacementTab);
+          if (nextActiveId === tab.id) {
+            nextActiveId = replacementId;
+          }
+        } else if (nextActiveId === tab.id) {
+          nextActiveId = null;
+        }
+      }
+
+      if (!mutated) return;
+
+      tabsRef.current = nextTabs;
+      setTabs(nextTabs);
+      if (nextTabs.length === 0) {
+        activeTabIdRef.current = null;
+        setActiveTabId(null);
+        onOpenChange(false);
+      } else if (!nextActiveId || !nextTabs.some((t) => t.id === nextActiveId)) {
+        const fallbackId = nextTabs[nextTabs.length - 1].id;
+        activeTabIdRef.current = fallbackId;
+        setActiveTabId(fallbackId);
+      } else if (nextActiveId !== activeTabIdRef.current) {
+        activeTabIdRef.current = nextActiveId;
+        setActiveTabId(nextActiveId);
+      }
+    },
+    [onOpenChange, recordConfirmedAgentTransition, selfPeerId],
+  );
+
+  useEffect(() => {
+    const normalizeSnapshotList = (agents: unknown): AgentIdentitySnapshot[] => {
+      if (!Array.isArray(agents)) return [];
+      const list: AgentIdentitySnapshot[] = [];
+      for (const raw of agents) {
+        if (!raw || typeof raw !== 'object') continue;
+        const rec = raw as Record<string, unknown>;
+        if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
+        list.push({
+          id: rec.id.trim(),
+          nodeId: typeof rec.nodeId === 'string' ? rec.nodeId : null,
+          provider: typeof rec.provider === 'string' ? rec.provider : null,
+          sessionId: rec.sessionId === null ? null : typeof rec.sessionId === 'string' ? rec.sessionId : undefined,
+          name: typeof rec.name === 'string' ? rec.name : null,
+        });
+      }
+      return list;
+    };
+
+    if (typeof getFreshAgentsSnapshot === 'function') {
+      const initial = normalizeSnapshotList(getFreshAgentsSnapshot());
+      if (initial.length > 0) {
+        liveAgentsRef.current = initial;
+      }
+    }
+
+    const unsubscribe = typeof subscribeAgentsSnapshot === 'function'
+      ? subscribeAgentsSnapshot((agents) => {
+          const normalized = normalizeSnapshotList(agents);
+          const guardedLive = normalized.map((entry) => {
+            const normNode = normalizePeerId(entry.nodeId, selfPeerId);
+            const confirmed = confirmedAgentStateRef.current.get(makeConfirmedAgentKey(normNode, entry.id));
+            if (!confirmed) return entry;
+            const entrySession = entry.sessionId?.trim() || null;
+            const entryProvider = entry.provider ? toSupportedProvider(entry.provider) : null;
+            const isSupersededSession = Boolean(entrySession && confirmed.supersededSessionIds.has(entrySession));
+            const isStalePreSwitchSessionless = Boolean(
+              confirmed.awaitingSnapshotCatchup
+              && !entrySession
+              && confirmed.supersededProvider
+              && entryProvider === confirmed.supersededProvider,
+            );
+            if (isSupersededSession || isStalePreSwitchSessionless) {
+              return {
+                ...entry,
+                provider: confirmed.provider ?? entry.provider,
+                sessionId: confirmed.sessionId,
+              };
+            }
+            return entry;
+          });
+          liveAgentsRef.current = guardedLive;
+          reconcileTabsWithUpdates(normalized, 'snapshot');
+        })
+      : undefined;
+
+    const handleAgentsChanged = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          agentId?: string | null;
+          nodeId?: string | null;
+          provider?: string | null;
+          sessionId?: string | null;
+          previousSessionId?: string | null;
+          name?: string | null;
+        } | undefined>
+      ).detail;
+      // Only reconcile open tabs when the event carries explicit provider/session identity changes.
+      // Invalidation-only notifications (e.g. `{ agentId: 'other-person' }` or post-bind pings)
+      // must NEVER replay potentially stale cached snapshots onto live terminal tabs.
+      if (
+        detail
+        && typeof detail.agentId === 'string'
+        && detail.agentId.trim()
+        && (detail.provider !== undefined || detail.sessionId !== undefined || detail.previousSessionId !== undefined)
+      ) {
+        reconcileTabsWithUpdates(
+          [
+            {
+              id: detail.agentId.trim(),
+              nodeId: typeof detail.nodeId === 'string' ? detail.nodeId : null,
+              provider: typeof detail.provider === 'string' ? detail.provider : null,
+              sessionId: detail.sessionId === null ? null : typeof detail.sessionId === 'string' ? detail.sessionId : undefined,
+              previousSessionId: typeof detail.previousSessionId === 'string' ? detail.previousSessionId : null,
+              name: typeof detail.name === 'string' ? detail.name : null,
+            },
+          ],
+          'explicit-event',
+        );
+      }
+    };
+
+    window.addEventListener('friday:agents-changed', handleAgentsChanged);
+    window.addEventListener('friday:agents-updated', handleAgentsChanged);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener('friday:agents-changed', handleAgentsChanged);
+      window.removeEventListener('friday:agents-updated', handleAgentsChanged);
+    };
+  }, [reconcileTabsWithUpdates]);
 
   // Listen for cross-module `friday:open-companion-terminal`, `toggle`, `focus`, and `rename`.
   // Use `useLayoutEffect` so the listeners are attached BEFORE sibling `DockviewReact` / `useWorkspaceTerminalLaunch`

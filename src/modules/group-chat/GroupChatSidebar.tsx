@@ -663,6 +663,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const handleOpenMemberTerminal = useCallback(
     (session: SessionMemberItem) => {
       const targetNodeId = normalizePeerId(session.nodeId);
+      const nodeSnapshot = getNodeTasksAndRepos(targetNodeId);
+      const matchedTask = nodeSnapshot.tasks.find((t) => t.id === session.taskId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: targetNodeId,
@@ -674,25 +676,25 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       );
       const matchedAgent = findMatchingAgentRecord(publishedAgents, {
         nodeId: targetNodeId,
-        agentId: session.agentId || authMeta?.id,
+        agentId: session.agentId || authMeta?.id || (!matchedTask ? session.taskId : null),
         sessionId: session.sessionId || authMeta?.sessionId,
         taskId: session.taskId,
         isOwner: session.isOwner,
       });
-      const nodeSnapshot = getNodeTasksAndRepos(targetNodeId);
-      const matchedTask = nodeSnapshot.tasks.find((t) => t.id === session.taskId);
-      const resolvedSessionId =
-        session.sessionId?.trim()
-        || authMeta?.sessionId?.trim()
-        || matchedAgent?.sessionId?.trim()
-        || null;
+      // When a registered agent is matched, ALWAYS prefer the authoritative live agent record's
+      // current provider & sessionId so a stale member snapshot never resurrects an archived CLI.
+      const resolvedSessionId = matchedAgent
+        ? (matchedAgent.sessionId?.trim() || null)
+        : authMeta
+          ? (authMeta.sessionId?.trim() || null)
+          : (session.sessionId?.trim() || null);
       const matchedTaskSession = resolvedSessionId
         ? matchedTask?.sessions.find((s) => s.id === resolvedSessionId)
         : undefined;
       const resolvedProvider =
-        session.provider
-        || matchedAgent?.provider
+        matchedAgent?.provider
         || authMeta?.provider
+        || session.provider
         || matchedTaskSession?.provider
         || null;
       const resolvedCwd =
@@ -770,41 +772,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const requestedSessionId = target.sessionId?.trim() || null;
       const requestedAgentId = target.agentId?.trim() || null;
 
-      // Match live member metadata first so we pick the exact provider, repo, and label.
-      const matchedMember = requestedSessionId
-        ? (
-            members.find(
-              (m) =>
-                normalizePeerId(m.nodeId) === targetNodeId
-                && m.taskId === targetTaskId
-                && m.sessionId === requestedSessionId,
-            )
-            ?? members.find(
-              (m) =>
-                normalizePeerId(m.nodeId) === targetNodeId
-                && m.sessionId?.toLowerCase() === requestedSessionId.toLowerCase(),
-            )
-          )
-        : requestedAgentId
-          ? members.find(
-              (m) =>
-                normalizePeerId(m.nodeId) === targetNodeId
-                && m.agentId?.trim() === requestedAgentId
-                && Boolean(m.sessionId),
-            )
-          : members.find(
-              (m) =>
-                normalizePeerId(m.nodeId) === targetNodeId
-                && m.taskId === targetTaskId
-                && m.alive
-                && Boolean(m.sessionId),
-            ) ?? members.find(
-              (m) =>
-                normalizePeerId(m.nodeId) === targetNodeId
-                && m.taskId === targetTaskId
-                && Boolean(m.sessionId),
-            );
-
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: targetNodeId,
@@ -819,27 +786,77 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const matchedAgent = findMatchingAgentRecord(publishedAgents, {
         nodeId: targetNodeId,
         agentId: requestedAgentId || authMeta?.id || (!matchedTask ? targetTaskId : null),
-        sessionId: requestedSessionId || matchedMember?.sessionId || authMeta?.sessionId,
+        sessionId: requestedSessionId || authMeta?.sessionId,
         taskId: targetTaskId,
       });
+      const authoritativeAgentId = requestedAgentId || matchedAgent?.id?.trim() || authMeta?.id?.trim() || null;
+
+      // Match live member metadata prioritizing the authoritative agentId so clicking a historical
+      // message from before an engine switch still resolves the live member's current session/provider.
+      const matchedMember = authoritativeAgentId
+        ? (
+            members.find(
+              (m) =>
+                normalizePeerId(m.nodeId) === targetNodeId
+                && m.agentId?.trim() === authoritativeAgentId
+                && Boolean(m.sessionId),
+            )
+            ?? members.find(
+              (m) =>
+                normalizePeerId(m.nodeId) === targetNodeId
+                && m.agentId?.trim() === authoritativeAgentId,
+            )
+          )
+        : requestedSessionId
+          ? (
+              members.find(
+                (m) =>
+                  normalizePeerId(m.nodeId) === targetNodeId
+                  && m.taskId === targetTaskId
+                  && m.sessionId === requestedSessionId,
+              )
+              ?? members.find(
+                (m) =>
+                  normalizePeerId(m.nodeId) === targetNodeId
+                  && m.sessionId?.toLowerCase() === requestedSessionId.toLowerCase(),
+              )
+            )
+          : members.find(
+              (m) =>
+                normalizePeerId(m.nodeId) === targetNodeId
+                && m.taskId === targetTaskId
+                && m.alive
+                && Boolean(m.sessionId),
+            ) ?? members.find(
+              (m) =>
+                normalizePeerId(m.nodeId) === targetNodeId
+                && m.taskId === targetTaskId
+                && Boolean(m.sessionId),
+            );
+
       const matchedTaskSession = requestedSessionId
         ? matchedTask?.sessions.find((s) => s.id === requestedSessionId)
         : !requestedAgentId
           ? matchedTask?.sessions[0]
           : undefined;
 
-      const resolvedSessionId =
-        requestedSessionId
-        || matchedMember?.sessionId
-        || authMeta?.sessionId
-        || matchedAgent?.sessionId
-        || matchedTaskSession?.id
-        || null;
+      // When a registered agent is matched, ALWAYS prefer its authoritative live sessionId & provider
+      // (even when sessionId is null after switching engines) so old message metadata never revives an archived CLI.
+      const resolvedSessionId = matchedAgent
+        ? (matchedAgent.sessionId?.trim() || null)
+        : authMeta
+          ? (authMeta.sessionId?.trim() || null)
+          : (
+              matchedMember?.sessionId?.trim()
+              || requestedSessionId
+              || matchedTaskSession?.id
+              || null
+            );
       const resolvedProvider =
-        target.provider
-        || matchedMember?.provider
-        || matchedAgent?.provider
+        matchedAgent?.provider
         || authMeta?.provider
+        || matchedMember?.provider
+        || target.provider
         || matchedTaskSession?.provider
         || null;
       const resolvedCwd =

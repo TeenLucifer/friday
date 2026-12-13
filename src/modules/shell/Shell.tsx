@@ -31,6 +31,7 @@ type ShellProps = {
   selectedSession?: ProjectSession | null;
   terminalId?: string;
   nodeId?: string;
+  agentId?: string;
   provider?: LLMProvider;
   onSessionIdentified?: (sessionId: string, provider: string) => void;
   onRegisterKill?: (kill: () => void) => () => void;
@@ -51,6 +52,7 @@ export default function Shell({
   selectedSession = null,
   terminalId,
   nodeId,
+  agentId,
   provider,
   onSessionIdentified,
   onRegisterKill,
@@ -93,6 +95,7 @@ export default function Shell({
     selectedSession,
     terminalId,
     nodeId,
+    agentId: isPlainShell ? undefined : agentId,
     provider,
     onSessionIdentified,
     initialCommand,

@@ -221,6 +221,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const prevOnlineNodeKeyRef = useRef<string | null>(null);
   const didCheckInitialMissingRemoteRef = useRef(false);
   const rawAgentsRef = useRef<AgentRecord[]>([]);
+  const selfPeerIdRef = useRef(selfPeerId);
+  useEffect(() => {
+    selfPeerIdRef.current = selfPeerId;
+  }, [selfPeerId]);
+  const refreshSeqRef = useRef(0);
+  const inFlightRefreshCountRef = useRef(0);
+  const pendingAgentPatchesRef = useRef<Map<string, { appliedAtRefreshSeq: number; patch: Partial<AgentRecord> }>>(
+    new Map(),
+  );
   useEffect(() => {
     rawAgentsRef.current = rawAgents;
   }, [rawAgents]);
@@ -243,29 +252,92 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const recordPendingAgentPatch = useCallback(
+    (nodeId: string, agentId: string, patch: Partial<AgentRecord>) => {
+      if (inFlightRefreshCountRef.current <= 0) return;
+      const key = `${normalizePeerId(nodeId, selfPeerIdRef.current)}:${agentId}`;
+      const existing = pendingAgentPatchesRef.current.get(key);
+      pendingAgentPatchesRef.current.set(key, {
+        appliedAtRefreshSeq: refreshSeqRef.current,
+        patch: existing ? { ...existing.patch, ...patch } : patch,
+      });
+    },
+    [],
+  );
+
+  const mergePendingPatchesIntoRoster = useCallback(
+    (list: AgentRecord[], seq: number): AgentRecord[] => {
+      const pendingMap = pendingAgentPatchesRef.current;
+      if (pendingMap.size === 0) return list;
+      let hasApplicable = false;
+      for (const [key, entry] of pendingMap.entries()) {
+        if (entry.appliedAtRefreshSeq < seq) {
+          pendingMap.delete(key);
+        } else {
+          hasApplicable = true;
+        }
+      }
+      if (!hasApplicable) return list;
+      const currentSelfPeerId = selfPeerIdRef.current;
+      const merged = list.map((agent) => {
+        const key = `${normalizePeerId(agent.nodeId, currentSelfPeerId)}:${agent.id}`;
+        const entry = pendingMap.get(key);
+        if (!entry || entry.appliedAtRefreshSeq < seq) return agent;
+        const p = entry.patch;
+        return {
+          ...agent,
+          ...p,
+          ...(typeof p.exp === 'number' && typeof agent.exp === 'number'
+            ? { exp: Math.max(agent.exp, p.exp) }
+            : {}),
+          ...(typeof p.expTokens === 'number' && typeof agent.expTokens === 'number'
+            ? { expTokens: Math.max(agent.expTokens, p.expTokens) }
+            : {}),
+          ...(typeof p.level === 'number' && typeof agent.level === 'number'
+            ? { level: Math.max(agent.level, p.level) }
+            : {}),
+        };
+      });
+      pendingMap.clear();
+      return merged;
+    },
+    [],
+  );
+
   const refreshAgents = useCallback(async (): Promise<AgentRecord[]> => {
+    const seq = ++refreshSeqRef.current;
+    inFlightRefreshCountRef.current += 1;
     const requestStartedAt = Date.now();
     setIsLoading(true);
     setError(null);
     try {
       const response = await api.agents.list({ scope: 'all', includeArchived: true });
+      if (refreshSeqRef.current !== seq) {
+        return rawAgentsRef.current;
+      }
       // Graceful tolerance while backend Phase 1 has not restarted yet (404/501/HTML fallback).
       if (response.status === 404 || response.status === 501) {
-        if (mountedRef.current) {
+        if (mountedRef.current && refreshSeqRef.current === seq) {
+          rawAgentsRef.current = [];
           setRawAgents([]);
         }
         return [];
       }
       const contentType = response.headers?.get?.('content-type') ?? '';
       if (contentType && !contentType.includes('json')) {
-        if (mountedRef.current) {
+        if (mountedRef.current && refreshSeqRef.current === seq) {
+          rawAgentsRef.current = [];
           setRawAgents([]);
         }
         return [];
       }
       const payload = await readApiJson<AgentsListResponse>(response);
-      const list = Array.isArray(payload.agents) ? payload.agents : [];
-      if (mountedRef.current) {
+      if (refreshSeqRef.current !== seq) {
+        return rawAgentsRef.current;
+      }
+      const rawList = Array.isArray(payload.agents) ? payload.agents : [];
+      const list = mergePendingPatchesIntoRoster(rawList, seq);
+      if (mountedRef.current && refreshSeqRef.current === seq) {
         rawAgentsRef.current = list;
         setRawAgents(list);
         setOptimisticIdleSessions((prev) => {
@@ -286,17 +358,18 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       return list;
     } catch (err) {
       // Non-fatal fallback: keep empty/previous state cleanly while surfacing the error message.
-      if (mountedRef.current) {
+      if (mountedRef.current && refreshSeqRef.current === seq) {
         setError(err instanceof Error && err.message ? err.message : '加载团队成员失败');
       }
       return [];
     } finally {
-      if (mountedRef.current) {
+      inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
+      if (mountedRef.current && inFlightRefreshCountRef.current === 0) {
         setIsLoading(false);
         setHasCompletedInitialAgentsLoad(true);
       }
     }
-  }, []);
+  }, [mergePendingPatchesIntoRoster]);
 
   const refreshTemplates = useCallback(async (): Promise<AgentTemplatesResponse | null> => {
     setIsLoadingTemplates(true);
@@ -464,9 +537,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
 
       const existing = rawAgentsRef.current[idx];
-      const patched: AgentRecord = {
-        ...existing,
-        ...(detail.sessionId !== undefined ? { sessionId: detail.sessionId } : {}),
+      // Progression push frames carry `sessionId` for attribution only and MUST NEVER overwrite
+      // authoritative session ownership (a late pre-switch frame carrying `old-agy` or `null`
+      // would otherwise corrupt a switched agent into mixed `codex + old-agy` state).
+      const progressionPatch: Partial<AgentRecord> = {
         ...(detail.avatarPokemonId !== undefined ? { avatarPokemonId: detail.avatarPokemonId } : {}),
         ...(typeof detail.expTokens === 'number' ? { expTokens: detail.expTokens } : {}),
         ...(typeof detail.exp === 'number' ? { exp: detail.exp } : {}),
@@ -480,8 +554,13 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           ? { availableEvolutions: detail.availableEvolutions }
           : {}),
       };
+      const patched: AgentRecord = {
+        ...existing,
+        ...progressionPatch,
+      };
       const next = [...rawAgentsRef.current];
       next[idx] = patched;
+      recordPendingAgentPatch(targetNodeId, targetAgentId, progressionPatch);
       rawAgentsRef.current = next;
       setRawAgents(next);
       publishAgentsSnapshot(next);
@@ -502,7 +581,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('friday:agent-templates-changed', handleTemplatesChanged);
       window.removeEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     };
-  }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates, selfPeerId]);
+  }, [hasAuthenticatedUser, isAuthLoading, recordPendingAgentPatch, refreshAgents, refreshTemplates, selfPeerId]);
 
   // Watch local busySessionIds transitions (busy -> idle):
   // - 0ms optimistic clear for exited sessions so UI spinners never stick on stale rawAgents.busy=true;
@@ -771,19 +850,21 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode,
       );
       if (mountedRef.current && updated?.id) {
+        recordPendingAgentPatch(targetNode, updated.id, { ...updated, nodeId: targetNode });
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
               ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
           );
+          rawAgentsRef.current = next;
           publishAgentsSnapshot(next);
           return next;
         });
       }
       return updated;
     },
-    [selfPeerId],
+    [recordPendingAgentPatch, selfPeerId],
   );
 
   const resetAgentSession = useCallback(
@@ -799,6 +880,13 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode,
       );
       if (mountedRef.current && updated?.id) {
+        recordPendingAgentPatch(targetNode, updated.id, {
+          ...updated,
+          sessionId: updated.sessionId ?? null,
+          alive: false,
+          busy: false,
+          nodeId: targetNode,
+        });
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
@@ -813,6 +901,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
                 }
               : item,
           );
+          rawAgentsRef.current = next;
           publishAgentsSnapshot(next);
           return next;
         });
@@ -820,7 +909,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       await refreshAgents();
       return updated;
     },
-    [refreshAgents, selfPeerId],
+    [recordPendingAgentPatch, refreshAgents, selfPeerId],
   );
 
   const switchAgentProvider = useCallback(
@@ -833,6 +922,14 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const result = await submitSwitchAgentProvider(agentId, input, targetNode, selfPeerId);
       const updated = result.agent;
       if (mountedRef.current && updated?.id) {
+        recordPendingAgentPatch(targetNode, updated.id, {
+          ...updated,
+          provider: updated.provider,
+          sessionId: updated.sessionId ?? null,
+          alive: updated.alive ?? false,
+          busy: updated.busy ?? false,
+          nodeId: targetNode,
+        });
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
@@ -848,14 +945,28 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
                 }
               : item,
           );
+          rawAgentsRef.current = next;
           publishAgentsSnapshot(next);
           return next;
         });
       }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('friday:agents-changed', {
+            detail: {
+              agentId,
+              nodeId: targetNode,
+              provider: updated?.provider,
+              sessionId: updated?.sessionId ?? null,
+              previousSessionId: result.switchResult?.archivedSessionId ?? null,
+            },
+          }),
+        );
+      }
       await refreshAgents();
       return result;
     },
-    [refreshAgents, selfPeerId],
+    [recordPendingAgentPatch, refreshAgents, selfPeerId],
   );
 
   const deleteAgent = useCallback(
@@ -871,6 +982,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           const next = prev.filter(
             (item) => !(item.id === agentId && normalizePeerId(item.nodeId, selfPeerId) === targetNode),
           );
+          rawAgentsRef.current = next;
           publishAgentsSnapshot(next);
           return next;
         });
@@ -894,19 +1006,21 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode,
       );
       if (mountedRef.current && updated?.id) {
+        recordPendingAgentPatch(targetNode, updated.id, { ...updated, nodeId: targetNode });
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
               ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
           );
+          rawAgentsRef.current = next;
           publishAgentsSnapshot(next);
           return next;
         });
       }
       return updated;
     },
-    [selfPeerId],
+    [recordPendingAgentPatch, selfPeerId],
   );
 
   const evolveAgent = useCallback(
@@ -929,6 +1043,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         ? { ...rawResult, agent: normalizedAgent }
         : rawResult;
       if (mountedRef.current && result?.agent?.id) {
+        recordPendingAgentPatch(targetNode, result.agent.id, { ...result.agent, nodeId: targetNode });
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === result.agent.id
@@ -941,6 +1056,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
                 }
               : item,
           );
+          rawAgentsRef.current = next;
           publishAgentsSnapshot(next);
           return next;
         });
@@ -956,7 +1072,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       return result;
     },
-    [refreshAgents, selfPeerId],
+    [recordPendingAgentPatch, refreshAgents, selfPeerId],
   );
 
   const membersByProjectKeyRef = useRef<Record<string, ProjectMemberRecord[]>>(membersByProjectKey);

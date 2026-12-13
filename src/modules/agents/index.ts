@@ -16,7 +16,10 @@ export { default as AgentDetailDrawer } from '@/modules/agents/AgentDetailDrawer
 export type { AgentDetailDrawerProps } from '@/modules/agents/AgentDetailDrawer';
 export { default as AgentEditModal } from '@/modules/agents/AgentEditModal';
 export type { AgentEditModalProps } from '@/modules/agents/AgentEditModal';
-export { default as AgentSwitchProviderModal } from '@/modules/agents/AgentSwitchProviderModal';
+export {
+  default as AgentSwitchProviderModal,
+  __resetAvailableProvidersCacheForTests,
+} from '@/modules/agents/AgentSwitchProviderModal';
 export type { AgentSwitchProviderModalProps } from '@/modules/agents/AgentSwitchProviderModal';
 export {
   default as GlobalAutoEvolutionWatcher,

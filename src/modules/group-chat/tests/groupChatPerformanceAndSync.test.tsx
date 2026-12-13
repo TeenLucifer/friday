@@ -252,6 +252,12 @@ test('typing into GroupChatDraftsContext does NOT re-render GroupChatContext con
   assert.equal(stats.core!.isLoadingMembers, false);
   assert.equal(stats.core!.members, baselineMembersRef);
   assert.equal(stats.coreRenderCount, rendersBeforeSilentPoll);
+
+  // v3.5.2: Overlapping foreground refreshMembers() + refreshMembers({ silent: true }) MUST clear isLoadingMembers once latest completes.
+  await act(async () => {
+    await Promise.all([stats.core!.refreshMembers(), stats.core!.refreshMembers({ silent: true })]);
+  });
+  assert.equal(stats.core!.isLoadingMembers, false);
 });
 
 test('WebSocket reconnect automatically resyncs channels and active channel messages, and startDmChannel fetches messages once', async () => {
