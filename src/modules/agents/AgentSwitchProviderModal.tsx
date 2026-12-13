@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, Check, RefreshCw, WifiOff } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
   AgentProviderSwitchError,
-  formatReasoningEffortLabel,
   isAgentBusyConfirmError,
   normalizeProviderProbeList,
   type AgentProviderProbeWithModels,
@@ -31,7 +30,7 @@ import {
 export type AgentSwitchProviderModalProps = {
   open: boolean;
   agent: AgentRecord;
-  /** True when the agent is currently online/alive or busy; controls the smart default of `wakeForHandoff`. */
+  /** Retained for caller compatibility; v3.5.1 always triggers automatic silent background handoff. */
   isOnlineOrBusy?: boolean;
   onClose: () => void;
   onSwitched?: (result: SwitchAgentProviderResult) => void;
@@ -56,11 +55,17 @@ function getSwitchErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : '引擎切换失败，请重试';
 }
 
-/** Modal for hot-swapping an Agent's underlying coding CLI engine with handoff digest & busy-interrupt confirmation. */
+type BusyConfirmSnapshot = {
+  message: string;
+  provider: SupportedAgentProvider;
+  model: string;
+  reasoningEffort: string;
+};
+
+/** Modal for hot-swapping an Agent's underlying coding CLI engine with automatic silent handoff & busy-interrupt confirmation. */
 export default function AgentSwitchProviderModal({
   open,
   agent,
-  isOnlineOrBusy,
   onClose,
   onSwitched,
 }: AgentSwitchProviderModalProps) {
@@ -76,9 +81,6 @@ export default function AgentSwitchProviderModal({
   }, [contextIsNodeOffline, nodes, selfPeerId, targetNode]);
 
   const currentProvider = (agent.provider ?? 'agy').trim().toLowerCase();
-  const defaultWakeChecked = isOnlineOrBusy ?? Boolean(agent.alive || agent.busy);
-  const defaultWakeCheckedRef = useRef(defaultWakeChecked);
-  defaultWakeCheckedRef.current = defaultWakeChecked;
 
   const [probes, setProbes] = useState<AgentProviderProbeWithModels[]>([]);
   const [loadingProbes, setLoadingProbes] = useState(false);
@@ -88,19 +90,15 @@ export default function AgentSwitchProviderModal({
   targetProviderRef.current = targetProvider;
   const [targetModel, setTargetModel] = useState<string>('');
   const [targetReasoningEffort, setTargetReasoningEffort] = useState<string>('');
-  const [unavailableExpanded, setUnavailableExpanded] = useState(false);
-  const [handoffExpanded, setHandoffExpanded] = useState(false);
-  const [generateHandoff, setGenerateHandoff] = useState(true);
-  const [wakeForHandoff, setWakeForHandoff] = useState(defaultWakeChecked);
   const [submitting, setSubmitting] = useState(false);
-  const [busyConfirmMessage, setBusyConfirmMessage] = useState<string | null>(null);
+  const [busyConfirm, setBusyConfirm] = useState<BusyConfirmSnapshot | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const probeSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
 
   const loadAvailableProviders = useCallback(
-    async (refresh = false) => {
+    async (refresh = false, preferredTarget?: SupportedAgentProvider | null) => {
       if (nodeOffline) {
         setLoadingProbes(false);
         return;
@@ -108,6 +106,7 @@ export default function AgentSwitchProviderModal({
       const seq = ++probeSeqRef.current;
       setLoadingProbes(true);
       setProbeError(null);
+      setBusyConfirm(null);
       try {
         const response = await api.providers.available(
           isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
@@ -129,11 +128,14 @@ export default function AgentSwitchProviderModal({
             && entry.supportsManagedAgent
             && entry.provider !== currentProvider,
         );
-        const prevTarget = targetProviderRef.current;
-        if (!prevTarget || !usableTargets.some((entry) => entry.provider === prevTarget)) {
+        const desiredTarget = preferredTarget ?? targetProviderRef.current;
+        if (desiredTarget && usableTargets.some((entry) => entry.provider === desiredTarget)) {
+          setTargetProvider(desiredTarget);
+        } else {
           setTargetProvider(usableTargets[0]?.provider ?? null);
           setTargetModel('');
           setTargetReasoningEffort('');
+          setBusyConfirm(null);
         }
       } catch (err) {
         if (probeSeqRef.current !== seq) return;
@@ -154,16 +156,13 @@ export default function AgentSwitchProviderModal({
     wasOpenRef.current = open;
     if (!justOpened) return;
 
-    setGenerateHandoff(true);
-    setWakeForHandoff(defaultWakeCheckedRef.current);
-    setBusyConfirmMessage(null);
+    setBusyConfirm(null);
     setErrorMessage(null);
-    setUnavailableExpanded(false);
-    setHandoffExpanded(false);
+    setProbes([]);
     setTargetProvider(null);
     setTargetModel('');
     setTargetReasoningEffort('');
-    void loadAvailableProviders(false);
+    void loadAvailableProviders(false, null);
   }, [loadAvailableProviders, open]);
 
   // Close on Escape when not submitting (yield first Escape to open FridaySelect menus).
@@ -195,20 +194,20 @@ export default function AgentSwitchProviderModal({
     return map;
   }, [probes]);
 
-  const { installedTargets, unavailableTargets } = useMemo(() => {
-    const installed: Array<{ provider: SupportedAgentProvider; probe: AgentProviderProbeWithModels }> = [];
-    const unavailable: Array<{ provider: SupportedAgentProvider; probe: AgentProviderProbeWithModels | null }> = [];
-    for (const providerId of MANAGED_AGENT_PROVIDER_ORDER) {
-      if (providerId === currentProvider) continue;
-      const probe = probeById.get(providerId) ?? null;
-      if (probe && probe.installed && probe.supportsManagedAgent) {
-        installed.push({ provider: providerId, probe });
-      } else {
-        unavailable.push({ provider: providerId, probe });
-      }
-    }
-    return { installedTargets: installed, unavailableTargets: unavailable };
+  const candidateTargets = useMemo(() => {
+    return MANAGED_AGENT_PROVIDER_ORDER.filter((providerId) => providerId !== currentProvider).map(
+      (providerId) => {
+        const probe = probeById.get(providerId) ?? null;
+        const usable = Boolean(probe && probe.installed && probe.supportsManagedAgent);
+        return { provider: providerId, probe, usable };
+      },
+    );
   }, [currentProvider, probeById]);
+
+  const installedCount = useMemo(
+    () => candidateTargets.filter((item) => item.usable).length,
+    [candidateTargets],
+  );
 
   const targetModels = useMemo(
     () => (targetProvider ? (probeById.get(targetProvider)?.models ?? []) : []),
@@ -220,37 +219,75 @@ export default function AgentSwitchProviderModal({
     [targetModel, targetModels],
   );
 
+  // Only expose reasoning efforts explicitly supported by the selected model.
+  // When model is left on `引擎默认`, keep reasoning effort strictly on `引擎默认` so
+  // heterogeneous per-model effort lists (e.g. model A=[low], model B=[high]) never mix or submit mismatched flags.
   const targetSupportedEfforts = useMemo(
-    () => selectedTargetModel?.supportedReasoningEfforts ?? [],
+    () => (selectedTargetModel ? (selectedTargetModel.supportedReasoningEfforts ?? []) : []),
     [selectedTargetModel],
   );
 
-  const targetModelOptions = useMemo<readonly FridaySelectOption[]>(
-    () => [
-      { value: '', label: '默认（跟随引擎）' },
+  const effectiveModel =
+    targetModel && targetModels.some((entry) => entry.id === targetModel) ? targetModel : '';
+  const effectiveEffort =
+    effectiveModel && targetReasoningEffort && targetSupportedEfforts.includes(targetReasoningEffort)
+      ? targetReasoningEffort
+      : '';
+
+  const activeBusyConfirm = useMemo(() => {
+    if (!busyConfirm || !targetProvider || loadingProbes) return null;
+    if (
+      busyConfirm.provider !== targetProvider
+      || busyConfirm.model !== effectiveModel
+      || busyConfirm.reasoningEffort !== effectiveEffort
+    ) {
+      return null;
+    }
+    return busyConfirm;
+  }, [busyConfirm, effectiveEffort, effectiveModel, loadingProbes, targetProvider]);
+
+  const targetModelOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    if (loadingProbes) {
+      return [{ value: '', label: '检测中…' }];
+    }
+    return [
+      { value: '', label: '引擎默认' },
       ...targetModels.map((entry) => ({
         value: entry.id,
-        label: entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id,
-      })),
-    ],
-    [targetModels],
-  );
-
-  const targetEffortOptions = useMemo<readonly FridaySelectOption[]>(() => {
-    const defaultLabel = selectedTargetModel?.defaultReasoningEffort
-      ? `默认（${formatReasoningEffortLabel(selectedTargetModel.defaultReasoningEffort)}）`
-      : '默认（跟随模型）';
-    return [
-      { value: '', label: defaultLabel },
-      ...targetSupportedEfforts.map((effort) => ({
-        value: effort,
-        label: formatReasoningEffortLabel(effort),
+        label: entry.label?.trim() || entry.id,
       })),
     ];
-  }, [selectedTargetModel, targetSupportedEfforts]);
+  }, [loadingProbes, targetModels]);
+
+  const targetEffortOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    if (loadingProbes) {
+      return [{ value: '', label: '检测中…' }];
+    }
+    return [
+      { value: '', label: '引擎默认' },
+      ...targetSupportedEfforts.map((effort) => ({
+        value: effort,
+        label: effort,
+      })),
+    ];
+  }, [loadingProbes, targetSupportedEfforts]);
+
+  const handleSelectTargetProvider = (providerId: SupportedAgentProvider) => {
+    if (providerId === targetProvider) {
+      setErrorMessage(null);
+      return;
+    }
+    setTargetProvider(providerId);
+    setTargetModel('');
+    setTargetReasoningEffort('');
+    setBusyConfirm(null);
+    setErrorMessage(null);
+    void loadAvailableProviders(false, providerId);
+  };
 
   const handleSelectTargetModel = (nextModel: string) => {
     setTargetModel(nextModel);
+    setBusyConfirm(null);
     if (!nextModel) {
       setTargetReasoningEffort('');
       return;
@@ -262,27 +299,35 @@ export default function AgentSwitchProviderModal({
     }
   };
 
+  const handleSelectTargetReasoningEffort = (nextEffort: string) => {
+    setTargetReasoningEffort(nextEffort);
+    setBusyConfirm(null);
+  };
+
   const executeSwitch = async (forceInterrupt: boolean) => {
-    if (!targetProvider || submitting || nodeOffline) return;
+    if (!targetProvider || submitting || nodeOffline || loadingProbes) return;
+
+    const boundTarget = forceInterrupt
+      ? activeBusyConfirm
+      : {
+          provider: targetProvider,
+          model: effectiveModel,
+          reasoningEffort: effectiveEffort,
+        };
+    if (!boundTarget) return;
+
     setSubmitting(true);
     setErrorMessage(null);
     if (forceInterrupt) {
-      setBusyConfirmMessage(null);
+      setBusyConfirm(null);
     }
 
-    const effectiveWake = generateHandoff ? wakeForHandoff : false;
-    const effectiveModel =
-      targetModel && targetModels.some((entry) => entry.id === targetModel) ? targetModel : '';
-    const effectiveEffort =
-      effectiveModel && targetReasoningEffort && targetSupportedEfforts.includes(targetReasoningEffort)
-        ? targetReasoningEffort
-        : '';
     const payload: SwitchAgentProviderInput = {
-      targetProvider,
-      ...(effectiveModel ? { model: effectiveModel } : {}),
-      ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
-      generateHandoff,
-      wakeForHandoff: effectiveWake,
+      targetProvider: boundTarget.provider,
+      ...(boundTarget.model ? { model: boundTarget.model } : {}),
+      ...(boundTarget.reasoningEffort ? { reasoningEffort: boundTarget.reasoningEffort } : {}),
+      generateHandoff: true,
+      wakeForHandoff: true,
       ...(forceInterrupt ? { forceInterrupt: true } : {}),
     };
 
@@ -294,11 +339,14 @@ export default function AgentSwitchProviderModal({
       onClose();
     } catch (err) {
       if (!forceInterrupt && isAgentBusyConfirmError(err)) {
-        setBusyConfirmMessage(
-          err.message || '该成员当前正在执行任务，强制切换将立即中断正在运行的 CLI 进程。',
-        );
+        setBusyConfirm({
+          message: err.message || '该成员当前正在执行任务，强制切换将立即中断正在运行的 CLI 进程。',
+          provider: boundTarget.provider,
+          model: boundTarget.model,
+          reasoningEffort: boundTarget.reasoningEffort,
+        });
       } else {
-        setBusyConfirmMessage(null);
+        setBusyConfirm(null);
         setErrorMessage(getSwitchErrorMessage(err));
       }
     } finally {
@@ -309,13 +357,6 @@ export default function AgentSwitchProviderModal({
   if (!open) return null;
 
   const currentLabel = getProviderDisplayLabel(currentProvider);
-  const targetLabel = targetProvider ? getProviderDisplayLabel(targetProvider) : null;
-  const effectiveWake = generateHandoff && wakeForHandoff;
-  const handoffSummaryText = !generateHandoff
-    ? '仅归档旧会话并保等级，不生成交接单（省额度）'
-    : effectiveWake
-      ? '归档并生成交接单，静默整理记忆（消耗 1 次唤醒）'
-      : '归档并生成交接单，不额外唤醒（省额度，开工自动读）';
 
   const modalContent = (
     <div
@@ -332,24 +373,23 @@ export default function AgentSwitchProviderModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={`切换底层引擎：${agent.name}`}
+        aria-label={`切换引擎：${agent.name}`}
         data-testid="agent-switch-provider-modal"
-        className="friday-gba-modal friday-gba-step-enter flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex max-h-[90vh] w-full max-w-[540px] flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[2px] border-t-primary bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
-          <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-foreground">切换底层引擎</h2>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span className="max-w-[160px] truncate font-medium text-foreground">{agent.name}</span>
+        {/* Header: ⇄ 切换引擎 | <成员名> · 当前 <Engine> */}
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="inline-flex shrink-0 items-center gap-2">
+              <ArrowLeftRight className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+              <h2 className="text-[14px] font-semibold leading-none text-foreground">切换引擎</h2>
+            </div>
+            <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-[var(--surface-divider)]" />
+            <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="max-w-[140px] truncate">{agent.name}</span>
               <span aria-hidden="true">·</span>
-              <span>当前</span>
-              <span
-                data-testid="switch-provider-current-badge"
-                className="inline-flex items-center gap-1 font-medium text-foreground"
-              >
-                <LLMProviderLogo provider={currentProvider} className="h-3 w-3 shrink-0" />
-                <span>{currentLabel}</span>
+              <span data-testid="switch-provider-current-badge" className="truncate">
+                当前 {currentLabel}
               </span>
             </div>
           </div>
@@ -367,7 +407,7 @@ export default function AgentSwitchProviderModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {nodeOffline && (
             <div
               role="alert"
@@ -379,255 +419,142 @@ export default function AgentSwitchProviderModal({
             </div>
           )}
 
-          {/* Available engines list */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-foreground">选择目标引擎</span>
-              <button
-                type="button"
-                data-testid="switch-provider-refresh-btn"
-                title="重新检测"
-                aria-label="重新检测"
-                disabled={loadingProbes || submitting || nodeOffline}
-                onClick={() => void loadAvailableProviders(true)}
-                className="friday-gba-btn-secondary inline-flex h-6 w-6 items-center justify-center bg-[var(--surface-bubble)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
-              >
-                <RefreshCw className={`h-3 w-3 ${loadingProbes ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
+          {/* Target engines: 5 equal tiles */}
+          {!nodeOffline && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">目标引擎</span>
+                <button
+                  type="button"
+                  data-testid="switch-provider-refresh-btn"
+                  title="重新检测"
+                  aria-label="重新检测"
+                  disabled={loadingProbes || submitting || nodeOffline}
+                  onClick={() => void loadAvailableProviders(true)}
+                  className="inline-flex h-6 w-6 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingProbes ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
 
-            {nodeOffline ? null : loadingProbes && probes.length === 0 ? (
+              {probeError && (
+                <div
+                  data-testid="switch-provider-probe-error"
+                  className="friday-gba-card bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                >
+                  {probeError}
+                </div>
+              )}
+
               <div
-                data-testid="switch-provider-loading"
-                className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-4 text-center text-xs text-muted-foreground"
-              >
-                正在检测已安装引擎…
-              </div>
-            ) : probeError ? (
-              <div
-                data-testid="switch-provider-probe-error"
-                className="friday-gba-card bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
-              >
-                {probeError}
-              </div>
-            ) : installedTargets.length === 0 ? (
-              <div
-                data-testid="switch-provider-empty"
-                className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-3 text-center text-xs text-muted-foreground"
-              >
-                暂无其他可用 CLI 引擎
-              </div>
-            ) : (
-              <div
-                className={installedTargets.length === 1 ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}
                 data-testid="switch-provider-installed-list"
+                className="grid grid-cols-5 gap-2"
               >
-                {installedTargets.map(({ provider: providerId, probe }) => {
+                {candidateTargets.map(({ provider: providerId, probe, usable }) => {
                   const meta = LLM_PROVIDER_DISPLAY_META[providerId];
-                  const selected = targetProvider === providerId;
+                  const selected = usable && targetProvider === providerId;
+                  const reasonLabel =
+                    loadingProbes && probes.length === 0
+                      ? '检测中…'
+                      : probe && probe.installed && !probe.supportsManagedAgent
+                        ? '暂不支持托管'
+                        : '未安装';
+                  const tooltip = usable
+                    ? (probe?.version ? `${meta.label} (${probe.version})` : meta.label)
+                    : probe?.diagnostics
+                      ? `${meta.label}：${reasonLabel}（${probe.diagnostics}）`
+                      : `${meta.label}：${reasonLabel}`;
                   return (
                     <button
                       key={providerId}
                       type="button"
                       data-testid={`switch-provider-option-${providerId}`}
+                      data-provider-installed={usable ? 'true' : 'false'}
                       aria-pressed={selected}
-                      disabled={submitting || nodeOffline}
-                      onClick={() => {
-                        if (providerId !== targetProvider) {
-                          setTargetProvider(providerId);
-                          setTargetModel('');
-                          setTargetReasoningEffort('');
-                        }
-                        setBusyConfirmMessage(null);
-                        setErrorMessage(null);
-                      }}
-                      className={`friday-gba-card flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                        selected
-                          ? 'bg-[var(--gba-cta)] text-foreground shadow-[inset_0_0_0_1.5px_var(--gba-border-focus)]'
-                          : 'bg-[var(--surface-bubble)] text-foreground hover:bg-[var(--surface-hover)]'
+                      title={tooltip}
+                      disabled={!usable || submitting || nodeOffline}
+                      onClick={() => handleSelectTargetProvider(providerId)}
+                      className={`friday-gba-card relative flex h-[84px] min-w-0 flex-col items-center justify-center gap-2 px-1.5 text-center transition-colors ${
+                        !usable
+                          ? 'cursor-not-allowed bg-[var(--surface-bubble)]/60 text-muted-foreground opacity-55'
+                          : selected
+                            ? 'bg-primary/[0.08] text-foreground shadow-[inset_0_0_0_1.5px_var(--gba-border-focus)] dark:bg-primary/[0.18]'
+                            : 'bg-[var(--surface-card)] text-foreground hover:bg-[var(--surface-hover)]'
                       }`}
                     >
-                      <LLMProviderLogo provider={providerId} className="h-4 w-4 shrink-0" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium">{meta.label}</div>
-                        {probe.version && (
-                          <div className="truncate font-mono text-[10px] text-muted-foreground">
-                            {probe.version}
-                          </div>
-                        )}
-                      </div>
+                      {selected && (
+                        <Check
+                          data-testid={`switch-provider-selected-check-${providerId}`}
+                          className="absolute right-1.5 top-1.5 h-3.5 w-3.5 text-primary"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <LLMProviderLogo
+                        provider={providerId}
+                        className={`h-6 w-6 shrink-0 ${usable ? '' : 'grayscale opacity-70'}`}
+                      />
+                      <span
+                        className={`w-full truncate text-[11.5px] leading-tight ${
+                          selected ? 'font-semibold text-foreground' : usable ? 'font-medium text-foreground' : 'font-normal text-muted-foreground'
+                        }`}
+                      >
+                        {meta.label}
+                      </span>
                     </button>
                   );
                 })}
               </div>
-            )}
 
-            {!nodeOffline && targetProvider && targetModels.length > 0 && (
+              {!loadingProbes && !probeError && probes.length > 0 && installedCount === 0 && (
+                <div
+                  data-testid="switch-provider-empty"
+                  className="friday-gba-card bg-[var(--surface-bubble)] px-3 py-2.5 text-center text-xs text-muted-foreground"
+                >
+                  暂无其他可用 CLI 引擎
+                </div>
+              )}
+
+              {/* Fixed side-by-side Model & Reasoning Effort selectors */}
               <div
                 data-testid="switch-provider-model-section"
-                className={
-                  selectedTargetModel && targetSupportedEfforts.length > 0
-                    ? 'grid grid-cols-1 gap-2.5 pt-0.5 sm:grid-cols-2'
-                    : 'grid grid-cols-1 gap-2.5 pt-0.5'
-                }
+                className="grid grid-cols-2 gap-3 pt-1"
               >
-                <div className="space-y-1">
-                  <span className="block text-[11px] font-medium text-muted-foreground">目标模型</span>
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-foreground">模型</span>
                   <FridaySelect
                     ariaLabel="选择目标模型"
                     data-testid="switch-provider-model-select"
                     size="sm"
-                    disabled={submitting}
-                    value={selectedTargetModel ? targetModel : ''}
+                    disabled={submitting || loadingProbes || !targetProvider}
+                    value={loadingProbes ? '' : (selectedTargetModel ? targetModel : '')}
                     options={targetModelOptions}
                     onChange={handleSelectTargetModel}
                     className="w-full"
                   />
                 </div>
-                {selectedTargetModel && targetSupportedEfforts.length > 0 && (
-                  <div className="space-y-1">
-                    <span className="block text-[11px] font-medium text-muted-foreground">推理强度</span>
-                    <FridaySelect
-                      ariaLabel="选择目标推理强度"
-                      data-testid="switch-provider-reasoning-select"
-                      size="sm"
-                      disabled={submitting}
-                      value={targetSupportedEfforts.includes(targetReasoningEffort) ? targetReasoningEffort : ''}
-                      options={targetEffortOptions}
-                      onChange={setTargetReasoningEffort}
-                      className="w-full"
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Collapsible handoff strategy summary & unavailable engines links */}
-          <div className="space-y-2 border-t border-[var(--surface-hairline)] pt-2.5">
-            <div data-testid="switch-provider-handoff-group" className="space-y-2">
-              <button
-                type="button"
-                data-testid="switch-provider-handoff-toggle"
-                aria-expanded={handoffExpanded}
-                onClick={() => setHandoffExpanded((prev) => !prev)}
-                className="flex w-full items-start gap-1.5 text-left text-[11px] leading-relaxed text-muted-foreground transition-colors hover:text-foreground"
-              >
-                {handoffExpanded ? (
-                  <ChevronDown className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                )}
-                <span data-testid="switch-provider-handoff-summary" className="min-w-0 flex-1">
-                  <span className="font-medium text-foreground/90">交接策略：</span>
-                  {handoffSummaryText}
-                </span>
-                <span className="shrink-0 text-[10px] font-medium text-primary">
-                  {handoffExpanded ? '收起' : '调整'}
-                </span>
-              </button>
-
-              {handoffExpanded && (
-                <div
-                  data-testid="switch-provider-handoff-panel"
-                  className="friday-gba-card space-y-2.5 bg-[var(--surface-bubble)] p-3"
-                >
-                  <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
-                    <input
-                      type="checkbox"
-                      data-testid="switch-provider-handoff-checkbox"
-                      checked={generateHandoff}
-                      disabled={submitting || nodeOffline}
-                      onChange={(event) => {
-                        const checked = event.target.checked;
-                        setGenerateHandoff(checked);
-                        if (!checked) {
-                          setWakeForHandoff(false);
-                        }
-                      }}
-                      className="mt-0.5 h-3.5 w-3.5 accent-primary"
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="block font-medium">自动提取交接摘录</span>
-                      <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
-                        归档旧会话并生成交接单，等级完整保留
-                      </span>
-                    </span>
-                  </label>
-
-                  <label
-                    className={`flex items-start gap-2 text-xs ${
-                      generateHandoff && !nodeOffline
-                        ? 'cursor-pointer text-foreground'
-                        : 'cursor-not-allowed text-muted-foreground opacity-60'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      data-testid="switch-provider-wake-checkbox"
-                      checked={generateHandoff && wakeForHandoff}
-                      disabled={submitting || nodeOffline || !generateHandoff}
-                      onChange={(event) => setWakeForHandoff(event.target.checked)}
-                      className="mt-0.5 h-3.5 w-3.5 accent-primary"
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="block font-medium">静默唤醒新引擎整理记忆</span>
-                      <span className="mt-0.5 block text-[10px] leading-relaxed text-muted-foreground">
-                        勾选会消耗 1 次唤醒额度；不勾则省额度，下次开工自动读取
-                      </span>
-                    </span>
-                  </label>
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-foreground">推理强度</span>
+                  <FridaySelect
+                    ariaLabel="选择目标推理强度"
+                    data-testid="switch-provider-reasoning-select"
+                    size="sm"
+                    disabled={submitting || loadingProbes || !targetProvider}
+                    value={
+                      loadingProbes
+                        ? ''
+                        : (targetSupportedEfforts.includes(targetReasoningEffort) ? targetReasoningEffort : '')
+                    }
+                    options={targetEffortOptions}
+                    onChange={handleSelectTargetReasoningEffort}
+                    className="w-full"
+                  />
                 </div>
-              )}
-            </div>
-
-            {/* Minimal single-line collapsible link for uninstalled/unsupported engines */}
-            {!nodeOffline && unavailableTargets.length > 0 && (
-              <div data-testid="switch-provider-unavailable-group" className="space-y-1.5">
-                <button
-                  type="button"
-                  data-testid="switch-provider-unavailable-toggle"
-                  aria-expanded={unavailableExpanded}
-                  onClick={() => setUnavailableExpanded((prev) => !prev)}
-                  className="inline-flex items-center gap-1 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  {unavailableExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span>未安装或不可用引擎（{unavailableTargets.length}）</span>
-                </button>
-
-                {unavailableExpanded && (
-                  <div className="flex flex-wrap gap-1.5 pl-4">
-                    {unavailableTargets.map(({ provider: providerId, probe }) => {
-                      const meta = LLM_PROVIDER_DISPLAY_META[providerId];
-                      const reasonLabel = probe && probe.installed && !probe.supportsManagedAgent
-                        ? '暂不支持托管'
-                        : '未安装';
-                      const tooltip = probe?.diagnostics || `${meta.label}：${reasonLabel}`;
-                      return (
-                        <span
-                          key={providerId}
-                          data-testid={`switch-provider-unavailable-${providerId}`}
-                          title={tooltip}
-                          className="inline-flex cursor-not-allowed items-center gap-1 bg-[var(--surface-bubble)] px-2 py-0.5 text-[10px] text-muted-foreground/80 opacity-75 [clip-path:var(--gba-cut-sm)]"
-                        >
-                          <LLMProviderLogo provider={providerId} className="h-3 w-3 shrink-0 grayscale" />
-                          <span>{meta.label}</span>
-                          <span className="text-[9px] text-muted-foreground/70">· {reasonLabel}</span>
-                        </span>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
-          {/* Busy 409 secondary confirmation warning */}
-          {busyConfirmMessage && (
+          {/* Busy 409 secondary confirmation warning (strictly bound to original provider/model/effort snapshot) */}
+          {activeBusyConfirm && (
             <div
               role="alert"
               data-testid="switch-provider-busy-confirm"
@@ -636,7 +563,7 @@ export default function AgentSwitchProviderModal({
               <div className="flex items-start gap-2">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div className="min-w-0 flex-1 text-[11px] leading-relaxed">
-                  {busyConfirmMessage}
+                  {activeBusyConfirm.message}
                 </div>
               </div>
               <div className="flex items-center justify-end gap-2">
@@ -644,7 +571,7 @@ export default function AgentSwitchProviderModal({
                   type="button"
                   data-testid="switch-provider-busy-cancel"
                   disabled={submitting}
-                  onClick={() => setBusyConfirmMessage(null)}
+                  onClick={() => setBusyConfirm(null)}
                   className="friday-gba-btn-secondary px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
                 >
                   取消
@@ -652,7 +579,7 @@ export default function AgentSwitchProviderModal({
                 <button
                   type="button"
                   data-testid="switch-provider-force-confirm"
-                  disabled={submitting || nodeOffline}
+                  disabled={submitting || nodeOffline || loadingProbes || !activeBusyConfirm}
                   onClick={() => void executeSwitch(true)}
                   className="bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity [clip-path:var(--gba-cut-sm)] hover:opacity-90 disabled:opacity-45"
                 >
@@ -674,25 +601,25 @@ export default function AgentSwitchProviderModal({
           )}
         </div>
 
-        {/* Footer */}
+        {/* Footer: clean right-aligned equal-width Cancel & Switch buttons */}
         <div className="flex items-center justify-end gap-2 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
           <button
             type="button"
             data-testid="switch-provider-cancel"
             disabled={submitting}
             onClick={onClose}
-            className="friday-gba-btn-secondary h-8 px-3.5 text-xs font-medium disabled:opacity-45"
+            className="friday-gba-btn-secondary h-8 min-w-[76px] px-4 text-xs font-medium disabled:opacity-45"
           >
             取消
           </button>
           <button
             type="button"
             data-testid="switch-provider-submit"
-            disabled={submitting || nodeOffline || !targetProvider || Boolean(busyConfirmMessage)}
+            disabled={submitting || nodeOffline || loadingProbes || !targetProvider || Boolean(activeBusyConfirm)}
             onClick={() => void executeSwitch(false)}
-            className="friday-gba-btn-primary h-8 px-4 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+            className="friday-gba-btn-primary h-8 min-w-[76px] px-4 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
           >
-            {submitting ? '切换中…' : targetLabel ? `切换至 ${targetLabel}` : '确认切换'}
+            {submitting ? '切换中…' : '切换'}
           </button>
         </div>
       </div>

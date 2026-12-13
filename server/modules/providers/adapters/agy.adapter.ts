@@ -18,6 +18,7 @@ import type {
 import {
   buildProviderModelLaunchArgs,
   collectTokensViaCollector,
+  extractCliHelpFlagDescription,
   probeCliProviderBinary,
   resolveTranscriptViaCollector,
   runCliTextProbe,
@@ -72,8 +73,9 @@ export class AgyProviderAdapter implements AgentProviderAdapter {
 
     const helpText = stripAnsiAndSpinnerFrames(`${helpProbe.stdout}\n${helpProbe.stderr}`);
     let supportedEfforts: string[] | undefined;
-    if (/--effort\b/.test(helpText)) {
-      const match = /--effort\b[^\n]*\(([^)]+)\)/.exec(helpText);
+    const effortBlock = extractCliHelpFlagDescription(helpText, '--effort');
+    if (effortBlock) {
+      const match = /\(([^)]+)\)/.exec(effortBlock);
       const parsed: string[] = [];
       const seenEfforts = new Set<string>();
       if (match?.[1]) {

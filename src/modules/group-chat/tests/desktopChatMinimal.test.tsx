@@ -217,9 +217,10 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     );
 
     // Header stays clean: no pulsing typing indicator beneath title, shows concise headerSubtitle instead.
+    // v3.5.1: project group hides redundant bare member count after title (only main work group shows it).
     assert.equal(screen.queryByTestId('group-chat-typing-indicator'), null);
     assert.ok(screen.getByText('2 位项目成员 · 项目专属群聊'));
-    assert.equal(screen.getByTestId('chat-header-member-count').textContent, '2');
+    assert.equal(screen.queryByTestId('chat-header-member-count'), null);
 
     // No rectangular bordered `task-context-quick-actions` and no duplicate search/files/members icons in top header.
     assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
@@ -234,6 +235,41 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     fireEvent.click(moreBtn);
     assert.equal(onToggleMembersSidebar.mock.calls.length, 1);
     assert.equal(screen.queryByTestId('chat-header-more-menu'), null);
+
+    // Main work group (non-project group) still displays the member count after title.
+    cleanup();
+    render(
+      <GroupChatHeader
+        activeChannel={{ ...SAMPLE_PROJECT_CHANNEL, id: 'group', projectId: null, title: '总工作群' }}
+        activeChannelId="group"
+        channelDisplay={{
+          title: '总工作群',
+          badge: null,
+          avatarMode: 'group',
+          primaryAgent: null,
+          secondaryAgent: null,
+          focusAgent: null,
+        }}
+        headerSubtitle="2 位成员"
+        groupMemberCount={2}
+        members={SAMPLE_MEMBERS}
+        nodes={[]}
+        agentAvatarIndex={SAMPLE_AGENT_INDEX}
+        busyChannelByMember={new Map()}
+        isProjectGroup={false}
+        isArchivedProjectGroup={false}
+        isOwnerOffline={false}
+        isGroupChannel
+        isTransparentAgentDm={false}
+        membersSidebarOpen={false}
+        connectionStatus="connected"
+        primaryDmTarget={null}
+        onOpenProjectAvatarPicker={onOpenProjectAvatarPicker}
+        onRefreshMembersAndChannels={vi.fn()}
+        onToggleMembersSidebar={onToggleMembersSidebar}
+      />,
+    );
+    assert.equal(screen.getByTestId('chat-header-member-count').textContent, '2');
   });
 
   test('GroupChatMessageCard restores soft translucent user bubble + YES Pikachu avatar (deduped when grouped), removes floating hover bar, and preserves right-click context menu', () => {

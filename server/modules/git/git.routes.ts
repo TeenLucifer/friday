@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import express, { type Request, type Response } from 'express';
 
+import { getGitFileGutter } from '@/modules/git/git-file-gutter.service.js';
 import { resolveGitStatusPath } from '@/modules/git/git-status-path.service.js';
 import { AppError, getGitErrorDetails } from '@/shared/utils.js';
 
@@ -17,6 +18,9 @@ type GitRouterDependencies = {
   resolveProjectPathById(projectId: string): string | null | Promise<string | null>;
   commandTimeoutMs?: number;
   maxBufferBytes?: number;
+  workbenchRoot?: string;
+  extraAllowedRoots?: string[];
+  homeDir?: string;
 };
 
 type SpawnGitError = Error & {
@@ -380,6 +384,33 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       repositoryRelativeFilePath: candidateFilePaths[0],
     };
   }
+
+  // Single-file VS Code-style Git gutter markers & HEAD snapshot (works on any nested repo under workbenchRoot).
+  router.get('/file-gutter', async (req: Request, res: Response) => {
+    const filePath = readQueryString(req.query.path);
+    if (!filePath) {
+      res.status(400).json({ error: 'File path is required', code: 'INVALID_FILE_PATH' });
+      return;
+    }
+
+    try {
+      const result = await getGitFileGutter(filePath, {
+        fileSystem: fs,
+        runGit: (args, opts) => spawnAsync('git', args, opts),
+        workbenchRoot: dependencies.workbenchRoot,
+        extraAllowedRoots: dependencies.extraAllowedRoots,
+        homeDir: dependencies.homeDir,
+      });
+      res.json(result);
+    } catch (error) {
+      if (error instanceof AppError) {
+        res.status(error.statusCode).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('Git file-gutter error:', error);
+      res.status(500).json({ error: getErrorMessage(error) });
+    }
+  });
 
   // Get Git status for a project; parsing is isolated in git-parsing.service.ts.
   router.get('/status', async (req: Request, res: Response) => {

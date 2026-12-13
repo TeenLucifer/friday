@@ -19,6 +19,7 @@ import {
   buildProviderModelLaunchArgs,
   collectTokensViaCollector,
   encodeWorkspaceCwdSlug,
+  extractCliHelpFlagDescription,
   probeCliProviderBinary,
   readRuntimeStatusBusySync,
   resolveTranscriptViaCollector,
@@ -135,8 +136,9 @@ export class PiProviderAdapter implements AgentProviderAdapter {
 
     const helpText = stripAnsiAndSpinnerFrames(`${helpProbe.stdout}\n${helpProbe.stderr}`);
     let supportedEfforts: string[] | undefined;
-    if (/--thinking\b/.test(helpText)) {
-      const match = /--thinking\b[\s\S]{0,160}?(?:\(([^)]+)\)|:\s*([a-z,|/\s]+))/i.exec(helpText);
+    const thinkingBlock = extractCliHelpFlagDescription(helpText, '--thinking');
+    if (thinkingBlock) {
+      const match = /(?:\(([^)]+)\)|:\s*([a-z,|/\s]+))/i.exec(thinkingBlock);
       const rawList = match?.[1] || match?.[2] || '';
       const parsed: string[] = [];
       const seenEfforts = new Set<string>();
@@ -151,7 +153,9 @@ export class PiProviderAdapter implements AgentProviderAdapter {
           parsed.push(clean);
         }
       }
-      supportedEfforts = parsed.length > 0 ? parsed : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+      if (parsed.length > 0) {
+        supportedEfforts = parsed;
+      }
     }
 
     if (!modelsProbe.ok) {
@@ -165,7 +169,7 @@ export class PiProviderAdapter implements AgentProviderAdapter {
     for (const rawLine of cleaned.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || /^[-=─━]+/.test(line)) continue;
-      if (/^(?:provider\b|model\b|usage:|options:|flags:)/i.test(line)) continue;
+      if (/^(?:(?:provider|model)(?:\s|$)|usage:|options:|flags:)/i.test(line)) continue;
 
       const tokens = line.split(/\s+/);
       let candidate: string | null = null;

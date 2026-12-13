@@ -22,6 +22,7 @@ import type {
 import {
   buildProviderModelLaunchArgs,
   collectTokensViaCollector,
+  extractCliHelpFlagDescription,
   probeCliProviderBinary,
   readRuntimeStatusBusySync,
   resolveTranscriptViaCollector,
@@ -66,7 +67,6 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     const configDir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDir, '.claude');
 
     let supportedEfforts: string[] | undefined;
-    let helpMentionsFable = false;
 
     if (options?.binaryPath) {
       const help = await runCliTextProbe(options.binaryPath, ['--help'], {
@@ -75,8 +75,9 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
         timeoutMs: 2_500,
       });
       const combined = stripAnsiAndSpinnerFrames(`${help.stdout}\n${help.stderr}`);
-      if (/--effort\b/.test(combined)) {
-        const effortMatch = /--effort\b[\s\S]{0,200}?\(([^)]+)\)/.exec(combined);
+      const effortBlock = extractCliHelpFlagDescription(combined, '--effort');
+      if (effortBlock) {
+        const effortMatch = /\(([^)]+)\)/.exec(effortBlock);
         const parsed: string[] = [];
         const seenEfforts = new Set<string>();
         if (effortMatch?.[1]) {
@@ -88,9 +89,10 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
             }
           }
         }
-        supportedEfforts = parsed.length > 0 ? parsed : ['low', 'medium', 'high'];
+        if (parsed.length > 0) {
+          supportedEfforts = parsed;
+        }
       }
-      helpMentionsFable = /['"`]fable['"`]/i.test(combined);
     }
 
     const models: ProviderModelOption[] = [];
@@ -108,9 +110,9 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
       });
     };
 
-    // Read ONLY whitelisted model keys from ~/.claude/settings.json (never inspect auth tokens).
+    // Read ONLY whitelisted model keys from ~/.claude/settings.json (never inspect auth tokens,
+    // and never fabricate hardcoded model aliases when not present in local config).
     const settingsPath = path.join(configDir, 'settings.json');
-    let hasFableSetting = false;
     try {
       const stat = fs.statSync(settingsPath);
       if (stat.isFile() && stat.size > 0 && stat.size <= 2 * 1024 * 1024) {
@@ -122,21 +124,11 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
           addModel(settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL);
           addModel(settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL);
           addModel(settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL);
-          if (typeof settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL === 'string' && settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL.trim()) {
-            hasFableSetting = true;
-            addModel(settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL);
-          }
+          addModel(settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL);
         }
       }
     } catch {
-      // Missing or unreadable settings.json is fine — fall through to official CLI aliases.
-    }
-
-    addModel('sonnet', 'Sonnet (最新)');
-    addModel('opus', 'Opus (最新)');
-    addModel('haiku', 'Haiku (最新)');
-    if (helpMentionsFable || hasFableSetting) {
-      addModel('fable', 'Fable (最新)');
+      // Missing or unreadable settings.json returns whatever was probed (empty array).
     }
 
     return models;

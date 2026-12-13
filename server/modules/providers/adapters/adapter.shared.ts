@@ -130,10 +130,11 @@ export function buildProviderModelLaunchArgs(
   return args;
 }
 
-/** Strips ANSI escape sequences and normalizes carriage-return spinner frames. */
+/** Strips ANSI escape sequences and normalizes carriage-return spinner frames without eating Windows CRLF lines. */
 export function stripAnsiAndSpinnerFrames(raw: string): string {
   return raw
     .replace(ANSI_ESCAPE_REGEX, '')
+    .replace(/\r\n/g, '\n')
     .split('\n')
     .map((line) => {
       const lastCr = line.lastIndexOf('\r');
@@ -548,4 +549,37 @@ export function readRuntimeStatusBusySync(options: {
     }
   }
   return best;
+}
+
+/**
+ * Extracts the `--help` option block belonging strictly to `flagName` (e.g. `'--effort'`),
+ * including indented continuation lines, and stops immediately at a blank line, the next
+ * option flag (`-x` / `--foo`), or a less/equally indented non-continuation line.
+ */
+export function extractCliHelpFlagDescription(helpText: string, flagName: string): string | null {
+  const lines = helpText.split(/\r?\n/);
+  const escapedFlag = flagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const flagStartRegex = new RegExp(`^(\\s*)(?:-[a-zA-Z0-9],\\s*)?${escapedFlag}(?=[\\s,=:<\\[]|$)`);
+  const nextFlagLineRegex = /^\s*-[a-zA-Z0-9-]/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = flagStartRegex.exec(lines[i]);
+    if (!match) continue;
+
+    const flagIndent = match[1].length;
+    const collected = [lines[i]];
+
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const nextLine = lines[j];
+      if (!nextLine.trim()) break;
+      if (nextFlagLineRegex.test(nextLine)) break;
+      const nextIndent = /^\s*/.exec(nextLine)?.[0].length ?? 0;
+      if (nextIndent <= flagIndent) break;
+      collected.push(nextLine.trim());
+    }
+
+    return collected.join(' ');
+  }
+
+  return null;
 }

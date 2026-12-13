@@ -8,6 +8,7 @@ import {
   Ellipsis,
   ExternalLink,
   FileText,
+  GitCompare,
   Link2,
   Link2Off,
   ListTree,
@@ -18,7 +19,11 @@ import {
 import { CodeReadOnlyBody } from '@/modules/code-editor/components/CodeReadOnlyBody';
 import { DiffReadOnlyBody } from '@/modules/code-editor/components/DiffReadOnlyBody';
 import { MarkdownReadOnlyBody } from '@/modules/code-editor/components/MarkdownReadOnlyBody';
-import type { FileReadOnlyViewerProps, ReadOnlyFileKind } from '@/modules/code-editor/types';
+import type {
+  FileReadOnlyViewerProps,
+  GitFileGutterData,
+  ReadOnlyFileKind,
+} from '@/modules/code-editor/types';
 import {
   buildBreadcrumbSegments,
   countTextLines,
@@ -45,6 +50,55 @@ type ReadOnlyLoadState = {
   error: string;
   notFound: boolean;
 };
+
+type GitGutterSnapshot = {
+  path: string;
+  nodeId: string;
+  data: GitFileGutterData | null;
+};
+
+function normalizeGitGutterResponse(raw: unknown): GitFileGutterData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.isGitRepo !== true) {
+    return {
+      isGitRepo: false,
+      addedLines: [],
+      modifiedLines: [],
+      deletedAfterLines: [],
+      additions: 0,
+      deletions: 0,
+    };
+  }
+  const toLineList = (val: unknown): number[] =>
+    Array.isArray(val)
+      ? val.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+      : [];
+  const statusRaw = typeof rec.status === 'string' ? rec.status : 'clean';
+  const status = (
+    statusRaw === 'clean'
+    || statusRaw === 'modified'
+    || statusRaw === 'added'
+    || statusRaw === 'untracked'
+    || statusRaw === 'deleted'
+    || statusRaw === 'renamed'
+  )
+    ? statusRaw
+    : 'clean';
+
+  return {
+    isGitRepo: true,
+    ...(typeof rec.repoRoot === 'string' ? { repoRoot: rec.repoRoot } : {}),
+    ...(typeof rec.relativePath === 'string' ? { relativePath: rec.relativePath } : {}),
+    status,
+    addedLines: toLineList(rec.addedLines),
+    modifiedLines: toLineList(rec.modifiedLines),
+    deletedAfterLines: toLineList(rec.deletedAfterLines),
+    additions: typeof rec.additions === 'number' && Number.isFinite(rec.additions) ? Math.max(0, Math.trunc(rec.additions)) : 0,
+    deletions: typeof rec.deletions === 'number' && Number.isFinite(rec.deletions) ? Math.max(0, Math.trunc(rec.deletions)) : 0,
+    ...(typeof rec.headContent === 'string' ? { headContent: rec.headContent } : {}),
+  };
+}
 
 /**
  * Pure read-only document/code/media/diff viewer (`FRIDAY v3.5.0`).
@@ -97,6 +151,12 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   const [showOutline, setShowOutline] = useState(true);
   const [markdownSourceView, setMarkdownSourceView] = useState(false);
+  const [showGitDiff, setShowGitDiff] = useState(false);
+  const [gitGutter, setGitGutter] = useState<GitGutterSnapshot>({
+    path: '',
+    nodeId: '',
+    data: null,
+  });
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -104,6 +164,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const generationRef = useRef(0);
+  const gutterGenerationRef = useRef(0);
   const prevTargetKeyRef = useRef<string>('');
   const onLoadedRef = useRef(onLoaded);
   useEffect(() => {
@@ -112,6 +173,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   useEffect(() => {
     setMarkdownSourceView(false);
+    setShowGitDiff(false);
     setImageLightboxOpen(false);
     setMoreMenuOpen(false);
   }, [activePath, effectiveNodeId]);
@@ -341,8 +403,44 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     void loadDocument(isSameFile);
   }, [activePath, effectiveNodeId, file.projectName, initialKind, loadDocument, manualReloadNonce, reloadToken]);
 
+  useEffect(() => {
+    const requestId = ++gutterGenerationRef.current;
+    if (initialKind !== 'code' && initialKind !== 'markdown') {
+      setGitGutter({ path: activePath, nodeId: effectiveNodeId, data: null });
+      return;
+    }
+
+    const fetchGutter = async () => {
+      try {
+        const fn = api.git?.fileGutter;
+        if (typeof fn !== 'function') return;
+        const response = isRemote
+          ? await fn(activePath, effectiveNodeId)
+          : await fn(activePath);
+        if (requestId !== gutterGenerationRef.current) return;
+        if (!response || !response.ok) {
+          setGitGutter({ path: activePath, nodeId: effectiveNodeId, data: null });
+          return;
+        }
+        const payload = await readApiJson<unknown>(response);
+        if (requestId !== gutterGenerationRef.current) return;
+        const normalized = normalizeGitGutterResponse(payload);
+        setGitGutter({ path: activePath, nodeId: effectiveNodeId, data: normalized });
+        if (!normalized || !normalized.isGitRepo || normalized.status === 'clean') {
+          setShowGitDiff(false);
+        }
+      } catch {
+        if (requestId !== gutterGenerationRef.current) return;
+        setGitGutter({ path: activePath, nodeId: effectiveNodeId, data: null });
+      }
+    };
+
+    void fetchGutter();
+  }, [activePath, effectiveNodeId, initialKind, isRemote, manualReloadNonce, reloadToken]);
+
   useEffect(() => () => {
     generationRef.current += 1;
+    gutterGenerationRef.current += 1;
   }, []);
 
   useEffect(() => () => {
@@ -356,6 +454,21 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const isStaleDocument =
     state.loadedPath !== activePath || state.loadedNodeId !== effectiveNodeId;
   const showLoading = state.loading || isStaleDocument;
+  const activeGitGutter =
+    !isStaleDocument
+    && gitGutter.path === activePath
+    && gitGutter.nodeId === effectiveNodeId
+      ? gitGutter.data
+      : null;
+  const hasGitChanges = Boolean(
+    activeGitGutter
+    && activeGitGutter.isGitRepo
+    && activeGitGutter.status
+    && activeGitGutter.status !== 'clean'
+    && (state.kind === 'code' || state.kind === 'markdown'),
+  );
+  const canToggleGitDiff = Boolean(hasGitChanges && typeof activeGitGutter?.headContent === 'string');
+  const isShowingGitDiff = Boolean(showGitDiff && canToggleGitDiff);
   const hasHeadings = useMemo(
     () => !isStaleDocument && state.kind === 'markdown' && extractMarkdownOutline(state.content).length > 0,
     [isStaleDocument, state.content, state.kind],
@@ -500,9 +613,59 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           )}
         </div>
 
-        {/* Right: Outline toggle + Sync status / Follow cursor + Terminal Edit button + Overflow menu */}
+        {/* Right: Git Diff toggle + Outline toggle + Sync status / Follow cursor + Terminal Edit button + Overflow menu */}
         <div className="flex shrink-0 items-center gap-2">
-          {state.kind === 'markdown' && !markdownSourceView && hasHeadings && (
+          {hasGitChanges && activeGitGutter && (
+            <button
+              type="button"
+              data-testid="file-viewer-git-diff-toggle"
+              data-git-status={activeGitGutter.status}
+              aria-pressed={isShowingGitDiff}
+              disabled={!canToggleGitDiff}
+              title={
+                !canToggleGitDiff
+                  ? 'HEAD 原文超过 256KB 或为二进制，暂不支持原地 Diff'
+                  : isShowingGitDiff
+                    ? '点击返回正常预览'
+                    : '点击原地对比 HEAD 变更'
+              }
+              onClick={() => {
+                if (!canToggleGitDiff) return;
+                setShowGitDiff((prev) => !prev);
+              }}
+              className={`inline-flex h-7 items-center gap-1.5 px-2 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                isShowingGitDiff
+                  ? 'bg-primary/15 font-medium text-primary hover:bg-primary/20'
+                  : 'bg-[var(--surface-bubble)] text-foreground hover:bg-[var(--surface-hover)]'
+              }`}
+            >
+              <GitCompare className="h-3.5 w-3.5 shrink-0" />
+              {activeGitGutter.status === 'untracked' ? (
+                <span className="tabular-nums">
+                  未跟踪
+                  {activeGitGutter.additions > 0 && (
+                    <span className="ml-1 font-medium text-emerald-600 dark:text-emerald-400">
+                      +{activeGitGutter.additions}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="tabular-nums">
+                  Git 改动 (
+                  <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                    +{activeGitGutter.additions}
+                  </span>
+                  {' '}
+                  <span className="font-medium text-rose-600 dark:text-rose-400">
+                    -{activeGitGutter.deletions}
+                  </span>
+                  )
+                </span>
+              )}
+            </button>
+          )}
+
+          {state.kind === 'markdown' && !markdownSourceView && !isShowingGitDiff && hasHeadings && (
             <button
               type="button"
               data-testid="file-viewer-outline-toggle"
@@ -724,6 +887,21 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               <span>重试读取</span>
             </button>
           </div>
+        ) : isShowingGitDiff && activeGitGutter && typeof activeGitGutter.headContent === 'string' ? (
+          <DiffReadOnlyBody
+            key={`${state.loadedNodeId}::${state.loadedPath}::git-diff`}
+            filePath={state.loadedPath}
+            diffInfo={{
+              oldContent: activeGitGutter.headContent,
+              newContent: state.content,
+            }}
+            gitStats={{
+              additions: activeGitGutter.additions,
+              deletions: activeGitGutter.deletions,
+            }}
+            fallbackContent={state.content}
+            onOpenInTerminal={onOpenInTerminal}
+          />
         ) : state.kind === 'diff' && file.diffInfo ? (
           <DiffReadOnlyBody
             key={`${state.loadedNodeId}::${state.loadedPath}`}
@@ -755,6 +933,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             followEnabled={followEnabled}
             modified={isModifiedWaiting}
             wrapLines={wrapCodeLines}
+            gitGutter={activeGitGutter}
             onOpenInTerminal={onOpenInTerminal}
           />
         ) : state.kind === 'image' ? (

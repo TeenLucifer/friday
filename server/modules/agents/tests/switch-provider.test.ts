@@ -407,14 +407,54 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
 
       assert.equal(silentResult.wakeDispatched, true);
       assert.equal(dispatchedPrompts.length, 1);
+      assert.ok(silentResult.handoffPath);
       assert.ok(dispatchedPrompts[0].includes(HANDOFF_START_MARKER));
       assert.ok(dispatchedPrompts[0].includes(HANDOFF_END_MARKER));
+      assert.ok(dispatchedPrompts[0].includes(silentResult.handoffPath));
+      assert.ok(dispatchedPrompts[0].includes(path.join(silentResult.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(dispatchedPrompts[0].includes(path.join(silentResult.agent.workspaceDir, 'memory.md')));
       assert.ok(dispatchedPrompts[0].includes('send_group_message'));
       assert.equal(silentResult.agent.sessionId, 'sess-new-gemini');
 
       const afterSilent = agentsRepository.getPendingHandoff('eng-silent');
       assert.equal(afterSilent.pendingHandoffPath, null);
       assert.equal(afterSilent.pendingHandoffAttempts, 1);
+
+      // v3.5.1: Even when the previous engine has NO prior session / handoff digest,
+      // `wakeForHandoff: true` still dispatches a silent onboarding turn (AGENTS.md + memory.md, no group broadcast).
+      await service.createAgent({
+        id: 'eng-silent-fresh',
+        name: '全新静默员工',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: null,
+        skipSessionBootstrap: true,
+      });
+
+      const freshResult = await service.switchAgentProvider('eng-silent-fresh', {
+        targetProvider: 'claude',
+        generateHandoff: true,
+        wakeForHandoff: true,
+      });
+
+      assert.equal(freshResult.handoffPath, null);
+      assert.equal(freshResult.wakeDispatched, true);
+      assert.equal(dispatchedPrompts.length, 2);
+      assert.ok(dispatchedPrompts[1].includes(HANDOFF_START_MARKER));
+      assert.ok(dispatchedPrompts[1].includes(HANDOFF_END_MARKER));
+      assert.ok(dispatchedPrompts[1].includes(path.join(freshResult.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(dispatchedPrompts[1].includes(path.join(freshResult.agent.workspaceDir, 'memory.md')));
+      assert.ok(dispatchedPrompts[1].includes('send_group_message'));
+      assert.equal(freshResult.agent.sessionId, 'sess-new-gemini');
+
+      // Backward compatibility: `wakeForHandoff: false` still does NOT dispatch any background turn.
+      const coldResult = await service.switchAgentProvider('eng-silent-fresh', {
+        targetProvider: 'codex',
+        generateHandoff: false,
+        wakeForHandoff: false,
+      });
+      assert.equal(coldResult.wakeDispatched, false);
+      assert.equal(dispatchedPrompts.length, 2);
     } finally {
       db.close();
       await fs.rm(root, { recursive: true, force: true });

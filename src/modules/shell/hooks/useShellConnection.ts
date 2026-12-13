@@ -10,6 +10,10 @@ import {
   type Dec2026SyncCoalescer,
 } from '@/modules/shell/utils/dec2026Sync';
 import {
+  createTruecolorSgrNormalizer,
+  type TruecolorSgrNormalizer,
+} from '@/modules/shell/utils/truecolorSgrNormalizer';
+import {
   getShellWebSocketUrl,
   parseShellMessage,
   sendSocketMessage,
@@ -134,6 +138,15 @@ export function useShellConnection({
 
   // Defensive client-side DEC Mode 2026 coalescer so split WS frames never render half-cleared TUI redraws.
   const syncCoalescerRef = useRef<Dec2026SyncCoalescer | null>(null);
+  // Per-connection streaming normalizer for 5-segment colon truecolor SGR (`38:2:R:G:B` -> `38:2::R:G:B`).
+  const sgrNormalizerRef = useRef<TruecolorSgrNormalizer | null>(null);
+
+  const getSgrNormalizer = useCallback((): TruecolorSgrNormalizer => {
+    if (!sgrNormalizerRef.current) {
+      sgrNormalizerRef.current = createTruecolorSgrNormalizer();
+    }
+    return sgrNormalizerRef.current;
+  }, []);
 
   const getSyncCoalescer = useCallback((): Dec2026SyncCoalescer => {
     if (!syncCoalescerRef.current) {
@@ -145,21 +158,26 @@ export function useShellConnection({
             enqueueHiddenOutput(frameData);
             return;
           }
-          terminal.write(frameData);
+          const normalized = getSgrNormalizer().push(frameData);
+          if (!normalized) return;
+          terminal.write(normalized);
           onOutputRef?.current?.();
         },
       });
     }
     return syncCoalescerRef.current;
-  }, [enqueueHiddenOutput, isTerminalHidden, onOutputRef, terminalRef]);
+  }, [enqueueHiddenOutput, getSgrNormalizer, isTerminalHidden, onOutputRef, terminalRef]);
 
   useEffect(() => () => {
     syncCoalescerRef.current?.reset();
     syncCoalescerRef.current = null;
+    sgrNormalizerRef.current?.reset();
+    sgrNormalizerRef.current = null;
   }, []);
 
   const clearPendingHiddenState = useCallback(() => {
     syncCoalescerRef.current?.reset();
+    sgrNormalizerRef.current?.reset();
     pendingHiddenOutputRef.current = [];
     pendingHiddenBytesRef.current = 0;
     pendingReplayRef.current = null;
@@ -191,7 +209,10 @@ export function useShellConnection({
       const replayText = (trailingOutput ? `${payload.data}${trailingOutput}` : payload.data)
         .split(DEC_SYNC_QUERY)
         .join('');
-      terminal.write(replayText, () => {
+      const sgrNormalizer = getSgrNormalizer();
+      sgrNormalizer.reset();
+      const normalizedReplay = sgrNormalizer.push(replayText);
+      terminal.write(normalizedReplay, () => {
         if (terminalRef.current !== terminal || replayTokenRef.current !== token) return;
         terminal.options.disableStdin = false;
         const isVisible = !terminal.element || (terminal.element.clientWidth !== 0 && terminal.element.clientHeight !== 0);
@@ -225,7 +246,7 @@ export function useShellConnection({
         }
       });
     },
-    [fitAddonRef, isPlainShellRef, onOutputRef, onSyncLayout, providerRef, selectedSessionRef, terminalRef, wsRef],
+    [fitAddonRef, getSgrNormalizer, isPlainShellRef, onOutputRef, onSyncLayout, providerRef, selectedSessionRef, terminalRef, wsRef],
   );
 
   const handleProcessCompletion = useCallback(
@@ -380,6 +401,7 @@ export function useShellConnection({
 
         socket.onopen = () => {
           if (wsRef.current !== socket) return;
+          sgrNormalizerRef.current?.reset();
           reconnectAttemptRef.current = 0;
           setIsConnected(true);
           setIsConnecting(false);
@@ -564,7 +586,9 @@ export function useShellConnection({
       }
       const buffered = drainHiddenOutput();
       if (!buffered) return;
-      terminal.write(buffered, () => {
+      const normalizedBuffered = getSgrNormalizer().push(buffered);
+      if (!normalizedBuffered) return;
+      terminal.write(normalizedBuffered, () => {
         if (terminalRef.current !== terminal) return;
         onSyncLayout?.({ forceSendResize: true });
         onOutputRef?.current?.();
@@ -573,7 +597,7 @@ export function useShellConnection({
     return () => {
       window.cancelAnimationFrame(animationFrameId);
     };
-  }, [applyReplayPayload, drainHiddenOutput, isActive, isInitialized, isTerminalHidden, onOutputRef, onSyncLayout, terminalRef, wsRef]);
+  }, [applyReplayPayload, drainHiddenOutput, getSgrNormalizer, isActive, isInitialized, isTerminalHidden, onOutputRef, onSyncLayout, terminalRef, wsRef]);
 
   useEffect(() => {
     if (

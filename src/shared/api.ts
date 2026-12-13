@@ -233,6 +233,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       get(withNodeApiPrefix(`/api/git/status${query({ project: projectId, path })}`, nodeId), options),
     fileWithDiff: (projectId: string, filePath: string, path?: string, nodeId?: string) =>
       get(withNodeApiPrefix(`/api/git/file-with-diff${query({ project: projectId, file: filePath, path })}`, nodeId)),
+    fileGutter: (filePath: string, nodeId?: string, options: ApiRequestOptions = {}) =>
+      get(withNodeApiPrefix(`/api/git/file-gutter${query({ path: filePath })}`, nodeId), options),
     branches: (projectId: string, options: ApiRequestOptions = {}, path?: string, nodeId?: string) =>
       get(withNodeApiPrefix(`/api/git/branches${query({ project: projectId, path })}`, nodeId), options),
     commits: (

@@ -23,6 +23,7 @@ import {
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
 } from '@/modules/providers/index.js';
+import { stripAnsiAndSpinnerFrames } from '@/modules/providers/adapters/adapter.shared.js';
 
 function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -197,16 +198,15 @@ fi`,
           },
         ]);
 
-        // Claude
+        // Claude: strictly returns ONLY models found in local settings.json (no fabricated presets)
         const claude = byId.get('claude')!;
-        assert.ok(claude.models?.some((m) => m.id === 'deepseek-flash[1M]'));
-        assert.ok(claude.models?.some((m) => m.id === 'sonnet'));
-        assert.ok(claude.models?.some((m) => m.id === 'opus'));
-        assert.ok(claude.models?.some((m) => m.id === 'fable'));
-        assert.deepEqual(
-          claude.models?.find((m) => m.id === 'sonnet')?.supportedReasoningEfforts,
-          ['low', 'medium', 'high', 'xhigh', 'max'],
-        );
+        assert.deepEqual(claude.models, [
+          {
+            id: 'deepseek-flash[1M]',
+            label: 'deepseek-flash[1M]',
+            supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+          },
+        ]);
 
         // AGY
         const agy = byId.get('agy')!;
@@ -240,13 +240,174 @@ fi`,
           'xhigh',
         ]);
 
-        // Gemini
+        // Gemini: strictly returns ONLY models found in ~/.gemini/settings.json (no fabricated aliases)
         const gemini = byId.get('gemini')!;
-        assert.deepEqual(
-          gemini.models?.map((m) => m.id),
-          ['gemini-3-pro-preview', 'auto', 'pro', 'flash', 'flash-lite'],
+        assert.deepEqual(gemini.models, [
+          {
+            id: 'gemini-3-pro-preview',
+            label: 'gemini-3-pro-preview',
+          },
+        ]);
+
+        // v3.5.1 regression: adapters NEVER fabricate fallback effort enums or preset aliases
+        // when CLI --help omits level enumerations or local settings.json is empty/absent.
+        const emptyHome = path.join(tmpDir, 'empty-home');
+        const sparseBinDir = path.join(tmpDir, 'sparse-bin');
+        fs.mkdirSync(emptyHome, { recursive: true });
+        fs.mkdirSync(sparseBinDir, { recursive: true });
+        const sparseClaudeBin = makeFakeExecutable(
+          sparseBinDir,
+          'claude',
+          `if [ "$1" = "--help" ]; then
+  echo "  --effort <level>         Set effort"
+  echo "  --output-format <type>   Output (text, json)"
+else
+  echo "2.1.280 (Claude Code)"
+fi`,
         );
-        assert.equal(gemini.models?.[0]?.supportedReasoningEfforts, undefined);
+        const wrappedClaudeBin = makeFakeExecutable(
+          sparseBinDir,
+          'claude-wrapped',
+          `if [ "$1" = "--help" ]; then
+  echo "  --effort <level>         Effort level for the current session"
+  echo "                           (low, medium, high)"
+  echo "  --output-format <type>   Output (text, json)"
+else
+  echo "2.1.280 (Claude Code)"
+fi`,
+        );
+        const sparsePiBin = makeFakeExecutable(
+          sparseBinDir,
+          'pi',
+          `if [ "$1" = "--list-models" ]; then
+  echo "custom/my-model"
+elif [ "$1" = "--help" ]; then
+  echo "  --thinking <level>       Configure thinking budget"
+  echo "  --verbosity <level>      Log verbosity (low, high)"
+else
+  echo "pi-coding-agent 0.55.1"
+fi`,
+        );
+        const claudeCustomOnly = await getProviderAdapter('claude')!.probeModels!({
+          binaryPath: sparseClaudeBin,
+          env: { CLAUDE_CONFIG_DIR: claudeDir },
+          homeDir,
+          platform: 'linux',
+        });
+        assert.deepEqual(claudeCustomOnly, [
+          { id: 'deepseek-flash[1M]', label: 'deepseek-flash[1M]' },
+        ]);
+
+        // Wrapped continuation line belonging to --effort itself is still parsed accurately
+        const claudeWrapped = await getProviderAdapter('claude')!.probeModels!({
+          binaryPath: wrappedClaudeBin,
+          env: { CLAUDE_CONFIG_DIR: claudeDir },
+          homeDir,
+          platform: 'linux',
+        });
+        assert.deepEqual(claudeWrapped, [
+          {
+            id: 'deepseek-flash[1M]',
+            label: 'deepseek-flash[1M]',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+          },
+        ]);
+
+        const claudeEmpty = await getProviderAdapter('claude')!.probeModels!({
+          binaryPath: sparseClaudeBin,
+          env: { HOME: emptyHome },
+          homeDir: emptyHome,
+          platform: 'linux',
+        });
+        assert.deepEqual(claudeEmpty, []);
+
+        const geminiEmpty = await getProviderAdapter('gemini')!.probeModels!({
+          env: { GEMINI_CLI_HOME: emptyHome },
+          homeDir: emptyHome,
+          platform: 'linux',
+        });
+        assert.deepEqual(geminiEmpty, []);
+
+        const piNoEnum = await getProviderAdapter('pi')!.probeModels!({
+          binaryPath: sparsePiBin,
+          env: { HOME: emptyHome },
+          homeDir: emptyHome,
+          platform: 'linux',
+        });
+        assert.deepEqual(piNoEnum, [
+          { id: 'custom/my-model', label: 'custom/my-model' },
+        ]);
+
+        // v3.5.1 regression: Windows CRLF line endings must NOT be treated as inline CR spinner overwrites.
+        assert.equal(stripAnsiAndSpinnerFrames('spinner\rmodel-1\r\nmodel-2\r\n'), 'model-1\nmodel-2\n');
+
+        const crlfAgyBin = makeFakeExecutable(
+          sparseBinDir,
+          'agy-crlf',
+          `if [ "$1" = "models" ]; then
+  printf "spinner\\rmodel-1\\r\\nmodel-2\\r\\n"
+elif [ "$1" = "--help" ]; then
+  printf "  --effort  Reasoning effort (low|medium|high)\\r\\n"
+else
+  printf "agy 1.2.3\\r\\n"
+fi`,
+        );
+        const crlfClaudeBin = makeFakeExecutable(
+          sparseBinDir,
+          'claude-crlf',
+          `if [ "$1" = "--help" ]; then
+  printf "  --effort <level>  Effort (low, medium, high)\\r\\n"
+else
+  printf "2.1.280 (Claude Code)\\r\\n"
+fi`,
+        );
+        const crlfPiBin = makeFakeExecutable(
+          sparseBinDir,
+          'pi-crlf',
+          `if [ "$1" = "--list-models" ]; then
+  printf "spinner\\rprovider-a/model-1\\r\\nprovider-b/model-2\\r\\n"
+elif [ "$1" = "--help" ]; then
+  printf "  --thinking <level>  Thinking (low, high)\\r\\n"
+else
+  printf "pi-coding-agent 0.55.1\\r\\n"
+fi`,
+        );
+
+        const agyCrlf = await getProviderAdapter('agy')!.probeModels!({
+          binaryPath: crlfAgyBin,
+          env: { HOME: emptyHome },
+          homeDir: emptyHome,
+          platform: 'linux',
+        });
+        assert.deepEqual(agyCrlf, [
+          { id: 'model-1', label: 'model-1', supportedReasoningEfforts: ['low', 'medium', 'high'] },
+          { id: 'model-2', label: 'model-2', supportedReasoningEfforts: ['low', 'medium', 'high'] },
+        ]);
+
+        const claudeCrlf = await getProviderAdapter('claude')!.probeModels!({
+          binaryPath: crlfClaudeBin,
+          env: { CLAUDE_CONFIG_DIR: claudeDir },
+          homeDir,
+          platform: 'linux',
+        });
+        assert.deepEqual(claudeCrlf, [
+          {
+            id: 'deepseek-flash[1M]',
+            label: 'deepseek-flash[1M]',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+          },
+        ]);
+
+        const piCrlf = await getProviderAdapter('pi')!.probeModels!({
+          binaryPath: crlfPiBin,
+          env: { HOME: emptyHome },
+          homeDir: emptyHome,
+          platform: 'linux',
+        });
+        assert.deepEqual(piCrlf, [
+          { id: 'provider-a/model-1', label: 'provider-a/model-1', supportedReasoningEfforts: ['low', 'high'] },
+          { id: 'provider-b/model-2', label: 'provider-b/model-2', supportedReasoningEfforts: ['low', 'high'] },
+        ]);
       }
 
       // Codex config.toml fallback when models_cache.json is missing

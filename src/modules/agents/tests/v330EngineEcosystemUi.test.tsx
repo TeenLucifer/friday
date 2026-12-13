@@ -330,39 +330,36 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     expect((screen.getByTestId('agent-create-submit') as HTMLButtonElement).disabled).toBe(true);
   });
 
-  test('AgentSwitchProviderModal handles online/offline wake defaults, 409 busy forceInterrupt retry, and unavailable collapse', async () => {
+  test('AgentSwitchProviderModal renders 5 equal tiles (uninstalled disabled with tooltip), omits handoff controls, always submits auto silent handoff, and handles 409 busy forceInterrupt retry', async () => {
     const offlineAgent = makeAgent({ alive: false, busy: false, ptyState: 'exited', sessionId: null });
     const firstRender = render(
       <AgentSwitchProviderModal open agent={offlineAgent} onClose={vi.fn()} />,
     );
 
-    await screen.findByTestId('switch-provider-installed-list');
-    // Header only displays current engine (never duplicates target engine in header).
+    const list = await screen.findByTestId('switch-provider-installed-list');
+    // 5 equal tiles in a single row; header only displays current engine (no duplicate target badge).
+    expect(list.className).toContain('grid-cols-5');
     expect(screen.queryByTestId('switch-provider-target-badge')).toBeNull();
     expect(screen.getByTestId('switch-provider-current-badge').textContent).toContain('Claude Code');
 
-    // Offline agent keeps handoff panel collapsed by default with clear summary (archiving + zero wake cost).
+    // Handoff dropdown/checkboxes & collapsible unavailable drawer are completely removed in v3.5.1.
+    expect(screen.queryByTestId('switch-provider-handoff-group')).toBeNull();
     expect(screen.queryByTestId('switch-provider-handoff-panel')).toBeNull();
-    expect(screen.getByTestId('switch-provider-handoff-summary').textContent).toContain('归档并生成交接单');
-    expect(screen.getByTestId('switch-provider-handoff-summary').textContent).toContain('省额度');
+    expect(screen.queryByTestId('switch-provider-handoff-checkbox')).toBeNull();
+    expect(screen.queryByTestId('switch-provider-wake-checkbox')).toBeNull();
+    expect(screen.queryByTestId('switch-provider-unavailable-group')).toBeNull();
 
-    // Expanding handoff panel reveals checkboxes with offline defaults (generateHandoff=true, wakeForHandoff=false).
-    fireEvent.click(screen.getByTestId('switch-provider-handoff-toggle'));
-    expect((screen.getByTestId('switch-provider-handoff-checkbox') as HTMLInputElement).checked).toBe(true);
-    expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).checked).toBe(false);
-
-    // Current provider ('claude') is excluded; installed peers are selectable; uninstalled 'pi' is collapsed.
+    // Current provider ('claude') is excluded; installed peers are enabled; uninstalled 'pi' is disabled with reason tooltip.
     expect(screen.queryByTestId('switch-provider-option-claude')).toBeNull();
-    expect(screen.getByTestId('switch-provider-option-codex')).toBeTruthy();
-    expect(screen.getByTestId('switch-provider-option-opencode')).toBeTruthy();
-    expect(screen.getByTestId('switch-provider-option-gemini')).toBeTruthy();
-    expect(screen.queryByTestId('switch-provider-unavailable-pi')).toBeNull();
-
-    fireEvent.click(screen.getByTestId('switch-provider-unavailable-toggle'));
-    expect(screen.getByTestId('switch-provider-unavailable-pi').textContent).toContain('未安装');
+    expect((screen.getByTestId('switch-provider-option-codex') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('switch-provider-option-opencode') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('switch-provider-option-gemini') as HTMLButtonElement).disabled).toBe(false);
+    const piTile = screen.getByTestId('switch-provider-option-pi') as HTMLButtonElement;
+    expect(piTile.disabled).toBe(true);
+    expect(piTile.getAttribute('title')).toContain('未安装');
     firstRender.unmount();
 
-    // Online/busy agent defaults wakeForHandoff to true and supports 409 AGENT_BUSY_CONFIRM_REQUIRED retry.
+    // Online/busy agent supports 409 AGENT_BUSY_CONFIRM_REQUIRED retry and always submits generateHandoff=true, wakeForHandoff=true.
     const busyAgent = makeAgent({ alive: true, busy: true, ptyState: 'running' });
     const onSwitched = vi.fn();
     const onClose = vi.fn();
@@ -408,22 +405,15 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
 
     await screen.findByTestId('switch-provider-installed-list');
-    // Online/busy agent summary communicates silent wake cost by default while collapsed.
-    expect(screen.queryByTestId('switch-provider-handoff-panel')).toBeNull();
-    expect(screen.getByTestId('switch-provider-handoff-summary').textContent).toContain('消耗 1 次唤醒');
-    fireEvent.click(screen.getByTestId('switch-provider-handoff-toggle'));
-    expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).checked).toBe(true);
-
-    // P2-2: unchecking generateHandoff unchecks and disables wakeForHandoff; re-checking re-enables it.
-    fireEvent.click(screen.getByTestId('switch-provider-handoff-checkbox'));
-    expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).checked).toBe(false);
-    expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).disabled).toBe(true);
-    fireEvent.click(screen.getByTestId('switch-provider-handoff-checkbox'));
-    fireEvent.click(screen.getByTestId('switch-provider-wake-checkbox'));
-    expect((screen.getByTestId('switch-provider-wake-checkbox') as HTMLInputElement).checked).toBe(true);
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
 
     // Select Codex and submit -> triggers 409 busy confirmation banner.
     fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-submit'));
 
     const busyBanner = await screen.findByTestId('switch-provider-busy-confirm');
@@ -553,7 +543,13 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     // Re-open modal, switch from claude -> opencode, verify header & history refresh.
     fireEvent.click(switchBtn);
     await screen.findByTestId('switch-provider-installed-list');
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-option-opencode') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-option-opencode'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-submit'));
 
     await waitFor(() => {
@@ -623,13 +619,22 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     expect(mockProvidersAvailable).toHaveBeenCalledWith('node-win', undefined);
 
     // Click 重新检测 -> passes refresh: true on the remote nodeId.
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-refresh-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
     await waitFor(() => {
       expect(mockProvidersAvailable).toHaveBeenCalledWith('node-win', { refresh: true });
     });
 
-    // Submit switch to Gemini CLI -> forwards remote nodeId to switchProvider API.
+    // Submit switch to Gemini CLI -> forwards remote nodeId to switchProvider API (v3.5.1 always wakeForHandoff: true).
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-option-gemini') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-option-gemini'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-submit'));
     await waitFor(() => {
       expect(mockAgentsSwitchProvider).toHaveBeenCalledWith(
@@ -637,7 +642,7 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
         {
           targetProvider: 'gemini',
           generateHandoff: true,
-          wakeForHandoff: false,
+          wakeForHandoff: true,
         },
         'node-win',
       );
@@ -721,11 +726,14 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
       />,
     );
 
-    // 1. Default target is codex -> pick gpt-5.4 and xhigh.
-    await screen.findByTestId('switch-provider-model-select');
+    // 1. Default target is codex -> pick gpt-5.4 and raw `xhigh` (no Chinese translation).
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-model-select'));
     fireEvent.click(screen.getByTestId('switch-provider-model-select-option-gpt-5.4'));
     fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(screen.getByTestId('switch-provider-reasoning-select-option-xhigh').textContent).toBe('xhigh');
     fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-xhigh'));
     expect(screen.getByTestId('switch-provider-model-select').getAttribute('data-value')).toBe('gpt-5.4');
     expect(screen.getByTestId('switch-provider-reasoning-select').getAttribute('data-value')).toBe('xhigh');
@@ -733,12 +741,16 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     // 2. Switch target engine to claude -> old model & reasoningEffort MUST be cleared immediately.
     fireEvent.click(screen.getByTestId('switch-provider-option-claude'));
     expect(screen.getByTestId('switch-provider-model-select').getAttribute('data-value')).toBe('');
-    expect(screen.queryByTestId('switch-provider-reasoning-select')).toBeNull();
+    expect(screen.getByTestId('switch-provider-reasoning-select').getAttribute('data-value')).toBe('');
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
 
-    // 3. Pick claude-opus-4-6 + high and submit.
+    // 3. Pick claude-opus-4-6 + raw `high` and submit (v3.5.1 always sends wakeForHandoff: true).
     fireEvent.click(screen.getByTestId('switch-provider-model-select'));
     fireEvent.click(screen.getByTestId('switch-provider-model-select-option-claude-opus-4-6'));
     fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(screen.getByTestId('switch-provider-reasoning-select-option-high').textContent).toBe('high');
     fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-high'));
     fireEvent.click(screen.getByTestId('switch-provider-submit'));
 
@@ -750,7 +762,7 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
           model: 'claude-opus-4-6',
           reasoningEffort: 'high',
           generateHandoff: true,
-          wakeForHandoff: false,
+          wakeForHandoff: true,
         },
         undefined,
       );
@@ -816,7 +828,13 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
 
     await screen.findByTestId('switch-provider-option-codex');
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
 
     // Open model dropdown -> 1st Escape MUST close only the dropdown, NOT the modal.
     fireEvent.click(screen.getByTestId('switch-provider-model-select'));
@@ -841,43 +859,65 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  test('v3.4.5 #1: AgentSwitchProviderModal removes duplicate header badge, uses chamfered GBA controls with zero rounded-*, and covers single-engine, multi-model, offline, and cancel flows', async () => {
-    // 1. Single usable engine ('codex') + multi-model + reasoning effort: Codex appears only on option card & submit CTA (not duplicated in header).
-    mockProvidersAvailable.mockResolvedValueOnce(
-      jsonResponse({
-        success: true,
-        data: {
-          probedAt: '2026-12-13T11:30:00.000Z',
-          cached: false,
-          providers: [
-            { provider: 'claude', installed: true, supportsManagedAgent: true, models: [] },
-            {
-              provider: 'codex',
-              installed: true,
-              version: '0.45.0',
-              supportsManagedAgent: true,
-              models: [
-                {
-                  id: 'gpt-5.4',
-                  label: 'GPT-5.4',
-                  defaultReasoningEffort: 'medium',
-                  supportedReasoningEfforts: ['low', 'medium', 'high'],
-                },
-                {
-                  id: 'gpt-5.3-codex',
-                  label: 'GPT-5.3 Codex',
-                  supportedReasoningEfforts: [],
-                },
-              ],
-            },
-            { provider: 'agy', installed: false, supportsManagedAgent: true, models: [] },
-            { provider: 'opencode', installed: false, supportsManagedAgent: true, models: [] },
-            { provider: 'pi', installed: false, supportsManagedAgent: true, models: [] },
-            { provider: 'gemini', installed: false, supportsManagedAgent: true, models: [] },
-          ],
-        },
-      }),
-    );
+  test('v3.5.1 AgentSwitchProviderModal: 5 equal GBA chamfered tiles, raw verbatim model/effort labels, zero fabrication, rapid-switch race guard, and offline/cancel flows', async () => {
+    // 1. Single custom model (no label, no efforts), multi-model with raw efforts, empty models provider, and rapid switch race protection.
+    const slowProbeHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let probeCall = 0;
+
+    const baseProvidersPayload = {
+      success: true,
+      data: {
+        probedAt: '2026-12-13T14:50:00.000Z',
+        cached: false,
+        providers: [
+          { provider: 'claude', installed: true, supportsManagedAgent: true, models: [] },
+          {
+            provider: 'codex',
+            installed: true,
+            version: '0.45.0',
+            supportsManagedAgent: true,
+            models: [
+              {
+                id: 'gpt-5.4',
+                label: 'GPT-5.4',
+                defaultReasoningEffort: 'medium',
+                supportedReasoningEfforts: ['low', 'medium', 'high'],
+              },
+              {
+                id: 'gpt-5.3-codex',
+                label: 'GPT-5.3 Codex',
+                supportedReasoningEfforts: [],
+              },
+            ],
+          },
+          {
+            provider: 'agy',
+            installed: true,
+            supportsManagedAgent: true,
+            models: [{ id: 'custom-raw-id' }],
+          },
+          {
+            provider: 'opencode',
+            installed: true,
+            supportsManagedAgent: true,
+            models: [],
+          },
+          { provider: 'pi', installed: false, supportsManagedAgent: true, models: [] },
+          { provider: 'gemini', installed: false, supportsManagedAgent: true, models: [] },
+        ],
+      },
+    };
+
+    mockProvidersAvailable.mockImplementation(async () => {
+      probeCall += 1;
+      // 2nd call (clicking `agy`) is intentionally delayed so clicking `opencode` (3rd call) beats it!
+      if (probeCall === 2) {
+        return new Promise<Response>((resolve) => {
+          slowProbeHolder.resolve = resolve;
+        });
+      }
+      return jsonResponse(baseProvidersPayload);
+    });
 
     const onClose = vi.fn();
     const first = render(
@@ -889,26 +929,71 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     );
 
     const list = await screen.findByTestId('switch-provider-installed-list');
-    // Single target engine renders cleanly as 1-column full-width card instead of half-empty 2-column grid.
-    expect(list.className).toContain('grid-cols-1');
-    expect(screen.queryByTestId('switch-provider-target-badge')).toBeNull();
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
 
-    // Verify modal contains zero legacy rounded-xl / rounded-lg / rounded-md classes & uses GBA chamfered controls.
+    // 5 equal tiles, GBA chamfered controls with zero rounded-xl/lg/md classes, equal Cancel/Switch CTA.
+    expect(list.className).toContain('grid-cols-5');
+    expect(screen.queryByTestId('switch-provider-target-badge')).toBeNull();
     const modal = screen.getByTestId('agent-switch-provider-modal');
     expect(modal.innerHTML).not.toMatch(/\brounded-(?:xl|lg|md)\b/);
     expect(screen.getByTestId('switch-provider-option-codex').className).toContain('friday-gba-card');
     expect(screen.getByTestId('switch-provider-cancel').className).toContain('friday-gba-btn-secondary');
     expect(screen.getByTestId('switch-provider-submit').className).toContain('friday-gba-btn-primary');
+    expect(screen.getByTestId('switch-provider-submit').textContent).toBe('切换');
 
-    // Count exact occurrences of "Codex" inside modal text: option card + submit CTA = 2 (no 3rd duplicate in header).
-    const codexMatches = (modal.textContent ?? '').match(/Codex/g) ?? [];
-    expect(codexMatches.length).toBe(2);
-
-    // Multi-model + reasoning effort selection & cancel does not submit.
+    // Model dropdown displays engine-returned label verbatim & raw efforts without Chinese translation.
     fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    expect(screen.getByTestId('switch-provider-model-select-option-').textContent).toBe('引擎默认');
+    expect(screen.getByTestId('switch-provider-model-select-option-gpt-5.4').textContent).toBe('GPT-5.4');
     fireEvent.click(screen.getByTestId('switch-provider-model-select-option-gpt-5.4'));
+
     fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(screen.getByTestId('switch-provider-reasoning-select-option-').textContent).toBe('引擎默认');
+    expect(screen.getByTestId('switch-provider-reasoning-select-option-high').textContent).toBe('high');
+    expect(screen.queryByText('高')).toBeNull();
     fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-high'));
+
+    // Rapid switch race: click `agy` (slow probe -> shows `检测中…`), then immediately click `opencode` (fast, empty models).
+    fireEvent.click(screen.getByTestId('switch-provider-option-agy'));
+    expect(screen.getByTestId('switch-provider-model-select').textContent).toContain('检测中…');
+    expect(screen.getByTestId('switch-provider-reasoning-select').textContent).toContain('检测中…');
+
+    fireEvent.click(screen.getByTestId('switch-provider-option-opencode'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Resolve stale `agy` probe late -> MUST be dropped so `opencode` stays active with empty models!
+    slowProbeHolder.resolve?.(jsonResponse(baseProvidersPayload));
+    await waitFor(() => {
+      expect(screen.getByTestId('switch-provider-option-opencode').getAttribute('aria-pressed')).toBe('true');
+    });
+
+    // Empty models provider (`opencode`): both dropdowns have ONLY `引擎默认`.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    const emptyModelMenu = screen.getByTestId('switch-provider-model-select-menu');
+    expect(within(emptyModelMenu).getAllByRole('option').map((el) => el.textContent)).toEqual(['引擎默认']);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Switch to `agy` (single custom model without label or efforts) -> raw `custom-raw-id` only, effort dropdown ONLY `引擎默认`.
+    fireEvent.click(screen.getByTestId('switch-provider-option-agy'));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-model-select') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    const agyModelMenu = screen.getByTestId('switch-provider-model-select-menu');
+    expect(within(agyModelMenu).getAllByRole('option').map((el) => el.textContent)).toEqual([
+      '引擎默认',
+      'custom-raw-id',
+    ]);
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-custom-raw-id'));
+
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    const agyEffortMenu = screen.getByTestId('switch-provider-reasoning-select-menu');
+    expect(within(agyEffortMenu).getAllByRole('option').map((el) => el.textContent)).toEqual(['引擎默认']);
+    fireEvent.keyDown(window, { key: 'Escape' });
 
     fireEvent.click(screen.getByTestId('switch-provider-cancel'));
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -933,5 +1018,151 @@ describe('v3.3.0 Engine Ecosystem UI (Track C)', () => {
     expect(offlineAlert.className).not.toMatch(/\brounded-(?:xl|lg|md)\b/);
     expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
     expect(mockProvidersAvailable).not.toHaveBeenCalled();
+  });
+
+  test('v3.5.1 QA blocker regression: disables submit during probe, invalidates 409 busy confirm on refresh/model-change/fallback, and keeps default model effort strictly on 引擎默认', async () => {
+    const delayedProbeHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    let probeCallCount = 0;
+
+    const fullPayload = {
+      success: true,
+      data: {
+        probedAt: '2026-12-13T15:14:00.000Z',
+        cached: false,
+        providers: [
+          { provider: 'agy', installed: true, supportsManagedAgent: true, models: [] },
+          {
+            provider: 'claude',
+            installed: true,
+            supportsManagedAgent: true,
+            models: [
+              { id: 'model-a', label: 'Model A', supportedReasoningEfforts: ['low'] },
+              { id: 'model-b', label: 'Model B', supportedReasoningEfforts: ['high'] },
+            ],
+          },
+          {
+            provider: 'codex',
+            installed: true,
+            supportsManagedAgent: true,
+            models: [{ id: 'gpt-5.4', label: 'GPT-5.4', supportedReasoningEfforts: ['medium'] }],
+          },
+          { provider: 'opencode', installed: false, supportsManagedAgent: true, models: [] },
+          { provider: 'pi', installed: false, supportsManagedAgent: true, models: [] },
+          { provider: 'gemini', installed: false, supportsManagedAgent: true, models: [] },
+        ],
+      },
+    };
+
+    const claudeGonePayload = {
+      success: true,
+      data: {
+        probedAt: '2026-12-13T15:14:05.000Z',
+        cached: false,
+        providers: fullPayload.data.providers.map((p) =>
+          p.provider === 'claude' ? { ...p, installed: false } : p,
+        ),
+      },
+    };
+
+    mockProvidersAvailable.mockImplementation(async () => {
+      probeCallCount += 1;
+      if (probeCallCount === 2) {
+        return new Promise<Response>((resolve) => {
+          delayedProbeHolder.resolve = resolve;
+        });
+      }
+      if (probeCallCount === 3) {
+        return jsonResponse(claudeGonePayload);
+      }
+      return jsonResponse(fullPayload);
+    });
+
+    mockAgentsSwitchProvider.mockImplementation(async () =>
+      jsonResponse(
+        {
+          error: {
+            code: 'AGENT_BUSY_CONFIRM_REQUIRED',
+            message: '忙碌，再次确认',
+          },
+        },
+        409,
+      ),
+    );
+
+    render(
+      <AgentSwitchProviderModal
+        open
+        agent={makeAgent({ id: 'agent-race', provider: 'agy', alive: true, busy: true })}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // 1. Initial load finishes with `claude` selected (models A=[low], B=[high]).
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Default model (`引擎默认`) MUST NOT mix model-a (`low`) & model-b (`high`) into reasoning dropdown!
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(
+      within(screen.getByTestId('switch-provider-reasoning-select-menu'))
+        .getAllByRole('option')
+        .map((el) => el.textContent),
+    ).toEqual(['引擎默认']);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Select `model-a` -> reasoning dropdown exposes ONLY `['引擎默认', 'low']`.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-model-a'));
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(
+      within(screen.getByTestId('switch-provider-reasoning-select-menu'))
+        .getAllByRole('option')
+        .map((el) => el.textContent),
+    ).toEqual(['引擎默认', 'low']);
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select-option-low'));
+
+    // 2. Submit -> 409 busy confirm banner appears bound to (claude, model-a, low).
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await screen.findByTestId('switch-provider-busy-confirm');
+    expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(1);
+
+    // Changing model to `model-b` MUST immediately invalidate & dismiss the stale 409 banner.
+    fireEvent.click(screen.getByTestId('switch-provider-model-select'));
+    fireEvent.click(screen.getByTestId('switch-provider-model-select-option-model-b'));
+    expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
+    // Selecting model-b updates reasoning dropdown to `['引擎默认', 'high']`.
+    fireEvent.click(screen.getByTestId('switch-provider-reasoning-select'));
+    expect(
+      within(screen.getByTestId('switch-provider-reasoning-select-menu'))
+        .getAllByRole('option')
+        .map((el) => el.textContent),
+    ).toEqual(['引擎默认', 'high']);
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. Click `codex` (probe #2 is delayed) -> submit MUST be disabled during `检测中…`, clicking triggers 0 POSTs.
+    fireEvent.click(screen.getByTestId('switch-provider-option-codex'));
+    expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(1);
+
+    // Resolve probe #2 -> switch back to `claude`, trigger 409, then click manual refresh (probe #3 reports claude gone -> falls back to codex).
+    delayedProbeHolder.resolve?.(jsonResponse(fullPayload));
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    // Manually submit on codex to produce a 409 banner, then click refresh (#3) -> banner MUST clear immediately!
+    fireEvent.click(screen.getByTestId('switch-provider-submit'));
+    await screen.findByTestId('switch-provider-busy-confirm');
+    expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByTestId('switch-provider-refresh-btn'));
+    expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
+    await waitFor(() => {
+      expect((screen.getByTestId('switch-provider-submit') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.queryByTestId('switch-provider-busy-confirm')).toBeNull();
+    expect((screen.getByTestId('switch-provider-option-claude') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId('switch-provider-option-codex').getAttribute('aria-pressed')).toBe('true');
   });
 });

@@ -325,57 +325,199 @@ export function findNearestSourceBlock(
   return exactBest?.el ?? nearestBest?.el ?? null;
 }
 
-/** Computes a lightweight read-only unified line diff between old and new text. */
-export function computeSimpleLineDiff(oldText: string, newText: string): UnifiedDiffLine[] {
-  const oldLines = oldText.length > 0 ? oldText.split(/\r?\n/) : [];
-  const newLines = newText.length > 0 ? newText.split(/\r?\n/) : [];
-  const m = oldLines.length;
-  const n = newLines.length;
+export type LineDiffResult = {
+  lines: UnifiedDiffLine[];
+  truncated: boolean;
+};
 
-  // Guard very large files against O(m*n) memory; fall back to block replace display.
-  if (m * n > 250_000) {
-    const result: UnifiedDiffLine[] = [];
-    oldLines.forEach((text, i) => result.push({ kind: 'remove', oldLine: i + 1, newLine: null, text }));
-    newLines.forEach((text, i) => result.push({ kind: 'add', oldLine: null, newLine: i + 1, text }));
-    return result;
+const MAX_MYERS_EDIT_DISTANCE = 1_000;
+
+function splitTextForDiff(text: string): { lines: string[]; hasTrailingNewline: boolean } {
+  if (text.length === 0) {
+    return { lines: [], hasTrailingNewline: false };
+  }
+  const normalized = text.replace(/\r\n/g, '\n');
+  const hasTrailingNewline = normalized.endsWith('\n');
+  const body = hasTrailingNewline ? normalized.slice(0, -1) : normalized;
+  return {
+    lines: body.split('\n'),
+    hasTrailingNewline,
+  };
+}
+
+function runBoundedMyersDiff(
+  midM: number,
+  midN: number,
+  equal: (a: number, b: number) => boolean,
+  maxD: number,
+): Array<{ kind: 'context' | 'add' | 'remove'; a: number | null; b: number | null }> | null {
+  if (midM === 0 && midN === 0) return [];
+  if (midM === 0) {
+    if (midN > maxD) return null;
+    return Array.from({ length: midN }, (_, b) => ({ kind: 'add' as const, a: null, b }));
+  }
+  if (midN === 0) {
+    if (midM > maxD) return null;
+    return Array.from({ length: midM }, (_, a) => ({ kind: 'remove' as const, a, b: null }));
   }
 
-  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (oldLines[i] === newLines[j]) {
-        dp[i]![j] = dp[i + 1]![j + 1]! + 1;
-      } else {
-        dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+  const limit = Math.min(midM + midN, maxD);
+  const offset = limit + 1;
+  const v = new Int32Array(2 * offset + 1);
+  v.fill(-1);
+  v[offset + 1] = 0;
+
+  // Store only the active slice `[-d..d]` before each step `d` so backtracking stays compact.
+  const snapshots: Int32Array[] = [];
+
+  for (let d = 0; d <= limit; d += 1) {
+    const snapWidth = 2 * d + 1;
+    const snap = new Int32Array(snapWidth);
+    for (let k = -d; k <= d; k += 1) {
+      snap[k + d] = v[offset + k]!;
+    }
+    snapshots.push(snap);
+
+    for (let k = -d; k <= d; k += 2) {
+      const goDown = k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!);
+      let x = goDown ? v[offset + k + 1]! : v[offset + k - 1]! + 1;
+      let y = x - k;
+      while (x < midM && y < midN && equal(x, y)) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+
+      if (x === midM && y === midN) {
+        const reversed: Array<{ kind: 'context' | 'add' | 'remove'; a: number | null; b: number | null }> = [];
+        let curX = midM;
+        let curY = midN;
+
+        for (let step = d; step > 0; step -= 1) {
+          const prevSnap = snapshots[step]!;
+          const curK = curX - curY;
+          const prevDown =
+            curK === -step
+            || (curK !== step && prevSnap[curK - 1 + step]! < prevSnap[curK + 1 + step]!);
+          const prevK = prevDown ? curK + 1 : curK - 1;
+          const prevX = prevSnap[prevK + step]!;
+          const prevY = prevX - prevK;
+
+          while (curX > prevX && curY > prevY) {
+            curX -= 1;
+            curY -= 1;
+            reversed.push({ kind: 'context', a: curX, b: curY });
+          }
+          if (curX === prevX) {
+            curY -= 1;
+            reversed.push({ kind: 'add', a: null, b: curY });
+          } else {
+            curX -= 1;
+            reversed.push({ kind: 'remove', a: curX, b: null });
+          }
+        }
+
+        while (curX > 0 && curY > 0) {
+          curX -= 1;
+          curY -= 1;
+          reversed.push({ kind: 'context', a: curX, b: curY });
+        }
+
+        reversed.reverse();
+        return reversed;
       }
     }
   }
 
+  return null;
+}
+
+/**
+ * Computes a lightweight read-only unified line diff between old and new text.
+ * - Drops only the final line terminator (so `'a\nb\n'` has 2 lines, not 3, while real blank lines
+ *   like `'\n'` or `'a\nb\n\n'` are preserved) and preserves trailing-newline-only Git diffs.
+ * - Strips identical prefix & suffix first, then runs bounded Myers O((M+N)*D) diff so even
+ *   multi-thousand-line files with localized edits stay exact and sub-millisecond.
+ * - When the edit distance genuinely exceeds the safe client budget, returns `truncated: true`
+ *   with empty `lines` rather than falsely marking unchanged lines as deleted + re-added.
+ */
+export function computeLineDiffResult(
+  oldText: string,
+  newText: string,
+  maxEditDistance = MAX_MYERS_EDIT_DISTANCE,
+): LineDiffResult {
+  const oldParsed = splitTextForDiff(oldText);
+  const newParsed = splitTextForDiff(newText);
+  const oldLines = oldParsed.lines;
+  const newLines = newParsed.lines;
+  const m = oldLines.length;
+  const n = newLines.length;
+
+  const linesEqual = (i: number, j: number): boolean => {
+    if (oldLines[i] !== newLines[j]) return false;
+    const oldHasNl = i < m - 1 || oldParsed.hasTrailingNewline;
+    const newHasNl = j < n - 1 || newParsed.hasTrailingNewline;
+    return oldHasNl === newHasNl;
+  };
+
+  // 1. Strip identical prefix
+  let prefix = 0;
+  while (prefix < m && prefix < n && linesEqual(prefix, prefix)) {
+    prefix += 1;
+  }
+
+  // 2. Strip identical suffix (without overlapping prefix)
+  let suffix = 0;
+  while (
+    suffix < m - prefix
+    && suffix < n - prefix
+    && linesEqual(m - 1 - suffix, n - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+
+  const midM = m - prefix - suffix;
+  const midN = n - prefix - suffix;
+
+  const midOps = runBoundedMyersDiff(
+    midM,
+    midN,
+    (a, b) => linesEqual(prefix + a, prefix + b),
+    maxEditDistance,
+  );
+  if (midOps === null) {
+    return { lines: [], truncated: true };
+  }
+
   const out: UnifiedDiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (oldLines[i] === newLines[j]) {
-      out.push({ kind: 'context', oldLine: i + 1, newLine: j + 1, text: oldLines[i]! });
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      out.push({ kind: 'remove', oldLine: i + 1, newLine: null, text: oldLines[i]! });
-      i += 1;
+  for (let idx = 0; idx < prefix; idx += 1) {
+    out.push({ kind: 'context', oldLine: idx + 1, newLine: idx + 1, text: oldLines[idx]! });
+  }
+  for (const op of midOps) {
+    if (op.kind === 'context') {
+      const oi = prefix + op.a!;
+      const ni = prefix + op.b!;
+      out.push({ kind: 'context', oldLine: oi + 1, newLine: ni + 1, text: oldLines[oi]! });
+    } else if (op.kind === 'remove') {
+      const oi = prefix + op.a!;
+      out.push({ kind: 'remove', oldLine: oi + 1, newLine: null, text: oldLines[oi]! });
     } else {
-      out.push({ kind: 'add', oldLine: null, newLine: j + 1, text: newLines[j]! });
-      j += 1;
+      const ni = prefix + op.b!;
+      out.push({ kind: 'add', oldLine: null, newLine: ni + 1, text: newLines[ni]! });
     }
   }
-  while (i < m) {
-    out.push({ kind: 'remove', oldLine: i + 1, newLine: null, text: oldLines[i]! });
-    i += 1;
+  for (let idx = 0; idx < suffix; idx += 1) {
+    const oi = m - suffix + idx;
+    const ni = n - suffix + idx;
+    out.push({ kind: 'context', oldLine: oi + 1, newLine: ni + 1, text: oldLines[oi]! });
   }
-  while (j < n) {
-    out.push({ kind: 'add', oldLine: null, newLine: j + 1, text: newLines[j]! });
-    j += 1;
-  }
-  return out;
+
+  return { lines: out, truncated: false };
+}
+
+/** Convenience wrapper returning the computed unified diff lines (empty when over client budget). */
+export function computeSimpleLineDiff(oldText: string, newText: string): UnifiedDiffLine[] {
+  return computeLineDiffResult(oldText, newText).lines;
 }
 
 const LEGACY_DRAFT_KEY_PATTERNS = [

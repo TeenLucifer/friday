@@ -255,7 +255,7 @@ export function GroupChatHeader({
                 </h2>
               )}
 
-              {isGroupChannel && typeof groupMemberCount === 'number' && groupMemberCount > 0 && (
+              {isGroupChannel && !isProjectGroup && typeof groupMemberCount === 'number' && groupMemberCount > 0 && (
                 <span
                   data-testid="chat-header-member-count"
                   className="shrink-0 text-[13px] font-normal tabular-nums text-muted-foreground/60"

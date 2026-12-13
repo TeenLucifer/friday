@@ -77,3 +77,24 @@ export type LegacyEditorDraft = {
   preview: string;
   content: string;
 };
+
+export type GitFileGutterStatus =
+  | 'clean'
+  | 'modified'
+  | 'added'
+  | 'untracked'
+  | 'deleted'
+  | 'renamed';
+
+export type GitFileGutterData = {
+  isGitRepo: boolean;
+  repoRoot?: string;
+  relativePath?: string;
+  status?: GitFileGutterStatus;
+  addedLines: number[];
+  modifiedLines: number[];
+  deletedAfterLines: number[];
+  additions: number;
+  deletions: number;
+  headContent?: string;
+};

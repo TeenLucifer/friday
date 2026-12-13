@@ -75,13 +75,9 @@ export class GeminiProviderAdapter implements AgentProviderAdapter {
         }
       }
     } catch {
-      // Missing or unreadable ~/.gemini/settings.json is fine.
+      // Missing or unreadable ~/.gemini/settings.json returns an empty list (never fabricate presets).
     }
 
-    addModel('auto', 'Auto (自动)');
-    addModel('pro', 'Pro');
-    addModel('flash', 'Flash');
-    addModel('flash-lite', 'Flash Lite');
     return models;
   }
 

@@ -1367,16 +1367,35 @@ export function buildSilentHandoffPrompt(options: {
   agentName: string;
   fromProvider: string;
   targetProvider: string;
-  handoffPath: string;
+  handoffPath?: string | null;
+  workspaceDir?: string | null;
 }): string {
+  const cleanHandoffPath = options.handoffPath?.trim() || null;
+  const cleanWorkspaceDir = options.workspaceDir?.trim() || null;
+  const agentsMdPath = cleanWorkspaceDir ? path.join(cleanWorkspaceDir, 'AGENTS.md') : 'AGENTS.md';
+  const memoryMdPath = cleanWorkspaceDir ? path.join(cleanWorkspaceDir, 'memory.md') : 'memory.md';
+
+  const readingLines = cleanHandoffPath
+    ? [
+        '请依次读取以下文件以完整恢复上下文：',
+        `- 上一引擎历史会话交接摘要：\`${cleanHandoffPath}\``,
+        `- 个人角色与规范：\`${agentsMdPath}\``,
+        `- 个人长期记忆：\`${memoryMdPath}\``,
+      ]
+    : [
+        '上一引擎暂无可提取的历史会话摘要，请依次读取以下文件熟悉角色职责与历史沉淀：',
+        `- 个人角色与规范：\`${agentsMdPath}\``,
+        `- 个人长期记忆：\`${memoryMdPath}\``,
+      ];
+
   return [
     HANDOFF_START_MARKER,
     `[系统静默交接通知] 你（${options.agentName}）刚刚从 \`${options.fromProvider}\` 引擎切换至 \`${options.targetProvider}\` 引擎。`,
-    `请先阅读服务端生成的历史会话交接摘要：\`${options.handoffPath}\`，并结合个人工作目录下的 \`AGENTS.md\` 与 \`memory.md\` 恢复上下文。`,
+    ...readingLines,
     '【严格约束】：',
     '1. 严禁调用 `send_group_message` 向任何群聊或单聊频道发送消息打扰同事或用户；',
     '2. 严禁重复执行摘要中已完成的文件修改、代码提交或终端命令；涉及代码与分支状态一律以当前磁盘实际为准；',
-    '3. 若摘要中有跨会话长期有效的决策、用户偏好或避坑规范，请合并沉淀进个人工作目录下的 `memory.md`（勿写入流水账或敏感凭证）；',
+    `3. 若摘要中有跨会话长期有效的决策、用户偏好或避坑规范，请合并沉淀进 \`${memoryMdPath}\`（勿写入流水账或敏感凭证）；`,
     '4. 阅读完成后仅在当前终端简短回复「已接手上下文」即可进入待命状态。',
     HANDOFF_END_MARKER,
   ].join('\n');

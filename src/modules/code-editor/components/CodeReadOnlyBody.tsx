@@ -22,6 +22,7 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
 
+import type { GitFileGutterData } from '@/modules/code-editor/types';
 import { detectHljsLanguage } from '@/modules/code-editor/utils/fileReader';
 import { readEffectiveReducedMotion } from '@/shared/reducedMotion';
 
@@ -136,6 +137,7 @@ export type CodeReadOnlyBodyProps = {
   followEnabled: boolean;
   modified: boolean;
   wrapLines?: boolean;
+  gitGutter?: GitFileGutterData | null;
   onOpenInTerminal?: (target: {
     filePath: string;
     line: number;
@@ -143,7 +145,7 @@ export type CodeReadOnlyBodyProps = {
   }) => void;
 };
 
-/** Pure read-only syntax-highlighted source code viewer with clickable line numbers and cursor sync highlight. */
+/** Pure read-only syntax-highlighted source code viewer with clickable line numbers, VS Code Git gutter bars, and cursor sync highlight. */
 export function CodeReadOnlyBody({
   filePath,
   fileName,
@@ -152,11 +154,26 @@ export function CodeReadOnlyBody({
   followEnabled,
   modified,
   wrapLines = false,
+  gitGutter = null,
   onOpenInTerminal,
 }: CodeReadOnlyBodyProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const language = useMemo(() => detectHljsLanguage(fileName, filePath), [fileName, filePath]);
   const linesHtml = useMemo(() => highlightCodeToLines(content, language), [content, language]);
+  const { addedLineSet, modifiedLineSet, deletedAfterLineSet } = useMemo(() => {
+    if (!gitGutter || !gitGutter.isGitRepo) {
+      return {
+        addedLineSet: new Set<number>(),
+        modifiedLineSet: new Set<number>(),
+        deletedAfterLineSet: new Set<number>(),
+      };
+    }
+    return {
+      addedLineSet: new Set(gitGutter.addedLines),
+      modifiedLineSet: new Set(gitGutter.modifiedLines),
+      deletedAfterLineSet: new Set(gitGutter.deletedAfterLines),
+    };
+  }, [gitGutter]);
 
   const effectiveActiveLine =
     !modified && activeLine !== null && activeLine >= 1
@@ -188,19 +205,61 @@ export function CodeReadOnlyBody({
           {linesHtml.map((lineHtml, idx) => {
             const lineNumber = idx + 1;
             const isActive = effectiveActiveLine === lineNumber;
+            const isGitAdded = addedLineSet.has(lineNumber);
+            const isGitModified = !isGitAdded && modifiedLineSet.has(lineNumber);
+            const hasTopDeletion = lineNumber === 1 && deletedAfterLineSet.has(0);
+            const hasDeletionAfter = deletedAfterLineSet.has(lineNumber);
+            const gitLineStatus = isGitAdded ? 'added' : isGitModified ? 'modified' : undefined;
             return (
               <tr
                 key={lineNumber}
                 data-source-line={lineNumber}
                 data-source-end-line={lineNumber}
                 data-sync-active={isActive ? 'true' : 'false'}
+                {...(gitLineStatus ? { 'data-git-line-status': gitLineStatus } : {})}
                 className={
                   isActive
                     ? 'bg-primary/[0.10] shadow-[inset_3px_0_0_var(--gba-brand)] dark:bg-primary/[0.18]'
                     : 'hover:bg-muted/40'
                 }
               >
-                <td className="w-[54px] shrink-0 select-none border-r border-[var(--surface-hairline)] pr-3 text-right align-top">
+                <td className="relative w-[58px] shrink-0 select-none border-r border-[var(--surface-hairline)] pl-2.5 pr-3 text-right align-top">
+                  {isGitAdded && (
+                    <span
+                      data-testid={`git-gutter-added-${lineNumber}`}
+                      data-git-gutter="added"
+                      title="Git: 新增行"
+                      aria-label={`第 ${lineNumber} 行：Git 新增`}
+                      className="pointer-events-auto absolute inset-y-0 left-0 w-[3px] bg-emerald-500 dark:bg-emerald-400"
+                    />
+                  )}
+                  {isGitModified && (
+                    <span
+                      data-testid={`git-gutter-modified-${lineNumber}`}
+                      data-git-gutter="modified"
+                      title="Git: 修改行"
+                      aria-label={`第 ${lineNumber} 行：Git 修改`}
+                      className="pointer-events-auto absolute inset-y-0 left-0 w-[3px] bg-blue-500 dark:bg-blue-400"
+                    />
+                  )}
+                  {hasTopDeletion && (
+                    <span
+                      data-testid="git-gutter-deleted-0"
+                      data-git-gutter="deleted"
+                      title="Git: 文件顶部有删除行"
+                      aria-label="文件顶部存在 Git 删除行"
+                      className="pointer-events-auto absolute -top-[3px] left-0 z-10 h-0 w-0 border-y-[4px] border-l-[6px] border-y-transparent border-l-rose-500 dark:border-l-rose-400"
+                    />
+                  )}
+                  {hasDeletionAfter && (
+                    <span
+                      data-testid={`git-gutter-deleted-${lineNumber}`}
+                      data-git-gutter="deleted"
+                      title={`Git: 第 ${lineNumber} 行下方有删除行`}
+                      aria-label={`第 ${lineNumber} 行下方存在 Git 删除行`}
+                      className="pointer-events-auto absolute -bottom-[4px] left-0 z-10 h-0 w-0 border-y-[4px] border-l-[6px] border-y-transparent border-l-rose-500 dark:border-l-rose-400"
+                    />
+                  )}
                   {onOpenInTerminal ? (
                     <button
                       type="button"

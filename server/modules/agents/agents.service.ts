@@ -3230,12 +3230,23 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
 
       // Step 8: Optional immediate silent handoff wake (default false = cold lazy injection).
+      // When `wakeForHandoff: true`, ALWAYS dispatch a controlled silent background turn even when
+      // there is no prior transcript digest (fallback instructs the new engine to read AGENTS.md + memory.md).
       let wakeDispatched = false;
-      if (input.wakeForHandoff === true && persistedHandoffPath) {
-        const consumed = typeof agentsRepository.consumePendingHandoff === 'function'
-          ? agentsRepository.consumePendingHandoff(safeId, 1)
-          : { consumed: true, handoffPath: persistedHandoffPath, attempts: 1 };
-        if (consumed.consumed && consumed.handoffPath) {
+      if (input.wakeForHandoff === true) {
+        let silentHandoffPath: string | null = null;
+        let shouldDispatchSilentWake = true;
+        if (persistedHandoffPath) {
+          const consumed = typeof agentsRepository.consumePendingHandoff === 'function'
+            ? agentsRepository.consumePendingHandoff(safeId, 1)
+            : { consumed: true, handoffPath: persistedHandoffPath, attempts: 1 };
+          if (consumed.consumed && consumed.handoffPath) {
+            silentHandoffPath = consumed.handoffPath;
+          } else {
+            shouldDispatchSilentWake = false;
+          }
+        }
+        if (shouldDispatchSilentWake) {
           const activeProjects = agentsRepository
             .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
             .get(safeId) ?? [];
@@ -3244,7 +3255,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
             agentName: updated.name,
             fromProvider: previousProvider,
             targetProvider,
-            handoffPath: consumed.handoffPath,
+            handoffPath: silentHandoffPath,
+            workspaceDir,
           });
           let lastBoundSessionId: string | null = null;
           const persistSilentBoundSession = (boundId: string): void => {

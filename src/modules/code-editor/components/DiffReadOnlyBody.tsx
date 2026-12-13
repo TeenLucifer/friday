@@ -1,12 +1,14 @@
 import { useMemo } from 'react';
 
 import type { FileReadOnlyDiffInfo } from '@/modules/code-editor/types';
-import { computeSimpleLineDiff } from '@/modules/code-editor/utils/fileReader';
+import { computeLineDiffResult } from '@/modules/code-editor/utils/fileReader';
 
 export type DiffReadOnlyBodyProps = {
   filePath: string;
   diffInfo: FileReadOnlyDiffInfo;
   fallbackContent?: string;
+  /** Authoritative Git line stats shown when client-side diff exceeds safe compute budget. */
+  gitStats?: { additions: number; deletions: number } | null;
   onOpenInTerminal?: (target: {
     filePath: string;
     line: number;
@@ -19,15 +21,21 @@ export function DiffReadOnlyBody({
   filePath,
   diffInfo,
   fallbackContent = '',
+  gitStats = null,
   onOpenInTerminal,
 }: DiffReadOnlyBodyProps) {
-  const diffLines = useMemo(() => {
+  const diffResult = useMemo(() => {
     const oldText = diffInfo.oldContent ?? diffInfo.old_string ?? fallbackContent;
     const newText = diffInfo.newContent ?? diffInfo.new_string ?? fallbackContent;
-    return computeSimpleLineDiff(oldText, newText);
+    return computeLineDiffResult(oldText, newText);
   }, [diffInfo, fallbackContent]);
 
+  const diffLines = diffResult.lines;
+
   const stats = useMemo(() => {
+    if (diffResult.truncated && gitStats) {
+      return { added: gitStats.additions, removed: gitStats.deletions };
+    }
     let added = 0;
     let removed = 0;
     for (const line of diffLines) {
@@ -35,19 +43,51 @@ export function DiffReadOnlyBody({
       else if (line.kind === 'remove') removed += 1;
     }
     return { added, removed };
-  }, [diffLines]);
+  }, [diffLines, diffResult.truncated, gitStats]);
 
   return (
     <div
       data-testid="file-viewer-diff-body"
+      data-diff-truncated={diffResult.truncated ? 'true' : 'false'}
       className="min-h-full w-full overflow-x-auto bg-[var(--surface-chat)] font-mono text-[13px] leading-[1.6] text-foreground"
     >
       <div className="flex items-center gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-4 py-1.5 text-[11px] text-muted-foreground">
         <span>只读变更对比</span>
-        <span className="font-semibold text-[var(--gba-green)]">+{stats.added}</span>
-        <span className="font-semibold text-destructive">-{stats.removed}</span>
+        {(!diffResult.truncated || gitStats) && (
+          <>
+            <span className="font-semibold text-[var(--gba-green)]">+{stats.added}</span>
+            <span className="font-semibold text-destructive">-{stats.removed}</span>
+          </>
+        )}
+        {diffResult.truncated && (
+          <span className="text-[11px] text-muted-foreground">· 变更过大，已跳过前端逐行比对</span>
+        )}
       </div>
 
+      {diffResult.truncated ? (
+        <div
+          data-testid="file-viewer-diff-truncated"
+          className="flex flex-col items-center justify-center gap-2.5 px-6 py-12 text-center font-sans"
+        >
+          <p className="text-sm font-medium text-foreground">
+            变更规模超出浏览器逐行对比预算，已停止展开以避免误标未改动行
+          </p>
+          <p className="max-w-md text-xs text-muted-foreground">
+            {gitStats
+              ? `真实 Git 统计：+${gitStats.additions} / -${gitStats.deletions}。请在终端中使用 git diff 查看完整变更。`
+              : '请在终端中使用 git diff 查看完整变更。'}
+          </p>
+          {onOpenInTerminal && (
+            <button
+              type="button"
+              onClick={() => onOpenInTerminal({ filePath, line: 1, source: 'button' })}
+              className="friday-gba-btn-secondary mt-1 inline-flex h-8 items-center px-3 text-xs font-medium"
+            >
+              在终端中打开
+            </button>
+          )}
+        </div>
+      ) : (
       <table className="w-full border-collapse py-2">
         <tbody>
           {diffLines.map((line, index) => {
@@ -115,6 +155,7 @@ export function DiffReadOnlyBody({
           })}
         </tbody>
       </table>
+      )}
     </div>
   );
 }
