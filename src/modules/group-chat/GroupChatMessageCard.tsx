@@ -690,10 +690,10 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             data-mention-id={badge.id}
             className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none ${
               badge.isAll
-                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                ? 'border border-[#E6CFA0] bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:border-transparent dark:bg-[#FFD16A]/15'
                 : isUser
-                  ? 'bg-primary/20 text-primary'
-                  : 'bg-primary/15 text-primary'
+                  ? 'border border-[#B7D3F5] bg-white text-[#2055AC] dark:border-transparent dark:bg-primary/20 dark:text-primary'
+                  : 'bg-[#DFEDFF] text-[#2055AC] dark:bg-primary/15 dark:text-primary'
             }`}
           >
             <span>@{badge.displayName}</span>
@@ -1057,7 +1057,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           data-grouped="false"
           className="flex w-full justify-center py-0.5"
         >
-          <div className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full bg-muted/55 px-3 py-0.5 text-[11px] leading-snug text-muted-foreground">
+          <div className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full bg-[#E9EFF7] px-3 py-0.5 text-[11px] leading-snug text-muted-foreground dark:bg-muted/55">
             <span className="break-words text-center">
               {formatStructuredMentionPreview(message.content, effectiveMentionContext)}
             </span>
@@ -1084,7 +1084,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         data-bubble-align="center"
         data-grouped="false"
         className={`flex w-full justify-center py-0.5 ${
-          highlighted ? 'rounded-xl bg-amber-500/15 ring-2 ring-amber-400/75 transition-all' : ''
+          highlighted
+            ? 'rounded-xl bg-[#FFF4D8]/80 ring-2 ring-[var(--gba-gold-fill,#F0AE25)] transition-all dark:bg-[#FFD16A]/15'
+            : ''
         }`}
       >
         <div
@@ -1092,8 +1094,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           onContextMenu={handleBubbleContextMenu}
           className={`w-fit max-w-[80%] border text-xs transition-colors [clip-path:var(--gba-cut-sm)] ${
             isAlert
-              ? 'border-destructive/40 bg-destructive/10 px-4 py-2.5 shadow-sm'
-              : 'border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3.5 py-1.5'
+              ? 'border-red-300 bg-[#FEF2F2] px-4 py-2.5 text-red-900 shadow-sm dark:border-destructive/40 dark:bg-destructive/10 dark:text-foreground'
+              : 'border-[var(--surface-hairline)] bg-[#EDF2F8] px-3.5 py-1.5 text-muted-foreground dark:bg-[var(--surface-bubble)]'
           }`}
         >
           {(isAlert || sourceLabel || timeLabel) && (
@@ -1165,21 +1167,23 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         data-bubble-align="right"
         data-grouped={grouped ? 'true' : 'false'}
         className={`flex w-full items-start justify-end gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
-          highlighted ? 'rounded-2xl bg-amber-500/15 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+          highlighted
+            ? 'rounded-2xl bg-[#FFF4D8]/80 p-1 ring-2 ring-[var(--gba-gold-fill,#F0AE25)] transition-all dark:bg-[#FFD16A]/15'
+            : ''
         }`}
       >
         <div className="relative flex w-auto max-w-[min(74%,640px)] min-w-0 flex-col items-end">
           <div
             data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
-            className="w-fit max-w-full min-w-0 border border-primary/25 bg-primary/15 px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors [clip-path:var(--gba-cut)]"
+            className="w-fit max-w-full min-w-0 border border-[#B7D3F5] bg-[var(--surface-self-bubble)] px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors [clip-path:var(--gba-cut)] dark:border-primary/25"
           >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
               <CollapsibleContent
                 key={`content:${message.msgUid}`}
                 maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                fadeFromClass="from-background via-background/85"
+                fadeFromClass="from-[var(--surface-self-bubble)] via-[var(--surface-self-bubble)] dark:from-background dark:via-background/85"
                 contentSignature={message.content}
                 testId="group-message-body"
               >
@@ -1263,7 +1267,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       data-bubble-align="left"
       data-grouped={grouped ? 'true' : 'false'}
       className={`flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
-        highlighted ? 'rounded-2xl bg-amber-500/15 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+        highlighted
+          ? 'rounded-2xl bg-[#FFF4D8]/80 p-1 ring-2 ring-[var(--gba-gold-fill,#F0AE25)] transition-all dark:bg-[#FFD16A]/15'
+          : ''
       }`}
     >
       {grouped ? (
@@ -1335,7 +1341,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         <div
           data-testid={`group-message-bubble-${message.msgUid}`}
           onContextMenu={handleBubbleContextMenu}
-          className={`w-fit max-w-full min-w-0 bg-[var(--surface-bubble)] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors [clip-path:var(--gba-cut)] ${
+          className={`w-fit max-w-full min-w-0 border border-[var(--surface-hairline)] bg-[var(--surface-peer-bubble,var(--surface-bubble))] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors [clip-path:var(--gba-cut)] dark:border-transparent ${
             isReport ? 'min-w-[min(320px,100%)]' : ''
           }`}
         >
@@ -1350,7 +1356,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     <CollapsibleContent
                       key={`bg:${message.msgUid}`}
                       maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
-                      fadeFromClass="from-[var(--surface-bubble)] via-[var(--surface-bubble)]"
+                      fadeFromClass="from-[var(--surface-peer-bubble,var(--surface-bubble))] via-[var(--surface-peer-bubble,var(--surface-bubble))]"
                       contentSignature={message.background}
                       testId="group-report-background"
                     >
@@ -1369,7 +1375,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     <CollapsibleContent
                       key={`conclusion:${message.msgUid}`}
                       maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                      fadeFromClass="from-[var(--surface-bubble)] via-[var(--surface-bubble)]"
+                      fadeFromClass="from-[var(--surface-peer-bubble,var(--surface-bubble))] via-[var(--surface-peer-bubble,var(--surface-bubble))]"
                       contentSignature={message.conclusion}
                       testId="group-report-conclusion"
                     >
@@ -1390,7 +1396,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               <CollapsibleContent
                 key={`content:${message.msgUid}`}
                 maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                fadeFromClass="from-[var(--surface-bubble)] via-[var(--surface-bubble)]"
+                fadeFromClass="from-[var(--surface-peer-bubble,var(--surface-bubble))] via-[var(--surface-peer-bubble,var(--surface-bubble))]"
                 contentSignature={message.content}
                 testId="group-message-body"
               >

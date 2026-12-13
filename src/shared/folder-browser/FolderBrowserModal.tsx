@@ -143,10 +143,11 @@ export default function FolderBrowserModal({
           handleClose();
         }
       }}
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      data-friday-scrim="true"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[2px]"
     >
-      <div className="friday-gba-modal friday-gba-step-enter flex h-[min(560px,80vh)] w-full max-w-2xl flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
+      <div className="friday-gba-modal friday-gba-step-enter flex h-[min(560px,80vh)] w-full max-w-2xl flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-card)] dark:bg-[var(--surface-sidebar)] dark:shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] bg-[#F6F9FC] px-4 py-3 dark:bg-[var(--surface-sidebar)]">
           <h3 className="text-sm font-semibold text-foreground">{modalTitle}</h3>
 
           <div className="flex items-center gap-1">
@@ -193,7 +194,7 @@ export default function FolderBrowserModal({
                 value={newFolderName}
                 onChange={(event) => setNewFolderName(event.target.value)}
                 placeholder="新文件夹名…"
-                className="friday-gba-input flex-1 border-[var(--surface-hairline)] bg-[var(--surface-chat)]"
+                className="friday-gba-input flex-1 border-[var(--surface-hairline)] dark:bg-[var(--surface-chat)]"
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') {
                     void handleCreateFolder();

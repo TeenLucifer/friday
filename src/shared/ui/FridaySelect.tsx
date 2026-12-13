@@ -524,7 +524,7 @@ export function FridaySelect({
                           className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-normal leading-none ${
                             isSelected
                               ? 'bg-primary/15 text-primary'
-                              : 'bg-[var(--surface-bubble)] text-muted-foreground'
+                              : 'bg-[var(--surface-hover)] text-muted-foreground dark:bg-[var(--surface-bubble)]'
                           }`}
                         >
                           {badgeText}
@@ -565,7 +565,7 @@ export function FridaySelect({
           }
         }}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex items-center justify-between friday-gba-input font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
+        className={`inline-flex items-center justify-between friday-gba-input font-medium text-foreground transition-colors ${open ? '' : 'hover:bg-[var(--surface-hover)]'} disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {selectedOption?.icon && (

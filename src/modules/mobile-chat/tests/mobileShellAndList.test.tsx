@@ -552,7 +552,7 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
     expect(html).toContain('media="(prefers-color-scheme: dark)"');
     expect(html).toContain('media="(prefers-color-scheme: light)"');
     expect(html).toContain('#0D0F14');
-    expect(html).toContain('#F4F5F7');
+    expect(html).toContain('#F3F6FA');
 
     // Legacy conflicting PWA CSS overrides must stay deleted so standalone iPhone never develops a ~54-59pt bottom bar.
     const indexCss = fs.readFileSync(path.join(REPO_ROOT, 'src/index.css'), 'utf8');

@@ -1241,7 +1241,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
         className={`group relative flex items-center gap-1 px-2 py-1.5 transition-colors [clip-path:var(--gba-cut-sm)] ${
-          nodeOffline ? 'opacity-65' : ''
+          nodeOffline ? 'opacity-75' : ''
         } hover:bg-[var(--surface-hover)]`}
       >
         <button
@@ -1266,7 +1266,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             isRowButtonDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
           }`}
         >
-          <span aria-hidden="true" className={nodeOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
+          <span aria-hidden="true" className={nodeOffline ? 'shrink-0 saturate-50' : 'shrink-0'}>
             <PokemonAvatar
               taskId={session.taskId}
               nodeId={session.nodeId}
@@ -1276,6 +1276,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               size="lg"
               boxClassName="h-9 w-9"
               status={effectiveStatus}
+              dimOffline={false}
             />
           </span>
 
@@ -1294,7 +1295,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 {easterEggTitle && (
                   <span
                     data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                    className="shrink-0 text-[10px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                    className="shrink-0 text-[10px] font-medium leading-none text-[var(--gba-gold-text,#975800)]"
                   >
                     {easterEggTitle}
                   </span>
@@ -1304,10 +1305,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 <span
                   data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
                   data-max-level={isMaxLevel ? 'true' : 'false'}
-                  className={`shrink-0 text-[11px] font-normal tabular-nums leading-none ${
+                  className={`shrink-0 text-[11px] tabular-nums leading-none ${
                     isMaxLevel
-                      ? 'text-amber-500 dark:text-amber-400'
-                      : 'text-muted-foreground/65'
+                      ? 'font-semibold text-[var(--gba-gold-text,#975800)]'
+                      : 'font-normal text-muted-foreground'
                   }`}
                 >
                   Lv.{level}
@@ -1319,8 +1320,8 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 <span
                   className={`min-w-0 truncate text-[11px] leading-tight ${
                     effectiveStatus === 'busy'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-muted-foreground/70'
+                      ? 'text-[var(--gba-green,#007A52)] dark:text-emerald-400'
+                      : 'text-muted-foreground'
                   }`}
                 >
                   {subtitleParts.join(' · ')}
@@ -1455,7 +1456,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
 
     const rowBody = (
       <>
-        <span aria-hidden="true" className={isNodeOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
+        <span
+          aria-hidden="true"
+          className={isNodeOffline || isArchivedProjectGroup ? 'shrink-0 opacity-75 saturate-50' : 'shrink-0'}
+        >
           <PokemonAvatar
             taskId={session.taskId}
             nodeId={session.nodeId}
@@ -1465,6 +1469,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             size="lg"
             boxClassName="h-9 w-9"
             status={isArchivedProjectGroup ? null : isNodeOffline ? 'offline' : session.status}
+            dimOffline={isNodeOffline || isArchivedProjectGroup}
           />
         </span>
 
@@ -1483,7 +1488,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               {easterEggTitle && (
                 <span
                   data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                  className="shrink-0 text-[10px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                  className="shrink-0 text-[10px] font-medium leading-none text-[var(--gba-gold-text,#975800)]"
                 >
                   {easterEggTitle}
                 </span>
@@ -1493,10 +1498,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               <span
                 data-testid={`member-level-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
                 data-max-level={isMaxLevel ? 'true' : 'false'}
-                className={`shrink-0 text-[11px] font-normal tabular-nums leading-none ${
+                className={`shrink-0 text-[11px] tabular-nums leading-none ${
                   isMaxLevel
-                    ? 'text-amber-500 dark:text-amber-400'
-                    : 'text-muted-foreground/65'
+                    ? 'font-semibold text-[var(--gba-gold-text,#975800)]'
+                    : 'font-normal text-muted-foreground'
                 }`}
               >
                 Lv.{level}
@@ -1508,7 +1513,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               {isPm && (
                 <span
                   data-testid={`project-member-pm-badge-${session.agentId || session.taskId}`}
-                  className="shrink-0 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-amber-700 [clip-path:var(--gba-cut-sm)] dark:bg-amber-400/15 dark:text-amber-300"
+                  className="shrink-0 border border-[#E6CFA0] bg-[#FFF4D8] px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-[var(--gba-gold-text,#975800)] [clip-path:var(--gba-cut-sm)] dark:border-transparent dark:bg-[#FFD16A]/15"
                 >
                   PM
                 </span>
@@ -1517,8 +1522,8 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 <span
                   className={`min-w-0 truncate text-[11px] leading-tight ${
                     effectiveStatus === 'busy' && !isArchivedProjectGroup
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-muted-foreground/70'
+                      ? 'text-[var(--gba-green,#007A52)] dark:text-emerald-400'
+                      : 'text-muted-foreground'
                   }`}
                 >
                   {subtitleParts.join(' · ')}

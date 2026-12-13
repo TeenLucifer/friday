@@ -339,12 +339,12 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
   return (
     <div
       data-testid="mobile-chat-info-view"
-      className="flex h-full w-full flex-col overflow-hidden bg-[#F4F5F7] text-[#111827] dark:bg-[#0D0F14] dark:text-[#F3F4F6]"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)] text-foreground"
     >
       {/* Topbar */}
       <header
         data-testid="mobile-chat-info-topbar"
-        className="shrink-0 bg-[#FFFFFF] dark:bg-[#171B24]"
+        className="shrink-0 border-b border-[var(--surface-divider)] bg-[var(--surface-card)] dark:border-transparent"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center justify-between px-1">
@@ -353,7 +353,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
             data-testid="mobile-chat-info-back"
             aria-label="返回"
             onClick={onBack}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#111827] active:bg-black/[0.06] dark:text-[#F3F4F6] dark:active:bg-white/[0.08]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-foreground active:bg-[var(--surface-hover)]"
           >
             <ChevronLeft className="h-6 w-6" />
           </button>
@@ -378,7 +378,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
         <section
           aria-label="聊天成员"
           data-testid="mobile-chat-info-members-card"
-          className="friday-gba-card bg-[#FFFFFF] px-3.5 pb-3.5 pt-4 dark:bg-[#171B24]"
+          className="friday-gba-card bg-[var(--surface-card)] px-3.5 pb-3.5 pt-4"
         >
           {memberGridItems.length > 0 ? (
             <div
@@ -396,7 +396,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                     onClick={() => void handleMemberTap(member)}
                     className="flex min-w-0 flex-col items-center gap-1.5 py-1 transition-opacity [clip-path:var(--gba-cut)] active:opacity-70 disabled:opacity-60"
                   >
-                    <span className="friday-gba-card relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-[#F4F5F7] dark:bg-[#1D222E]">
+                    <span className="friday-gba-card relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-[var(--surface-chat)] dark:bg-[var(--surface-hover)]">
                       <PokemonAvatar
                         taskId={member.isOwner ? COORDINATOR_TASK_ID : member.taskId}
                         nodeId={member.nodeId}
@@ -406,12 +406,12 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                         size="lg"
                       />
                       {isBusyStarting && (
-                        <span className="absolute inset-0 flex items-center justify-center bg-black/40 text-white">
+                        <span className="absolute inset-0 flex items-center justify-center bg-[var(--surface-scrim)] text-white">
                           <PixelBusyMatrix className="h-4 w-4" />
                         </span>
                       )}
                     </span>
-                    <span className="w-full truncate text-center text-[12px] leading-tight text-[#7C8598]">
+                    <span className="w-full truncate text-center text-[12px] leading-tight text-muted-foreground">
                       {member.displayName}
                     </span>
                   </button>
@@ -419,7 +419,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
               })}
             </div>
           ) : (
-            <div className="py-4 text-center text-[13px] text-[#7C8598]">暂无成员</div>
+            <div className="py-4 text-center text-[13px] text-muted-foreground">暂无成员</div>
           )}
 
           {dmError && (
@@ -438,20 +438,20 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
         <section
           aria-label="聊天功能"
           data-testid="mobile-chat-info-actions-card"
-          className="friday-gba-card mt-3.5 overflow-hidden bg-[#FFFFFF] dark:bg-[#171B24]"
+          className="friday-gba-card mt-3.5 overflow-hidden bg-[var(--surface-card)]"
         >
           {/* Row 1: Search chat history */}
           <button
             type="button"
             data-testid="mobile-info-search-row"
             onClick={() => onOpenSearch(channelId)}
-            className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05]"
+            className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-[var(--surface-hover)]"
           >
             <span className="min-w-0 flex-1 text-[15px] font-medium">查找聊天记录</span>
-            <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+            <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
           </button>
 
-          <div className="mx-4 h-px bg-black/[0.04] dark:bg-white/[0.05]" />
+          <div className="mx-4 h-px bg-[var(--surface-divider)]" />
 
           {/* Row 2: Chat files (expandable read-only file list) */}
           <button
@@ -459,32 +459,32 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
             data-testid="mobile-info-files-row"
             aria-expanded={filesExpanded}
             onClick={() => setFilesExpanded((prev) => !prev)}
-            className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05]"
+            className="flex min-h-[52px] w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-[var(--surface-hover)]"
           >
             <span className="min-w-0 flex-1 text-[15px] font-medium">
               聊天文件{chatFiles.length > 0 ? ` (${chatFiles.length})` : ''}
             </span>
             {loadingFiles && chatFiles.length === 0 ? (
-              <PixelBusyMatrix className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+              <PixelBusyMatrix className="h-4 w-4 shrink-0 text-muted-foreground" />
             ) : filesExpanded ? (
-              <ChevronDown className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+              <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
             ) : (
-              <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+              <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
             )}
           </button>
 
           {filesExpanded && (
             <div
               data-testid="mobile-info-files-list"
-              className="bg-[#F9FAFB] px-3 pb-3 pt-1 dark:bg-[#131720]"
+              className="bg-[var(--surface-chat)] px-3 pb-3 pt-1"
             >
               {loadingFiles && chatFiles.length === 0 ? (
-                <div className="flex items-center justify-center gap-1.5 py-4 text-[13px] text-[#7C8598]">
+                <div className="flex items-center justify-center gap-1.5 py-4 text-[13px] text-muted-foreground">
                   <PixelBusyMatrix className="h-4 w-4" />
                   <span>加载中…</span>
                 </div>
               ) : chatFiles.length === 0 ? (
-                <div className="py-4 text-center text-[13px] text-[#7C8598]">
+                <div className="py-4 text-center text-[13px] text-muted-foreground">
                   暂无文件
                 </div>
               ) : (
@@ -502,19 +502,19 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                           channelId,
                         })
                       }
-                      className="flex min-h-[48px] w-full items-center gap-2.5 bg-[#FFFFFF] px-3 py-2 text-left transition-colors [clip-path:var(--gba-cut)] active:bg-[#ECEFF4] dark:bg-[#1D222E] dark:active:bg-[#252B3B]"
+                      className="flex min-h-[48px] w-full items-center gap-2.5 bg-[var(--surface-peer-bubble)] px-3 py-2 text-left transition-colors [clip-path:var(--gba-cut)] active:bg-[var(--surface-hover)]"
                     >
                       {isCodeFile(file.title) ? (
-                        <FileCode2 className="h-4 w-4 shrink-0 text-[#60A5FA]" />
+                        <FileCode2 className="h-4 w-4 shrink-0 text-[var(--gba-blue)]" />
                       ) : (
-                        <FileText className="h-4 w-4 shrink-0 text-[#60A5FA]" />
+                        <FileText className="h-4 w-4 shrink-0 text-[var(--gba-blue)]" />
                       )}
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[14px] font-medium text-[#111827] dark:text-[#E5E7EB]">
+                        <div className="truncate text-[14px] font-medium text-foreground">
                           {file.title}
                         </div>
                       </div>
-                      <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+                      <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
                     </button>
                   ))}
                 </div>
@@ -525,7 +525,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
           {/* Row 3: Pin DM channel toggle (1v1 DMs only) */}
           {!isGroupChannel && (
             <>
-              <div className="mx-4 h-px bg-black/[0.04] dark:bg-white/[0.05]" />
+              <div className="mx-4 h-px bg-[var(--surface-divider)]" />
               <div className="flex min-h-[52px] items-center justify-between gap-3 px-4 py-3">
                 <div className="flex items-center gap-3">
                   <span className="text-[15px] font-medium">置顶会话</span>
@@ -537,7 +537,7 @@ export const MobileChatInfoView = memo(function MobileChatInfoView({
                   data-testid="mobile-info-pin-toggle"
                   onClick={() => togglePin(channelId)}
                   className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
-                    isDmPinned ? 'bg-[#2563EB]' : 'bg-black/15 dark:bg-white/15'
+                    isDmPinned ? 'bg-primary' : 'bg-[var(--gba-slot)]'
                   }`}
                 >
                   <span

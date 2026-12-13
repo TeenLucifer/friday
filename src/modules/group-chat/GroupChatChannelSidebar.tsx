@@ -1348,7 +1348,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 {channel.autoWakePausedAt && (
                   <span
                     data-testid={`chat-channel-paused-badge-${channel.id}`}
-                    className="shrink-0 bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 [clip-path:var(--gba-cut-sm)] dark:text-amber-300"
+                    className="shrink-0 bg-[#FFF4D8] px-1 py-0.5 text-[9px] font-medium leading-none text-[var(--gba-gold-text,#975800)] [clip-path:var(--gba-cut-sm)] dark:bg-[#FFD16A]/15"
                   >
                     已暂停
                   </span>
@@ -1805,7 +1805,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               {oversightPausedCount > 0 && (
                 <span
                   data-testid="chat-oversight-paused-indicator"
-                  className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
+                  className="shrink-0 rounded bg-[#FFF4D8] px-1 py-0.5 text-[9px] font-medium leading-none text-[var(--gba-gold-text,#975800)] dark:bg-[#FFD16A]/15"
                 >
                   已暂停 {oversightPausedCount}
                 </span>

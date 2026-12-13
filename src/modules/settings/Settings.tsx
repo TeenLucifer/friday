@@ -77,7 +77,8 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
 
   return (
     <div
-      className="modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center bg-black/55 backdrop-blur-[2px] md:p-0"
+      data-friday-scrim="true"
+      className="modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center bg-[var(--surface-scrim)] backdrop-blur-[2px] md:p-0"
       onMouseDown={handleBackdropMouseDown}
       onClick={handleBackdropClick}
     >
@@ -86,9 +87,9 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
         aria-modal="true"
         aria-label={t('title')}
         data-testid="settings-modal-dialog"
-        className="friday-gba-modal friday-gba-step-enter flex h-full w-full flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl md:h-[640px] md:max-h-[calc(100vh-32px)] md:w-[820px] md:max-w-[calc(100vw-32px)]"
+        className="friday-gba-modal friday-gba-step-enter flex h-full w-full flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-card)] dark:bg-[var(--surface-sidebar)] dark:shadow-2xl md:h-[640px] md:max-h-[calc(100vh-32px)] md:w-[820px] md:max-w-[calc(100vw-32px)]"
       >
-        <div className="flex h-[58px] flex-shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-[26px]">
+        <div className="flex h-[58px] flex-shrink-0 items-center justify-between border-b border-[var(--surface-divider)] bg-[#F6F9FC] px-[26px] dark:border-[var(--surface-hairline)] dark:bg-[var(--surface-sidebar)]">
           <h2 className="text-[18px] font-semibold text-foreground">{t('title')}</h2>
           <Button
             variant="ghost"
@@ -103,7 +104,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
 
         <SettingsSidebar activeTab={activeTab} onChange={setActiveTab} showFooter={false} />
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--surface-chat)]">
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--surface-card)] dark:bg-[var(--surface-chat)]">
           <div
             key={activeTab}
             data-testid="settings-modal-content"
@@ -149,7 +150,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
 
         <div
           data-testid="settings-footer-version"
-          className="flex-shrink-0 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-[26px] py-2.5 text-[12px] text-muted-foreground/85"
+          className="flex-shrink-0 border-t border-[var(--surface-divider)] bg-[#F6F9FC] px-[26px] py-2.5 text-[12px] text-muted-foreground dark:border-[var(--surface-hairline)] dark:bg-[var(--surface-sidebar)] dark:text-muted-foreground/85"
         >
           {APP_VERSION ? `FRIDAY ${APP_VERSION}` : 'FRIDAY'} · AGPL-3.0-or-later
         </div>

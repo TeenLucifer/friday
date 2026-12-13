@@ -49,52 +49,68 @@
 
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 222 47% 11%;
-    --card: 225 25% 96.9%;
-    --card-foreground: 222 47% 11%;
+    --background: 214 39% 97%;
+    --foreground: 215 48% 18%;
+    --card: 0 0% 100%;
+    --card-foreground: 215 48% 18%;
     --popover: 0 0% 100%;
-    --popover-foreground: 222 47% 11%;
-    --primary: 221 83% 53%;
+    --popover-foreground: 215 48% 18%;
+    --primary: 218 71% 49%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 216 24% 95.5%;
-    --secondary-foreground: 222 35% 18%;
-    --muted: 216 24% 95.5%;
-    --muted-foreground: 220 9% 46%;
-    --accent: 216 25% 92.5%;
-    --accent-foreground: 222 35% 18%;
+    --secondary: 214 45% 94%;
+    --secondary-foreground: 215 48% 18%;
+    --muted: 214 45% 94%;
+    --muted-foreground: 214 20% 40%;
+    --accent: 214 45% 93%;
+    --accent-foreground: 215 48% 18%;
     --destructive: 0 84% 58%;
     --destructive-foreground: 0 0% 100%;
-    --border: 220 14% 90%;
-    --input: 220 14% 89%;
-    --ring: 221 83% 53%;
+    --border: 214 37% 88%;
+    --input: 214 35% 86%;
+    --ring: 218 71% 49%;
     --radius: 0.5rem;
 
-    /* FRIDAY v3.4.0 three-tier soft grayscale tokens (Light) */
-    --surface-rail: #ECEEF2;
-    --surface-sidebar: #F5F6F9;
-    --surface-chat: #FFFFFF;
-    --surface-bubble: #F2F4F7;
-    --surface-hover: #E9ECF2;
-    --surface-active: #E5E9F0;
-    --surface-pinned: #EEF1F6;
-    --surface-hairline: rgba(15, 23, 42, 0.09);
+    /* FRIDAY v3.4.4 Light Mode — Plan A 清蓝柔白 unified surface tokens */
+    --surface-rail: #EAF0F7;
+    --surface-sidebar: #FAFCFF;
+    --surface-chat: #F3F6FA;
+    --surface-card: #FFFFFF;
+    --surface-bubble: #FFFFFF;
+    --surface-peer-bubble: #FFFFFF;
+    --surface-self-bubble: #DDEBFF;
+    --surface-hover: #EAF0F7;
+    --surface-active: #DFEDFF;
+    --surface-pinned: #EDF3FA;
+    --surface-hairline: #D1DCE9;
+    --surface-divider: #D4DEEB;
+    --surface-scrim: rgba(15, 23, 42, 0.32);
+    --surface-scrim-media: rgba(0, 0, 0, 0.85);
+    --text-placeholder: #586A80;
 
-    /* FRIDAY v3.4.2 GBA unified design tokens (Light — 15/16 baseline) */
-    --gba-brand: #2563EB;
-    --gba-blue: #1C56CF;
-    --gba-bright: #2476D4;
-    --gba-rim: #80C7FF;
-    --gba-edge: #90BCF2;
-    --gba-gold: #905800;
-    --gba-green: #007B56;
+    /* FRIDAY v3.4.4 GBA unified design tokens (Light — Plan A) */
+    --gba-brand: #2465D5;
+    --gba-blue: #2055AC;
+    --gba-bright: #77A7D9;
+    --gba-rim: #9ABAE0;
+    --gba-edge: #B6CCE6;
+    --gba-border-idle: #B6CCE6;
+    --gba-border-focus: #2465D5;
+    --gba-gold: #975800;
+    --gba-gold-text: #975800;
+    --gba-gold-fill: #F0AE25;
+    --gba-gold-pin: #EBA722;
+    --gba-gold-cursor: #B87000;
+    --gba-green: #007A52;
     --gba-red: #BF2926;
-    --gba-cta: #E4EDFF;
-    --gba-warm: color-mix(in srgb, #905800 10%, #F2F4F7);
-    --gba-slot: #C4CCD7;
-    --gba-exp-shell: #E3E8EF;
-    --gba-exp-track: #C4CCD7;
-    --gba-exp-divider: rgba(15, 23, 42, 0.18);
+    --gba-cta: #DFEDFF;
+    --gba-warm: #FFF4D8;
+    --gba-stage-base: #EAF4FF;
+    --gba-stage-stripe: #DAEBFC;
+    --gba-band-bg: #EAF4FF;
+    --gba-slot: #D1DCE9;
+    --gba-exp-shell: #EDF3FA;
+    --gba-exp-track: #D4DEEB;
+    --gba-exp-divider: rgba(24, 42, 68, 0.16);
     --gba-cut: polygon(
       0 4px, 2px 4px, 2px 2px, 4px 2px, 4px 0,
       calc(100% - 4px) 0, calc(100% - 4px) 2px, calc(100% - 2px) 2px, calc(100% - 2px) 4px, 100% 4px,
@@ -156,27 +172,43 @@
     --input: 225 10% 18%;
     --ring: 221 83% 58%;
 
-    /* FRIDAY v3.4.0 three-tier soft grayscale tokens (Dark) */
+    /* FRIDAY v3.4.0 three-tier soft grayscale tokens (Dark — unchanged baseline) */
     --surface-rail: #0F1013;
     --surface-sidebar: #15171B;
     --surface-chat: #111215;
+    --surface-card: #1E2026;
     --surface-bubble: #1E2026;
+    --surface-peer-bubble: #1E2026;
+    --surface-self-bubble: hsl(var(--primary) / 0.15);
     --surface-hover: #1C1E24;
     --surface-active: #22252C;
     --surface-pinned: #191B21;
     --surface-hairline: rgba(255, 255, 255, 0.08);
+    --surface-divider: rgba(255, 255, 255, 0.08);
+    --surface-scrim: rgba(0, 0, 0, 0.55);
+    --surface-scrim-media: rgba(0, 0, 0, 0.85);
+    --text-placeholder: hsl(220 9% 58% / 0.85);
 
-    /* FRIDAY v3.4.2 GBA unified design tokens (Dark — 15/16 baseline) */
+    /* FRIDAY v3.4.2 GBA unified design tokens (Dark — unchanged baseline) */
     --gba-brand: #2563EB;
     --gba-blue: #7FB5FF;
     --gba-bright: #60C4FF;
     --gba-rim: #2074C6;
     --gba-edge: #235897;
+    --gba-border-idle: #235897;
+    --gba-border-focus: #2563EB;
     --gba-gold: #FFD16A;
+    --gba-gold-text: #FFD16A;
+    --gba-gold-fill: #FFD16A;
+    --gba-gold-pin: #FFD16A;
+    --gba-gold-cursor: #FFD16A;
     --gba-green: #34D399;
     --gba-red: #FF887F;
     --gba-cta: rgba(37, 99, 235, 0.16);
     --gba-warm: color-mix(in srgb, #FFD16A 10%, #1E2026);
+    --gba-stage-base: #141923;
+    --gba-stage-stripe: #1B2332;
+    --gba-band-bg: rgba(37, 99, 235, 0.14);
     --gba-slot: #31343D;
     --gba-exp-shell: #101217;
     --gba-exp-track: #495462;
@@ -231,12 +263,23 @@
   /* Match mobile shell & composer canvas seamlessly so iOS standalone overscroll/home-indicator never reveals a mismatched seam. */
   html.friday-mobile-shell,
   html.friday-mobile-shell body {
-    background-color: #F4F5F7;
+    background-color: #F3F6FA;
   }
 
   html.dark.friday-mobile-shell,
   html.dark.friday-mobile-shell body {
     background-color: #0D0F14;
+  }
+
+  /* Preserve v3.4.3 dark mobile palette exactly when mobile-chat views consume shared semantic tokens */
+  html.dark.friday-mobile-shell {
+    --surface-chat: #0D0F14;
+    --surface-sidebar: #171B24;
+    --surface-card: #171B24;
+    --surface-peer-bubble: #1D222E;
+    --surface-hover: #1D222E;
+    --surface-active: #252B3B;
+    --surface-pinned: #121620;
   }
 
   /* Root element fills viewport cleanly; individual headers/footers own their own safe-area-inset-* padding. */
@@ -447,13 +490,13 @@
 
   /* Accessible token-driven placeholder contrast across light & dark modes */
   textarea::placeholder {
-    color: hsl(var(--muted-foreground) / 0.78);
+    color: var(--text-placeholder);
     opacity: 1;
   }
 
   .dark textarea::placeholder {
-    color: hsl(var(--muted-foreground) / 0.85);
-    -webkit-text-fill-color: hsl(var(--muted-foreground) / 0.85);
+    color: var(--text-placeholder);
+    -webkit-text-fill-color: var(--text-placeholder);
     opacity: 1;
   }
 }
@@ -535,20 +578,9 @@
     opacity: 1 !important;
   }
 
-  /* Only disable hover states for interactive elements, not containers */
-  button:hover,
-  [role="button"]:hover,
-  .cursor-pointer:hover,
-  a:hover,
-  .hover\:bg-gray-50:hover,
-  .hover\:bg-gray-100:hover,
-  .hover\:text-gray-900:hover,
-  .hover\:opacity-100:hover {
-    background-color: inherit !important;
-    color: inherit !important;
-    opacity: inherit !important;
-    transform: inherit !important;
-  }
+  /* NOTE: Do NOT force `button:hover { background-color: inherit !important; color: inherit !important; }`
+   * on touch devices — touch browsers keep sticky `:hover` after tap, which wipes active toggle pills
+   * (e.g. `[aria-pressed="true"]` with `bg-primary text-primary-foreground`) to transparent. */
 
   /* Force buttons to be immediately clickable */
   button,
@@ -839,7 +871,12 @@
     html:not([data-reduced-motion='false']) .friday-gba-page-enter,
     html:not([data-reduced-motion='false']) .friday-gba-drawer-bottom,
     html:not([data-reduced-motion='false']) .friday-gba-drawer-right,
-    html:not([data-reduced-motion='false']) .friday-gba-exp-fill {
+    html:not([data-reduced-motion='false']) .friday-gba-exp-fill,
+    html:not([data-reduced-motion='false']) .friday-pixel-perch-busy,
+    html:not([data-reduced-motion='false']) .friday-pixel-dot-0,
+    html:not([data-reduced-motion='false']) .friday-pixel-dot-1,
+    html:not([data-reduced-motion='false']) .friday-pixel-dot-2,
+    html:not([data-reduced-motion='false']) .friday-pixel-dot-3 {
       animation: none !important;
       transition: none !important;
     }
@@ -856,7 +893,12 @@
   html.friday-reduced-motion .friday-gba-page-enter,
   html.friday-reduced-motion .friday-gba-drawer-bottom,
   html.friday-reduced-motion .friday-gba-drawer-right,
-  html.friday-reduced-motion .friday-gba-exp-fill {
+  html.friday-reduced-motion .friday-gba-exp-fill,
+  html.friday-reduced-motion .friday-pixel-perch-busy,
+  html.friday-reduced-motion .friday-pixel-dot-0,
+  html.friday-reduced-motion .friday-pixel-dot-1,
+  html.friday-reduced-motion .friday-pixel-dot-2,
+  html.friday-reduced-motion .friday-pixel-dot-3 {
     animation: none !important;
     transition: none !important;
   }
@@ -925,28 +967,46 @@
       clip-path: inset(0);
     }
   }
+}
 
+/* FRIDAY v3.4.4 Shared GBA Visual Grammar (in @layer components so Tailwind utilities like bg-* cleanly override) */
+@layer components {
   /* L1: Emerald side-ear dialogue composer frame */
   .friday-gba-dialogue {
     position: relative;
-    background-color: var(--surface-bubble);
-    border-top: 2px solid var(--gba-edge);
-    border-bottom: 2px solid var(--gba-edge);
+    background-color: var(--surface-card);
+    border-top: 2px solid var(--gba-border-idle);
+    border-bottom: 2px solid var(--gba-border-idle);
     border-left: 7px solid var(--gba-rim);
     border-right: 7px solid var(--gba-rim);
     box-shadow:
       inset 0 0 0 1px var(--gba-bright),
-      0 2px 10px rgba(0, 0, 0, 0.08);
+      0 2px 10px rgba(15, 23, 42, 0.06);
     transition: border-color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
   }
 
-  .dark .friday-gba-dialogue {
+  :where(.dark) .friday-gba-dialogue {
+    background-color: var(--surface-bubble);
+    border-top-color: var(--gba-edge);
+    border-bottom-color: var(--gba-edge);
+    border-left-color: var(--gba-rim);
+    border-right-color: var(--gba-rim);
     box-shadow:
       inset 0 0 0 1px var(--gba-edge),
       0 4px 14px rgba(0, 0, 0, 0.36);
   }
 
   .friday-gba-dialogue:focus-within {
+    border-top-color: var(--gba-border-focus);
+    border-bottom-color: var(--gba-border-focus);
+    border-left-color: var(--gba-border-focus);
+    border-right-color: var(--gba-border-focus);
+    box-shadow:
+      inset 0 0 0 1px var(--gba-bright),
+      0 0 0 1px var(--gba-border-idle);
+  }
+
+  :where(.dark) .friday-gba-dialogue:focus-within {
     border-top-color: var(--gba-brand);
     border-bottom-color: var(--gba-brand);
     border-left-color: var(--gba-brand);
@@ -958,8 +1018,8 @@
 
   .friday-gba-dialogue[data-dimmed='true'] {
     opacity: 0.72;
-    border-left-color: var(--gba-edge);
-    border-right-color: var(--gba-edge);
+    border-left-color: var(--gba-border-idle);
+    border-right-color: var(--gba-border-idle);
   }
 
   /* Compact side ears for 390px mobile viewport */
@@ -971,13 +1031,22 @@
   /* L2: Emerald 4-corner-pin double-line selection menu */
   .friday-gba-menu {
     position: relative;
+    background-color: var(--surface-card);
+    border: 2px solid #487FC0;
+    box-shadow:
+      inset 0 0 0 2px #ACCDED,
+      inset 0 0 0 3px #77A7D9,
+      0 10px 24px rgba(15, 23, 42, 0.12);
+    border-radius: 2px;
+  }
+
+  :where(.dark) .friday-gba-menu {
     background-color: var(--surface-sidebar);
     border: 2px solid var(--gba-edge);
     box-shadow:
       inset 0 0 0 2px var(--gba-bright),
       inset 0 0 0 3px var(--gba-edge),
       0 10px 24px rgba(0, 0, 0, 0.24);
-    border-radius: 2px;
   }
 
   .friday-gba-menu::before,
@@ -990,8 +1059,8 @@
     pointer-events: none;
     z-index: 2;
     background-image:
-      linear-gradient(var(--gba-gold), var(--gba-gold)),
-      linear-gradient(var(--gba-gold), var(--gba-gold));
+      linear-gradient(var(--gba-gold-pin), var(--gba-gold-pin)),
+      linear-gradient(var(--gba-gold-pin), var(--gba-gold-pin));
     background-size: 4px 4px, 4px 4px;
     background-position: left center, right center;
     background-repeat: no-repeat;
@@ -1011,7 +1080,7 @@
     width: 6px;
     height: 10px;
     flex-shrink: 0;
-    background-color: var(--gba-gold);
+    background-color: var(--gba-gold-cursor);
     clip-path: polygon(
       0 0, 2px 0, 2px 2px, 4px 2px, 4px 4px, 6px 4px,
       6px 6px, 4px 6px, 4px 8px, 2px 8px, 2px 10px, 0 10px
@@ -1021,21 +1090,28 @@
 
   /* L3: 2px stepped pixel-cut card */
   .friday-gba-card {
-    background-color: var(--surface-bubble);
+    background-color: var(--surface-card);
     clip-path: var(--gba-cut);
     box-shadow: inset 0 0 0 1px var(--surface-hairline);
   }
 
   .friday-gba-card[data-selected='true'] {
     background-color: var(--gba-cta);
-    box-shadow: inset 0 0 0 1.5px var(--gba-gold);
+    box-shadow: inset 0 0 0 1.5px var(--gba-gold-fill);
   }
 
   /* L3: Modal container with 2px pixel cut + top 3px primary cobalt blue bar */
   .friday-gba-modal {
-    background-color: var(--surface-sidebar);
+    background-color: var(--surface-card);
     border-top: 3px solid var(--gba-brand);
     clip-path: var(--gba-cut);
+    box-shadow:
+      inset 0 0 0 1px var(--surface-hairline),
+      0 14px 36px rgba(15, 23, 42, 0.14);
+  }
+
+  :where(.dark) .friday-gba-modal {
+    background-color: var(--surface-sidebar);
     box-shadow:
       inset 0 0 0 1px var(--surface-hairline),
       0 18px 42px rgba(0, 0, 0, 0.38);
@@ -1049,8 +1125,10 @@
     font-weight: 500;
   }
 
-  .friday-gba-btn-primary:hover:not(:disabled) {
-    filter: brightness(1.08);
+  @media (hover: hover) {
+    .friday-gba-btn-primary:hover:not(:disabled) {
+      filter: brightness(1.08);
+    }
   }
 
   .friday-gba-btn-primary:active:not(:disabled) {
@@ -1058,31 +1136,55 @@
   }
 
   .friday-gba-btn-secondary {
-    background-color: var(--surface-active);
+    background-color: var(--surface-hover);
     color: hsl(var(--foreground));
     clip-path: var(--gba-cut-sm);
     box-shadow: inset 0 0 0 1px var(--surface-hairline);
   }
 
-  .friday-gba-btn-secondary:hover:not(:disabled) {
-    background-color: var(--surface-hover);
+  :where(.dark) .friday-gba-btn-secondary {
+    background-color: var(--surface-active);
+  }
+
+  @media (hover: hover) {
+    .friday-gba-btn-secondary:where(:hover:not(:disabled):not([aria-pressed='true'])) {
+      background-color: var(--surface-active);
+    }
+
+    :where(.dark) .friday-gba-btn-secondary:where(:hover:not(:disabled):not([aria-pressed='true'])) {
+      background-color: var(--surface-hover);
+    }
   }
 
   .friday-gba-btn-secondary:active:not(:disabled) {
     transform: translateY(1px);
   }
 
-  /* Unified GBA pixel-cut text input with crisp cobalt focus border */
+  /* Unified GBA pixel-cut text input / select trigger with crisp cobalt focus border */
   .friday-gba-input {
-    background-color: var(--surface-bubble);
+    background-color: #F8FAFD;
     clip-path: var(--gba-cut-sm);
-    box-shadow: inset 0 0 0 1px var(--surface-hairline);
+    box-shadow: inset 0 0 0 1px #CBD6E6;
     border: 0;
   }
 
+  :where(.dark) .friday-gba-input {
+    background-color: var(--surface-bubble);
+    box-shadow: inset 0 0 0 1px var(--surface-hairline);
+  }
+
   .friday-gba-input:focus,
-  .friday-gba-input:focus-within {
+  .friday-gba-input:focus-within,
+  .friday-gba-input[aria-expanded='true'] {
     outline: none;
+    background-color: var(--surface-card);
+    box-shadow: inset 0 0 0 1.5px var(--gba-border-focus);
+  }
+
+  :where(.dark) .friday-gba-input:focus,
+  :where(.dark) .friday-gba-input:focus-within,
+  :where(.dark) .friday-gba-input[aria-expanded='true'] {
+    background-color: var(--surface-bubble);
     box-shadow: inset 0 0 0 1.5px var(--gba-blue);
   }
 
@@ -1151,6 +1253,10 @@
   }
 
   .friday-rail-entry:hover:not([data-active='true'])::before {
+    background-color: #DCE7F5;
+  }
+
+  :where(.dark) .friday-rail-entry:hover:not([data-active='true'])::before {
     background-color: var(--surface-hover);
   }
 
@@ -1166,14 +1272,25 @@
     transform: translateY(-50%);
     width: 5px;
     height: 10px;
-    background-color: var(--gba-gold);
+    background-color: var(--gba-gold-cursor);
     clip-path: polygon(
       0 0, 2px 0, 2px 2px, 4px 2px, 4px 4px, 5px 4px,
       5px 6px, 4px 6px, 4px 8px, 2px 8px, 2px 10px, 0 10px
     );
   }
 
-  .friday-rail-entry:not([data-active='true']):not(:hover) svg[data-rail-glyph='true'] {
+  :where(.dark) .friday-rail-entry:not([data-active='true']):not(:hover) svg[data-rail-glyph='true'] {
     filter: saturate(0.84);
+  }
+
+  /* Prevent nested or stacked modal scrims (including #root inline modal -> body portal modal) from double-darkening or double-blurring */
+  [data-friday-scrim='true'] [data-friday-scrim='true'],
+  [data-friday-scrim='true'] ~ [data-friday-scrim='true'],
+  [data-friday-scrim='true'] ~ * [data-friday-scrim='true'],
+  body > :has([data-friday-scrim='true']) ~ [data-friday-scrim='true'],
+  body > :has([data-friday-scrim='true']) ~ * [data-friday-scrim='true'] {
+    background-color: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 }

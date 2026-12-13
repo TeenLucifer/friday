@@ -451,7 +451,7 @@ export function NodeManagerContent({
                       data-testid={`discovered-peer-${peer.peerId}`}
                       className="friday-gba-card flex items-center gap-2.5 bg-emerald-500/10 px-3 py-2.5"
                     >
-                      <span className="font-pixel shrink-0 bg-amber-500/15 px-1.5 py-0.5 text-[10px] uppercase leading-none text-amber-600 dark:text-amber-300">
+                      <span className="font-pixel shrink-0 bg-[var(--gba-warm)] px-1.5 py-0.5 text-[10px] uppercase leading-none text-[var(--gba-gold-text)]">
                         {platformBadge}
                       </span>
                       <div className="min-w-0 flex-1">
@@ -606,8 +606,9 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
   const modalContent = (
     <div
       data-escape-layer
+      data-friday-scrim="true"
       data-testid="node-manager-modal-backdrop"
-      className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[2px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -616,9 +617,9 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
         role="dialog"
         aria-modal="true"
         aria-label="管理远程机器"
-        className="friday-gba-modal friday-gba-step-enter flex h-[min(560px,85vh)] w-full max-w-lg flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter flex h-[min(560px,85vh)] w-full max-w-lg flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-card)] dark:bg-[var(--surface-sidebar)] dark:shadow-2xl"
       >
-        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] bg-[#F6F9FC] px-4 py-3 dark:bg-[var(--surface-sidebar)]">
           <h2 className="text-sm font-semibold text-foreground">管理远程机器</h2>
           <div className="flex items-center gap-1">
             <button

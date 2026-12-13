@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 
 import type { ThemeMode } from '@/shared/types';
@@ -84,8 +84,10 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
   // separate. Persisting from here would also fire on mount — before the stored
   // theme had been fetched — writing this device's system default over the
   // theme the user actually chose on another one.
-  useEffect(() => {
-    const targetThemeColor = isDarkMode ? '#0D0F14' : '#F4F5F7';
+  // Apply dark class synchronously in useLayoutEffect so child useEffects reading
+  // computed CSS variables (e.g. canvas palettes) always observe the updated theme.
+  useLayoutEffect(() => {
+    const targetThemeColor = isDarkMode ? '#0D0F14' : '#F3F6FA';
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
     } else {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { FastForward, Volume2, VolumeX } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
@@ -13,6 +14,7 @@ import {
 import { getPokemonChineseName } from '@/modules/group-chat';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import { isLocalNode, normalizePeerId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import { readEffectiveReducedMotion } from '@/shared/reducedMotion';
 import { PixelCloseIcon } from '@/shared/ui';
 
 export type EvolutionCutsceneStage = 'select' | 'stage1' | 'stage2' | 'stage3' | 'stage4' | 'error';
@@ -431,10 +433,38 @@ function PokemonEvolutionModalInner({
   }, [dispatchEvolveRequest]);
 
   // Run the full 4-stage cutscene timeline once per chosen target (never cancelled by stage transitions).
+  // Under reduced motion, bypass the ~28Hz silhouette strobe, white flash, and typewriter completely.
   useEffect(() => {
     if (activeRunTargetId === null) return undefined;
 
     clearScheduledTimers();
+    if (readEffectiveReducedMotion()) {
+      const staticStage4Message = `恭喜！${snapshot.agentName} 的 ${snapshot.fromName} 进化成了 ${getPokemonDisplayName(activeRunTargetId)}！`;
+      if (autoTrigger && !previewOnly) {
+        // Auto-triggered evolution under reduced motion preserves the full 4.3s B-cancel window
+        // on a calm static Stage 1 frame with full text, then commits once on timeout (no strobe/white flash).
+        setShowingTargetSilhouette(false);
+        setStage('stage1');
+        setTypedLength(stage1Message.length);
+        scheduleTimeout(() => {
+          setShowingTargetSilhouette(true);
+          setStage('stage4');
+          setTypedLength(staticStage4Message.length);
+          void dispatchEvolveRef.current(activeRunTargetId);
+        }, EVOLUTION_STAGE_TIMINGS_MS.stage2End);
+        return clearScheduledTimers;
+      }
+
+      // Manual evolution / preview under reduced motion jumps straight to a calm static Stage 4 reveal.
+      setShowingTargetSilhouette(true);
+      setStage('stage4');
+      setTypedLength(staticStage4Message.length);
+      if (!previewOnly) {
+        void dispatchEvolveRef.current(activeRunTargetId);
+      }
+      return clearScheduledTimers;
+    }
+
     setStage('stage1');
     setShowingTargetSilhouette(false);
     setTypedLength(0);
@@ -490,12 +520,25 @@ function PokemonEvolutionModalInner({
     }, EVOLUTION_STAGE_TIMINGS_MS.stage3End);
 
     return clearScheduledTimers;
-  }, [activeRunTargetId, autoTrigger, clearScheduledTimers, scheduleTimeout]);
+  }, [
+    activeRunTargetId,
+    autoTrigger,
+    clearScheduledTimers,
+    previewOnly,
+    scheduleTimeout,
+    snapshot.agentName,
+    snapshot.fromName,
+    stage1Message.length,
+  ]);
 
-  // Typewriter progression for Stage 1 and Stage 4 RPG dialog text.
+  // Typewriter progression for Stage 1 and Stage 4 RPG dialog text (instant full copy in reduced motion).
   useEffect(() => {
     if (stage !== 'stage1' && stage !== 'stage4') return undefined;
     const totalLen = activeDialogText.length;
+    if (readEffectiveReducedMotion()) {
+      setTypedLength(totalLen);
+      return undefined;
+    }
     const id = window.setInterval(() => {
       setTypedLength((prev) => {
         if (prev >= totalLen) {
@@ -595,11 +638,15 @@ function PokemonEvolutionModalInner({
 
   const isAnimating = stage === 'stage1' || stage === 'stage2' || stage === 'stage3';
 
-  return (
+  const reducedMotion = readEffectiveReducedMotion();
+
+  const modalContent = (
     <div
       data-escape-layer
+      data-friday-scrim="true"
+      data-reduced-motion={reducedMotion ? 'true' : 'false'}
       data-testid="pokemon-evolution-modal-backdrop"
-      className="fixed inset-0 z-[9900] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[2px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !isAnimating) {
           onClose();
@@ -620,18 +667,18 @@ function PokemonEvolutionModalInner({
         data-evolution-stage={stage}
         data-preview-only={previewOnly ? 'true' : 'false'}
         data-auto-trigger={autoTrigger ? 'true' : 'false'}
-        className="friday-gba-modal friday-gba-step-enter w-full max-w-[460px] overflow-hidden border border-slate-700/80 border-t-[3px] border-t-primary bg-[#141a33] text-slate-100 shadow-2xl"
+        className="friday-gba-modal friday-gba-step-enter w-full max-w-[460px] overflow-hidden bg-[var(--surface-card)] text-foreground"
       >
-        {/* GBA Top Cartridge Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[#0d1226] px-4 py-2.5">
+        {/* GBA Top Cartridge Header (light-adaptive shell + standard foreground title) */}
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--surface-divider)] bg-[var(--surface-sidebar)] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-xs font-semibold text-amber-300">
+            <span className="truncate text-xs font-semibold text-foreground">
               {stage === 'select' ? '进化分支' : '伙伴进化'}
             </span>
             {previewOnly && (
               <span
                 data-testid="pokemon-evolution-preview-badge"
-                className="bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200"
+                className="rounded-sm bg-[var(--gba-cta)] px-1.5 py-0.5 text-[10px] font-medium text-[#2055AC] dark:text-[#9CCFFF]"
               >
                 预览模式
               </span>
@@ -646,7 +693,7 @@ function PokemonEvolutionModalInner({
                 aria-label={muted ? '开启 8-bit 音效' : '静音 8-bit 音效'}
                 title={muted ? '开启 8-bit 音效' : '静音 8-bit 音效'}
                 onClick={handleToggleMute}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-slate-800/80 text-slate-300 transition-colors hover:bg-slate-700 hover:text-amber-300"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-sm bg-[var(--surface-active)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
               </button>
@@ -657,7 +704,7 @@ function PokemonEvolutionModalInner({
                 type="button"
                 data-testid="pokemon-evolution-skip-btn"
                 onClick={handleSkipAnimation}
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-slate-800/80 px-2 text-[10px] font-medium text-slate-200 transition-colors hover:bg-slate-700 hover:text-amber-200"
+                className="inline-flex h-6 items-center gap-1 rounded-sm bg-[var(--surface-active)] px-2 text-[10px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
               >
                 <FastForward className="h-3 w-3" />
                 <span>跳过动画</span>
@@ -670,7 +717,7 @@ function PokemonEvolutionModalInner({
                 data-testid="pokemon-evolution-close-btn"
                 aria-label="关闭进化窗口"
                 onClick={stage === 'select' && canCancelAutoEvolution ? handleCancelEvolution : onClose}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-slate-800/80 text-slate-300 transition-colors hover:bg-slate-700 hover:text-white"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-sm bg-[var(--surface-active)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelCloseIcon className="h-3.5 w-3.5" />
               </button>
@@ -680,8 +727,8 @@ function PokemonEvolutionModalInner({
 
         {/* Branch Selector Screen (multi-branch evolutions like Eevee) */}
         {stage === 'select' ? (
-          <div data-testid="pokemon-evolution-branch-selector" className="space-y-3.5 p-4">
-            <div className="flex items-center gap-3 rounded-xl bg-[#0d1430] px-3.5 py-2.5">
+          <div data-testid="pokemon-evolution-branch-selector" className="space-y-3.5 bg-[var(--surface-card)] p-4">
+            <div className="flex items-center gap-3 rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-3.5 py-2.5">
               <img
                 src={`/avatars/pokemon/${snapshot.fromPokemonId}.png`}
                 alt={snapshot.fromName}
@@ -689,12 +736,12 @@ function PokemonEvolutionModalInner({
                 style={{ imageRendering: 'pixelated' }}
               />
               <div className="min-w-0">
-                <div className="text-sm font-semibold text-white">
+                <div className="text-sm font-semibold text-foreground">
                   <span className="truncate">
                     为 {snapshot.agentName} 的 {snapshot.fromName} 选择进化方向
                   </span>
                 </div>
-                <p className="mt-0.5 text-[11px] text-slate-300/85">
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {previewOnly
                     ? '点击任意分支立即预览 GBA 进化演出（不会消耗或变更形态）'
                     : '选择后将立即触发进化并永久进入新形态'}
@@ -711,8 +758,24 @@ function PokemonEvolutionModalInner({
                     type="button"
                     data-testid={`pokemon-evolution-branch-${edge.to}`}
                     onClick={() => handleSelectBranch(edge)}
-                    className="friday-gba-card group flex flex-col items-center gap-1.5 border border-slate-700/70 bg-[#101836] p-3 text-center transition-all hover:border-amber-400 hover:bg-[#1a244f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    className="friday-gba-card group relative flex flex-col items-center gap-1.5 border border-[var(--surface-hairline)] bg-[var(--surface-card)] p-3 text-center transition-all hover:border-[var(--gba-border-focus)] hover:bg-[var(--gba-cta)] focus-visible:border-[var(--gba-border-focus)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-border-focus)]"
                   >
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-1 top-1 h-1 w-1 bg-[var(--gba-gold-fill)] opacity-0 transition-opacity group-focus-visible:opacity-100 group-hover:opacity-100"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-1 top-1 h-1 w-1 bg-[var(--gba-gold-fill)] opacity-0 transition-opacity group-focus-visible:opacity-100 group-hover:opacity-100"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-1 left-1 h-1 w-1 bg-[var(--gba-gold-fill)] opacity-0 transition-opacity group-focus-visible:opacity-100 group-hover:opacity-100"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-1 right-1 h-1 w-1 bg-[var(--gba-gold-fill)] opacity-0 transition-opacity group-focus-visible:opacity-100 group-hover:opacity-100"
+                    />
                     <img
                       src={`/avatars/pokemon/${edge.to}.png`}
                       alt={targetName}
@@ -720,14 +783,14 @@ function PokemonEvolutionModalInner({
                       style={{ imageRendering: 'pixelated' }}
                     />
                     <div className="space-y-0.5">
-                      <div className="text-xs font-semibold text-white group-hover:text-amber-200">
+                      <div className="text-xs font-semibold text-foreground group-hover:text-primary">
                         {targetName}
                       </div>
-                      <div className="font-pixel text-[10px] text-slate-400">
+                      <div className="font-pixel text-[10px] text-muted-foreground">
                         NO.{String(edge.to).padStart(4, '0')}
                       </div>
                     </div>
-                    <span className="bg-amber-400/15 px-2 py-0.5 text-[10px] text-amber-200">
+                    <span className="rounded-sm border border-[#E8D5A8] bg-[#FFF4D8] px-2 py-0.5 text-[10px] font-medium text-[var(--gba-gold-text)] dark:border-[var(--surface-hairline)] dark:bg-[var(--gba-warm)]">
                       LV.{edge.minLevel} · {getEvolutionTriggerLabel(edge.trigger)}
                     </span>
                   </button>
@@ -741,7 +804,7 @@ function PokemonEvolutionModalInner({
                   type="button"
                   data-testid="pokemon-evolution-cancel-btn"
                   onClick={handleCancelEvolution}
-                  className="inline-flex h-7 items-center rounded-lg bg-slate-800/90 px-3 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-700 hover:text-white"
+                  className="friday-gba-btn-secondary inline-flex h-7 items-center px-3 text-xs font-medium"
                 >
                   暂不进化
                 </button>
@@ -749,28 +812,28 @@ function PokemonEvolutionModalInner({
             )}
           </div>
         ) : stage === 'error' ? (
-          <div data-testid="pokemon-evolution-error" className="space-y-4 p-5 text-center">
+          <div data-testid="pokemon-evolution-error" className="space-y-4 bg-[var(--surface-card)] p-5 text-center">
             <img
               src={`/avatars/pokemon/${snapshot.fromPokemonId}.png`}
               alt={snapshot.fromName}
               className="mx-auto h-20 w-20 object-contain opacity-85 [image-rendering:pixelated]"
               style={{ imageRendering: 'pixelated' }}
             />
-            <div className="rounded-xl bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-200">
+            <div className="rounded-sm border border-destructive/25 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
               {apiError || '进化条件暂未满足，请稍后再试'}
             </div>
             <button
               type="button"
               data-testid="pokemon-evolution-error-close-btn"
               onClick={onClose}
-              className="inline-flex h-8 items-center justify-center rounded-lg bg-slate-200 px-4 text-xs font-semibold text-slate-900 hover:bg-white"
+              className="friday-gba-btn-secondary inline-flex h-8 items-center justify-center px-4 text-xs font-semibold"
             >
               关闭
             </button>
           </div>
         ) : (
-          /* 4-Stage GBA Pixel Cutscene Stage + Classic RPG Dialog Box */
-          <div className="p-3.5">
+          /* 4-Stage GBA Pixel Cutscene Stage (230px starry canvas intentionally kept deep dark) + Light-Adaptive RPG Dialog Box */
+          <div className="bg-[var(--surface-card)] p-3.5">
             {/* Deep-Blue Star-Orbit GBA Pixel Stage */}
             <div
               data-testid="pokemon-evolution-stage-canvas"
@@ -790,12 +853,12 @@ function PokemonEvolutionModalInner({
               <div
                 aria-hidden="true"
                 className="pointer-events-none absolute h-44 w-44 rounded-full border border-dashed border-sky-300/25"
-                style={{ animation: 'gba-evo-orbit 18s linear infinite' }}
+                style={{ animation: reducedMotion ? undefined : 'gba-evo-orbit 18s linear infinite' }}
               />
               <div
                 aria-hidden="true"
                 className="pointer-events-none absolute h-64 w-64 rounded-full border border-dotted border-indigo-300/20"
-                style={{ animation: 'gba-evo-orbit 26s linear infinite reverse' }}
+                style={{ animation: reducedMotion ? undefined : 'gba-evo-orbit 26s linear infinite reverse' }}
               />
 
               {/* Background Twinkling Pixel Stars */}
@@ -809,7 +872,9 @@ function PokemonEvolutionModalInner({
                     top: star.top,
                     width: `${star.size}px`,
                     height: `${star.size}px`,
-                    animation: `gba-evo-star-twinkle 1.8s ease-in-out ${star.delay} infinite`,
+                    animation: reducedMotion
+                      ? undefined
+                      : `gba-evo-star-twinkle 1.8s ease-in-out ${star.delay} infinite`,
                   }}
                 />
               ))}
@@ -885,7 +950,9 @@ function PokemonEvolutionModalInner({
                           width: `${star.size}px`,
                           height: `${star.size}px`,
                           transform: `translate(${star.x}px, ${star.y}px)`,
-                          animation: `gba-evo-star-twinkle 1.2s ease-in-out ${star.delay} infinite`,
+                          animation: reducedMotion
+                            ? undefined
+                            : `gba-evo-star-twinkle 1.2s ease-in-out ${star.delay} infinite`,
                         }}
                       />
                     ))}
@@ -902,8 +969,9 @@ function PokemonEvolutionModalInner({
                 className="relative z-10 h-32 w-32 select-none object-contain [image-rendering:pixelated]"
                 style={{
                   imageRendering: 'pixelated',
-                  animation:
-                    stage === 'stage1'
+                  animation: reducedMotion
+                    ? undefined
+                    : stage === 'stage1'
                       ? 'gba-evo-hop 0.75s ease-in-out infinite'
                       : stage === 'stage4'
                         ? 'gba-evo-reveal 0.55s ease-out forwards'
@@ -938,22 +1006,24 @@ function PokemonEvolutionModalInner({
 
             </div>
 
-            {/* Classic GBA RPG Dialog Box (Black Double Border, White Interior, Pixel Caret) */}
+            {/* Classic GBA RPG Dialog Box (Light-Adaptive Crisp Double Border & Pixel Caret) */}
             <div
               data-testid="pokemon-evolution-dialog"
-              className="relative mt-3 min-h-[82px] border-[3px] border-slate-950 bg-slate-50 px-4 py-3 text-slate-900 shadow-[inset_0_0_0_2px_#334155]"
+              className="relative mt-3 min-h-[82px] border-2 border-[var(--gba-border-idle)] bg-[var(--surface-chat)] px-4 py-3 text-foreground shadow-[inset_0_0_0_2px_var(--surface-divider)]"
             >
               <p
                 data-testid="pokemon-evolution-dialog-text"
-                className="pr-4 text-[14px] font-bold leading-relaxed tracking-wide text-slate-900"
+                className="pr-4 text-[14px] font-bold leading-relaxed tracking-wide text-foreground"
               >
                 {visibleDialogText}
               </p>
               {dialogDoneTyping && (
                 <span
                   aria-hidden="true"
-                  className="absolute bottom-2.5 right-3 text-xs font-bold text-rose-600"
-                  style={{ animation: 'gba-evo-caret 0.8s steps(2, start) infinite' }}
+                  className="absolute bottom-2.5 right-3 text-xs font-bold text-destructive"
+                  style={{
+                    animation: reducedMotion ? undefined : 'gba-evo-caret 0.8s steps(2, start) infinite',
+                  }}
                 >
                   ▼
                 </span>
@@ -967,7 +1037,7 @@ function PokemonEvolutionModalInner({
                   type="button"
                   data-testid="pokemon-evolution-cancel-btn"
                   onClick={handleCancelEvolution}
-                  className="friday-gba-btn-secondary inline-flex h-7 items-center border border-slate-600 bg-slate-900/90 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-rose-400/70 hover:text-rose-200"
+                  className="friday-gba-btn-secondary inline-flex h-7 items-center px-2.5 text-[11px] font-medium transition-colors hover:text-destructive"
                 >
                   暂不进化 (B)
                 </button>
@@ -982,7 +1052,7 @@ function PokemonEvolutionModalInner({
                   data-testid="pokemon-evolution-confirm-btn"
                   disabled={apiPending}
                   onClick={onClose}
-                  className="friday-gba-btn-primary inline-flex h-8 items-center justify-center bg-amber-400 px-4 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-300 disabled:opacity-60"
+                  className="friday-gba-btn-primary inline-flex h-8 items-center justify-center px-4 text-xs font-semibold disabled:opacity-60"
                 >
                   <span>{apiPending ? '记录中…' : '太棒了！'}</span>
                 </button>
@@ -993,6 +1063,8 @@ function PokemonEvolutionModalInner({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }
 
 /** Authentic 4-stage Game Boy / GBA pixel Pokémon evolution cutscene modal with optional branch picker & 8-bit chiptune audio. */

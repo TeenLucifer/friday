@@ -312,8 +312,9 @@ export default function AgentSwitchProviderModal({
   const modalContent = (
     <div
       data-escape-layer
+      data-friday-scrim="true"
       data-testid="agent-switch-provider-backdrop"
-      className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !submitting) {
           onClose();
@@ -373,7 +374,7 @@ export default function AgentSwitchProviderModal({
             <div
               role="alert"
               data-testid="switch-provider-node-offline"
-              className="flex items-center gap-2 rounded-xl bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+              className="flex items-center gap-2 rounded-xl bg-[var(--gba-warm)] px-3 py-2 text-xs text-[var(--gba-gold-text)]"
             >
               <WifiOff className="h-3.5 w-3.5 shrink-0" />
               <span>所属节点当前离线，暂不可检测或切换底层引擎。</span>

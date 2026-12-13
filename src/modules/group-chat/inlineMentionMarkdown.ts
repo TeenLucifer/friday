@@ -444,10 +444,10 @@ function buildInlineMentionHastNode(
   isUserBubble: boolean,
 ): HastElementNode {
   const toneClass = badge.isAll
-    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
-    : badge.isUser || isUserBubble
-      ? 'bg-primary/20 text-primary border-primary/30'
-      : 'bg-primary/10 text-primary border-primary/25';
+    ? 'border-[#E6CFA0] bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:border-[#FFD16A]/35 dark:bg-[#FFD16A]/15'
+    : isUserBubble
+      ? 'border-[#B7D3F5] bg-white text-[#2055AC] dark:border-primary/30 dark:bg-primary/20 dark:text-primary'
+      : 'border-[#C6DCF7] bg-[#DFEDFF] text-[#2055AC] dark:border-primary/25 dark:bg-primary/10 dark:text-primary';
 
   const children: HastNode[] = [
     {

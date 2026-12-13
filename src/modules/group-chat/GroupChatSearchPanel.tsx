@@ -75,7 +75,7 @@ export function renderHighlightedSnippet(text: string, keyword: string) {
       <mark
         key={index}
         data-testid="chat-search-highlight"
-        className="rounded-xs bg-amber-300/70 px-0.5 text-foreground dark:bg-amber-400/35 dark:text-amber-100"
+        className="rounded-xs bg-[#FDE8A6] px-0.5 text-foreground dark:bg-[#FFD16A]/30 dark:text-[#FFF4D8]"
       >
         {part}
       </mark>

@@ -2600,4 +2600,38 @@ test('TeamBoard C03/C04/C14: portals 40px actions into #friday-workbench-toolbar
     screen.getByTestId('mock-agent-detail-drawer').getAttribute('data-agent-id'),
     'agent-deoxys',
   );
+
+  // v3.4.4 Track 3 (028 handoff/people.png): TeamBoard strictly keeps role-grouped 3-column grid,
+  // direct card-to-profile click, original segmented PixelExpBar, and NO permanent left Hero Card or
+  // extra view-mode switcher; only adds top-left straddling Pokéball + 4-state full-color dormant sprite.
+  assert.equal(screen.queryByTestId('team-hero-card'), null);
+  assert.equal(screen.queryByTestId('team-view-mode-select'), null);
+  assert.equal(screen.queryByTestId('team-project-party-select'), null);
+
+  const leadSection = screen.getByTestId('team-role-section-总控');
+  const leadGrid = leadSection.querySelector('.lg\\:grid-cols-3');
+  assert.ok(leadGrid, 'TeamBoard role section 总控 must retain 3-column card grid');
+  assert.ok(within(leadGrid as HTMLElement).getByTestId('team-agent-card-agent-arceus-name-mismatch'));
+
+  const qaSection = screen.getByTestId('team-role-section-项目验收');
+  const qaGrid = qaSection.querySelector('.lg\\:grid-cols-3');
+  assert.ok(qaGrid, 'TeamBoard role section 项目验收 must retain 3-column card grid');
+  assert.ok(within(qaGrid as HTMLElement).getByTestId('team-agent-card-agent-deoxys'));
+
+  const deoxysCard = screen.getByTestId('team-agent-card-agent-deoxys');
+  assert.ok(deoxysCard.className.includes('overflow-visible'));
+  assert.equal(deoxysCard.style.clipPath, 'none');
+  const pokeball = screen.getByTestId('team-card-pokeball-agent-deoxys') as HTMLImageElement;
+  assert.ok(pokeball.getAttribute('src')?.includes('/favicon.svg'));
+  assert.ok(
+    screen
+      .getByTestId('team-card-exp-bar-agent-deoxys')
+      .querySelector('[data-pixel-exp-bar="true"]'),
+  );
+  // Clicking the second card opens its detail drawer directly (no hover-only preview column).
+  fireEvent.click(screen.getByTestId('team-agent-card-agent-arceus-name-mismatch'));
+  assert.equal(
+    screen.getByTestId('mock-agent-detail-drawer').getAttribute('data-agent-id'),
+    'agent-arceus-name-mismatch',
+  );
 });

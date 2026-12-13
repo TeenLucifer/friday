@@ -28,7 +28,11 @@ import {
   loadAuthenticatedSyncBlobUrl,
   lookupAuthoritativeAgentMeta,
   PokemonAvatar,
+  resolveStructuredMentionBadge,
+  resolveStructuredMentionBadges,
+  STRUCTURED_MENTION_TOKEN_REGEX,
   type AgentAvatarIndex,
+  type ResolvedStructuredMentionBadge,
   type ResolveStructuredMentionContext,
 } from '@/modules/group-chat';
 import { COORDINATOR_TASK_ID, getCurrentSelfPeerId, normalizePeerId } from '@/shared/nodeRouting';
@@ -149,8 +153,190 @@ const MOBILE_MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['componen
   ),
 };
 
+const SKIPPED_MENTION_TAGS = new Set(['code', 'pre', 'a', 'kbd', 'samp', 'math', 'script', 'style']);
+const ESCAPED_STRUCTURED_MENTION_REGEX = /@\{([A-Za-z0-9:._-]+)(?:\|([^}\n]+))?\}/g;
+
+type MobileHastNode = {
+  type: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: MobileHastNode[];
+};
+
+/**
+ * Protects `@{...}` structured mention tokens from Markdown emphasis parsing (e.g. underscores in task IDs)
+ * while leaving fenced and inline code untouched.
+ */
+function prepareMobileMentionMarkdown(raw: string): string {
+  if (!raw || !raw.includes('@{')) return raw;
+  return raw.replace(
+    /(```[\s\S]*?```|`[^`\n]+`)|(@\{[A-Za-z0-9:._-]+(?:\|[^}\n]+)?\})/g,
+    (match, codeSegment: string | undefined, token: string | undefined) => {
+      if (codeSegment) return codeSegment;
+      if (!token) return match;
+      return token.replace(/([_*])/g, '\\$1');
+    },
+  );
+}
+
+function splitTextIntoStructuredMentionNodes(
+  text: string,
+  mentionBadges: readonly ResolvedStructuredMentionBadge[],
+  mentionContext: ResolveStructuredMentionContext | undefined,
+  pillClassName: string,
+): MobileHastNode[] | null {
+  if (!text || !text.includes('@')) return null;
+
+  const hasStructuredToken = text.includes('@{');
+  const labelMap = new Map<string, ResolvedStructuredMentionBadge>();
+  const sortedLabels: string[] = [];
+  if (mentionBadges.length > 0) {
+    for (const badge of mentionBadges) {
+      const names = [badge.displayName, ...(badge.matchAliases ?? [])];
+      for (const candidate of names) {
+        const trimmed = candidate?.trim();
+        if (trimmed && !labelMap.has(trimmed)) {
+          labelMap.set(trimmed, badge);
+          sortedLabels.push(trimmed);
+        }
+      }
+    }
+    sortedLabels.sort((a, b) => b.length - a.length);
+  }
+
+  if (!hasStructuredToken && sortedLabels.length === 0) {
+    return null;
+  }
+
+  const out: MobileHastNode[] = [];
+  let cursor = 0;
+  let matchedAny = false;
+
+  const pushText = (chunk: string) => {
+    if (!chunk) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === 'text') {
+      prev.value = `${prev.value ?? ''}${chunk}`;
+    } else {
+      out.push({ type: 'text', value: chunk });
+    }
+  };
+
+  while (cursor < text.length) {
+    const atIndex = text.indexOf('@', cursor);
+    if (atIndex === -1) {
+      pushText(text.slice(cursor));
+      break;
+    }
+    if (atIndex > cursor) {
+      pushText(text.slice(cursor, atIndex));
+    }
+
+    const slice = text.slice(atIndex);
+    const prevChar = atIndex > 0 ? text.charAt(atIndex - 1) : '';
+    const isValidLeadingBoundary = !prevChar || !/[A-Za-z0-9._%+-]/.test(prevChar);
+    let matchedBadge: ResolvedStructuredMentionBadge | null = null;
+    let consumedLength = 0;
+
+    if (slice.startsWith('@{')) {
+      ESCAPED_STRUCTURED_MENTION_REGEX.lastIndex = 0;
+      const m = ESCAPED_STRUCTURED_MENTION_REGEX.exec(slice);
+      if (m && m.index === 0) {
+        const rawId = m[1];
+        const fallbackLabel = m[2]?.trim();
+        const existingBadge = mentionBadges.find((b) => b.id === rawId);
+        const resolved = existingBadge ?? resolveStructuredMentionBadge(rawId, mentionContext);
+        if (resolved) {
+          matchedBadge =
+            fallbackLabel && (!mentionContext || resolved.displayName === rawId || resolved.displayName === rawId.split(':').pop())
+              ? { ...resolved, displayName: fallbackLabel }
+              : resolved;
+        }
+        consumedLength = m[0].length;
+      }
+    }
+
+    if (!matchedBadge && isValidLeadingBoundary && sortedLabels.length > 0) {
+      const afterAt = slice.slice(1);
+      for (const label of sortedLabels) {
+        if (afterAt.startsWith(label)) {
+          const nextChar = afterAt.charAt(label.length);
+          const isWordBoundary = !nextChar || !/[A-Za-z0-9_-]/.test(nextChar);
+          if (isWordBoundary) {
+            matchedBadge = labelMap.get(label) ?? null;
+            consumedLength = 1 + label.length;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matchedBadge && consumedLength > 0) {
+      matchedAny = true;
+      out.push({
+        type: 'element',
+        tagName: 'span',
+        properties: {
+          className: [pillClassName],
+          'data-mobile-mention-pill': 'true',
+          'data-mention-id': matchedBadge.id,
+        },
+        children: [{ type: 'text', value: `@${matchedBadge.displayName}` }],
+      });
+      cursor = atIndex + consumedLength;
+    } else {
+      pushText('@');
+      cursor = atIndex + 1;
+    }
+  }
+
+  return matchedAny ? out : null;
+}
+
+function createMobileRehypeMentionsPlugin(
+  mentionBadges: readonly ResolvedStructuredMentionBadge[],
+  mentionContext: ResolveStructuredMentionContext | undefined,
+  isSelf: boolean,
+) {
+  const pillClassName = isSelf
+    ? 'mx-0.5 inline-flex items-center rounded border border-primary/20 bg-[var(--surface-card)] px-1.5 py-0.5 align-baseline text-[13px] font-medium leading-none text-[var(--gba-blue)] dark:border-primary/35 dark:bg-primary/20'
+    : 'mx-0.5 inline-flex items-center rounded bg-[var(--gba-cta)] px-1.5 py-0.5 align-baseline text-[13px] font-medium leading-none text-[var(--gba-blue)]';
+
+  return function mobileRehypeMentions() {
+    return (tree: MobileHastNode) => {
+      const walk = (node: MobileHastNode) => {
+        if (!Array.isArray(node.children) || node.children.length === 0) return;
+        if (node.type === 'element' && node.tagName && SKIPPED_MENTION_TAGS.has(node.tagName)) {
+          return;
+        }
+        const nextChildren: MobileHastNode[] = [];
+        for (const child of node.children) {
+          if (child.type === 'text' && typeof child.value === 'string') {
+            const replaced = splitTextIntoStructuredMentionNodes(
+              child.value,
+              mentionBadges,
+              mentionContext,
+              pillClassName,
+            );
+            if (replaced) {
+              nextChildren.push(...replaced);
+              continue;
+            }
+          } else {
+            walk(child);
+          }
+          nextChildren.push(child);
+        }
+        node.children = nextChildren;
+      };
+      walk(tree);
+    };
+  };
+}
+
 const OTHER_BUBBLE_PROSE_CLASS =
-  'prose prose-sm max-w-none break-words text-[15px] leading-[1.5] text-[#111827] dark:prose-invert dark:text-[#E5E7EB] prose-headings:my-1.5 prose-headings:text-[15px] prose-headings:font-semibold prose-p:my-1 prose-p:first:mt-0 prose-p:last:mb-0 prose-blockquote:my-1.5 prose-blockquote:border-l-2 prose-blockquote:border-black/15 prose-blockquote:pl-2.5 prose-blockquote:text-[13px] prose-blockquote:text-[#6B7280] dark:prose-blockquote:border-white/20 dark:prose-blockquote:text-[#9CA3AF] prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.08] prose-ol:my-1 prose-ul:my-1 prose-li:my-0.5 prose-table:text-[13px] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto';
+  'prose prose-sm max-w-none break-words text-[15px] leading-[1.5] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[15px] prose-headings:font-semibold prose-p:my-1 prose-p:first:mt-0 prose-p:last:mb-0 prose-blockquote:my-1.5 prose-blockquote:border-l-2 prose-blockquote:border-[var(--surface-hairline)] prose-blockquote:pl-2.5 prose-blockquote:text-[13px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.08] prose-ol:my-1 prose-ul:my-1 prose-li:my-0.5 prose-table:text-[13px] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto';
 
 const SELF_BUBBLE_PROSE_CLASS =
   'prose prose-sm max-w-none break-words text-[15px] leading-[1.5] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[15px] prose-headings:font-semibold prose-p:my-1 prose-p:first:mt-0 prose-p:last:mb-0 prose-a:text-primary prose-a:underline prose-blockquote:my-1.5 prose-blockquote:border-l-2 prose-blockquote:border-primary/40 prose-blockquote:pl-2.5 prose-blockquote:text-[13px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.10] prose-ol:my-1 prose-ul:my-1 prose-li:my-0.5 prose-table:text-[13px] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto';
@@ -428,7 +614,7 @@ function MobileMessageImage({
   return (
     <div
       data-testid="mobile-bubble-image-placeholder"
-      className="flex h-28 w-44 items-center justify-center gap-1.5 bg-black/[0.06] text-[12px] text-[#7C8598] [clip-path:var(--gba-cut)] dark:bg-white/[0.06]"
+      className="flex h-28 w-44 items-center justify-center gap-1.5 bg-[var(--surface-hover)] text-[12px] text-muted-foreground [clip-path:var(--gba-cut)]"
     >
       <ImageIcon className="h-4 w-4 shrink-0" />
       <span className="truncate px-2">{loadState.failed ? item.filename : '加载图片中…'}</span>
@@ -599,14 +785,36 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
     [message, resolvedSelfPeerId],
   );
 
+  const mentionBadges = useMemo(
+    () => resolveStructuredMentionBadges(message.mentions, mentionContext),
+    [mentionContext, message.mentions],
+  );
+
+  const hasStructuredMentionSyntax = useMemo(() => {
+    const raw = message.kind === 'report' ? (message.conclusion ?? '') : (message.content ?? '');
+    if (mentionBadges.length > 0) return true;
+    STRUCTURED_MENTION_TOKEN_REGEX.lastIndex = 0;
+    return STRUCTURED_MENTION_TOKEN_REGEX.test(raw);
+  }, [mentionBadges.length, message.conclusion, message.content, message.kind]);
+
+  const rehypePlugins = useMemo(
+    () =>
+      hasStructuredMentionSyntax
+        ? [...REHYPE_PLUGINS, createMobileRehypeMentionsPlugin(mentionBadges, mentionContext, isSelf)]
+        : REHYPE_PLUGINS,
+    [hasStructuredMentionSyntax, isSelf, mentionBadges, mentionContext],
+  );
+
   const displayMarkdown = useMemo(() => {
     const raw = message.content ?? '';
     const trimmed = raw.trim();
     if (images.length > 0 && trimmed === '[图片]') {
       return '';
     }
-    return mentionContext ? formatStructuredMentionPreview(raw, mentionContext) : raw;
-  }, [images.length, mentionContext, message.content]);
+    return hasStructuredMentionSyntax
+      ? prepareMobileMentionMarkdown(raw)
+      : (mentionContext ? formatStructuredMentionPreview(raw, mentionContext) : raw);
+  }, [hasStructuredMentionSyntax, images.length, mentionContext, message.content]);
 
   const reportBackground = useMemo(() => {
     if (message.kind !== 'report' || !message.background?.trim()) return '';
@@ -617,10 +825,12 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
 
   const reportConclusion = useMemo(() => {
     if (message.kind !== 'report' || !message.conclusion?.trim()) return '';
-    return mentionContext
-      ? formatStructuredMentionPreview(message.conclusion, mentionContext)
-      : message.conclusion;
-  }, [mentionContext, message.conclusion, message.kind]);
+    return hasStructuredMentionSyntax
+      ? prepareMobileMentionMarkdown(message.conclusion)
+      : (mentionContext
+          ? formatStructuredMentionPreview(message.conclusion, mentionContext)
+          : message.conclusion);
+  }, [hasStructuredMentionSyntax, mentionContext, message.conclusion, message.kind]);
 
   const clearLongPressTimer = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -771,7 +981,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
         data-sender-type="system"
         className="flex justify-center px-4 py-1"
       >
-        <span className="max-w-full break-words rounded-full bg-black/[0.04] px-3 py-1 text-center text-[12px] leading-snug text-[#7C8598] [overflow-wrap:anywhere] dark:bg-white/[0.05]">
+        <span className="max-w-full break-words rounded-full bg-[var(--surface-hover)] px-3 py-1 text-center text-[12px] leading-snug text-muted-foreground [overflow-wrap:anywhere] dark:bg-white/[0.05]">
           {mentionContext ? formatStructuredMentionPreview(message.content, mentionContext) : message.content}
         </span>
       </div>
@@ -780,8 +990,8 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
 
   const proseClass = isSelf ? SELF_BUBBLE_PROSE_CLASS : OTHER_BUBBLE_PROSE_CLASS;
   const fileCardClass = isSelf
-    ? 'border border-primary/20 bg-background/70 text-foreground active:bg-background/90 dark:bg-white/[0.08] dark:active:bg-white/[0.14]'
-    : 'bg-[#F4F5F7] text-[#111827] active:bg-[#E5E9F0] dark:bg-[#252B3B] dark:text-[#E5E7EB] dark:active:bg-[#2F374B]';
+    ? 'border border-primary/20 bg-[color-mix(in_srgb,var(--surface-card)_85%,transparent)] text-foreground active:bg-[var(--surface-card)] dark:bg-white/[0.08] dark:active:bg-white/[0.14]'
+    : 'bg-[var(--surface-chat)] text-foreground active:bg-[var(--surface-hover)] dark:bg-[var(--surface-active)]';
 
   const renderPillBar = () => {
     if (!actionBarOpen) return null;
@@ -861,18 +1071,18 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
       style={{ WebkitTouchCallout: 'none' }}
       className={`relative min-w-0 max-w-full select-text transition-colors ${
         isSelf
-          ? 'friday-gba-card border border-primary/25 bg-primary/15 px-3.5 py-2.5 text-foreground'
-          : 'friday-gba-card bg-[#FFFFFF] px-3.5 py-2.5 text-[#111827] dark:bg-[#1D222E] dark:text-[#E5E7EB]'
+          ? 'friday-gba-card border border-primary/25 bg-[var(--surface-self-bubble)] px-3.5 py-2.5 text-foreground'
+          : 'friday-gba-card bg-[var(--surface-peer-bubble)] px-3.5 py-2.5 text-foreground'
       } ${actionBarOpen ? 'ring-2 ring-inset ring-primary/50' : ''} ${
-        highlighted ? 'ring-2 ring-inset ring-amber-400/80' : ''
+        highlighted ? 'ring-2 ring-inset ring-[var(--gba-gold-fill)]' : ''
       }`}
     >
 
       {message.kind === 'report' ? (
         <div className="space-y-2">
           {reportBackground && (
-            <div className="bg-black/[0.04] px-2.5 py-2 text-[13px] leading-relaxed text-[#6B7280] [clip-path:var(--gba-cut)] dark:bg-white/[0.05] dark:text-[#9CA3AF]">
-              <div className="mb-0.5 text-[11px] font-medium text-[#7C8598]">背景</div>
+            <div className="bg-[var(--surface-chat)] px-2.5 py-2 text-[13px] leading-relaxed text-muted-foreground [clip-path:var(--gba-cut)] dark:bg-white/[0.05]">
+              <div className="mb-0.5 text-[11px] font-medium text-muted-foreground">背景</div>
               <p className="whitespace-pre-wrap break-words">{reportBackground}</p>
             </div>
           )}
@@ -880,7 +1090,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
             <div className={proseClass}>
               <ReactMarkdown
                 remarkPlugins={REMARK_PLUGINS}
-                rehypePlugins={REHYPE_PLUGINS}
+                rehypePlugins={rehypePlugins}
                 components={MOBILE_MARKDOWN_COMPONENTS}
               >
                 {reportConclusion}
@@ -893,7 +1103,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
           <div className={proseClass}>
             <ReactMarkdown
               remarkPlugins={REMARK_PLUGINS}
-              rehypePlugins={REHYPE_PLUGINS}
+              rehypePlugins={rehypePlugins}
               components={MOBILE_MARKDOWN_COMPONENTS}
             >
               {displayMarkdown}
@@ -988,7 +1198,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
           data-testid={`mobile-message-avatar-${message.msgUid}`}
           aria-label={senderDisplayName}
           onClick={() => onAvatarTap?.(message)}
-          className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden bg-[#ECEFF4] [clip-path:var(--gba-cut)] focus:outline-none dark:bg-[#171B24]"
+          className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden bg-[var(--surface-card)] shadow-[inset_0_0_0_1px_var(--surface-hairline)] [clip-path:var(--gba-cut)] focus:outline-none dark:shadow-none"
         >
           <PokemonAvatar
             taskId={isOwner ? COORDINATOR_TASK_ID : message.taskId}
@@ -1005,7 +1215,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
         {!grouped && isGroupChannel && (
           <div
             data-testid={`mobile-message-sender-${message.msgUid}`}
-            className="mb-1 max-w-full truncate px-1 text-[12px] leading-4 text-[#7C8598]"
+            className="mb-1 max-w-full truncate px-1 text-[12px] leading-4 text-muted-foreground"
           >
             {senderDisplayName}
           </div>

@@ -1640,7 +1640,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         {isHistoryBrowseMode && (
           <div
             data-testid="chat-history-browse-banner"
-            className="flex items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-900 dark:text-amber-200"
+            className="flex items-center justify-between gap-2 border-b border-[#E6CFA0] bg-[#FFF4D8] px-4 py-1.5 text-xs text-[var(--gba-gold-text,#975800)] dark:border-[#FFD16A]/30 dark:bg-[#FFD16A]/10"
           >
             <span className="inline-flex items-center gap-1.5">
               <History className="h-3.5 w-3.5 shrink-0" />
@@ -1650,7 +1650,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
               type="button"
               data-testid="chat-history-banner-return-latest"
               onClick={handleReturnToLatest}
-              className="rounded border border-amber-600/40 bg-background/90 px-2 py-0.5 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-500/15 dark:border-amber-400/40 dark:text-amber-100"
+              className="rounded border border-[#E6CFA0] bg-white/85 px-2 py-0.5 text-[11px] font-medium text-[var(--gba-gold-text,#975800)] transition-colors hover:bg-white dark:border-[#FFD16A]/35 dark:bg-[#FFD16A]/15 dark:hover:bg-[#FFD16A]/25"
             >
               返回最新
             </button>

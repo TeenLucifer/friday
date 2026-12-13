@@ -83,7 +83,7 @@ const KIND_ORDER: Record<ChangedFileKind, number> = {
 };
 
 const KIND_BADGE: Record<ChangedFileKind, { letter: string; className: string; title: string }> = {
-  modified: { letter: 'M', className: 'text-amber-500', title: '已修改' },
+  modified: { letter: 'M', className: 'text-[var(--gba-gold-text,#975800)]', title: '已修改' },
   added: { letter: 'A', className: 'text-emerald-500', title: '已暂存新增' },
   untracked: { letter: 'U', className: 'text-emerald-500', title: '未跟踪新增' },
   deleted: { letter: 'D', className: 'text-red-500', title: '已删除' },
@@ -94,8 +94,8 @@ const GIT_DECORATION_STYLES: Record<
   { textClass: string; badgeClass: string; label: string }
 > = {
   M: {
-    textClass: 'text-amber-700 dark:text-amber-300',
-    badgeClass: 'text-amber-600 dark:text-amber-400',
+    textClass: 'text-[var(--gba-gold-text,#975800)]',
+    badgeClass: 'text-[var(--gba-gold-text,#975800)]',
     label: '已修改',
   },
   A: {
@@ -121,7 +121,7 @@ function ProjectFileIcon({ name }: { name: string }) {
     return <ImageIcon className="h-3.5 w-3.5 shrink-0 text-emerald-500/80" />;
   }
   if (/\.(?:json|ya?ml|toml|lock)$/.test(lower)) {
-    return <FileJson className="h-3.5 w-3.5 shrink-0 text-amber-500/80" />;
+    return <FileJson className="h-3.5 w-3.5 shrink-0 text-[var(--gba-gold-text,#975800)] opacity-85" />;
   }
   if (/\.(?:md|mdx|txt|log|csv|pdf)$/.test(lower)) {
     return <FileText className="h-3.5 w-3.5 shrink-0 text-sky-500/80" />;

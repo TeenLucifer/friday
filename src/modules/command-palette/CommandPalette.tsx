@@ -6,6 +6,7 @@ import {
   ChevronRight,
   FileText,
   GitMerge,
+  Home,
   MessageSquarePlus,
   RefreshCw,
   Server,
@@ -39,6 +40,7 @@ type CommandPaletteProps = {
   selectedProject: Project | null;
   onStartNewChat: (project: Project) => void;
   onOpenSettings: (tab?: string) => void;
+  onReturnHome?: () => void;
 };
 
 /** Rendered by the project-workspace module to search projects, sessions, files, branches and commits and run their actions. */
@@ -46,6 +48,7 @@ function CommandPalette({
   selectedProject,
   onStartNewChat,
   onOpenSettings,
+  onReturnHome,
 }: CommandPaletteProps) {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
@@ -128,7 +131,7 @@ function CommandPalette({
         className="max-w-xl bg-transparent p-0 shadow-none"
         style={{ clipPath: 'none', borderTop: 'none', boxShadow: 'none', backgroundColor: 'transparent' }}
       >
-        <div className="friday-gba-menu overflow-hidden">
+        <div className="friday-gba-menu overflow-hidden bg-[var(--surface-card,var(--surface-sidebar))]">
         <DialogTitle>{t('commandPalette.title')}</DialogTitle>
         <Command label={t('commandPalette.title')} onKeyDown={handleKeyDown}>
           {page && (
@@ -158,6 +161,24 @@ function CommandPalette({
 
             {showActions && (
               <CommandGroup heading={t('commandPalette.groupActions')}>
+                <CommandItem
+                  data-testid="command-palette-return-home"
+                  className={CMD_ITEM_CLASS}
+                  value="返回首页 首页 湖岸 继续冒险 return home welcome"
+                  onSelect={() => {
+                    run(() => {
+                      if (onReturnHome) {
+                        onReturnHome();
+                      } else if (typeof window !== 'undefined') {
+                        window.dispatchEvent(new CustomEvent('friday:return-home'));
+                      }
+                    });
+                  }}
+                >
+                  <GbaRowCursor />
+                  <Home className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex-1">返回首页</span>
+                </CommandItem>
                 {selectedProject && (
                   <CommandItem
                     className={CMD_ITEM_CLASS}

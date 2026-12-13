@@ -368,7 +368,7 @@ describe('MobileMessageBubble', () => {
     assert.equal(screen.queryByTestId('mobile-message-sender-m-self'), null);
     const selfBubble = screen.getByTestId('mobile-message-bubble-m-self');
     assert.ok(selfBubble.className.includes('border-primary/25'));
-    assert.ok(selfBubble.className.includes('bg-primary/15'));
+    assert.ok(selfBubble.className.includes('bg-[var(--surface-self-bubble)]'));
     assert.ok(selfBubble.className.includes('text-foreground'));
     assert.equal(selfBubble.className.includes('bg-[#2563EB]'), false);
     assert.equal(selfBubble.className.includes('text-white'), false);
@@ -1115,6 +1115,15 @@ describe('MobileChatSearchView', () => {
       const toggle = screen.getByTestId('mobile-search-' + id);
       fireEvent.click(toggle);
       assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+      if (id === 'kind-image') {
+        assert.ok(toggle.className.includes('friday-gba-btn-primary'));
+        assert.ok(toggle.className.includes('bg-primary'));
+        assert.ok(toggle.className.includes('text-primary-foreground'));
+        assert.equal(toggle.className.includes('friday-gba-btn-secondary'), false);
+      } else {
+        assert.ok(toggle.className.includes('bg-[var(--gba-cta)]'));
+        assert.ok(toggle.className.includes('text-[var(--gba-blue)]'));
+      }
       fireEvent.click(toggle);
       assert.equal(toggle.getAttribute('aria-pressed'), 'false');
     }
@@ -1238,6 +1247,107 @@ describe('MobileChatSearchView', () => {
       1,
     );
     assert.equal(mockApi.groupChat.artifactImage.mock.calls.length, 0);
+  });
+
+  test('v3.4.4 Gate 2: MobileChatSearchView never fires HTTP 400 query on timeRange alone; handles time -> media -> clear media and keyword -> clear keyword cleanly', async () => {
+    const channel = makeProjectChannel();
+    mockGroupChatState.value = makeMockGroupChatContext();
+    const hitFile = makeMessage({ msgUid: 'msg-time-file-1', channelId: channel.id, content: '附件报告.pdf' });
+    const hitKw = makeMessage({ msgUid: 'msg-time-kw-1', channelId: channel.id, content: 'v3.4.4 验收通过' });
+
+    const inFlightSignals: AbortSignal[] = [];
+    mockApi.groupChat.searchMessages.mockImplementation(
+      (params: { q?: string; kind?: string; from?: string }, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) inFlightSignals.push(opts.signal);
+        if (params.kind === 'file') {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ items: [hitFile], total: 1, hasMore: false }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ items: [hitKw], total: 1, hasMore: false }),
+        });
+      },
+    );
+
+    render(
+      <MobileChatSearchView
+        channelId={channel.id}
+        onBack={vi.fn()}
+        onSelectHit={vi.fn()}
+      />,
+    );
+
+    const time7d = screen.getByTestId('mobile-search-time-7d');
+    const time30d = screen.getByTestId('mobile-search-time-30d');
+    const kindFile = screen.getByTestId('mobile-search-kind-file');
+    const input = screen.getByTestId('mobile-chat-search-input');
+
+    // 1. Time filter alone (7d / 30d) preserves active pill & prompt with ZERO network requests.
+    fireEvent.click(time7d);
+    assert.equal(time7d.getAttribute('aria-pressed'), 'true');
+    assert.ok(screen.getByTestId('mobile-search-prompt'));
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(mockApi.groupChat.searchMessages.mock.calls.length, 0);
+
+    fireEvent.click(time30d);
+    assert.equal(time30d.getAttribute('aria-pressed'), 'true');
+    assert.equal(time7d.getAttribute('aria-pressed'), 'false');
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(mockApi.groupChat.searchMessages.mock.calls.length, 0);
+
+    // Switch back to 7d and combine with media filter ("文件").
+    fireEvent.click(time7d);
+    fireEvent.click(kindFile);
+    assert.equal(time7d.getAttribute('aria-pressed'), 'true');
+    assert.equal(kindFile.getAttribute('aria-pressed'), 'true');
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-search-hit-msg-time-file-1'));
+    }, { timeout: 1500 });
+    assert.equal(mockApi.groupChat.searchMessages.mock.calls.length, 1);
+    const firstParams = mockApi.groupChat.searchMessages.mock.calls[0][0] as {
+      q?: string;
+      kind?: string;
+      from?: string;
+    };
+    assert.equal(firstParams.kind, 'file');
+    assert.equal(firstParams.q, undefined);
+    assert.ok(typeof firstParams.from === 'string' && firstParams.from.length > 0);
+
+    // 2. Deselect media filter while keeping time7d -> aborts/clears results, shows prompt, ZERO new request.
+    fireEvent.click(kindFile);
+    assert.equal(kindFile.getAttribute('aria-pressed'), 'false');
+    assert.equal(time7d.getAttribute('aria-pressed'), 'true');
+    assert.equal(screen.queryByTestId('mobile-search-hit-msg-time-file-1'), null);
+    assert.ok(screen.getByTestId('mobile-search-prompt'));
+    assert.equal(inFlightSignals[0]?.aborted, true);
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(mockApi.groupChat.searchMessages.mock.calls.length, 1);
+
+    // 3. Combine time7d with keyword -> queries cleanly; clearing keyword restores prompt with ZERO new request.
+    fireEvent.change(input, { target: { value: 'v3.4.4' } });
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('mobile-search-hit-msg-time-kw-1'));
+    }, { timeout: 1500 });
+    assert.equal(mockApi.groupChat.searchMessages.mock.calls.length, 2);
+    const secondParams = mockApi.groupChat.searchMessages.mock.calls[1][0] as {
+      q?: string;
+      kind?: string;
+      from?: string;
+    };
+    assert.equal(secondParams.q, 'v3.4.4');
+    assert.equal(secondParams.kind, 'all');
+    assert.ok(typeof secondParams.from === 'string' && secondParams.from.length > 0);
+
+    fireEvent.click(screen.getByTestId('mobile-chat-search-clear'));
+    assert.equal(time7d.getAttribute('aria-pressed'), 'true');
+    assert.equal(screen.queryByTestId('mobile-search-hit-msg-time-kw-1'), null);
+    assert.ok(screen.getByTestId('mobile-search-prompt'));
+    assert.equal(inFlightSignals[1]?.aborted, true);
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(mockApi.groupChat.searchMessages.mock.calls.length, 2);
   });
 });
 

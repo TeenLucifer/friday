@@ -128,11 +128,12 @@ describe('FRIDAY v3.4.0 Desktop Track A — Minimal Flat Channel List, Three-Tie
     expect(css).toContain('--surface-sidebar: #15171B');
     expect(css).toContain('--surface-chat: #111215');
     expect(css).toContain('--surface-bubble: #1E2026');
-    // Light tokens
-    expect(css).toContain('--surface-rail: #ECEEF2');
-    expect(css).toContain('--surface-sidebar: #F5F6F9');
-    expect(css).toContain('--surface-chat: #FFFFFF');
-    expect(css).toContain('--surface-bubble: #F2F4F7');
+    // Light tokens (v3.4.4 Daylight sky-cool blue-gray elevation hierarchy)
+    expect(css).toContain('--surface-rail: #EAF0F7');
+    expect(css).toContain('--surface-sidebar: #FAFCFF');
+    expect(css).toContain('--surface-chat: #F3F6FA');
+    expect(css).toContain('--surface-peer-bubble: #FFFFFF');
+    expect(css).toContain('--surface-self-bubble: #DDEBFF');
     expect(css).toContain('--surface-hairline:');
 
     const dockCss = fs.readFileSync(path.join(REPO_ROOT, 'src/modules/project-workspace/workspaceDock.css'), 'utf8');

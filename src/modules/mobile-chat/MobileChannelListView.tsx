@@ -194,12 +194,12 @@ export const MobileChannelListView = memo(function MobileChannelListView({
     <div
       data-testid="mobile-channel-list-view"
       aria-hidden={!visible}
-      className={`${visible ? 'flex' : 'hidden'} h-full w-full flex-col bg-[#F4F5F7] text-foreground dark:bg-[#0D0F14]`}
+      className={`${visible ? 'flex' : 'hidden'} h-full w-full flex-col bg-[var(--surface-chat)] text-foreground`}
     >
       {/* Single minimalist top bar (48px + safe-area-inset-top) — zero borders, zero online green dot */}
       <header
         data-testid="mobile-list-header"
-        className="shrink-0 bg-[#F4F5F7]/95 backdrop-blur-md dark:bg-[#0D0F14]/95"
+        className="shrink-0 bg-[color-mix(in_srgb,var(--surface-chat)_95%,transparent)] backdrop-blur-md"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center justify-between px-4">
@@ -232,7 +232,7 @@ export const MobileChannelListView = memo(function MobileChannelListView({
             type="button"
             data-testid="mobile-list-search-trigger"
             onClick={onOpenSearch}
-            className="flex h-9 w-full items-center justify-center gap-1.5 bg-black/[0.05] px-3 text-[14px] text-muted-foreground transition-colors [clip-path:var(--gba-cut)] active:bg-black/[0.08] dark:bg-[#171B24] dark:active:bg-[#1D222E]"
+            className="flex h-9 w-full items-center justify-center gap-1.5 bg-[var(--surface-card)] px-3 text-[14px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--surface-hairline)] transition-colors [clip-path:var(--gba-cut)] active:bg-[var(--surface-hover)] dark:shadow-none dark:active:bg-[var(--surface-hover)]"
           >
             <Search className="h-4 w-4 shrink-0 opacity-75" />
             <span>搜索</span>
@@ -294,18 +294,18 @@ export const MobileChannelListView = memo(function MobileChannelListView({
                     data-testid={`mobile-channel-row-${channel.id}`}
                     data-pinned={pinned ? 'true' : 'false'}
                     onClick={() => onSelectChannel(channel.id)}
-                    className={`flex min-h-[70px] w-full items-stretch pl-4 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05] ${
-                      pinned ? 'bg-black/[0.02] dark:bg-[#121620]' : ''
+                    className={`flex min-h-[70px] w-full items-stretch pl-4 text-left transition-colors active:bg-[var(--surface-hover)] ${
+                      pinned ? 'bg-[var(--surface-pinned)]' : ''
                     }`}
                   >
                     {/* Left 46px avatar + subtle breathing green dot when channel is busy */}
                     <div className="relative my-auto flex h-[46px] w-[46px] shrink-0 items-center justify-center">
                       {channel.id === GROUP_MAIN_CHANNEL_ID ? (
-                        <div className="flex h-[46px] w-[46px] items-center justify-center bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#171B24]">
+                        <div className="flex h-[46px] w-[46px] items-center justify-center bg-[var(--surface-card)] shadow-[inset_0_0_0_1px_var(--surface-hairline)] [clip-path:var(--gba-cut)] dark:shadow-none">
                           <PixelPokeBallBrandMark variant="color" className="h-8 w-8" />
                         </div>
                       ) : (
-                        <div className="flex h-[46px] w-[46px] items-center justify-center overflow-hidden bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#171B24]">
+                        <div className="flex h-[46px] w-[46px] items-center justify-center overflow-hidden bg-[var(--surface-card)] shadow-[inset_0_0_0_1px_var(--surface-hairline)] [clip-path:var(--gba-cut)] dark:shadow-none">
                           <div className="scale-[1.22]">
                             <GroupChannelAvatar
                               channel={channel}
@@ -320,19 +320,19 @@ export const MobileChannelListView = memo(function MobileChannelListView({
                         <span
                           data-testid={`mobile-channel-busy-dot-${channel.id}`}
                           aria-label="处理中"
-                          className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 animate-pulse rounded-full bg-emerald-500 ring-2 ring-[#F7F8FA] dark:ring-[#0D0F14]"
+                          className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--gba-green)] ring-2 ring-[var(--surface-chat)]"
                         />
                       )}
                     </div>
 
                     {/* Right text block with WeChat/iOS inset-left thin divider */}
-                    <div className="ml-3 flex min-w-0 flex-1 flex-col justify-center border-b border-black/[0.06] py-3 pr-4 dark:border-white/[0.06]">
+                    <div className="ml-3 flex min-w-0 flex-1 flex-col justify-center border-b border-[var(--surface-divider)] py-3 pr-4">
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="truncate text-[16px] font-medium leading-snug text-foreground">
                           {title}
                         </span>
                         {timeText && (
-                          <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground/75">
+                          <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground">
                             {timeText}
                           </span>
                         )}
@@ -342,7 +342,7 @@ export const MobileChannelListView = memo(function MobileChannelListView({
                         <p className="min-w-0 flex-1 truncate text-[13px] leading-snug text-muted-foreground">
                           {draftText ? (
                             <>
-                              <span className="mr-1 font-medium text-[#EF4444]">[草稿]</span>
+                              <span className="mr-1 font-medium text-destructive">[草稿]</span>
                               <span>{draftText}</span>
                             </>
                           ) : cleanedPreview ? (
@@ -358,7 +358,7 @@ export const MobileChannelListView = memo(function MobileChannelListView({
                         {unreadCount > 0 && (
                           <span
                             data-testid={`mobile-channel-unread-${channel.id}`}
-                            className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[#EF4444] px-1.5 text-[11px] font-semibold tabular-nums leading-none text-white"
+                            className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-destructive px-1.5 text-[11px] font-semibold tabular-nums leading-none text-white"
                           >
                             {unreadCount > 99 ? '99+' : unreadCount}
                           </span>

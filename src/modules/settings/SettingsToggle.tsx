@@ -29,14 +29,16 @@ export default function SettingsToggle({
       className={cn(
         'relative inline-flex h-6 w-11 flex-shrink-0 touch-manipulation cursor-pointer items-center border transition-colors duration-150',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
-        checked ? 'border-primary bg-primary' : 'border-[var(--surface-hairline)] bg-[var(--surface-active)]',
+        checked
+          ? 'border-primary bg-primary'
+          : 'border-[#B7C4D6] bg-[#B7C4D6] dark:border-[var(--surface-hairline)] dark:bg-[var(--surface-active)]',
         disabled && 'cursor-not-allowed opacity-50',
       )}
     >
       <span
         className={cn(
           'pointer-events-none inline-block h-4 w-4 transition-transform duration-150',
-          checked ? 'translate-x-[22px] bg-white' : 'translate-x-[3px] bg-foreground/65 dark:bg-foreground/80',
+          checked ? 'translate-x-[22px] bg-white' : 'translate-x-[3px] bg-white dark:bg-foreground/80',
         )}
       />
     </button>

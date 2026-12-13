@@ -31,7 +31,7 @@ function getBarFillClass(tone: QuotaBarTone): string {
 }
 
 function getPercentTextClass(tone: QuotaBarTone): string {
-  if (tone === 'warning') return 'text-amber-600 dark:text-amber-400';
+  if (tone === 'warning') return 'text-[var(--gba-gold-text)] dark:text-amber-400';
   if (tone === 'critical') return 'text-rose-600 dark:text-rose-400';
   return 'text-foreground/90';
 }
@@ -94,7 +94,7 @@ function QuotaBalanceMetric({ balance }: { balance: QuotaBalanceSnapshot }) {
       <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
         <span className="text-xs font-medium text-muted-foreground">{label}</span>
         {note && (
-          <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground">
+          <span className="rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground dark:bg-[var(--surface-active)]">
             {note}
           </span>
         )}
@@ -137,7 +137,7 @@ function ProviderQuotaCard({
             {item.displayName}
           </h2>
           {item.planLabel && (
-            <span className="rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground">
+            <span className="rounded-sm bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground dark:bg-[var(--surface-active)]">
               {item.planLabel}
             </span>
           )}
@@ -157,7 +157,7 @@ function ProviderQuotaCard({
             <span
               data-testid={`quota-stale-badge-${itemKey}`}
               title="当前展示的是缓存数据"
-              className="rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-400"
+              className="rounded-sm bg-[var(--gba-warm)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--gba-gold-text)]"
             >
               缓存
             </span>
@@ -166,7 +166,7 @@ function ProviderQuotaCard({
             <span
               data-testid={`quota-platform-badge-${itemKey}`}
               title={item.nodeName || platformBadge}
-              className="font-pixel shrink-0 rounded-sm bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] uppercase leading-none text-muted-foreground"
+              className="font-pixel shrink-0 rounded-sm bg-[var(--surface-hover)] px-1.5 py-0.5 text-[10px] uppercase leading-none text-muted-foreground dark:bg-[var(--surface-active)]"
             >
               {platformBadge}
             </span>
@@ -400,11 +400,11 @@ export default function QuotaBoardPanel() {
                   className="friday-gba-card space-y-3 px-[22px] py-[18px]"
                 >
                   <div className="flex items-center justify-between">
-                    <div className="h-4 w-24 animate-pulse bg-[var(--surface-active)]" />
-                    <div className="h-4 w-16 animate-pulse bg-[var(--surface-active)]" />
+                    <div className="h-4 w-24 animate-pulse bg-[var(--surface-hover)] dark:bg-[var(--surface-active)]" />
+                    <div className="h-4 w-16 animate-pulse bg-[var(--surface-hover)] dark:bg-[var(--surface-active)]" />
                   </div>
-                  <div className="h-[9px] w-full animate-pulse bg-[var(--surface-active)]" />
-                  <div className="h-[9px] w-4/5 animate-pulse bg-[var(--surface-active)]" />
+                  <div className="h-[9px] w-full animate-pulse bg-[var(--surface-hover)] dark:bg-[var(--surface-active)]" />
+                  <div className="h-[9px] w-4/5 animate-pulse bg-[var(--surface-hover)] dark:bg-[var(--surface-active)]" />
                 </div>
               ))}
             </div>
@@ -501,7 +501,7 @@ export default function QuotaBoardPanel() {
                             <div className="flex items-center gap-2">
                               <span className="font-medium text-foreground">{item.displayName}</span>
                               {item.planLabel && (
-                                <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+                                <span className="rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground dark:bg-[var(--surface-active)]">
                                   {item.planLabel}
                                 </span>
                               )}

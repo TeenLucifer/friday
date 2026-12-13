@@ -175,10 +175,10 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     expect(css).toContain('--surface-sidebar: #15171B');
     expect(css).toContain('--surface-chat: #111215');
     expect(css).toContain('--surface-bubble: #1E2026');
-    expect(css).toContain('--surface-rail: #ECEEF2');
-    expect(css).toContain('--surface-sidebar: #F5F6F9');
-    expect(css).toContain('--surface-chat: #FFFFFF');
-    expect(css).toContain('--surface-bubble: #F2F4F7');
+    expect(css).toContain('--surface-rail: #EAF0F7');
+    expect(css).toContain('--surface-sidebar: #FAFCFF');
+    expect(css).toContain('--surface-chat: #F3F6FA');
+    expect(css).toContain('--surface-card: #FFFFFF');
 
     const dockCss = fs.readFileSync(
       path.join(REPO_ROOT, 'src/modules/project-workspace/workspaceDock.css'),

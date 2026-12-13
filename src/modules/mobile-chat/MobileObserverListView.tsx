@@ -73,10 +73,10 @@ export const MobileObserverListView = memo(function MobileObserverListView({
   return (
     <div
       data-testid="mobile-observer-list-view"
-      className="flex h-full w-full flex-col bg-[#F7F8FA] text-foreground dark:bg-[#0D0F14]"
+      className="flex h-full w-full flex-col bg-[var(--surface-chat)] text-foreground"
     >
       <header
-        className="shrink-0 bg-[#F7F8FA]/95 backdrop-blur-md dark:bg-[#0D0F14]/95"
+        className="shrink-0 bg-[color-mix(in_srgb,var(--surface-chat)_95%,transparent)] backdrop-blur-md"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center justify-between px-2">
@@ -127,7 +127,7 @@ export const MobileObserverListView = memo(function MobileObserverListView({
                     onClick={() => onSelectChannel(channel.id)}
                     className="flex min-h-[70px] w-full items-stretch pl-4 text-left transition-colors active:bg-black/[0.04] dark:active:bg-white/[0.05]"
                   >
-                    <div className="my-auto flex h-[46px] w-[46px] shrink-0 items-center justify-center overflow-hidden bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#171B24]">
+                    <div className="my-auto flex h-[46px] w-[46px] shrink-0 items-center justify-center overflow-hidden bg-[var(--surface-hover)] [clip-path:var(--gba-cut)] dark:bg-[var(--surface-card)]">
                       <div className="scale-[1.22]">
                         <GroupChannelAvatar
                           channel={channel}

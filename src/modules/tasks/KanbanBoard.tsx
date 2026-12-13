@@ -71,12 +71,12 @@ const PROJECT_STATUS_META: Record<
 > = {
   in_progress: {
     title: '进行中',
-    textClass: 'text-[#1C56CF] dark:text-[#7FB5FF]',
+    textClass: 'text-[var(--gba-blue)]',
     order: 0,
   },
   in_review: {
     title: '待验收',
-    textClass: 'text-[#905800] dark:text-[#FFD16A]',
+    textClass: 'text-[var(--gba-gold-text)]',
     order: 1,
   },
   todo: {
@@ -185,7 +185,7 @@ function ProjectCapsuleCard({
     >
       {/* 1. Upper lineup band (~558×63px): 36px Pokémon sprites + light text status */}
       <div
-        className="flex min-h-[63px] items-center justify-between gap-3 bg-[#E9F2FF] px-4 py-3 dark:bg-[color-mix(in_srgb,#2563EB_8%,#1E2026)]"
+        className="flex min-h-[63px] items-center justify-between gap-3 bg-[var(--gba-band-bg)] px-4 py-3 dark:bg-[color-mix(in_srgb,#2563EB_8%,#1E2026)]"
         style={{ clipPath: 'var(--gba-cut-sm)' }}
       >
         {hasMembersRow ? (
@@ -203,15 +203,15 @@ function ProjectCapsuleCard({
               const canOpenTerminal = Boolean(memberSessionId) && !memberOffline;
               const memberIsLocal = isLocalNode(memberNodeId, selfPeerId);
               const memberStatus: ParticipantLiveStatus | null = memberOffline
-                ? 'offline'
+                ? null
                 : (memberIsLocal && memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
                   ? 'busy'
                   : agent?.alive
                     ? 'idle'
-                    : 'offline';
+                    : null;
               const memberTitle = `${memberName}${isPm ? ' (PM)' : ''}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
               const spriteWrapClass = `relative inline-flex h-9 w-9 shrink-0 items-center justify-center transition-transform ${
-                memberOffline ? 'opacity-65 grayscale' : ''
+                memberOffline ? 'opacity-75 saturate-[0.35]' : ''
               }`;
               const avatarEl = (
                 <PokemonAvatar
@@ -287,12 +287,12 @@ function ProjectCapsuleCard({
               const canOpenTerminal = Boolean(assigneeSessionId) && !assigneeOffline;
               const assigneeIsLocal = isLocalNode(assigneeNodeId, selfPeerId);
               const assigneeStatus: ParticipantLiveStatus | null = assigneeOffline
-                ? 'offline'
+                ? null
                 : (assigneeIsLocal && assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
                   ? 'busy'
                   : assigneeAgent.alive
                     ? 'idle'
-                    : 'offline';
+                    : null;
               const assigneeTitle = `${assigneeAgent.name}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
               const avatarEl = (
                 <PokemonAvatar
@@ -329,7 +329,7 @@ function ProjectCapsuleCard({
                       );
                     }}
                     className={`relative inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center transition-transform hover:scale-105 ${
-                      assigneeOffline ? 'opacity-65 grayscale' : ''
+                      assigneeOffline ? 'opacity-75 saturate-[0.35]' : ''
                     }`}
                   >
                     {avatarEl}
@@ -343,7 +343,7 @@ function ProjectCapsuleCard({
                   title={assigneeTitle}
                   onClick={(event) => event.stopPropagation()}
                   className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center ${
-                    assigneeOffline ? 'opacity-65 grayscale' : ''
+                    assigneeOffline ? 'opacity-75 saturate-[0.35]' : ''
                   }`}
                 >
                   {avatarEl}
@@ -395,7 +395,7 @@ function ProjectCapsuleCard({
             data-testid={`kanban-subtask-progress-${task.id}`}
             className={`font-pixel inline-flex shrink-0 items-center text-[13px] tabular-nums ${
               isSelected
-                ? 'text-[#905800] dark:text-[#FFD16A]'
+                ? 'text-[var(--gba-gold-text)]'
                 : 'text-foreground/85'
             }`}
           >

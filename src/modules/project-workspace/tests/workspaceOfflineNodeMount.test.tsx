@@ -40,22 +40,27 @@ vi.mock('@/modules/nodes', () => ({
   }),
 }));
 
-vi.mock('@/modules/group-chat', () => ({
-  GroupChatPanel: () => <div data-testid="mock-group-chat-panel" />,
-  GroupChatToggleButton: ({ onOpen }: { onOpen?: () => void }) => (
-    <button type="button" onClick={onOpen}>群聊</button>
-  ),
-  useGroupChatOptional: () => ({
-    registerOpenGroupChatPanel: (cb: () => void) => {
-      mockState.openGroupChatCallback = cb;
-      return () => {
-        if (mockState.openGroupChatCallback === cb) {
-          mockState.openGroupChatCallback = null;
-        }
-      };
-    },
-  }),
-}));
+vi.mock('@/modules/group-chat', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    GroupChatPanel: () => <div data-testid="mock-group-chat-panel" />,
+    GroupChatToggleButton: ({ onOpen }: { onOpen?: () => void }) => (
+      <button type="button" onClick={onOpen}>群聊</button>
+    ),
+    useGroupChatOptional: () => ({
+      registerOpenGroupChatPanel: (cb: () => void) => {
+        mockState.openGroupChatCallback = cb;
+        return () => {
+          if (mockState.openGroupChatCallback === cb) {
+            mockState.openGroupChatCallback = null;
+          }
+        };
+      },
+    }),
+    usePublishedAgentsSnapshot: () => [],
+  };
+});
 
 vi.mock('@/modules/tasks', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -210,7 +215,7 @@ test('WorkspaceMain keeps DockviewReact mounted when selectedProject and workben
   // Dockview canvas and FRIDAY home watermark remain mounted during offline/loading states
   expect(screen.getByTestId('mock-dockview-react')).toBeTruthy();
   expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
-  expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC ONLINE');
+  expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC');
 
   await waitFor(() => {
     expect(mockState.openGroupChatCallback).not.toBeNull();

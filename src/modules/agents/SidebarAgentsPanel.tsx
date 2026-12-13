@@ -641,12 +641,23 @@ function SidebarAgentsPanel({
                                     onClick={() => setDetailAgentKey(getAgentKey(agent))}
                                     className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                                   >
-                                    <span className={dept.isOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
+                                    <span
+                                      data-offline-sprite={dept.isOffline ? 'true' : 'false'}
+                                      className={dept.isOffline ? 'shrink-0 opacity-75 saturate-[0.35]' : 'shrink-0'}
+                                    >
                                       <PokemonAvatar
                                         spec={spec}
                                         label={agent.name}
                                         size="sm"
-                                        status={liveStatus}
+                                        status={
+                                          dept.isOffline
+                                            ? null
+                                            : liveStatus === 'busy'
+                                              ? 'busy'
+                                              : liveStatus === 'idle'
+                                                ? 'idle'
+                                                : null
+                                        }
                                       />
                                     </span>
                                     <div className="min-w-0 flex-1">
@@ -659,7 +670,7 @@ function SidebarAgentsPanel({
                                           data-max-level={progression.isMaxLevel ? 'true' : 'false'}
                                           className={`font-pixel shrink-0 text-[10px] tabular-nums leading-none ${
                                             progression.isMaxLevel
-                                              ? 'text-amber-600 dark:text-amber-300'
+                                              ? 'text-[var(--gba-gold-text)]'
                                               : 'text-muted-foreground/65'
                                           }`}
                                         >
@@ -681,7 +692,7 @@ function SidebarAgentsPanel({
                                           evolutions: progression.availableEvolutions,
                                         });
                                       }}
-                                      className="friday-gba-card shrink-0 animate-pulse bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                                      className="friday-gba-card shrink-0 animate-pulse bg-[var(--gba-warm)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--gba-gold-text)] transition-opacity hover:opacity-85"
                                     >
                                       进化
                                     </button>
@@ -732,12 +743,17 @@ function SidebarAgentsPanel({
                                       className="flex items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)]"
                                     >
                                       <div className="flex min-w-0 items-center gap-2.5">
-                                        <PokemonAvatar
-                                          spec={spec}
-                                          label={agent.name}
-                                          size="sm"
-                                          status="offline"
-                                        />
+                                        <span
+                                          data-offline-sprite="true"
+                                          className="shrink-0 opacity-75 saturate-[0.35]"
+                                        >
+                                          <PokemonAvatar
+                                            spec={spec}
+                                            label={agent.name}
+                                            size="sm"
+                                            status={null}
+                                          />
+                                        </span>
                                         <div className="min-w-0">
                                           <div className="flex items-center gap-1.5">
                                             <span className="truncate text-[13px] font-medium text-foreground/75">

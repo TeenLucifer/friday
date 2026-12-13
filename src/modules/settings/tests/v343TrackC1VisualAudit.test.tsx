@@ -166,7 +166,79 @@ describe('v3.4.3 Track C1 Visual Audit (P0-1, C01, C02, C13)', () => {
     expect(maxBar.getAttribute('data-max-level')).toBe('true');
     expect(container.querySelector('[data-pixel-exp-label="true"]')?.textContent).toBe('EXP');
     expect(maxFill.style.width).toBe('100%');
-    expect(maxFill.style.backgroundColor).toBe('var(--gba-gold)');
+    expect(maxFill.style.backgroundColor).toBe('var(--gba-gold-fill)');
+    expect((container.querySelector('[data-pixel-exp-label="true"]') as HTMLElement).className).toContain(
+      'text-[var(--gba-gold-text)]',
+    );
+  });
+
+  test('v3.4.4 Track 1: shared light CSS tokens, @layer components migration, Settings chrome/Toggle, and nested Dialog scrim', () => {
+    const repoRoot = path.resolve(__dirname, '../../../..');
+    const css = fs.readFileSync(path.join(repoRoot, 'src/index.css'), 'utf8');
+    expect(css).toContain('--surface-chat: #F3F6FA;');
+    expect(css).toContain('--surface-sidebar: #FAFCFF;');
+    expect(css).toContain('--surface-rail: #EAF0F7;');
+    expect(css).toContain('--surface-card: #FFFFFF;');
+    expect(css).toContain('--surface-peer-bubble: #FFFFFF;');
+    expect(css).toContain('--surface-self-bubble: #DDEBFF;');
+    expect(css).toContain('--surface-hairline: #D1DCE9;');
+    expect(css).toContain('--surface-divider: #D4DEEB;');
+    expect(css).toContain('--surface-scrim: rgba(15, 23, 42, 0.32);');
+    expect(css).toContain('--surface-scrim-media: rgba(0, 0, 0, 0.85);');
+    expect(css).toContain('--gba-gold-text: #975800;');
+    expect(css).toContain('--gba-gold-fill: #F0AE25;');
+    expect(css).toContain('--gba-gold-cursor: #B87000;');
+    expect(css).toContain('--gba-border-idle: #B6CCE6;');
+    expect(css).toContain('--gba-border-focus: #2465D5;');
+    expect(css).toContain('--gba-green: #007A52;');
+    expect(css).toContain('--gba-stage-base: #EAF4FF;');
+    expect(css).toContain('--gba-stage-stripe: #DAEBFC;');
+    expect(css).toContain('--gba-band-bg: #EAF4FF;');
+
+    // .friday-gba-* classes migrated into @layer components and dark overrides use :where(.dark) (0,1,0) so Tailwind utilities win.
+    const componentsIdx = css.lastIndexOf('@layer components {');
+    expect(componentsIdx).toBeGreaterThan(-1);
+    const componentsSlice = css.slice(componentsIdx);
+    expect(componentsSlice).toContain('.friday-gba-dialogue {');
+    expect(componentsSlice).toContain('.friday-gba-menu {');
+    expect(componentsSlice).toContain('.friday-gba-card {');
+    expect(componentsSlice).toContain('.friday-gba-modal {');
+    expect(componentsSlice).toContain('.friday-gba-input[aria-expanded=\'true\']');
+    expect(componentsSlice).toContain(':where(.dark) .friday-gba-btn-secondary');
+    expect(componentsSlice).toContain(".friday-gba-btn-secondary:where(:hover:not(:disabled):not([aria-pressed='true']))");
+    expect(componentsSlice).toContain(":where(.dark) .friday-gba-btn-secondary:where(:hover:not(:disabled):not([aria-pressed='true']))");
+    expect(componentsSlice).not.toMatch(/\.dark\s+\.friday-gba-/);
+    // Touch media query must never wipe button backgrounds via `button:hover { background-color: inherit !important }`.
+    const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(cssWithoutComments).not.toMatch(/button:hover[\s\S]*?background-color:\s*inherit\s*!important/);
+
+    // Unified nested/stacked modal scrim rule suppresses second-layer background & backdrop blur across all portals.
+    expect(componentsSlice).toContain("[data-friday-scrim='true'] ~ [data-friday-scrim='true']");
+    expect(componentsSlice).toContain("[data-friday-scrim='true'] [data-friday-scrim='true']");
+    expect(componentsSlice).toContain('backdrop-filter: none !important;');
+
+    // Light Settings header/footer use #F6F9FC, body uses --surface-card (#FFFFFF), OFF toggle uses #B7C4D6 + white thumb.
+    render(
+      <ThemeProvider>
+        <Settings isOpen onClose={vi.fn()} initialTab="appearance" />
+      </ThemeProvider>,
+    );
+    const footer = screen.getByTestId('settings-footer-version');
+    expect(footer.className).toContain('bg-[#F6F9FC]');
+    const motionToggle = screen.getByTestId('settings-reduced-motion-toggle');
+    expect(motionToggle.className).toContain('bg-[#B7C4D6]');
+    expect((motionToggle.querySelector('span') as HTMLElement).className).toContain('bg-white');
+
+    // Nested Dialog opened while Settings is mounted carries unified data-friday-scrim="true" so CSS suppresses double-darkening.
+    render(
+      <Dialog open onOpenChange={vi.fn()}>
+        <DialogContent data-testid="nested-dialog-over-settings">
+          <div>Nested</div>
+        </DialogContent>
+      </Dialog>,
+    );
+    const scrims = document.querySelectorAll('[data-friday-scrim="true"]');
+    expect(scrims.length).toBe(2);
   });
 
   test('C13 + P0-1: Settings modal uses 820x640, horizontal 51px tabs, FridaySelect dropdowns above modal, and reduced-motion switch', () => {

@@ -51,7 +51,7 @@ export const FridayMentionNode = Mention.extend({
         const isAll = Boolean(attrs.isAll) || id === 'all';
 
         const pillToneClass = isAll
-          ? 'friday-tiptap-mention-pill--all border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+          ? 'friday-tiptap-mention-pill--all border-[#E6CFA0] bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:border-[#FFD16A]/35 dark:bg-[#FFD16A]/15'
           : 'friday-tiptap-mention-pill--member border-primary/30 bg-primary/10 text-primary';
 
         const children: Array<string | [string, Record<string, string>, string]> = [

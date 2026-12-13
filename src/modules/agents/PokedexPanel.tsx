@@ -377,8 +377,8 @@ export default function PokedexPanel() {
                           isSelected
                             ? ''
                             : isCollected
-                              ? 'hover:bg-[var(--surface-hover)]'
-                              : 'bg-[var(--surface-sidebar)] hover:bg-[var(--surface-hover)]'
+                              ? 'bg-[var(--surface-card)] hover:bg-[var(--surface-hover)]'
+                              : 'bg-[var(--surface-rail)] hover:bg-[var(--surface-hover)] dark:bg-[var(--surface-sidebar)]'
                         }`}
                       >
                         <span className="font-pixel text-[13px] leading-none text-muted-foreground">
@@ -456,13 +456,13 @@ export default function PokedexPanel() {
                     {selectedEasterEggTitle && (
                       <span
                         data-testid="pokedex-detail-easter-egg"
-                        className="shrink-0 text-[14px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                        className="shrink-0 text-[14px] font-medium leading-none text-[var(--gba-gold-text)]"
                       >
                         {selectedEasterEggTitle}
                       </span>
                     )}
                     {selectedCollected && (
-                      <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                      <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--gba-green)]">
                         已收录
                       </span>
                     )}

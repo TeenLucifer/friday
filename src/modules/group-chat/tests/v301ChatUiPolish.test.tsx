@@ -608,8 +608,8 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     assert.equal(userCard.querySelectorAll('[data-avatar-kind="user-pikachu"]').length, 1);
     assert.equal(userCard.innerHTML.includes('/avatars/pokemon/25.png'), false);
     const userBubble = screen.getByTestId('group-message-bubble-msg-mobile-user-1');
-    assert.ok(userBubble.className.includes('bg-primary/15'));
-    assert.ok(userBubble.className.includes('border-primary/25'));
+    assert.ok(userBubble.className.includes('bg-[var(--surface-self-bubble)]'));
+    assert.ok(userBubble.className.includes('dark:border-primary/25'));
 
     // CSS rule protects inline code from aggressive char-by-char mid-word breaks.
     const css = fs.readFileSync(

@@ -334,4 +334,13 @@ test('PokedexPanel C12 + C14: renders 8-col NO.xxxx tiles, shows gold Easter-egg
   fireEvent.change(searchInput, { target: { value: '8' } });
   fireEvent.click(within(panel).getByTestId('pokedex-entry-8'));
   assert.equal(within(detail).queryByTestId('pokedex-detail-easter-egg'), null);
+
+  // v3.4.4 `062` light-mode separation: collected tiles use white `--surface-card`, uncollected tiles use recessed `--surface-rail` (#EAF0F7).
+  fireEvent.change(searchInput, { target: { value: '' } });
+  const collectedTile = within(panel).getByTestId('pokedex-entry-7');
+  const uncollectedTile = within(panel).getByTestId('pokedex-entry-1');
+  assert.equal(collectedTile.getAttribute('data-collected'), 'true');
+  assert.equal(uncollectedTile.getAttribute('data-collected'), 'false');
+  assert.ok(collectedTile.className.includes('bg-[var(--surface-card)]'));
+  assert.ok(uncollectedTile.className.includes('bg-[var(--surface-rail)]'));
 });

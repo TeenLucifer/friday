@@ -86,7 +86,7 @@ export function TaskSubtasksSection({
           <h4 className="text-[18px] font-semibold text-foreground">
             子任务
           </h4>
-          <span className="font-pixel text-[13px] tabular-nums text-[#905800] dark:text-[#FFD16A]">
+          <span className="font-pixel text-[13px] tabular-nums text-[var(--gba-gold-text)]">
             {doneSubtasks}/{subtasks.length}
           </span>
           {doneSubtasks > 0 && incompleteCount > 0 && (

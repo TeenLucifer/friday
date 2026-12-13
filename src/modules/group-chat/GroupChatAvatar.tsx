@@ -353,6 +353,8 @@ export type PokemonAvatarProps = {
   status?: ParticipantLiveStatus | null;
   /** Corner for the live presence badge (`bottom-right` default, `bottom-left` for left sprite in dual DM avatars). */
   badgePosition?: PokemonAvatarBadgePosition;
+  /** Whether `status === 'offline'` visually desaturates the sprite (`true` by default; `false` keeps online-node standby sprites full-color). */
+  dimOffline?: boolean;
   /** Optional `data-project-avatar` attribute value when rendered via `ProjectAvatar`. */
   projectAvatarValue?: string;
   className?: string;
@@ -388,6 +390,7 @@ export function PokemonAvatar({
   boxClassName,
   status = null,
   badgePosition = 'bottom-right',
+  dimOffline = true,
   projectAvatarValue,
   className = '',
 }: PokemonAvatarProps) {
@@ -410,7 +413,7 @@ export function PokemonAvatar({
       className={`relative inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${
         imgFailed ? `rounded-md ${resolved.bgClass}` : ''
       } ${boxClassName ?? dims.box} ${
-        status === 'offline' ? 'opacity-60 grayscale' : ''
+        status === 'offline' && dimOffline ? 'opacity-60 grayscale' : ''
       } ${className}`}
     >
       {imgFailed ? (

@@ -448,15 +448,22 @@ test('PokemonEvolutionModal supports multi-branch selection (Eevee), skip animat
   const modal = screen.getByTestId('pokemon-evolution-modal');
   assert.equal(modal.getAttribute('data-evolution-stage'), 'select');
   assert.equal(onConfirmEvolve.mock.calls.length, 0);
+  // v3.4.4 `087` light-mode shell: unified scrim + light card shell, zero hardcoded navy/slate-800 chrome.
+  assert.ok(screen.getByTestId('pokemon-evolution-modal-backdrop').className.includes('bg-[var(--surface-scrim)]'));
+  assert.ok(modal.className.includes('bg-[var(--surface-card)]'));
+  assert.equal(modal.className.includes('bg-[#141a33]'), false);
 
   const selector = screen.getByTestId('pokemon-evolution-branch-selector');
-  assert.ok(within(selector).getByTestId('pokemon-evolution-branch-134'));
+  const vaporeonBranch = within(selector).getByTestId('pokemon-evolution-branch-134');
+  assert.ok(vaporeonBranch.className.includes('bg-[var(--surface-card)]'));
+  assert.ok(vaporeonBranch.innerHTML.includes('text-[var(--gba-gold-text)]'));
   assert.ok(within(selector).getByTestId('pokemon-evolution-branch-135'));
   assert.ok(within(selector).getByTestId('pokemon-evolution-branch-136'));
 
-  // Picking 水伊布 (#134) starts Stage 1 and dispatches evolve with targetPokemonId = 134.
-  fireEvent.click(within(selector).getByTestId('pokemon-evolution-branch-134'));
+  // Picking 水伊布 (#134) starts Stage 1 and keeps the deep starry 230px cutscene stage dark.
+  fireEvent.click(vaporeonBranch);
   assert.equal(modal.getAttribute('data-evolution-stage'), 'stage1');
+  assert.ok(screen.getByTestId('pokemon-evolution-stage-canvas').className.includes('#090e26'));
   await waitFor(() => {
     assert.equal(onConfirmEvolve.mock.calls.length, 1);
     assert.deepEqual(onConfirmEvolve.mock.calls[0], [134]);
@@ -480,8 +487,8 @@ test('PokemonEvolutionModal supports multi-branch selection (Eevee), skip animat
   );
 });
 
-test('Offline Pokémon avatars preserve grayscale status and TeamBoard EXP bar sits flush at bottom edge', () => {
-  const offlineSquirtle = makeAgent({
+test('v3.4.4 4-state sprites: online dormant agents stay vivid full color (no grayscale), archived agents gently desaturate, and TeamBoard keeps segmented PixelExpBar', () => {
+  const dormantSquirtle = makeAgent({
     id: 'offline-1',
     name: '待命杰尼',
     avatarPokemonId: 7,
@@ -491,22 +498,48 @@ test('Offline Pokémon avatars preserve grayscale status and TeamBoard EXP bar s
     levelProgressPct: 80,
     availableEvolutions: [],
   });
-  mockAgentsList = [offlineSquirtle];
+  const archivedCharmander = makeAgent({
+    id: 'archived-1',
+    name: '归档小火龙',
+    avatarPokemonId: 4,
+    status: 'archived',
+    alive: false,
+    busy: false,
+    level: 8,
+    levelProgressPct: 40,
+    availableEvolutions: [],
+  });
+  mockAgentsList = [dormantSquirtle, archivedCharmander];
 
   const { unmount } = render(<TeamBoard />);
   const card = screen.getByTestId('team-agent-card-offline-1');
   assert.equal(card.getAttribute('data-agent-status'), 'offline');
-  assert.ok(card.querySelector('.grayscale'), 'offline avatar should preserve grayscale visual cue');
+  // v3.4.4 4-state sprite rule: online dormant (`!alive` on online node) stays 100% full color, never grayscaled.
+  assert.equal(card.querySelector('.grayscale'), null);
+  assert.equal(card.querySelector('[data-offline-sprite="false"]') !== null, true);
+  assert.ok(screen.getByTestId('team-card-pokeball-offline-1'));
   const expBar = screen.getByTestId('team-card-exp-bar-offline-1');
-  // C04: EXP bar flows inside the card (14px bottom padding) instead of absolute bottom-0 flush clipping.
   assert.equal(expBar.className.includes('absolute'), false);
   assert.ok(expBar.querySelector('[data-pixel-exp-bar="true"]'));
+
+  // Archived agent gets gentle desaturation (`data-offline-sprite="true"`, never monochrome grayscale).
+  fireEvent.click(screen.getByTestId('team-archived-toggle'));
+  const archivedCard = screen.getByTestId('team-agent-card-archived-1');
+  assert.equal(archivedCard.querySelector('.grayscale'), null);
+  assert.equal(archivedCard.querySelector('[data-offline-sprite="true"]') !== null, true);
   unmount();
 
   render(<SidebarAgentsPanel />);
   const row = screen.getByTestId('agent-row-offline-1');
   assert.equal(row.getAttribute('data-agent-status'), 'offline');
-  assert.ok(row.querySelector('.grayscale'), 'sidebar offline avatar should preserve grayscale visual cue');
+  assert.equal(row.querySelector('.grayscale'), null);
+  assert.equal(row.querySelector('[data-offline-sprite="false"]') !== null, true);
+
+  // Archived row in SidebarAgentsPanel uses gentle desaturation (status=null + opacity-75 saturate-[0.35]), never grayscale.
+  fireEvent.click(screen.getByTestId('agents-node-archived-toggle-local'));
+  const archivedRow = screen.getByTestId('agent-archived-row-archived-1');
+  assert.equal(archivedRow.querySelector('.grayscale'), null);
+  assert.equal(archivedRow.querySelector('[data-offline-sprite="true"]') !== null, true);
 });
 
 test('GlobalAutoEvolutionWatcher auto-pops modal, allows B-key cancel without calling evolveAgent, and writes sessionStorage dedup key', async () => {
@@ -666,4 +699,156 @@ test('GlobalAutoEvolutionWatcher commits evolveAgent at Stage 3 flash when not c
     screen.getByTestId('pokemon-evolution-dialog-text').textContent,
     '恭喜！满血进化号 的 杰尼龟 进化成了 卡咪龟！',
   );
+});
+
+test('v3.4.4 P1-1 & P1-2: PokemonEvolutionModal marks data-friday-scrim and jumps straight to static Stage 4 under reduced motion', async () => {
+  const prevMatchMedia = window.matchMedia;
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: vi.fn((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(() => false),
+    })),
+  });
+
+  try {
+    const onConfirmEvolve = vi.fn(async (_targetId: number) => undefined);
+    const agent = makeAgent({
+      id: 'rm-evo-1',
+      name: '静帧测试号',
+      avatarPokemonId: 7,
+      level: 16,
+      availableEvolutions: [{ to: 8, minLevel: 16, trigger: 'level-up' }],
+    });
+
+    render(
+      <PokemonEvolutionModal
+        open
+        agent={agent}
+        evolutions={[{ to: 8, minLevel: 16, trigger: 'level-up' }]}
+        onConfirmEvolve={onConfirmEvolve}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const backdrop = screen.getByTestId('pokemon-evolution-modal-backdrop');
+    assert.equal(backdrop.getAttribute('data-friday-scrim'), 'true');
+    assert.equal(backdrop.getAttribute('data-reduced-motion'), 'true');
+
+    // Immediately enters calm static Stage 4 without 28Hz strobe or typewriter delay.
+    const modal = screen.getByTestId('pokemon-evolution-modal');
+    assert.equal(modal.getAttribute('data-evolution-stage'), 'stage4');
+    assert.equal(screen.getByTestId('pokemon-evolution-sprite').getAttribute('data-pokemon-id'), '8');
+    assert.equal(
+      screen.getByTestId('pokemon-evolution-dialog-text').textContent,
+      '恭喜！静帧测试号 的 杰尼龟 进化成了 卡咪龟！',
+    );
+    assert.equal(onConfirmEvolve.mock.calls.length, 1);
+    assert.equal(onConfirmEvolve.mock.calls[0]?.[0], 8);
+    cleanup();
+
+    // Preview mode under reduced motion also lands directly in static Stage 4 with 0 backend commits.
+    const onPreviewConfirm = vi.fn(async (_targetId: number) => undefined);
+    render(
+      <PokemonEvolutionModal
+        open
+        previewOnly
+        agent={agent}
+        evolutions={[{ to: 8, minLevel: 16, trigger: 'level-up' }]}
+        onConfirmEvolve={onPreviewConfirm}
+        onClose={vi.fn()}
+      />,
+    );
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage4');
+    assert.equal(onPreviewConfirm.mock.calls.length, 0);
+    cleanup();
+
+    // Auto-trigger under reduced motion MUST keep the 4.3s B-cancel window on a static Stage 1 frame (0 early commits).
+    vi.useFakeTimers();
+    const onAutoCancelCommit = vi.fn(async (_targetId: number) => undefined);
+    const onAutoCancel = vi.fn();
+    const onAutoClose = vi.fn();
+    render(
+      <PokemonEvolutionModal
+        open
+        autoTrigger
+        agent={agent}
+        evolutions={[{ to: 8, minLevel: 16, trigger: 'level-up' }]}
+        onConfirmEvolve={onAutoCancelCommit}
+        onCancel={onAutoCancel}
+        onClose={onAutoClose}
+      />,
+    );
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage1');
+    assert.equal(screen.getByTestId('pokemon-evolution-sprite').getAttribute('data-pokemon-id'), '7');
+    // Verify ZERO inline CSS animations (orbit rings, background stars, sprite hop, dialog caret) under reduced motion.
+    const animatedStage1Els = Array.from(
+      screen.getByTestId('pokemon-evolution-modal').querySelectorAll<HTMLElement>('*'),
+    ).filter((el) => Boolean(el.style.animation));
+    assert.equal(animatedStage1Els.length, 0);
+    assert.equal(
+      screen.getByTestId('pokemon-evolution-dialog-text').textContent,
+      '什么！？ 静帧测试号 的 杰尼龟 的样子……！',
+    );
+    assert.ok(screen.getByTestId('pokemon-evolution-cancel-btn'));
+    assert.equal(onAutoCancelCommit.mock.calls.length, 0);
+
+    // Even after 4.0s inside the cancel window, stays calm static Stage 1 with 0 commits.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage2End - 300);
+    });
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage1');
+    assert.equal(onAutoCancelCommit.mock.calls.length, 0);
+
+    // Pressing B cancels cleanly with 0 commits even after timer would have expired.
+    fireEvent.keyDown(window, { key: 'b' });
+    assert.equal(onAutoCancel.mock.calls.length, 1);
+    assert.equal(onAutoClose.mock.calls.length, 1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    assert.equal(onAutoCancelCommit.mock.calls.length, 0);
+    cleanup();
+
+    // Auto-trigger under reduced motion without cancel commits exactly once at 4.3s and reveals static Stage 4.
+    const onAutoTimeoutCommit = vi.fn(async (_targetId: number) => undefined);
+    render(
+      <PokemonEvolutionModal
+        open
+        autoTrigger
+        agent={agent}
+        evolutions={[{ to: 8, minLevel: 16, trigger: 'level-up' }]}
+        onConfirmEvolve={onAutoTimeoutCommit}
+        onClose={vi.fn()}
+      />,
+    );
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage1');
+    assert.equal(onAutoTimeoutCommit.mock.calls.length, 0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage2End);
+    });
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage4');
+    assert.equal(screen.getByTestId('pokemon-evolution-sprite').getAttribute('data-pokemon-id'), '8');
+    assert.equal(
+      screen.getByTestId('pokemon-evolution-dialog-text').textContent,
+      '恭喜！静帧测试号 的 杰尼龟 进化成了 卡咪龟！',
+    );
+    assert.equal(onAutoTimeoutCommit.mock.calls.length, 1);
+    assert.equal(onAutoTimeoutCommit.mock.calls[0]?.[0], 8);
+  } finally {
+    vi.useRealTimers();
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: prevMatchMedia,
+    });
+  }
 });

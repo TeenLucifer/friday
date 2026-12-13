@@ -586,7 +586,7 @@ export function ImageLightboxModal({
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
-      className="fixed inset-0 z-[10000] flex touch-none items-center justify-center overflow-hidden bg-black/85 p-6 backdrop-blur-sm select-none outline-none"
+      className="fixed inset-0 z-[10000] flex touch-none items-center justify-center overflow-hidden bg-[var(--surface-scrim-media)] p-6 backdrop-blur-sm select-none outline-none"
     >
       {/* Top-right pixel-cut close button */}
       <button
@@ -597,7 +597,7 @@ export function ImageLightboxModal({
           event.stopPropagation();
           onClose();
         }}
-        className="fixed right-4 top-4 z-20 flex h-8 w-8 items-center justify-center bg-[var(--surface-sidebar)] text-foreground shadow-lg transition-colors hover:bg-[var(--surface-hover)] active:translate-y-px"
+        className="fixed right-4 top-4 z-20 flex h-8 w-8 items-center justify-center border border-[var(--surface-hairline)] bg-[var(--surface-card)] text-foreground shadow-lg transition-colors hover:bg-[var(--surface-hover)] active:translate-y-px dark:bg-[var(--surface-sidebar)]"
         style={{ clipPath: 'var(--gba-cut-sm)' }}
       >
         <PixelCloseIcon className="h-3.5 w-3.5" />
@@ -615,7 +615,7 @@ export function ImageLightboxModal({
               event.stopPropagation();
               handlePrev();
             }}
-            className="fixed left-3 top-1/2 z-20 flex h-10 w-9 -translate-y-1/2 items-center justify-center bg-[var(--surface-sidebar)] text-foreground shadow-lg transition-colors hover:bg-[var(--gba-cta)] hover:text-primary active:translate-y-[calc(-50%+1px)] sm:left-5"
+            className="fixed left-3 top-1/2 z-20 flex h-10 w-9 -translate-y-1/2 items-center justify-center border border-[var(--surface-hairline)] bg-[var(--surface-card)] text-foreground shadow-lg transition-colors hover:bg-[var(--gba-cta)] hover:text-primary active:translate-y-[calc(-50%+1px)] dark:bg-[var(--surface-sidebar)] sm:left-5"
             style={{ clipPath: 'var(--gba-cut-sm)' }}
           >
             <ChevronLeft className="h-5 w-5" />
@@ -629,7 +629,7 @@ export function ImageLightboxModal({
               event.stopPropagation();
               handleNext();
             }}
-            className="fixed right-3 top-1/2 z-20 flex h-10 w-9 -translate-y-1/2 items-center justify-center bg-[var(--surface-sidebar)] text-foreground shadow-lg transition-colors hover:bg-[var(--gba-cta)] hover:text-primary active:translate-y-[calc(-50%+1px)] sm:right-5"
+            className="fixed right-3 top-1/2 z-20 flex h-10 w-9 -translate-y-1/2 items-center justify-center border border-[var(--surface-hairline)] bg-[var(--surface-card)] text-foreground shadow-lg transition-colors hover:bg-[var(--gba-cta)] hover:text-primary active:translate-y-[calc(-50%+1px)] dark:bg-[var(--surface-sidebar)] sm:right-5"
             style={{ clipPath: 'var(--gba-cut-sm)' }}
           >
             <ChevronRight className="h-5 w-5" />
@@ -666,14 +666,14 @@ export function ImageLightboxModal({
       <div
         data-testid="image-lightbox-toolbar"
         onClick={(event) => event.stopPropagation()}
-        className="fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 bg-[var(--surface-sidebar)] px-2.5 py-1.5 text-foreground shadow-xl"
+        className="fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 border border-[var(--surface-hairline)] bg-[var(--surface-card)] px-2.5 py-1.5 text-foreground shadow-xl dark:bg-[var(--surface-sidebar)]"
         style={{ clipPath: 'var(--gba-cut)' }}
       >
         {hasMultiple && (
           <>
             <span
               data-testid="image-lightbox-counter"
-              className="font-pixel px-1.5 text-[11px] tabular-nums text-[var(--gba-gold)]"
+              className="font-pixel px-1.5 text-[11px] tabular-nums text-[var(--gba-gold-text)]"
             >
               {safeIndex + 1} / {gallery.length}
             </span>

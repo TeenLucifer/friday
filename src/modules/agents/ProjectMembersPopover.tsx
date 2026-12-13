@@ -208,7 +208,7 @@ export default function ProjectMembersPopover({
               >
                 <span
                   aria-hidden="true"
-                  className="friday-gba-cursor w-2.5 shrink-0 text-[9px] text-amber-500 opacity-0 transition-opacity group-hover:opacity-100 dark:text-amber-300"
+                  className="friday-gba-cursor w-2.5 shrink-0 text-[9px] text-[var(--gba-gold-cursor)] opacity-0 transition-opacity group-hover:opacity-100"
                 >
                   ▶
                 </span>
@@ -228,12 +228,15 @@ export default function ProjectMembersPopover({
                   >
                     {isBound && <Check className="h-2.5 w-2.5" />}
                   </span>
-                  <span className={isAgentOffline ? 'shrink-0 grayscale opacity-65' : 'shrink-0'}>
+                  <span
+                    data-offline-sprite={isAgentOffline ? 'true' : 'false'}
+                    className={isAgentOffline ? 'shrink-0 opacity-75 saturate-[0.35]' : 'shrink-0'}
+                  >
                     <PokemonAvatar
                       spec={spec}
                       label={agent.name}
                       size="xs"
-                      status={liveStatus}
+                      status={!isAgentOffline && liveStatus === 'busy' ? 'busy' : null}
                     />
                   </span>
                   <div className="min-w-0 flex-1">
@@ -245,6 +248,14 @@ export default function ProjectMembersPopover({
                             nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalizedAgentNode)?.platform,
                             isRemote,
                           )}
+                        </span>
+                      )}
+                      {isAgentOffline && (
+                        <span
+                          data-testid={`project-member-offline-${agent.id}`}
+                          className="shrink-0 rounded-sm bg-[var(--surface-bubble)] px-1 text-[10px] font-medium leading-none text-muted-foreground"
+                        >
+                          离线
                         </span>
                       )}
                     </div>
@@ -262,7 +273,7 @@ export default function ProjectMembersPopover({
                     onClick={() => void handleTogglePm(agent, currentRole)}
                     className={`inline-flex h-5 shrink-0 items-center gap-0.5 px-1.5 text-[10px] font-medium transition-opacity ${
                       isPm
-                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                        ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                         : 'bg-[var(--surface-bubble)] text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100'
                     }`}
                   >

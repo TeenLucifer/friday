@@ -199,10 +199,10 @@ export function PixelBusyMatrix({ className = 'h-2.5 w-2.5 shrink-0' }: { classN
       data-pixel-busy-matrix="true"
       className={className}
     >
-      <rect x="0" y="0" width="2" height="2" className="friday-pixel-dot-0 fill-[#16A34A] dark:fill-[#34D399]" />
-      <rect x="4" y="0" width="2" height="2" className="friday-pixel-dot-1 fill-[#16A34A] dark:fill-[#34D399]" />
-      <rect x="4" y="4" width="2" height="2" className="friday-pixel-dot-2 fill-[#16A34A] dark:fill-[#34D399]" />
-      <rect x="0" y="4" width="2" height="2" className="friday-pixel-dot-3 fill-[#16A34A] dark:fill-[#34D399]" />
+      <rect x="0" y="0" width="2" height="2" className="friday-pixel-dot-0 fill-[var(--gba-green)]" />
+      <rect x="4" y="0" width="2" height="2" className="friday-pixel-dot-1 fill-[var(--gba-green)]" />
+      <rect x="4" y="4" width="2" height="2" className="friday-pixel-dot-2 fill-[var(--gba-green)]" />
+      <rect x="0" y="4" width="2" height="2" className="friday-pixel-dot-3 fill-[var(--gba-green)]" />
     </svg>
   );
 }
@@ -249,7 +249,7 @@ export function PixelExpBar({ progress, isMaxLevel = false, className = '' }: Pi
       <span
         data-pixel-exp-label="true"
         className={`font-pixel shrink-0 select-none text-[12px] leading-none tracking-[0.04em] ${
-          isMaxLevel ? 'text-[var(--gba-gold)]' : 'text-[var(--gba-blue)]'
+          isMaxLevel ? 'text-[var(--gba-gold-text)]' : 'text-[var(--gba-blue)]'
         }`}
       >
         EXP
@@ -263,7 +263,7 @@ export function PixelExpBar({ progress, isMaxLevel = false, className = '' }: Pi
           className="friday-gba-exp-fill h-full transition-[width] duration-150"
           style={{
             width: `${fillPct}%`,
-            backgroundColor: isMaxLevel ? 'var(--gba-gold)' : 'var(--gba-brand)',
+            backgroundColor: isMaxLevel ? 'var(--gba-gold-fill)' : 'var(--gba-brand)',
           }}
         />
         <div

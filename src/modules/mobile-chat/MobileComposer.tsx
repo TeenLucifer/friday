@@ -608,10 +608,10 @@ export const MobileComposer = memo(
       return (
         <div
           data-testid="mobile-composer-readonly"
-          className="shrink-0 bg-[#F4F5F7] px-4 pt-2 dark:bg-[#0D0F14]"
+          className="shrink-0 bg-[var(--surface-chat)] px-4 pt-2"
           style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(10px, env(safe-area-inset-bottom)))' }}
         >
-          <div className="friday-gba-card flex min-h-[42px] items-center justify-center bg-[#ECEFF4] px-4 text-[13px] text-[#7C8598] dark:bg-[#171B24]">
+          <div className="friday-gba-card flex min-h-[42px] items-center justify-center bg-[var(--surface-rail)] px-4 text-[13px] text-muted-foreground dark:bg-[var(--surface-card)]">
             {readOnlyLabel}
           </div>
         </div>
@@ -621,7 +621,7 @@ export const MobileComposer = memo(
     return (
       <div
         data-testid="mobile-composer"
-        className="relative shrink-0 bg-[#F4F5F7] px-2 pt-2 dark:bg-[#0D0F14]"
+        className="relative shrink-0 bg-[var(--surface-chat)] px-2 pt-2"
         style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(10px, env(safe-area-inset-bottom)))' }}
       >
         {/* Floating structured `@` mention picker right above the composer */}
@@ -631,7 +631,7 @@ export const MobileComposer = memo(
             role="listbox"
             aria-label="选择要 @ 的成员"
             data-testid="mobile-mention-picker"
-            className="friday-gba-menu friday-gba-step-enter !absolute inset-x-2.5 bottom-full z-30 mb-1.5 max-h-[min(220px,38vh)] overflow-y-auto bg-[#FFFFFF] p-2 shadow-xl dark:bg-[#171B24]"
+            className="friday-gba-menu friday-gba-step-enter !absolute inset-x-2.5 bottom-full z-30 mb-1.5 max-h-[min(220px,38vh)] overflow-y-auto bg-[var(--surface-card)] p-2 shadow-xl"
           >
             {filteredMentionCandidates.map((candidate) => (
               <button
@@ -642,14 +642,14 @@ export const MobileComposer = memo(
                 data-testid={`mobile-mention-option-${candidate.mentionTarget}`}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => handleSelectMentionCandidate(candidate)}
-                className="flex min-h-[44px] w-full items-center gap-2.5 px-2.5 py-1.5 text-left transition-colors [clip-path:var(--gba-cut)] active:bg-black/[0.05] disabled:opacity-45 dark:active:bg-white/[0.06]"
+                className="flex min-h-[44px] w-full items-center gap-2.5 px-2.5 py-1.5 text-left transition-colors [clip-path:var(--gba-cut)] active:bg-[var(--surface-hover)] disabled:opacity-45"
               >
                 {candidate.isAll ? (
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center bg-[#2563EB]/15 text-[#2563EB] [clip-path:var(--gba-cut)]">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center bg-primary/15 text-primary [clip-path:var(--gba-cut)]">
                     <Users className="h-4 w-4" />
                   </span>
                 ) : (
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden bg-[#ECEFF4] [clip-path:var(--gba-cut)] dark:bg-[#1D222E]">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden bg-[var(--surface-hover)] [clip-path:var(--gba-cut)]">
                     <PokemonAvatar
                       taskId={candidate.isOwner ? COORDINATOR_TASK_ID : candidate.taskId}
                       nodeId={candidate.nodeId}
@@ -662,17 +662,17 @@ export const MobileComposer = memo(
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[14px] font-medium text-[#111827] dark:text-[#E5E7EB]">
+                    <span className="truncate text-[14px] font-medium text-foreground">
                       {candidate.displayName}
                     </span>
                     {candidate.nodeTag && (
-                      <span className="shrink-0 text-[11px] text-[#7C8598]">
+                      <span className="shrink-0 text-[11px] text-muted-foreground">
                         {candidate.nodeTag}
                       </span>
                     )}
                   </div>
                   {candidate.isNodeOffline && (
-                    <div className="truncate text-[11px] text-[#7C8598]">离线</div>
+                    <div className="truncate text-[11px] text-muted-foreground">离线</div>
                   )}
                 </div>
               </button>
@@ -684,17 +684,17 @@ export const MobileComposer = memo(
         {replyQuote && (
           <div
             data-testid="mobile-composer-quote"
-            className="mb-1.5 flex items-center gap-2 bg-[#ECEFF4] px-3 py-1.5 text-[12px] text-[#4B5563] [clip-path:var(--gba-cut)] dark:bg-[#171B24] dark:text-[#9CA3AF]"
+            className="mb-1.5 flex items-center gap-2 bg-[var(--surface-rail)] px-3 py-1.5 text-[12px] text-muted-foreground [clip-path:var(--gba-cut)] dark:bg-[var(--surface-card)]"
           >
             <span className="min-w-0 flex-1 truncate">
-              回复 <span className="font-medium text-[#111827] dark:text-[#E5E7EB]">{replyQuote.senderName}</span>：{replyQuote.excerpt}
+              回复 <span className="font-medium text-foreground">{replyQuote.senderName}</span>：{replyQuote.excerpt}
             </span>
             <button
               type="button"
               data-testid="mobile-composer-quote-clear"
               aria-label="取消引用"
               onClick={onClearReplyQuote}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[#7C8598] active:bg-black/10 dark:active:bg-white/10"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-muted-foreground active:bg-[var(--surface-hover)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -712,7 +712,7 @@ export const MobileComposer = memo(
             {pendingImages.map((img) => (
               <div
                 key={img.id}
-                className="relative h-14 w-14 shrink-0 overflow-hidden bg-[#ECEFF4] [clip-path:var(--gba-cut)] dark:bg-[#171B24]"
+                className="relative h-14 w-14 shrink-0 overflow-hidden bg-[var(--surface-rail)] [clip-path:var(--gba-cut)] dark:bg-[var(--surface-card)]"
               >
                 {img.previewUrl ? (
                   <button
@@ -724,7 +724,7 @@ export const MobileComposer = memo(
                     <img src={img.previewUrl} alt={img.name} className="h-full w-full object-cover" />
                   </button>
                 ) : (
-                  <div className="flex h-full w-full items-center justify-center text-[#7C8598]">
+                  <div className="flex h-full w-full items-center justify-center text-muted-foreground">
                     <ImageIcon className="h-5 w-5" />
                   </div>
                 )}
@@ -818,7 +818,7 @@ export const MobileComposer = memo(
                 setCaretPos(event.currentTarget.selectionStart ?? draftText.length);
               }}
               onPaste={handlePaste}
-              className="max-h-[122px] min-h-[34px] w-full resize-none bg-transparent py-1.5 text-[16px] leading-[22px] text-[#111827] placeholder:text-[16px] placeholder:text-[#8E96A4] focus:outline-none dark:text-[#F3F4F6] dark:placeholder:text-[#6B7280]"
+              className="max-h-[122px] min-h-[34px] w-full resize-none bg-transparent py-1.5 text-[16px] leading-[22px] text-foreground placeholder:text-[16px] placeholder:text-[var(--text-placeholder)] focus:outline-none"
             />
           </div>
 
@@ -828,7 +828,7 @@ export const MobileComposer = memo(
               data-testid="mobile-composer-image-btn"
               aria-label="选择图片"
               onClick={() => fileInputRef.current?.click()}
-              className="flex h-11 w-11 shrink-0 items-center justify-center text-[#6B7280] transition-colors [clip-path:var(--gba-cut-sm)] active:bg-black/[0.06] dark:text-[#9CA3AF] dark:active:bg-white/[0.08]"
+              className="flex h-11 w-11 shrink-0 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] active:bg-[var(--surface-hover)]"
             >
               <ImageIcon className="h-[22px] w-[22px]" />
             </button>

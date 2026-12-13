@@ -1263,10 +1263,10 @@ test('renders wide-screen chatroom layout: full-width message canvas with left a
   assert.ok(ownerCard.className.includes('justify-start'));
   assert.equal(userCard.getAttribute('data-bubble-align'), 'right');
   assert.ok(userCard.className.includes('justify-end'));
-  // v3.4.1 desktop IM: user's right-aligned bubble restores YES Pikachu avatar + soft translucent primary tint.
+  // v3.4.4 desktop IM: user's right-aligned bubble uses `--surface-self-bubble` + YES Pikachu avatar.
   assert.ok(userCard.querySelector('[data-avatar-kind="user-pikachu"]'));
-  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('bg-primary/15'));
-  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('border-primary/25'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('bg-[var(--surface-self-bubble)]'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('dark:border-primary/25'));
   assert.equal(systemCard.getAttribute('data-bubble-align'), 'center');
   assert.ok(systemCard.className.includes('justify-center'));
 });
@@ -1853,12 +1853,12 @@ test('groups session-level members under task headers, gives each session a dedi
   assert.ok(liveARow.textContent?.includes('前端总装'));
   assert.ok(liveBRow.textContent?.includes('看板优化'));
   assert.ok(oldRow.textContent?.includes('历史排查'));
-  // Colorful avatar for online vs grayed-out avatar for offline dormant member.
+  // v3.4.4: online-node standby member keeps full-color sprite (no grayscale) while reporting offline status with no live dot.
   assert.equal(liveARow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-avatar-offline'), 'false');
   const oldAvatar = oldRow.querySelector('[data-avatar-kind="pokemon"]');
   assert.equal(oldAvatar?.getAttribute('data-avatar-offline'), 'true');
-  assert.ok(oldAvatar?.className.includes('grayscale'));
-  assert.ok(oldAvatar?.className.includes('opacity-60'));
+  assert.equal(oldAvatar?.className.includes('grayscale'), false);
+  assert.equal(Boolean(oldAvatar?.querySelector('[data-avatar-status-badge]')), false);
 
   // 3. Dormant session members render directly under their node group (unassigned non-owner project folders omitted); peer remote _friday is preserved under its node group.
   assert.ok(within(localNodeGroup).getByTestId('chat-member-row-local-pet-collar-promo-p1'));
@@ -2962,11 +2962,11 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
     String(fridayHighPokemon.id),
   );
 
-  // User's own message renders soft translucent primary bubble + YES Pikachu avatar on right.
+  // User's own message renders semantic self bubble + YES Pikachu avatar on right.
   const userCard = screen.getByTestId('group-message-uid-902');
   assert.ok(userCard.querySelector('[data-avatar-kind="user-pikachu"]'));
-  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('bg-primary/15'));
-  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('border-primary/25'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('bg-[var(--surface-self-bubble)]'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('dark:border-primary/25'));
 
   // Clicking bubble avatar in DM opens that exact Agent CLI terminal instead of starting a DM!
   assert.equal(Boolean(within(ownerCard).queryByTestId('group-message-avatar-dm-uid-901')), false);
@@ -8498,7 +8498,7 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
     const maxLv = within(membersAside).getByTestId('member-level-badge-local-task-management-sess-eng1');
     assert.equal(maxLv.textContent, 'Lv.100');
     assert.equal(maxLv.getAttribute('data-max-level'), 'true');
-    assert.ok(maxLv.className.includes('text-amber-500'));
+    assert.ok(maxLv.className.includes('text-[var(--gba-gold-text,#975800)]'));
   });
 
   // User and system messages must NOT display message-sender-level.

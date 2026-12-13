@@ -51,9 +51,9 @@ export default function LanTokenLoginScreen() {
         paddingBottom: 'max(16px, env(safe-area-inset-bottom))',
       }}
     >
-      <div className="friday-gba-modal friday-gba-step-enter relative w-full max-w-md border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-sidebar)] p-7 shadow-2xl">
+      <div className="friday-gba-modal friday-gba-step-enter relative w-full max-w-md border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-card)] p-7 dark:bg-[var(--surface-sidebar)] dark:shadow-2xl">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="friday-gba-card mb-3.5 flex h-12 w-12 items-center justify-center bg-[var(--surface-bubble)]">
+          <div className="friday-gba-card mb-3.5 flex h-12 w-12 items-center justify-center bg-[var(--surface-rail)] dark:bg-[var(--surface-bubble)]">
             <PixelPokeBallBrandMark variant="color" className="h-7 w-7" />
           </div>
           <h1
@@ -65,7 +65,7 @@ export default function LanTokenLoginScreen() {
           <h2 className="mt-2 text-sm font-semibold text-foreground">局域网节点令牌登录</h2>
           <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
             请粘贴服务端{' '}
-            <code className="bg-[var(--surface-bubble)] px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+            <code className="bg-[var(--surface-rail)] px-1.5 py-0.5 font-mono text-[11px] text-foreground dark:bg-[var(--surface-bubble)]">
               ~/.friday/node-token
             </code>{' '}
             完成登录
@@ -95,7 +95,7 @@ export default function LanTokenLoginScreen() {
                 autoComplete="off"
                 spellCheck={false}
                 disabled={isSubmitting}
-                className="friday-gba-input w-full border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-3 py-2.5 pr-10 font-mono text-base text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:border-primary focus:outline-none disabled:opacity-60 sm:text-sm"
+                className="friday-gba-input w-full px-3 py-2.5 pr-10 font-mono text-base text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none disabled:opacity-60 dark:bg-[var(--surface-chat)] sm:text-sm"
               />
               <button
                 type="button"

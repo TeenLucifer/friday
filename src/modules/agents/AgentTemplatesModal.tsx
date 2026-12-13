@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Plus,
@@ -455,11 +456,12 @@ function AgentTemplatesModalContent({
     }
   };
 
-  return (
+  const modalContent = (
     <div
       data-escape-layer
+      data-friday-scrim="true"
       data-testid="agent-templates-modal-backdrop"
-      className="fixed inset-0 z-[9600] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-[9600] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -804,6 +806,8 @@ function AgentTemplatesModalContent({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }
 
 /** Dual-tab modal for managing the global Agent template and role-specific Markdown templates. */

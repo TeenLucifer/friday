@@ -175,7 +175,7 @@ export function MobileNewDmDrawer({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder="搜索在线成员…"
-          className="friday-gba-input h-10 w-full bg-black/[0.05] pl-9 pr-3 text-base text-foreground placeholder:text-muted-foreground/70 focus:outline-none dark:bg-[#0D0F14]"
+          className="friday-gba-input h-10 w-full pl-9 pr-3 text-base text-foreground placeholder:text-[var(--text-placeholder)] focus:outline-none dark:bg-[var(--surface-chat)]"
         />
       </div>
 
@@ -196,7 +196,7 @@ export function MobileNewDmDrawer({
                   onClick={() => void handleSelectCandidate(item)}
                   className="flex min-h-[56px] w-full items-center gap-3 py-2 text-left transition-colors active:bg-black/[0.04] disabled:opacity-55 dark:active:bg-white/[0.05]"
                 >
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center bg-black/[0.04] [clip-path:var(--gba-cut)] dark:bg-[#0D0F14]">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center bg-[var(--surface-hover)] [clip-path:var(--gba-cut)] dark:bg-[var(--surface-chat)]">
                     <PokemonAvatar
                       taskId={item.taskId}
                       nodeId={item.nodeId}

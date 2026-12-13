@@ -19,11 +19,13 @@ import {
 } from '@/shared/ui';
 
 function resolveMemberLiveStatus(
-  agent: Pick<TaskAgentRecord, 'sessionId' | 'busy' | 'alive'> | NonNullable<TaskProjectMemberRecord['agent']> | undefined,
+  agent: Pick<TaskAgentRecord, 'sessionId' | 'busy' | 'alive' | 'status'> | NonNullable<TaskProjectMemberRecord['agent']> | undefined,
   memberNodeId: string,
   busySessionIds: ReadonlySet<string>,
   selfPeerId?: string,
+  isOfflineOrArchived = false,
 ): ParticipantLiveStatus | null {
+  if (isOfflineOrArchived) return 'offline';
   const sessionId = agent?.sessionId;
   if (isLocalNode(memberNodeId, selfPeerId) && sessionId && busySessionIds.has(sessionId)) return 'busy';
   if (agent?.busy) return 'busy';
@@ -42,6 +44,7 @@ export type TaskMembersSectionProps = {
   agentById: ReadonlyMap<string, TaskAgentRecord>;
   nodeNameById?: ReadonlyMap<string, string>;
   selfPeerId?: string;
+  isNodeOffline?: (nodeId?: string | null) => boolean;
   busySessionIds: ReadonlySet<string>;
   canStartDm: boolean;
   readOnly?: boolean;
@@ -65,6 +68,7 @@ export function TaskMembersSection({
   agentById,
   nodeNameById,
   selfPeerId,
+  isNodeOffline,
   busySessionIds,
   canStartDm,
   readOnly = false,
@@ -165,7 +169,16 @@ export function TaskMembersSection({
             const memberName = agent?.name ?? member.agentId;
             const roleLabel = agent?.role?.trim() || '成员';
             const isPm = member.memberRole.toLowerCase() === 'pm';
-            const liveStatus = resolveMemberLiveStatus(agent, normalizedMemberNode, busySessionIds, selfPeerId);
+            const isMemberNodeOffline = Boolean(isNodeOffline?.(normalizedMemberNode));
+            const isMemberArchived = (poolAgent?.status ?? agent?.status) === 'archived';
+            const isOfflineVisual = isMemberNodeOffline || isMemberArchived;
+            const liveStatus = resolveMemberLiveStatus(
+              agent,
+              normalizedMemberNode,
+              busySessionIds,
+              selfPeerId,
+              isOfflineVisual,
+            );
             const hasSession = Boolean(agent?.sessionId);
             const isDuplicate =
               (memberNameCounts.get(memberName) ?? 0) > 1
@@ -180,19 +193,33 @@ export function TaskMembersSection({
                 key={`${member.agentNodeId}:${member.agentId}`}
                 data-testid={`drawer-member-row-${member.agentId}`}
                 data-member-node-id={normalizedMemberNode}
+                data-member-offline={isMemberNodeOffline ? 'true' : 'false'}
                 className="friday-gba-card group flex items-center justify-between gap-2 px-3 py-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <PokemonAvatar
-                    taskId={member.agentId}
-                    nodeId={member.agentNodeId}
-                    sessionId={agent?.sessionId}
-                    label={memberName}
-                    spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
-                    size="sm"
-                    boxClassName="h-5 w-5"
-                    status={liveStatus}
-                  />
+                  <span
+                    data-offline-sprite={isOfflineVisual ? 'true' : 'false'}
+                    className={isOfflineVisual ? 'shrink-0 opacity-75 saturate-[0.35]' : 'shrink-0'}
+                  >
+                    <PokemonAvatar
+                      taskId={member.agentId}
+                      nodeId={member.agentNodeId}
+                      sessionId={agent?.sessionId}
+                      label={memberName}
+                      spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
+                      size="sm"
+                      boxClassName="h-5 w-5"
+                      status={
+                        isOfflineVisual
+                          ? null
+                          : liveStatus === 'busy'
+                            ? 'busy'
+                            : liveStatus === 'idle'
+                              ? 'idle'
+                              : null
+                      }
+                    />
+                  </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-xs font-medium text-foreground">{memberName}</span>
@@ -205,10 +232,27 @@ export function TaskMembersSection({
                           {nodeLabel}
                         </span>
                       )}
+                      {isMemberNodeOffline && (
+                        <span
+                          data-testid={`drawer-member-offline-badge-${member.agentId}`}
+                          title="所属节点当前离线"
+                          className="shrink-0 rounded-sm bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                        >
+                          离线
+                        </span>
+                      )}
+                      {!isMemberNodeOffline && isMemberArchived && (
+                        <span
+                          data-testid={`drawer-member-archived-badge-${member.agentId}`}
+                          className="shrink-0 rounded-sm bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                        >
+                          已归档
+                        </span>
+                      )}
                       {isPm && (
                         <span
                           data-testid={`drawer-member-pm-badge-${member.agentId}`}
-                          className="font-pixel rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[9px] uppercase leading-none text-amber-600 dark:text-amber-300"
+                          className="font-pixel rounded-sm bg-[var(--gba-warm)] px-1.5 py-0.5 text-[9px] uppercase leading-none text-[var(--gba-gold-text)]"
                         >
                           PM
                         </span>
@@ -234,8 +278,8 @@ export function TaskMembersSection({
                     onClick={() => onToggleMemberPm(member)}
                     className={`rounded-sm p-1 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
                       isPm
-                        ? 'opacity-0 text-amber-500 hover:bg-amber-500/20 group-hover:opacity-100 group-focus-within:opacity-100'
-                        : 'opacity-0 text-muted-foreground hover:bg-amber-500/15 hover:text-amber-500 group-hover:opacity-100 group-focus-within:opacity-100'
+                        ? 'opacity-0 text-[var(--gba-gold-text)] hover:bg-[var(--gba-warm)] group-hover:opacity-100 group-focus-within:opacity-100'
+                        : 'opacity-0 text-muted-foreground hover:bg-[var(--gba-warm)] hover:text-[var(--gba-gold-text)] group-hover:opacity-100 group-focus-within:opacity-100'
                     }`}
                   >
                     <Crown className="h-3.5 w-3.5" />

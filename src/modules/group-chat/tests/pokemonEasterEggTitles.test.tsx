@@ -580,8 +580,7 @@ test('C14: GroupChatMembersSidebar renders golden Easter-egg titles by avatarPok
   const assertGoldRowBadges = () => {
     const arceusBadge = screen.getByTestId('member-easter-egg-badge-local-_friday-sess-493');
     assert.equal(arceusBadge.textContent, '创世神');
-    assert.ok(arceusBadge.className.includes('text-[#905800]'));
-    assert.ok(arceusBadge.className.includes('dark:text-[#FFD16A]'));
+    assert.ok(arceusBadge.className.includes('text-[var(--gba-gold-text,#975800)]'));
     assert.ok(arceusBadge.className.includes('shrink-0'));
     const arceusLv = screen.getByTestId('member-level-badge-local-_friday-sess-493');
     assert.equal(arceusLv.textContent, 'Lv.42');
@@ -591,7 +590,7 @@ test('C14: GroupChatMembersSidebar renders golden Easter-egg titles by avatarPok
 
     const mewBadge = screen.getByTestId('member-easter-egg-badge-local-proj-c14-sess-151');
     assert.equal(mewBadge.textContent, '万灵之祖');
-    assert.ok(mewBadge.className.includes('dark:text-[#FFD16A]'));
+    assert.ok(mewBadge.className.includes('text-[var(--gba-gold-text,#975800)]'));
 
     const deoxysBadge = screen.getByTestId('member-easter-egg-badge-local-proj-c14-sess-386');
     assert.equal(deoxysBadge.textContent, '外星人');

@@ -872,8 +872,8 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       assert.equal(found.getAttribute('data-git-status'), 'M');
       return found;
     });
-    // Parent directory `src` bubbles up `M` amber decoration + dot indicator
-    assert.ok(within(srcRow).getByText('src').className.includes('text-amber-'));
+    // Parent directory `src` bubbles up `M` gold-text decoration + dot indicator
+    assert.ok(within(srcRow).getByText('src').className.includes('text-[var(--gba-gold-text,#975800)]'));
     assert.equal(within(srcRow).getByTestId('chat-file-git-badge').textContent, '●');
 
     // Clean `package.json` carries no Git decoration
@@ -893,7 +893,7 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
       assert.ok(modifiedRow);
       assert.ok(untrackedRow);
       assert.equal(modifiedRow.getAttribute('data-git-status'), 'M');
-      assert.ok(within(modifiedRow).getByText('index.ts').className.includes('text-amber-'));
+      assert.ok(within(modifiedRow).getByText('index.ts').className.includes('text-[var(--gba-gold-text,#975800)]'));
       assert.equal(within(modifiedRow).getByTestId('chat-file-git-badge').textContent, 'M');
       assert.equal(untrackedRow.getAttribute('data-git-status'), 'U');
       assert.ok(within(untrackedRow).getByText('newFile.ts').className.includes('text-emerald-'));

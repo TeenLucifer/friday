@@ -3,15 +3,14 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
-  ChevronsUpDown,
   Ellipsis,
   RotateCcw,
-  Zap,
 } from 'lucide-react';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import AgentSwitchProviderModal from '@/modules/agents/AgentSwitchProviderModal';
+import { AgentHeroCard } from '@/modules/agents/components/AgentHeroCard';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
   formatCompactTokens,
@@ -34,8 +33,6 @@ import {
 } from '@/modules/agents/utils/agentTemplatesApi';
 import {
   getPokemonChineseName,
-  getPokemonEasterEggTitle,
-  PokemonAvatar,
   PokemonAvatarPickerModal,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
@@ -58,7 +55,6 @@ import {
   getProviderDisplayLabel,
   LLMProviderLogo,
   PixelBusyMatrix,
-  PixelExpBar,
 } from '@/shared/ui';
 
 export type AgentDetailDrawerProps = {
@@ -148,11 +144,11 @@ const STATUS_BADGE_META: Record<
   },
   in_review: {
     label: '待验收',
-    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+    className: 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]',
   },
   done: {
     label: '已完成',
-    className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+    className: 'bg-emerald-500/15 text-[var(--gba-green)]',
   },
   archived: {
     label: '已归档',
@@ -168,32 +164,6 @@ function getMemberRoleLabel(role: ProjectMemberRole): string {
   if (normalized === 'ops') return '运维';
   if (normalized === 'member' || !normalized) return '成员';
   return role;
-}
-
-function getLiveStatusMeta(status: ParticipantLiveStatus): {
-  label: string;
-  dotClass: string;
-  textClass: string;
-} {
-  if (status === 'busy') {
-    return {
-      label: '工作中',
-      dotClass: 'bg-emerald-500',
-      textClass: 'text-emerald-600 dark:text-emerald-400',
-    };
-  }
-  if (status === 'idle') {
-    return {
-      label: '待命中',
-      dotClass: 'bg-sky-500',
-      textClass: 'text-sky-600 dark:text-sky-400',
-    };
-  }
-  return {
-    label: '未启动',
-    dotClass: 'bg-muted-foreground/45',
-    textClass: 'text-muted-foreground',
-  };
 }
 
 function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null, selfPeerId?: string): PlatformBadge {
@@ -564,13 +534,6 @@ function AgentDetailDrawerContent({
   const liveStatus: ParticipantLiveStatus = agentNodeOffline
     ? 'offline'
     : resolveAgentLiveStatus(displayAgent, busySessionIds);
-  const liveStatusMeta = agentNodeOffline
-    ? {
-        label: '离线只读',
-        dotClass: 'bg-muted-foreground/45',
-        textClass: 'text-muted-foreground',
-      }
-    : getLiveStatusMeta(liveStatus);
   const matchedNodePlatform = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === nodeId)?.platform;
   const platformTag = getPlatformTag(displayAgent, matchedNodePlatform, selfPeerId);
 
@@ -613,8 +576,6 @@ function AgentDetailDrawerContent({
     }
   };
 
-  const paddedDexNo = String(currentPokemonId).padStart(4, '0');
-  const easterEggTitle = getPokemonEasterEggTitle(currentPokemonId);
   const matchedNode = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === nodeId);
   const nodeDisplayLabel =
     displayAgent.nodeName?.trim()
@@ -634,12 +595,6 @@ function AgentDetailDrawerContent({
     }
     return null;
   }, [agentsMdResponsibility, matchedRoleTemplate?.content]);
-  const expTooltipText = progression.isMaxLevel
-    ? `LV.${progression.level} MAX · ${progression.exp.toLocaleString('en-US')} EXP · 累计非缓存 Token：${formatCompactTokens(progression.expTokens)}`
-    : `LV.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP · 累计非缓存 Token：${formatCompactTokens(progression.expTokens)}`;
-  const partnerDiffersFromName =
-    displayAgent.avatarPokemonId != null
-    && partnerName.trim().toLowerCase() !== displayAgent.name.trim().toLowerCase();
 
   return (
     <div
@@ -762,335 +717,49 @@ function AgentDetailDrawerContent({
           </div>
         )}
 
-        {/* Full-Page 2-Column GBA Summary Body: 1240px centered, 360px left card + 62px gap + 818px right panel */}
+        {/* Full-Page 2-Column GBA Summary Body (`043`): 1240px centered, 468×750px left hero card + 56px gap + right 3-tab panel */}
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-9">
-          <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[62px] lg:grid-cols-[360px_minmax(0,1fr)]">
-            {/* Left Fixed Identity Stage (360px, 26px horizontal padding -> 308px inner width, 42px top padding -> stage y178) */}
-            <aside
-              data-testid="agent-drawer-progression"
-              className="friday-gba-card flex flex-col self-start px-[26px] pb-[26px] pt-[42px]"
-            >
-              {/* NO. & LV. Header (`16px` golden pixel font on same line) */}
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-pixel text-[16px] leading-none tracking-wide text-[#905800] dark:text-[#FFD16A]">
-                  {displayAgent.avatarPokemonId == null ? 'NO.----' : `NO.${paddedDexNo}`}
-                </span>
-                <span
-                  data-testid="agent-drawer-level"
-                  data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                  className="font-pixel text-[16px] leading-none tabular-nums text-[#905800] dark:text-[#FFD16A]"
-                >
-                  LV.{progression.level}
-                  {progression.isMaxLevel ? ' MAX' : ''}
-                </span>
-              </div>
-
-              {/* 308×187 GBA Scanline Sprite Stage (3px base + 2px stripe, cut corners, 158px centered crisp sprite) */}
-              <div
-                data-testid="agent-drawer-sprite-stage"
-                className="relative mb-4 mt-[18px] grid h-[187px] w-full place-items-center [--stage-base:#F2F4F7] [--stage-stripe:#E9F2FF] dark:[--stage-base:#1E2026] dark:[--stage-stripe:color-mix(in_srgb,#2563EB_8%,#1E2026)]"
-                style={{
-                  clipPath: 'var(--gba-cut)',
-                  backgroundImage:
-                    'repeating-linear-gradient(0deg, var(--stage-base) 0px, var(--stage-base) 3px, var(--stage-stripe) 3px, var(--stage-stripe) 5px)',
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute bottom-4 h-3 w-[106px] bg-black/15 dark:bg-black/35"
-                  style={{ clipPath: 'var(--gba-cut-sm)' }}
-                />
-                {canPickInitialPokemon ? (
-                  <button
-                    type="button"
-                    data-testid="agent-detail-avatar"
-                    aria-label="选择伙伴宝可梦"
-                    title="点击选择伙伴宝可梦"
-                    onClick={() => setPokemonPickerOpen(true)}
-                    className="relative z-[1] cursor-pointer rounded-sm p-1 ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
-                  >
-                    <PokemonAvatar
-                      taskId={displayAgent.id}
-                      nodeId={nodeId}
-                      sessionId={displayAgent.sessionId}
-                      label={displayAgent.name}
-                      spec={pokemonSpec}
-                      size="xl"
-                      boxClassName="h-[158px] w-[158px]"
-                      status={liveStatus === 'offline' ? 'offline' : null}
-                    />
-                  </button>
-                ) : (
-                  <div
-                    data-testid="agent-detail-avatar"
-                    title={partnerName}
-                    className={`relative z-[1] ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
-                  >
-                    <PokemonAvatar
-                      taskId={displayAgent.id}
-                      nodeId={nodeId}
-                      sessionId={displayAgent.sessionId}
-                      label={displayAgent.name}
-                      spec={pokemonSpec}
-                      size="xl"
-                      boxClassName="h-[158px] w-[158px]"
-                      status={liveStatus === 'offline' ? 'offline' : null}
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Left-aligned Name (20px) + C14 Easter-egg Gold Title (14px) + Genus (13px) */}
-              <div className="text-left">
-                <div className="flex flex-wrap items-baseline gap-2">
-                  <h2 className="truncate text-[20px] font-semibold leading-snug text-foreground">
-                    {displayAgent.name}
-                  </h2>
-                  {easterEggTitle && (
-                    <span
-                      data-testid="agent-drawer-easter-egg"
-                      className="shrink-0 text-[14px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
-                    >
-                      {easterEggTitle}
-                    </span>
-                  )}
-                </div>
-
-                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[13px] text-muted-foreground">
-                  {displayAgent.avatarPokemonId == null ? (
-                    <span data-testid="agent-drawer-partner-name">未选定伙伴宝可梦</span>
-                  ) : partnerDiffersFromName ? (
-                    <span data-testid="agent-drawer-partner-name">{partnerName}</span>
-                  ) : (
-                    <span data-testid="agent-drawer-partner-name" className="sr-only">
-                      {partnerName}
-                    </span>
-                  )}
-                  {partnerDiffersFromName && partnerDexMeta?.genus && (
-                    <span aria-hidden="true" className="opacity-50">·</span>
-                  )}
-                  {partnerDexMeta?.genus && (
-                    <span data-testid="agent-drawer-pokemon-genus">
-                      {partnerDexMeta.genus}
-                    </span>
-                  )}
-                </div>
-
-                {canPickInitialPokemon && agentsCtx && (
-                  <button
-                    type="button"
-                    data-testid="agent-drawer-pick-pokemon-btn"
-                    onClick={() => setPokemonPickerOpen(true)}
-                    className="friday-gba-btn-secondary mt-2 inline-flex h-7 items-center px-2.5 text-[12px] font-medium text-primary"
-                  >
-                    选择伙伴宝可梦
-                  </button>
-                )}
-
-                {!agentNodeOffline && progression.availableEvolutions.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="agent-drawer-evolve-btn"
-                    onClick={() =>
-                      setEvolutionModal({
-                        evolutions: progression.availableEvolutions,
-                        previewOnly: false,
-                      })
+          <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[56px] lg:grid-cols-[468px_minmax(0,1fr)]">
+            <AgentHeroCard
+              agent={displayAgent}
+              pokemonSpec={pokemonSpec}
+              partnerName={partnerName}
+              partnerDexMeta={partnerDexMeta}
+              progression={progression}
+              liveStatus={liveStatus}
+              isNodeOffline={agentNodeOffline}
+              testIdPrefix="agent-drawer"
+              canPickInitialPokemon={canPickInitialPokemon && Boolean(agentsCtx)}
+              onPickInitialPokemon={() => setPokemonPickerOpen(true)}
+              onEvolve={() =>
+                setEvolutionModal({
+                  evolutions: progression.availableEvolutions,
+                  previewOnly: false,
+                })
+              }
+              onSwitchProvider={
+                displayAgent.status !== 'archived'
+                  ? () => {
+                      setActionError(null);
+                      setSwitchProviderOpen(true);
                     }
-                    className="animate-pulse mt-2 inline-flex h-8 items-center gap-1 rounded-sm bg-amber-400 px-3 text-[12px] font-bold text-slate-950 transition-colors hover:bg-amber-300"
-                  >
-                    <Zap className="h-3.5 w-3.5" />
-                    <span>立即进化</span>
-                  </button>
-                )}
-              </div>
+                  : undefined
+              }
+              onOpenDm={onOpenDm ? () => onOpenDm(displayAgent) : undefined}
+              onOpenTerminal={() => onOpenTerminal(displayAgent)}
+              onOpenWorkspace={() => {
+                onOpenWorkspace(displayAgent);
+                onClose();
+              }}
+              onEditAgent={onEditAgent ? () => onEditAgent(displayAgent) : undefined}
+            />
 
-              {/* Dedicated 42px Status Row (4-dot PixelBusyMatrix moved here cleanly) */}
-              <div className="mt-2.5 flex min-h-[42px] items-center justify-between gap-2 border-y border-[var(--surface-hairline)] text-[14px]">
-                <span className="text-muted-foreground">状态</span>
-                <span
-                  data-testid="agent-drawer-live-status"
-                  className={`inline-flex items-center gap-2 font-medium ${
-                    liveStatus === 'busy'
-                      ? 'text-foreground'
-                      : liveStatusMeta.textClass
-                  }`}
-                >
-                  {liveStatus === 'busy' && (
-                    <PixelBusyMatrix className="h-[14px] w-[14px] shrink-0" />
-                  )}
-                  <span>{agentNodeOffline ? '节点离线' : liveStatusMeta.label}</span>
-                </span>
-              </div>
-
-              {/* 2×2 Capability Grid (150×60px each, gap 8px, label 13px / value 14px, plain text types, inline engine switch) */}
-              <div className="my-3.5 grid grid-cols-2 gap-2">
-                <div
-                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
-                  style={{ clipPath: 'var(--gba-cut-sm)' }}
-                >
-                  <div className="text-[13px] leading-tight text-muted-foreground">职能</div>
-                  <div
-                    data-testid="agent-drawer-role-badge"
-                    className="mt-1 truncate text-[14px] font-medium leading-tight text-foreground"
-                  >
-                    {displayAgent.role || '成员'}
-                  </div>
-                </div>
-
-                <div
-                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
-                  style={{ clipPath: 'var(--gba-cut-sm)' }}
-                >
-                  <div className="text-[13px] leading-tight text-muted-foreground">引擎</div>
-                  <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
-                    <span
-                      data-testid="agent-drawer-provider-badge"
-                      className="truncate text-[14px] font-medium leading-tight text-foreground"
-                    >
-                      {displayAgent.provider || 'agy'}
-                    </span>
-                    {displayAgent.status !== 'archived' && (
-                      <button
-                        type="button"
-                        data-testid="agent-drawer-switch-provider-btn"
-                        disabled={agentNodeOffline}
-                        aria-label="切换底层引擎"
-                        title={agentNodeOffline ? '节点离线不可切换' : '切换底层 CLI 引擎'}
-                        onClick={() => {
-                          setActionError(null);
-                          setSwitchProviderOpen(true);
-                        }}
-                        className="inline-flex shrink-0 items-center text-muted-foreground transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        <ChevronsUpDown className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  {(displayAgent.model || displayAgent.reasoningEffort) && (
-                    <div
-                      data-testid="agent-drawer-model-badge"
-                      title={[displayAgent.model, displayAgent.reasoningEffort].filter(Boolean).join(' · ')}
-                      className="mt-0.5 truncate font-mono text-[11px] leading-tight text-muted-foreground"
-                    >
-                      {[displayAgent.model, displayAgent.reasoningEffort].filter(Boolean).join(' · ')}
-                    </div>
-                  )}
-                </div>
-
-                <div
-                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
-                  style={{ clipPath: 'var(--gba-cut-sm)' }}
-                >
-                  <div className="text-[13px] leading-tight text-muted-foreground">属性</div>
-                  <div
-                    data-testid="agent-drawer-pokemon-types"
-                    className="mt-1 truncate text-[14px] font-medium leading-tight text-foreground"
-                  >
-                    {partnerDexMeta && partnerDexMeta.types.length > 0
-                      ? partnerDexMeta.types.join(' / ')
-                      : '—'}
-                  </div>
-                </div>
-
-                <div
-                  className="flex min-h-[60px] flex-col justify-center bg-[var(--surface-active)] px-3 py-2"
-                  style={{ clipPath: 'var(--gba-cut-sm)' }}
-                >
-                  <div className="text-[13px] leading-tight text-muted-foreground">特性</div>
-                  <div
-                    data-testid="agent-drawer-pokemon-abilities"
-                    className="mt-1 truncate text-[14px] font-medium leading-tight text-foreground"
-                    title={partnerDexMeta?.abilities.join(' / ') || undefined}
-                  >
-                    {partnerDexMeta && partnerDexMeta.abilities.length > 0
-                      ? partnerDexMeta.abilities.join(' / ')
-                      : '—'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Standard GBA EXP Gauge (exact numbers in tooltip + sr-only readouts) */}
-              <div
-                data-testid="agent-drawer-exp-bar"
-                aria-label="伙伴经验进度"
-                aria-valuenow={progression.levelProgressPct}
-                title={expTooltipText}
-                className="my-1.5 w-full"
-              >
-                <PixelExpBar
-                  progress={progression.levelProgressPct}
-                  isMaxLevel={progression.isMaxLevel}
-                />
-                <span data-testid="agent-drawer-exp-summary" className="sr-only">
-                  {progression.isMaxLevel
-                    ? `MAX · ${progression.exp.toLocaleString('en-US')} EXP`
-                    : `${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`}
-                </span>
-                <span data-testid="agent-drawer-exp-tokens" className="sr-only">
-                  累计非缓存 Token：{formatCompactTokens(progression.expTokens)}
-                </span>
-              </div>
-
-              {/* Bottom 2×2 Quick Actions (149×40px, gap 10px: 发起单聊/终端 + 目录/编辑) */}
-              <div className="mt-4 grid grid-cols-2 gap-[10px]">
-                {onOpenDm && (
-                  <button
-                    type="button"
-                    data-testid="agent-drawer-action-dm"
-                    title={agentNodeOffline ? '查看历史单聊记录（离线只读）' : '发起单聊'}
-                    onClick={() => onOpenDm(displayAgent)}
-                    className="friday-gba-btn-primary inline-flex h-10 items-center justify-center text-[14px] font-medium"
-                  >
-                    <span>{agentNodeOffline ? '单聊历史' : '发起单聊'}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  data-testid="agent-drawer-action-terminal"
-                  disabled={agentNodeOffline}
-                  title={agentNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
-                  onClick={() => onOpenTerminal(displayAgent)}
-                  className={`${
-                    onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary'
-                  } inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45`}
-                >
-                  <span>终端</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="agent-drawer-action-workspace"
-                  disabled={agentNodeOffline}
-                  title={agentNodeOffline ? '所属节点离线，无法访问远端目录' : (displayAgent.workspaceDir || displayAgent.launchCwd || '打开工作目录')}
-                  onClick={() => {
-                    onOpenWorkspace(displayAgent);
-                    onClose();
-                  }}
-                  className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <span>目录</span>
-                </button>
-                {onEditAgent && (
-                  <button
-                    type="button"
-                    data-testid="agent-drawer-action-edit"
-                    disabled={agentNodeOffline}
-                    title={agentNodeOffline ? '所属节点离线，暂不支持编辑' : '编辑人员'}
-                    onClick={() => onEditAgent(displayAgent)}
-                    className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    <span>编辑</span>
-                  </button>
-                )}
-              </div>
-            </aside>
-
-            {/* Right 3-Tab Summary Content (818px): 档案 | 项目 | 记录 */}
+            {/* Right 3-Tab Summary Content: 档案 | 项目 | 记录 */}
             <div className="flex min-w-0 flex-col">
               <div
                 role="tablist"
                 aria-label="人员档案页签"
-                className="flex min-h-[51px] items-center gap-[26px] border-b border-[var(--surface-hairline)]"
+                className="flex min-h-[51px] items-center gap-[26px] border-b border-[var(--surface-divider)]"
               >
                 {(
                   [
@@ -1151,7 +820,7 @@ function AgentDetailDrawerContent({
                     <h3 className="min-h-[36px] text-[18px] font-semibold leading-9 text-foreground">
                       个人文档
                     </h3>
-                    <div className="divide-y divide-[var(--surface-hairline)]">
+                    <div className="divide-y divide-[var(--surface-divider)]">
                       {DOC_TABS.map((tab) => (
                         <button
                           key={tab.filename}
@@ -1208,7 +877,7 @@ function AgentDetailDrawerContent({
                                 <span
                                   className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] leading-none ${
                                     isPm
-                                      ? 'font-pixel bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                      ? 'font-pixel bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                                       : 'bg-[var(--surface-active)] font-medium text-muted-foreground'
                                   }`}
                                 >
@@ -1271,7 +940,7 @@ function AgentDetailDrawerContent({
                                   <span
                                     className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] leading-none ${
                                       isPm
-                                        ? 'font-pixel bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                        ? 'font-pixel bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                                         : 'bg-[var(--surface-active)] font-medium text-muted-foreground'
                                     }`}
                                   >
@@ -1360,13 +1029,13 @@ function AgentDetailDrawerContent({
                               </span>
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
-                              <span className="font-mono text-amber-600 dark:text-amber-300">
+                              <span className="font-mono text-[var(--gba-gold-text)]">
                                 {entry.expTokens > 0 ? `+${formatCompactTokens(entry.expTokens)} Token` : '0 Token'}
                               </span>
                               {entry.hasHandoff && (
                                 <span
                                   data-testid={`agent-drawer-history-handoff-${entry.id}`}
-                                  className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300"
+                                  className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-[var(--gba-green)]"
                                 >
                                   含交接单
                                 </span>
@@ -1390,7 +1059,7 @@ function AgentDetailDrawerContent({
                             setActionError(null);
                             setConfirmResetOpen((prev) => !prev);
                           }}
-                          className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium text-amber-600 dark:text-amber-300"
+                          className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium text-[var(--gba-gold-text)]"
                         >
                           <RotateCcw className="h-3 w-3" />
                           <span>重置会话</span>
@@ -1400,9 +1069,9 @@ function AgentDetailDrawerContent({
                       {confirmResetOpen && (
                         <div
                           data-testid="agent-drawer-reset-confirm"
-                          className="space-y-2 rounded-sm bg-amber-500/10 p-3 text-[11px]"
+                          className="space-y-2 rounded-sm bg-[var(--gba-warm)] p-3 text-[11px]"
                         >
-                          <p className="leading-relaxed text-amber-800 dark:text-amber-200">
+                          <p className="leading-relaxed text-[var(--gba-gold-text)]">
                             将清空当前对话会话绑定并结束旧终端，下次对话开启全新会话，但会完整保留员工档案、记忆与等级。
                           </p>
                           <div className="flex items-center justify-end gap-1.5">
@@ -1420,7 +1089,7 @@ function AgentDetailDrawerContent({
                               data-testid="agent-drawer-reset-confirm-btn"
                               disabled={resettingSession}
                               onClick={() => void handleConfirmResetSession()}
-                              className="inline-flex h-7 items-center gap-1 rounded-sm bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                              className="inline-flex h-7 items-center gap-1 rounded-sm bg-[var(--gba-gold-cursor)] px-2.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50 dark:text-[#152842]"
                             >
                               {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                               <span>确认重置</span>

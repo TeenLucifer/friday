@@ -229,12 +229,12 @@ function SearchThumb({
         if (src) onPreview(event.currentTarget);
       }}
       data-gallery-thumb=""
-      className="friday-gba-card flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-[#ECEFF4] dark:bg-[#252B3B]"
+      className="friday-gba-card flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden bg-[var(--surface-hover)] dark:bg-[var(--surface-active)]"
     >
       {src ? (
         <img src={src} alt={item.filename} className="h-full w-full object-cover" />
       ) : (
-        <ImageIcon className="h-4 w-4 text-[#7C8598]" />
+        <ImageIcon className="h-4 w-4 text-muted-foreground" />
       )}
     </button>
   );
@@ -366,11 +366,14 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
       .slice(0, 6);
   }, [agentAvatarIndex, channels, isGlobalMode, kind, queryText]);
 
+  // Align with desktop GroupChatSearchPanel & server group-chat.service.ts:
+  // timeRange alone cannot be queried without a keyword or media filter (otherwise HTTP 400 INVALID_SEARCH_QUERY).
   const shouldQueryMessages =
-    queryText.trim().length > 0 || kind !== 'all' || timeRange !== 'all';
+    queryText.trim().length > 0 || kind !== 'all';
 
   const runSearch = useCallback(
     async (offset: number, append: boolean) => {
+      if (queryText.trim().length === 0 && kind === 'all') return;
       activeFetchControllerRef.current?.abort();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       activeFetchControllerRef.current = controller;
@@ -425,6 +428,14 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
     [channelId, kind, queryText, timeRange],
   );
 
+  const clearSearchResults = useCallback(() => {
+    setResults({ items: [], total: 0 });
+    setHasMore(false);
+    setIsLoading(false);
+    setIsLoadingMore(false);
+    setError(null);
+  }, []);
+
   useEffect(() => {
     if (!shouldQueryMessages) {
       activeFetchControllerRef.current?.abort();
@@ -455,12 +466,12 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
     <div
       data-testid="mobile-chat-search-view"
       data-mobile-gallery=""
-      className="flex h-full w-full flex-col overflow-hidden bg-[#F4F5F7] text-[#111827] dark:bg-[#0D0F14] dark:text-[#F3F4F6]"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)] text-foreground"
     >
       {/* Topbar with borderless search pill */}
       <header
         data-testid="mobile-chat-search-topbar"
-        className="shrink-0 bg-[#FFFFFF] pb-2.5 dark:bg-[#171B24]"
+        className="shrink-0 border-b border-[var(--surface-divider)] bg-[var(--surface-card)] pb-2.5 dark:border-transparent"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center gap-1.5 pl-1 pr-3">
@@ -469,21 +480,27 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
             data-testid="mobile-chat-search-back"
             aria-label="返回"
             onClick={onBack}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#111827] active:bg-black/[0.06] dark:text-[#F3F4F6] dark:active:bg-white/[0.08]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-foreground active:bg-[var(--surface-hover)]"
           >
             <ChevronLeft className="h-6 w-6" />
           </button>
 
-          <div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-full bg-[#ECEFF4] px-3.5 dark:bg-[#1D222E]">
-            <Search className="h-4 w-4 shrink-0 text-[#7C8598]" />
+          <div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-full bg-[var(--surface-hover)] px-3.5">
+            <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
             <input
               ref={inputRef}
               type="search"
               data-testid="mobile-chat-search-input"
               value={queryText}
-              onChange={(event) => setQueryText(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setQueryText(next);
+                if (next.trim().length === 0 && kind === 'all') {
+                  clearSearchResults();
+                }
+              }}
               placeholder={placeholder}
-              className="min-w-0 flex-1 bg-transparent text-[16px] leading-6 text-[#111827] placeholder:text-[16px] placeholder:text-[#8E96A4] focus:outline-none dark:text-[#F3F4F6] dark:placeholder:text-[#6B7280]"
+              className="min-w-0 flex-1 bg-transparent text-[16px] leading-6 text-foreground placeholder:text-[16px] placeholder:text-[var(--text-placeholder)] focus:outline-none"
             />
             {queryText && (
               <button
@@ -492,9 +509,12 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                 aria-label="清空搜索"
                 onClick={() => {
                   setQueryText('');
+                  if (kind === 'all') {
+                    clearSearchResults();
+                  }
                   inputRef.current?.focus();
                 }}
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/10 text-[#6B7280] dark:bg-white/10 dark:text-[#9CA3AF]"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/10 text-muted-foreground dark:bg-white/10"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -515,11 +535,17 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                 type="button"
                 data-testid={`mobile-search-kind-${pill.id}`}
                 aria-pressed={active}
-                onClick={() => setKind(active ? 'all' : pill.id)}
-                className={`friday-gba-btn-secondary min-h-[44px] min-w-0 whitespace-nowrap px-1 text-[13px] font-medium transition-colors ${
+                onClick={() => {
+                  const nextKind = active ? 'all' : pill.id;
+                  setKind(nextKind);
+                  if (nextKind === 'all' && queryText.trim().length === 0) {
+                    clearSearchResults();
+                  }
+                }}
+                className={`min-h-[44px] min-w-0 whitespace-nowrap px-1 text-[13px] font-medium transition-colors ${
                   active
-                    ? 'bg-[#2563EB] text-white'
-                    : 'bg-[#ECEFF4] text-[#6B7280] dark:bg-[#1D222E] dark:text-[#9CA3AF]'
+                    ? 'friday-gba-btn-primary bg-primary text-primary-foreground'
+                    : 'friday-gba-btn-secondary bg-[var(--surface-hover)] text-muted-foreground'
                 }`}
               >
                 {pill.label}
@@ -541,8 +567,8 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                 onClick={() => setTimeRange(active ? 'all' : pill.id)}
                 className={`friday-gba-btn-secondary min-h-[44px] min-w-0 whitespace-nowrap px-1 text-[13px] font-medium transition-colors ${
                   active
-                    ? 'bg-[#2563EB]/15 text-[#2563EB] dark:bg-[#2563EB]/25 dark:text-[#93C5FD]'
-                    : 'bg-[#ECEFF4] text-[#6B7280] dark:bg-[#1D222E] dark:text-[#9CA3AF]'
+                    ? 'bg-[var(--gba-cta)] text-[var(--gba-blue)]'
+                    : 'bg-[var(--surface-hover)] text-muted-foreground'
                 }`}
               >
                 {pill.label}
@@ -558,7 +584,10 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
         style={{ paddingBottom: 'max(20px, env(safe-area-inset-bottom))' }}
       >
         {!shouldQueryMessages ? (
-          <div className="flex flex-col items-center justify-center py-16 text-center text-[13px] text-[#7C8598]">
+          <div
+            data-testid="mobile-search-prompt"
+            className="flex flex-col items-center justify-center py-16 text-center text-[13px] text-muted-foreground"
+          >
             <Search className="mb-2.5 h-8 w-8 opacity-40" />
             <p>输入关键词，或选择「图片」「文件」快速筛选</p>
           </div>
@@ -567,18 +596,18 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
             {/* Matched channels section (global search) */}
             {matchedChannels.length > 0 && (
               <section data-testid="mobile-search-channels-section">
-                <div className="mb-1.5 px-1 text-[12px] font-medium text-[#7C8598]">会话</div>
-                <div className="friday-gba-card overflow-hidden bg-[#FFFFFF] dark:bg-[#171B24]">
+                <div className="mb-1.5 px-1 text-[12px] font-medium text-muted-foreground">会话</div>
+                <div className="friday-gba-card overflow-hidden bg-[var(--surface-card)]">
                   {matchedChannels.map((ch, idx) => {
                     const display = resolveChannelDisplay(ch, agentAvatarIndex);
                     return (
                       <div key={ch.id}>
-                        {idx > 0 && <div className="mx-4 h-px bg-black/[0.04] dark:bg-white/[0.05]" />}
+                        {idx > 0 && <div className="mx-4 h-px bg-[var(--surface-divider)]" />}
                         <button
                           type="button"
                           data-testid={`mobile-search-channel-hit-${ch.id}`}
                           onClick={() => onSelectHit(ch.id)}
-                          className="flex min-h-[56px] w-full items-center gap-3 px-3.5 py-2.5 text-left active:bg-black/[0.04] dark:active:bg-white/[0.05]"
+                          className="flex min-h-[56px] w-full items-center gap-3 px-3.5 py-2.5 text-left active:bg-[var(--surface-hover)]"
                         >
                           <GroupChannelAvatar
                             channel={ch}
@@ -590,7 +619,7 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                               {renderHighlightedSnippet(display.title, queryText)}
                             </div>
                             {ch.lastMessagePreview && (
-                              <div className="truncate text-[12px] text-[#7C8598]">
+                              <div className="truncate text-[12px] text-muted-foreground">
                                 {ch.lastMessagePreview}
                               </div>
                             )}
@@ -605,24 +634,24 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
 
             {/* Message hits section */}
             <section data-testid="mobile-search-messages-section">
-              <div className="mb-1.5 flex items-center justify-between px-1 text-[12px] font-medium text-[#7C8598]">
+              <div className="mb-1.5 flex items-center justify-between px-1 text-[12px] font-medium text-muted-foreground">
                 <span>聊天记录</span>
                 {!displayedLoading && displayedTotal > 0 && <span>共 {displayedTotal} 条</span>}
               </div>
 
               {displayedLoading ? (
-                <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-[#7C8598]">
+                <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-muted-foreground">
                   <PixelBusyMatrix className="h-4 w-4" />
                   <span>搜索中…</span>
                 </div>
               ) : displayedError ? (
-                <div className="friday-gba-card bg-[#FFFFFF] px-4 py-8 text-center text-[13px] text-red-500 dark:bg-[#171B24] dark:text-red-400">
+                <div className="friday-gba-card bg-[var(--surface-card)] px-4 py-8 text-center text-[13px] text-destructive">
                   {displayedError}
                 </div>
               ) : displayedItems.length === 0 && !displayedHasMore ? (
                 <div
                   data-testid="mobile-search-empty"
-                  className="friday-gba-card bg-[#FFFFFF] px-4 py-10 text-center text-[13px] text-[#7C8598] dark:bg-[#171B24]"
+                  className="friday-gba-card bg-[var(--surface-card)] px-4 py-10 text-center text-[13px] text-muted-foreground"
                 >
                   无匹配消息
                 </div>
@@ -653,26 +682,26 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                             onSelectHit(hitChannelId, msg.msgUid);
                           }
                         }}
-                        className="friday-gba-card cursor-pointer bg-[#FFFFFF] px-3.5 py-3 text-left transition-colors active:bg-[#ECEFF4] dark:bg-[#171B24] dark:active:bg-[#1D222E]"
+                        className="friday-gba-card cursor-pointer bg-[var(--surface-card)] px-3.5 py-3 text-left transition-colors active:bg-[var(--surface-hover)]"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate text-[13px] font-semibold text-[#111827] dark:text-[#E5E7EB]">
+                            <span className="truncate text-[13px] font-semibold text-foreground">
                               {msg.senderName || '成员'}
                             </span>
                             {isGlobalMode && (
-                              <span className="truncate rounded-full bg-[#ECEFF4] px-2 py-0.5 text-[11px] text-[#7C8598] dark:bg-[#1D222E]">
+                              <span className="truncate rounded-full bg-[var(--surface-hover)] px-2 py-0.5 text-[11px] text-muted-foreground">
                                 {channelLabel}
                               </span>
                             )}
                           </div>
-                          <time className="shrink-0 text-[11px] text-[#8E96A4]">
+                          <time className="shrink-0 text-[11px] text-muted-foreground">
                             {formatHitTime(msg.createdAt)}
                           </time>
                         </div>
 
                         {snippet && (
-                          <p className="mt-1 line-clamp-3 break-words text-[14px] leading-snug text-[#4B5563] dark:text-[#9CA3AF]">
+                          <p className="mt-1 line-clamp-3 break-words text-[14px] leading-snug text-muted-foreground">
                             {renderHighlightedSnippet(snippet, queryText)}
                           </p>
                         )}
@@ -694,7 +723,7 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                             {files.slice(0, 3).map((name) => (
                               <span
                                 key={name}
-                                className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[#F4F5F7] px-2 py-1 text-[12px] text-[#4B5563] dark:bg-[#1D222E] dark:text-[#9CA3AF]"
+                                className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-chat)] px-2 py-1 text-[12px] text-muted-foreground dark:bg-[var(--surface-hover)]"
                               >
                                 <FileText className="h-3.5 w-3.5 shrink-0" />
                                 <span className="truncate">{renderHighlightedSnippet(name, queryText)}</span>
@@ -712,7 +741,7 @@ export const MobileChatSearchView = memo(function MobileChatSearchView({
                       data-testid="mobile-search-load-more"
                       disabled={isLoadingMore}
                       onClick={() => void runSearch(displayedItems.length, true)}
-                      className="friday-gba-card mt-1 flex min-h-[44px] w-full items-center justify-center gap-1.5 bg-[#FFFFFF] text-[14px] font-medium text-[#2563EB] active:bg-[#ECEFF4] disabled:opacity-50 dark:bg-[#171B24] dark:text-[#60A5FA]"
+                      className="friday-gba-card mt-1 flex min-h-[44px] w-full items-center justify-center gap-1.5 bg-[var(--surface-card)] text-[14px] font-medium text-[var(--gba-blue)] active:bg-[var(--surface-hover)] disabled:opacity-50"
                     >
                       {isLoadingMore ? (
                         <>

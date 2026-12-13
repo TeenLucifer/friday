@@ -812,12 +812,12 @@ export const MobileConversationView = memo(function MobileConversationView({
   return (
     <div
       data-testid="mobile-conversation-view"
-      className="relative flex h-full w-full flex-col overflow-hidden bg-[#F4F5F7] text-[#111827] dark:bg-[#0D0F14] dark:text-[#F3F4F6]"
+      className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)] text-foreground"
     >
       {/* Single clean 48px + safe-area topbar */}
       <header
         data-testid="mobile-conversation-topbar"
-        className="shrink-0 bg-[#FFFFFF] dark:bg-[#171B24]"
+        className="shrink-0 border-b border-[var(--surface-divider)] bg-[var(--surface-card)] dark:border-transparent"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center justify-between px-1">
@@ -826,7 +826,7 @@ export const MobileConversationView = memo(function MobileConversationView({
             data-testid="mobile-conversation-back"
             aria-label="返回"
             onClick={onBack}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#111827] active:bg-black/[0.06] dark:text-[#F3F4F6] dark:active:bg-white/[0.08]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-foreground active:bg-[var(--surface-hover)]"
           >
             <ChevronLeft className="h-6 w-6" />
           </button>
@@ -841,7 +841,7 @@ export const MobileConversationView = memo(function MobileConversationView({
             {!readOnlyReason && idleSubtitle ? (
               <div
                 data-testid="mobile-conversation-idle-subtitle"
-                className="max-w-full truncate text-[11px] leading-tight text-[#7C8598]"
+                className="max-w-full truncate text-[11px] leading-tight text-muted-foreground"
               >
                 {idleSubtitle}
               </div>
@@ -853,7 +853,7 @@ export const MobileConversationView = memo(function MobileConversationView({
             data-testid="mobile-conversation-info-btn"
             aria-label="聊天信息"
             onClick={() => onOpenInfo(channelId)}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#111827] active:bg-black/[0.06] dark:text-[#F3F4F6] dark:active:bg-white/[0.08]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-foreground active:bg-[var(--surface-hover)]"
           >
             <MoreHorizontal className="h-5 w-5" />
           </button>
@@ -864,7 +864,7 @@ export const MobileConversationView = memo(function MobileConversationView({
       {activeSendNotice && (
         <div
           data-testid="mobile-send-notice"
-          className="flex shrink-0 items-center justify-between bg-amber-500/15 px-4 py-1.5 text-[12px] text-amber-700 dark:text-amber-300"
+          className="flex shrink-0 items-center justify-between bg-[var(--gba-warm)] px-4 py-1.5 text-[12px] text-[var(--gba-gold-text)]"
         >
           <span className="min-w-0 flex-1 truncate">{activeSendNotice.message}</span>
           <button
@@ -895,19 +895,19 @@ export const MobileConversationView = memo(function MobileConversationView({
         className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-3"
       >
         {effectiveIsLoadingOlder && (
-          <div className="flex items-center justify-center py-2 text-[12px] text-[#7C8598]">
+          <div className="flex items-center justify-center py-2 text-[12px] text-muted-foreground">
             <PixelBusyMatrix className="mr-1.5 h-3.5 w-3.5" />
             <span>加载更早消息…</span>
           </div>
         )}
 
         {isLoading && displayedMessages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-[13px] text-[#7C8598]">
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-[13px] text-muted-foreground">
             <PixelBusyMatrix className="h-5 w-5" />
             <span>加载消息中…</span>
           </div>
         ) : displayedMessages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center text-[13px] text-[#7C8598]">
+          <div className="flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center text-[13px] text-muted-foreground">
             <span>暂无消息</span>
           </div>
         ) : (
@@ -946,7 +946,7 @@ export const MobileConversationView = memo(function MobileConversationView({
                       data-testid={`mobile-time-divider-${msg.msgUid}`}
                       className="my-3 flex justify-center"
                     >
-                      <span className="text-[11px] font-medium text-[#8E96A4] dark:text-[#6B7280]">
+                      <span className="text-[11px] font-medium text-muted-foreground">
                         {formatMobileTimeDivider(msg.createdAt)}
                       </span>
                     </div>
@@ -988,7 +988,7 @@ export const MobileConversationView = memo(function MobileConversationView({
               type="button"
               data-testid="mobile-jump-to-latest"
               onClick={handleJumpToLatest}
-              className="friday-gba-card inline-flex min-h-[44px] items-center gap-1.5 bg-[#FFFFFF] px-3.5 py-1.5 text-[13px] font-medium text-[#2563EB] shadow-lg active:scale-95 dark:bg-[#1D222E] dark:text-[#60A5FA]"
+              className="friday-gba-card inline-flex min-h-[44px] items-center gap-1.5 bg-[var(--surface-peer-bubble)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--gba-blue)] shadow-lg active:scale-95"
             >
               <ArrowDown className="h-4 w-4" />
               <span>回到底部</span>
@@ -1002,7 +1002,7 @@ export const MobileConversationView = memo(function MobileConversationView({
         <div
           role="status"
           data-testid="mobile-copy-toast"
-          className="pointer-events-none fixed left-1/2 top-20 z-50 -translate-x-1/2 rounded-full bg-[#242B3A]/95 px-4 py-1.5 text-[13px] font-medium text-white shadow-lg"
+          className="pointer-events-none fixed left-1/2 top-20 z-50 -translate-x-1/2 rounded-full bg-foreground/90 px-4 py-1.5 text-[13px] font-medium text-background shadow-lg"
         >
           {transientToast}
         </div>

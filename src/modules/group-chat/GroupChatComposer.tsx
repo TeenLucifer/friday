@@ -612,7 +612,7 @@ export function GroupChatComposer({
             role="status"
             className={`flex items-center justify-between gap-2 px-5 py-1.5 text-xs ${
               noticeBanner.kind === 'warning'
-                ? 'bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                ? 'bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:bg-[#FFD16A]/15'
                 : 'bg-sky-500/10 text-sky-800 dark:text-sky-200'
             }`}
           >
@@ -667,7 +667,7 @@ export function GroupChatComposer({
           role="status"
           className={`flex items-center justify-between gap-2 px-5 py-1.5 text-xs ${
             noticeBanner.kind === 'warning'
-              ? 'bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              ? 'bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:bg-[#FFD16A]/15'
               : 'bg-sky-500/10 text-sky-800 dark:text-sky-200'
           }`}
         >
@@ -878,7 +878,7 @@ export function GroupChatComposer({
                 className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 px-4 text-xs transition-all disabled:cursor-not-allowed ${
                   canSendMessage
                     ? 'friday-gba-btn-primary'
-                    : 'bg-[var(--surface-active)] font-medium text-muted-foreground/50 [clip-path:var(--gba-cut-sm)]'
+                    : 'bg-[#E8EEF6] font-medium text-[#6D7E94] [clip-path:var(--gba-cut-sm)] dark:bg-[var(--surface-active)] dark:text-muted-foreground/50'
                 }`}
               >
                 {isSending ? (

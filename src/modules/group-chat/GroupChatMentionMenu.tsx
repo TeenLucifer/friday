@@ -1030,7 +1030,7 @@ export function GroupChatMentionMenu({
               {candidate.isAll ? (
                 <span
                   aria-hidden="true"
-                  className="flex h-6 w-6 shrink-0 items-center justify-center bg-amber-500/15 text-amber-600 [clip-path:var(--gba-cut-sm)] dark:text-amber-300"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] [clip-path:var(--gba-cut-sm)] dark:bg-[#FFD16A]/15"
                 >
                   <Users className="h-3.5 w-3.5" />
                 </span>

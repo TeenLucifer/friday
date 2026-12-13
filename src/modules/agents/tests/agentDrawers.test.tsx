@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
+import { computeHeroSpriteLayout } from '@/modules/agents/components/AgentHeroCard';
 import type { AgentRecord } from '@/modules/agents/types';
 import type { AgentFullProfileRecord, AgentTemplateRecord } from '@/modules/agents/utils/agentTemplatesApi';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
@@ -312,6 +313,22 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   assert.equal(screen.getByTestId('agent-drawer-role-badge').textContent, '前端');
   assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'MAC');
   assert.equal(screen.getByTestId('agent-drawer-provider-badge').textContent, 'claude');
+
+  // v3.4.4 Track 3 (043 handoff/people.png): 468×750px Hero Card with 530px stage, net-width-safe sprite,
+  // elliptical rounded-[50%] platform/shadow, original segmented PixelExpBar, and single-row 4 × 32px bottom actions.
+  const heroCard = screen.getByTestId('agent-drawer-progression');
+  assert.ok(heroCard.className.includes('h-[750px]'));
+  const heroStage = within(heroCard).getByTestId('agent-drawer-sprite-stage');
+  assert.ok(heroStage.className.includes('h-[530px]'));
+  const heroSprite = heroStage.querySelector('img') as HTMLImageElement | null;
+  assert.ok(heroSprite && Number.parseInt(heroSprite.style.width, 10) <= 452);
+  assert.ok(within(heroStage).getByTestId('agent-drawer-stage-platform').className.includes('rounded-[50%]'));
+  assert.ok(within(heroStage).getByTestId('agent-drawer-stage-shadow').className.includes('rounded-[50%]'));
+  assert.ok(
+    within(heroCard)
+      .getByTestId('agent-drawer-exp-bar')
+      .querySelector('[data-pixel-exp-bar="true"]'),
+  );
 
   // Quick action buttons trigger locked callbacks.
   fireEvent.click(screen.getByTestId('agent-drawer-action-terminal'));
@@ -1165,4 +1182,98 @@ test('AgentDetailDrawer C05-C08 + C14: renders scanline stage, Pokémon-ID Easte
   assert.equal(screen.getByTestId('agent-drawer-responsibility-body').textContent, '待补充');
   assert.ok(screen.getByTestId('agent-drawer-doc-open-AGENTS.md').textContent?.includes('职责与指令'));
   assert.ok(screen.getByTestId('agent-drawer-doc-open-memory.md').textContent?.includes('长期记忆'));
+});
+
+test('v3.4.4 043 computeHeroSpriteLayout: keeps >= 60% visible height for Deoxys, Mew, Bulbasaur, and Gengar without stretching or clipping', () => {
+  // #0386 Deoxys (79x79 canvas, 65x77 opaque): keeps standard 750px card / 530px stage (61.6%).
+  const deoxys = computeHeroSpriteLayout({
+    width: 79,
+    height: 79,
+    minX: 7,
+    minY: 1,
+    maxX: 71,
+    maxY: 77,
+    opaqueWidth: 65,
+    opaqueHeight: 77,
+  });
+  assert.equal(deoxys.cardHeight, 750);
+  assert.equal(deoxys.stageHeight, 530);
+  assert.equal(deoxys.imgWidth, deoxys.imgHeight);
+  assert.ok(deoxys.heightRatio >= 0.61 && deoxys.heightRatio <= 0.62);
+  assert.ok(deoxys.visibleWidth <= 452);
+
+  // #0151 Mew (52x52 canvas, 50x42 opaque): compresses empty stage whitespace instead of clipping tail or stretching.
+  const mew = computeHeroSpriteLayout({
+    width: 52,
+    height: 52,
+    minX: 1,
+    minY: 5,
+    maxX: 50,
+    maxY: 46,
+    opaqueWidth: 50,
+    opaqueHeight: 42,
+  });
+  assert.equal(mew.isCompact, true);
+  assert.equal(mew.imgWidth, mew.imgHeight);
+  assert.ok(mew.visibleWidth <= 452, 'Mew must never clip horizontally in 464px stage');
+  assert.ok(mew.heightRatio >= 0.60, `Expected Mew visible ratio >= 60%, got ${(mew.heightRatio * 100).toFixed(1)}%`);
+
+  // #0001 Bulbasaur (37x37 canvas, 35x33 opaque) & #0094 Gengar (60x60 canvas, 58x56 opaque) both reach >= 60%.
+  const bulbasaur = computeHeroSpriteLayout({
+    width: 37,
+    height: 37,
+    minX: 1,
+    minY: 2,
+    maxX: 35,
+    maxY: 34,
+    opaqueWidth: 35,
+    opaqueHeight: 33,
+  });
+  const gengar = computeHeroSpriteLayout({
+    width: 60,
+    height: 60,
+    minX: 1,
+    minY: 2,
+    maxX: 58,
+    maxY: 57,
+    opaqueWidth: 58,
+    opaqueHeight: 56,
+  });
+  assert.equal(bulbasaur.imgWidth, bulbasaur.imgHeight);
+  assert.equal(gengar.imgWidth, gengar.imgHeight);
+  assert.ok(bulbasaur.heightRatio >= 0.60);
+  assert.ok(gengar.heightRatio >= 0.60);
+  assert.ok(bulbasaur.visibleWidth <= 452);
+  assert.ok(gengar.visibleWidth <= 452);
+
+  // Extreme wide sprite (#0074 Geodude 58x58 canvas, 56x24 opaque): preserves aspect ratio and full outline without stretching.
+  const geodude = computeHeroSpriteLayout({
+    width: 58,
+    height: 58,
+    minX: 1,
+    minY: 17,
+    maxX: 56,
+    maxY: 40,
+    opaqueWidth: 56,
+    opaqueHeight: 24,
+  });
+  assert.equal(geodude.imgWidth, geodude.imgHeight);
+  assert.ok(geodude.visibleWidth <= 452);
+
+  // Narrow mobile stage width (357px): fits cleanly inside stage width with zero clipping.
+  const mobileMew = computeHeroSpriteLayout(
+    {
+      width: 52,
+      height: 52,
+      minX: 1,
+      minY: 5,
+      maxX: 50,
+      maxY: 46,
+      opaqueWidth: 50,
+      opaqueHeight: 42,
+    },
+    357,
+  );
+  assert.equal(mobileMew.imgWidth, mobileMew.imgHeight);
+  assert.ok(mobileMew.visibleWidth <= 345);
 });

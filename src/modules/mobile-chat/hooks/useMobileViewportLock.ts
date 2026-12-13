@@ -4,8 +4,52 @@ import type { CSSProperties } from 'react';
 const KEYBOARD_OPEN_DELTA_PX = 100;
 const STANDALONE_SHORTFALL_MIN_PX = 20;
 const STANDALONE_SHORTFALL_MAX_PX = 80;
+const KEYBOARD_RESET_DELAYS_MS = [80, 260] as const;
+const FOCUSIN_OPEN_GUARD_MS = 250;
 
 const SAFE_BOTTOM_RESTING = 'max(10px, env(safe-area-inset-bottom))';
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function hasDocumentScrollOffset(): boolean {
+  if (typeof window === 'undefined') return false;
+  const scrollY = Number(window.scrollY || window.pageYOffset || 0);
+  const scrollX = Number(window.scrollX || window.pageXOffset || 0);
+  const docTop = typeof document !== 'undefined' ? Number(document.documentElement?.scrollTop || 0) : 0;
+  const bodyTop = typeof document !== 'undefined' ? Number(document.body?.scrollTop || 0) : 0;
+  const vvTop = Number(window.visualViewport?.offsetTop || 0);
+  return scrollY > 0 || scrollX > 0 || docTop > 0 || bodyTop > 0 || vvTop > 0;
+}
+
+/**
+ * Resets only the root document scroll offset back to `(0, 0)` after iOS WebKit keyboard push.
+ * Deliberately never touches inner message-list scroll containers or active draft state.
+ */
+function resetDocumentScrollToTop(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (typeof window.scrollTo === 'function') {
+      window.scrollTo(0, 0);
+    }
+  } catch {
+    // Ignore jsdom / restricted environment scrollTo errors.
+  }
+  if (typeof document !== 'undefined') {
+    if (document.documentElement && document.documentElement.scrollTop !== 0) {
+      document.documentElement.scrollTop = 0;
+    }
+    if (document.body && document.body.scrollTop !== 0) {
+      document.body.scrollTop = 0;
+    }
+  }
+}
 
 export type MobileViewportLockState = {
   /** Fixed root container style: full-bleed at rest (compensating for iOS Standalone PWA short-ICB bug), synced to `visualViewport` while keyboard is open. */
@@ -108,6 +152,11 @@ function readVisualViewportMetrics(): VisualViewportMetrics {
 export function useMobileViewportLock(): MobileViewportLockState {
   const [metrics, setMetrics] = useState<VisualViewportMetrics>(readVisualViewportMetrics);
   const rafIdRef = useRef<number | null>(null);
+  const resetRafIdRef = useRef<number | null>(null);
+  const resetTimersRef = useRef<number[]>([]);
+  const pendingUnconditionalResetRef = useRef<boolean>(false);
+  const lastEditableFocusInAtRef = useRef<number>(0);
+  const prevKeyboardOpenRef = useRef<boolean>(metrics.keyboardOpen);
 
   // Lock document/body scroll-through and apply seamless mobile canvas class while mounted.
   useEffect(() => {
@@ -148,13 +197,30 @@ export function useMobileViewportLock(): MobileViewportLockState {
     };
   }, [metrics.standaloneFullHeight]);
 
-  // Sync visualViewport height + offsetTop via rAF on resize & scroll.
+  // Sync visualViewport height + offsetTop via rAF on resize & scroll, and reset any residual
+  // iOS WebKit root document scroll offset once the virtual keyboard closes or an input blurs.
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
 
-    const applyNow = () => {
-      rafIdRef.current = null;
-      const next = readVisualViewportMetrics();
+    const clearPendingResets = () => {
+      if (resetRafIdRef.current !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(resetRafIdRef.current);
+        resetRafIdRef.current = null;
+      }
+      if (resetTimersRef.current.length > 0) {
+        for (const id of resetTimersRef.current) {
+          window.clearTimeout(id);
+        }
+        resetTimersRef.current = [];
+      }
+      pendingUnconditionalResetRef.current = false;
+    };
+
+    const isInFreshFocusInGuard = () =>
+      isEditableElement(document.activeElement)
+      && Date.now() - lastEditableFocusInAtRef.current < FOCUSIN_OPEN_GUARD_MS;
+
+    const commitMetrics = (next: VisualViewportMetrics) => {
       setMetrics((prev) =>
         prev.top === next.top
         && prev.height === next.height
@@ -166,6 +232,80 @@ export function useMobileViewportLock(): MobileViewportLockState {
       );
     };
 
+    const runRestingScrollReset = (forceReset: boolean, skipIfEditableFocused = false) => {
+      const latest = readVisualViewportMetrics();
+      if (latest.keyboardOpen) {
+        clearPendingResets();
+        commitMetrics(latest);
+        return;
+      }
+      if (skipIfEditableFocused && isEditableElement(document.activeElement)) {
+        commitMetrics(latest);
+        return;
+      }
+      if (forceReset || hasDocumentScrollOffset()) {
+        resetDocumentScrollToTop();
+      }
+      commitMetrics(readVisualViewportMetrics());
+    };
+
+    const scheduleRestingScrollReset = (forceReset: boolean, skipIfEditableFocused = false) => {
+      // Never let a weaker focus-guarded schedule cancel an active unconditional keyboard-close recovery window.
+      if (skipIfEditableFocused && pendingUnconditionalResetRef.current) {
+        return;
+      }
+      const isUnconditional = !skipIfEditableFocused;
+      clearPendingResets();
+      pendingUnconditionalResetRef.current = isUnconditional;
+      if (isUnconditional) {
+        runRestingScrollReset(forceReset, false);
+      }
+      if (typeof window.requestAnimationFrame === 'function') {
+        resetRafIdRef.current = window.requestAnimationFrame(() => {
+          resetRafIdRef.current = null;
+          runRestingScrollReset(forceReset, skipIfEditableFocused);
+        });
+      }
+      for (const delayMs of KEYBOARD_RESET_DELAYS_MS) {
+        const timerId = window.setTimeout(() => {
+          resetTimersRef.current = resetTimersRef.current.filter((id) => id !== timerId);
+          runRestingScrollReset(forceReset, skipIfEditableFocused);
+          if (resetTimersRef.current.length === 0 && resetRafIdRef.current === null) {
+            pendingUnconditionalResetRef.current = false;
+          }
+        }, delayMs);
+        resetTimersRef.current.push(timerId);
+      }
+    };
+
+    const applyNow = () => {
+      rafIdRef.current = null;
+      const next = readVisualViewportMetrics();
+      const wasKeyboardOpen = prevKeyboardOpenRef.current;
+      prevKeyboardOpenRef.current = next.keyboardOpen;
+
+      if (next.keyboardOpen) {
+        clearPendingResets();
+        commitMetrics(next);
+        return;
+      }
+
+      if (wasKeyboardOpen) {
+        // Keyboard transitioned true -> false (works even when the input retains focus).
+        scheduleRestingScrollReset(true, false);
+        return;
+      }
+
+      if (hasDocumentScrollOffset()) {
+        // Inside post-close recovery (or once past the brief focusin opening guard), unconditionally snap residual offset back to 0.
+        const guardFreshFocusIn = !pendingUnconditionalResetRef.current && isInFreshFocusInGuard();
+        scheduleRestingScrollReset(true, guardFreshFocusIn);
+        return;
+      }
+
+      commitMetrics(next);
+    };
+
     const scheduleSync = () => {
       if (rafIdRef.current !== null) return;
       if (typeof window.requestAnimationFrame === 'function') {
@@ -175,22 +315,47 @@ export function useMobileViewportLock(): MobileViewportLockState {
       }
     };
 
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!isEditableElement(event.target)) return;
+      lastEditableFocusInAtRef.current = Date.now();
+    };
+
+    const handleFocusOut = (event: FocusEvent) => {
+      if (!isEditableElement(event.target)) return;
+      // Defer past focus transfer so switching between two inputs doesn't fight an active keyboard.
+      scheduleRestingScrollReset(true, true);
+    };
+
+    const handleWindowScroll = () => {
+      if (prevKeyboardOpenRef.current) return;
+      if (!hasDocumentScrollOffset()) return;
+      const guardFreshFocusIn = !pendingUnconditionalResetRef.current && isInFreshFocusInGuard();
+      scheduleRestingScrollReset(true, guardFreshFocusIn);
+    };
+
     applyNow();
     const vv = window.visualViewport;
     vv?.addEventListener('resize', scheduleSync);
     vv?.addEventListener('scroll', scheduleSync);
     window.addEventListener('resize', scheduleSync);
     window.addEventListener('orientationchange', scheduleSync);
+    window.addEventListener('scroll', handleWindowScroll, { passive: true });
+    document.addEventListener('focusin', handleFocusIn, true);
+    document.addEventListener('focusout', handleFocusOut, true);
 
     return () => {
       if (rafIdRef.current !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
+      clearPendingResets();
       vv?.removeEventListener('resize', scheduleSync);
       vv?.removeEventListener('scroll', scheduleSync);
       window.removeEventListener('resize', scheduleSync);
       window.removeEventListener('orientationchange', scheduleSync);
+      window.removeEventListener('scroll', handleWindowScroll);
+      document.removeEventListener('focusin', handleFocusIn, true);
+      document.removeEventListener('focusout', handleFocusOut, true);
     };
   }, []);
 

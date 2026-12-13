@@ -586,11 +586,12 @@ export default function AgentCreateModal({
     <>
       <div
         data-escape-layer
+        data-friday-scrim="true"
         data-testid="agent-create-modal"
         role="dialog"
         aria-modal="true"
         aria-label="新建人员"
-        className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
         onClick={onClose}
       >
       <div
@@ -628,7 +629,7 @@ export default function AgentCreateModal({
               <div
                 role="alert"
                 data-testid="agent-create-node-offline-banner"
-                className="rounded-sm bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+                className="rounded-sm bg-[var(--gba-warm)] px-3 py-2 text-xs text-[var(--gba-gold-text)]"
               >
                 目标节点「{effectiveHostNodeLabel}」当前离线，无法新建人员，请待节点恢复在线后重试。
               </div>
@@ -783,7 +784,7 @@ export default function AgentCreateModal({
                 <p
                   role="alert"
                   data-testid="agent-create-no-providers"
-                  className="rounded-xl bg-amber-500/15 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+                  className="rounded-xl bg-[var(--gba-warm)] px-3 py-2 text-[11px] text-[var(--gba-gold-text)]"
                 >
                   当前节点暂未检测到已安装的可用 CLI 引擎，请先安装对应工具或在外层切换其他在线节点。
                 </p>
@@ -853,7 +854,7 @@ export default function AgentCreateModal({
                             <span
                               className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-medium leading-none ${
                                 project.isRemote
-                                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                  ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                                   : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                               }`}
                             >
@@ -867,7 +868,7 @@ export default function AgentCreateModal({
                             onClick={() => toggleProjectPmRole(project.key)}
                             className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                               binding.memberRole === 'pm'
-                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                                 : 'bg-[var(--surface-active)] text-muted-foreground hover:text-foreground'
                             }`}
                           >
@@ -933,7 +934,7 @@ export default function AgentCreateModal({
                                   <span
                                     className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-medium leading-none ${
                                       project.isRemote
-                                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                        ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                                         : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                                     }`}
                                   >
@@ -947,7 +948,7 @@ export default function AgentCreateModal({
                                   onClick={() => toggleProjectPmRole(project.key)}
                                   className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                                     binding.memberRole === 'pm'
-                                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                      ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                                       : 'bg-[var(--surface-active)] text-muted-foreground hover:text-foreground'
                                   }`}
                                 >

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Archive, ArchiveRestore, ArrowLeftRight, ChevronDown, ChevronRight, RotateCcw, Trash2 } from 'lucide-react';
@@ -82,6 +82,37 @@ export default function AgentEditModal({
     }
     return merged;
   }, [existingRoles]);
+
+  useEffect(() => {
+    if (!open || pokemonPickerOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape'
+        || event.defaultPrevented
+        || event.isComposing
+        || submitting
+        || deletingAgent
+        || resettingSession
+        || savingPokemon
+        || Boolean(document.querySelector('[data-escape-layer="friday-select"]'))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [
+    deletingAgent,
+    onClose,
+    open,
+    pokemonPickerOpen,
+    resettingSession,
+    savingPokemon,
+    submitting,
+  ]);
 
   if (!open) return null;
 
@@ -195,11 +226,13 @@ export default function AgentEditModal({
   const modalContent = (
     <>
       <div
+        data-escape-layer
+        data-friday-scrim="true"
         data-testid="agent-edit-modal"
         role="dialog"
         aria-modal="true"
         aria-label={`编辑人员「${agent.name}」`}
-        className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
         onClick={onClose}
       >
         <div
@@ -373,7 +406,7 @@ export default function AgentEditModal({
                             setConfirmResetOpen((prev) => !prev);
                             setConfirmDeleteOpen(false);
                           }}
-                          className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 bg-amber-500/15 px-2.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-300"
+                          className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2.5 text-[11px] font-medium text-[var(--gba-gold-text)] transition-opacity hover:opacity-90 disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" />
                           <span>重置会话</span>
@@ -383,9 +416,9 @@ export default function AgentEditModal({
                       {confirmResetOpen && (
                         <div
                           data-testid="agent-edit-reset-confirm"
-                          className="space-y-2 bg-amber-500/10 p-2.5 text-[11px] text-foreground"
+                          className="space-y-2 bg-[var(--gba-warm)] p-2.5 text-[11px] text-foreground"
                         >
-                          <p className="leading-relaxed text-amber-800 dark:text-amber-200">
+                          <p className="leading-relaxed text-[var(--gba-gold-text)]">
                             清空会话并结束旧终端，保留档案与等级。
                           </p>
                           <div className="flex items-center justify-end gap-1.5">
@@ -403,7 +436,7 @@ export default function AgentEditModal({
                               data-testid="agent-edit-reset-confirm-btn"
                               disabled={resettingSession}
                               onClick={() => void handleConfirmResetSession()}
-                              className="friday-gba-btn-primary inline-flex h-6 items-center gap-1 bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                              className="friday-gba-btn-primary inline-flex h-6 items-center gap-1 bg-[var(--gba-gold-cursor)] px-2.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50 dark:text-[#152842]"
                             >
                               {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                               <span>确认重置</span>

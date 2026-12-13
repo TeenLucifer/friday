@@ -358,8 +358,9 @@ export default function TaskFormModal({
   const modalContent = (
     <div
       data-escape-layer
+      data-friday-scrim="true"
       data-testid="task-form-modal-backdrop"
-      className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}

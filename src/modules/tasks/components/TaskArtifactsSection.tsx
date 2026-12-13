@@ -166,7 +166,7 @@ export function TaskArtifactsSection({
                 <FolderGit2 className="h-3 w-3 shrink-0" />
                 <span>{getRepoDisplayLabel(repo)}</span>
                 {git && git.total > 0 && (
-                  <span className="rounded bg-amber-500/15 px-1 text-[10px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                  <span className="rounded bg-[var(--gba-warm)] px-1 text-[10px] font-semibold tabular-nums text-[var(--gba-gold-text)]">
                     {git.total}
                   </span>
                 )}

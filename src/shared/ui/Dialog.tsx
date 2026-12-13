@@ -186,7 +186,8 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
       <div className={cn('fixed inset-0 z-50 flex items-center justify-center p-4', wrapperClassName)}>
         {/* Overlay */}
         <div
-          className="fixed inset-0 animate-dialog-overlay-show bg-black/50 backdrop-blur-sm"
+          data-friday-scrim="true"
+          className="fixed inset-0 animate-dialog-overlay-show bg-[var(--surface-scrim)] backdrop-blur-sm"
           onClick={() => {
             onPointerDownOutside?.();
             onOpenChange(false);
@@ -204,7 +205,7 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
           aria-modal="true"
           className={cn(
             'relative z-10 w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto',
-            'friday-gba-modal text-popover-foreground shadow-2xl',
+            'friday-gba-modal text-popover-foreground dark:shadow-2xl',
             animationClassName ?? 'friday-gba-step-enter',
             className
           )}

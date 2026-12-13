@@ -5,6 +5,7 @@ import React from 'react';
 import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 
 import KanbanBoard from '@/modules/tasks/KanbanBoard';
+import { TaskMembersSection } from '@/modules/tasks/components/TaskMembersSection';
 import TaskDetailDrawer from '@/modules/tasks/TaskDetailDrawer';
 import TaskFormModal from '@/modules/tasks/TaskFormModal';
 import type * as TaskBoardApi from '@/modules/tasks/utils/taskBoardApi';
@@ -227,7 +228,8 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
     );
 
     const backdrop = screen.getByTestId('task-form-modal-backdrop');
-    assert.ok(backdrop.className.includes('bg-black/55'));
+    assert.ok(backdrop.className.includes('bg-[var(--surface-scrim)]'));
+    assert.equal(backdrop.getAttribute('data-friday-scrim'), 'true');
 
     const membersList = screen.getByTestId('task-form-members-list');
     const duplicateChip = within(membersList).getByTestId('task-form-member-chip-friday-xiaoxin');
@@ -241,5 +243,130 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
   test('UX-05: KanbanBoard hides empty「已归档」row when includeArchived is true and archived count is 0', () => {
     render(<KanbanBoard embedded />);
     assert.equal(screen.queryByTestId('kanban-archived-toggle'), null);
+  });
+
+  test('v3.4.4 P1-3: TaskMembersSection gently desaturates offline remote & archived members, shows text labels, suppresses stale busy, and keeps online dormant full color', () => {
+    const buildAgent = (
+      id: string,
+      name: string,
+      role: string,
+      nodeId: string,
+      nodeName: string,
+      overrides: Partial<TaskAgentRecord> = {},
+    ): TaskAgentRecord => ({
+      id,
+      nodeId,
+      nodeName,
+      name,
+      role,
+      provider: 'claude',
+      sessionId: `sess-${id}`,
+      avatarPokemonId: 25,
+      workspaceDir: `/tmp/${id}`,
+      launchCwd: `/tmp/${id}`,
+      status: 'active',
+      alive: false,
+      busy: false,
+      createdAt: '2026-12-13T00:00:00.000Z',
+      updatedAt: '2026-12-13T00:00:00.000Z',
+      ...overrides,
+    });
+
+    const offlineWinAgent = buildAgent('win-1', '远端离线号', '全栈工程', 'peer-win-off', 'Win工作机', {
+      busy: true, // stale busy flag from before node went offline MUST be suppressed
+      alive: true,
+      status: 'active',
+    });
+    const archivedLocalAgent = buildAgent('arch-1', '已归档号', '设计', 'peer-mac-local', 'MacBook', {
+      busy: true,
+      alive: false,
+      status: 'archived',
+    });
+    const dormantLocalAgent = buildAgent('dormant-1', '本机待命号', '全栈工程', 'peer-mac-local', 'MacBook', {
+      busy: false,
+      alive: false,
+      status: 'active',
+    });
+
+    const agentByCompositeKey = new Map<string, TaskAgentRecord>([
+      ['peer-win-off:win-1', offlineWinAgent],
+      ['peer-mac-local:arch-1', archivedLocalAgent],
+      ['peer-mac-local:dormant-1', dormantLocalAgent],
+    ]);
+    const agentById = new Map<string, TaskAgentRecord>([
+      ['win-1', offlineWinAgent],
+      ['arch-1', archivedLocalAgent],
+      ['dormant-1', dormantLocalAgent],
+    ]);
+
+    render(
+      <TaskMembersSection
+        activeMembers={[
+          {
+            projectId: 'proj-alpha',
+            projectNodeId: 'peer-mac-local',
+            agentId: 'win-1',
+            agentNodeId: 'peer-win-off',
+            memberRole: 'member',
+            joinedAt: '2026-12-13T00:00:00.000Z',
+            unboundAt: null,
+            agent: offlineWinAgent,
+          },
+          {
+            projectId: 'proj-alpha',
+            projectNodeId: 'peer-mac-local',
+            agentId: 'arch-1',
+            agentNodeId: 'peer-mac-local',
+            memberRole: 'member',
+            joinedAt: '2026-12-13T00:00:00.000Z',
+            unboundAt: null,
+            agent: archivedLocalAgent,
+          },
+          {
+            projectId: 'proj-alpha',
+            projectNodeId: 'peer-mac-local',
+            agentId: 'dormant-1',
+            agentNodeId: 'peer-mac-local',
+            memberRole: 'member',
+            joinedAt: '2026-12-13T00:00:00.000Z',
+            unboundAt: null,
+            agent: dormantLocalAgent,
+          },
+        ]}
+        loadingMembers={false}
+        addMemberOpen={false}
+        memberActionBusy={false}
+        unboundAgentsCount={0}
+        unboundAgentOptions={[]}
+        agentByCompositeKey={agentByCompositeKey}
+        agentById={agentById}
+        selfPeerId="peer-mac-local"
+        isNodeOffline={(nid) => nid === 'peer-win-off'}
+        busySessionIds={new Set(['sess-win-1'])}
+        canStartDm
+        onToggleAddMember={vi.fn()}
+        onBindMember={vi.fn()}
+        onToggleMemberPm={vi.fn()}
+        onOpenMemberTerminal={vi.fn()}
+        onStartMemberDm={vi.fn()}
+        onUnbindMember={vi.fn()}
+      />,
+    );
+
+    const winRow = screen.getByTestId('drawer-member-row-win-1');
+    assert.equal(winRow.querySelector('[data-offline-sprite="true"]') !== null, true);
+    assert.equal(winRow.querySelector('.grayscale'), null);
+    assert.equal(within(winRow).getByTestId('drawer-member-offline-badge-win-1').textContent, '离线');
+    assert.equal(winRow.querySelector('[data-avatar-status="busy"]'), null);
+
+    const archRow = screen.getByTestId('drawer-member-row-arch-1');
+    assert.equal(archRow.querySelector('[data-offline-sprite="true"]') !== null, true);
+    assert.equal(archRow.querySelector('.grayscale'), null);
+    assert.equal(within(archRow).getByTestId('drawer-member-archived-badge-arch-1').textContent, '已归档');
+    assert.equal(archRow.querySelector('[data-avatar-status="busy"]'), null);
+
+    const dormantRow = screen.getByTestId('drawer-member-row-dormant-1');
+    assert.equal(dormantRow.querySelector('[data-offline-sprite="false"]') !== null, true);
+    assert.equal(dormantRow.querySelector('.grayscale'), null);
   });
 });

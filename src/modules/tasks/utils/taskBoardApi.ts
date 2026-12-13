@@ -109,8 +109,8 @@ export const PROJECT_BOARD_COLUMNS: readonly BoardColumnConfig<ProjectBoardStatu
   {
     status: 'in_review',
     title: '待验收',
-    dotClass: 'bg-amber-500',
-    accentBorderClass: 'border-amber-500/60',
+    dotClass: 'bg-[var(--gba-gold-fill)]',
+    accentBorderClass: 'border-[var(--gba-gold-fill)]',
   },
 ];
 

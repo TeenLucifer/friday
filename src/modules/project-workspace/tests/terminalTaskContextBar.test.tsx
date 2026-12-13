@@ -521,12 +521,12 @@ test('shows FRIDAY pixel home watermark on fresh load, omits legacy WorkspaceTas
     </PaletteOpsProvider>,
   );
 
-  // 1. Fresh load defaults to the quiet FRIDAY GBA home card (zero 72-sprite marquee, 0 open tabs).
+  // 1. Fresh load defaults to the v3.4.4 Lakeside Home stage (0 open tabs, frameless silver logo).
   const home = screen.getByTestId('friday-home-watermark');
   expect(home).toBeTruthy();
   expect(screen.queryByTestId('mock-kanban-board')).toBeNull();
   expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
-  expect(within(home).getByTestId('pixel-dino-mark')).toBeTruthy();
+  expect(within(home).getByTestId('lakeside-home-canvas')).toBeTruthy();
   const logoSvg = within(home).getByRole('img', { name: 'FRIDAY' });
   expect(logoSvg.getAttribute('viewBox')).toBe('0 0 186 59');
   expect(logoSvg.getAttribute('shape-rendering')).toBe('crispEdges');
@@ -897,20 +897,21 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     );
 
     const home = screen.getByTestId('friday-home-watermark');
-    expect(within(home).getByTestId('pixel-dino-mark')).toBeTruthy();
+    expect(within(home).getByTestId('lakeside-home-canvas')).toBeTruthy();
     const logoSvg = within(home).getByRole('img', { name: 'FRIDAY' });
     expect(logoSvg.getAttribute('data-variant')).toBe('silver');
     expect(within(home).queryByTestId('friday-home-sprite-backdrop')).toBeNull();
-    expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC · WIN ONLINE');
-    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('终端');
+    expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC · WIN');
+    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('命令面板');
     expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain(getQuickJumpShortcutLabel());
     expect(getQuickJumpShortcutLabel('MacIntel')).toBe('⌘K');
     expect(getQuickJumpShortcutLabel('Win32')).toBe('Ctrl+K');
     expect(getQuickJumpShortcutLabel('Linux x86_64')).toBe('Ctrl+K');
     expect(activePanelEvents).toContain('home');
 
-    // Duplicate entry buttons are removed from watermark (navigation lives in the left pixel Rail).
-    expect(within(home).queryAllByRole('button')).toHaveLength(0);
+    // v3.4.4 Lakeside Home shows the 2-row riveted GBA menu (`最近项目` + `查看未读`).
+    expect(within(home).getByTestId('lakeside-home-menu-recent')).toBeTruthy();
+    expect(within(home).getByTestId('lakeside-home-menu-unread')).toBeTruthy();
 
     // 1. Opening Group Chat via callback mounts panel cleanly.
     act(() => {
@@ -1392,4 +1393,99 @@ test('plain shell TerminalDockPanel automatically falls back to local when the a
 
   expect(within(plainPanelEl).getByTestId('shell-node-pane-local').getAttribute('data-shell-active')).toBe('true');
   expect(within(plainPanelEl).queryByTestId('shell-node-pane-win-1')).toBeNull();
+});
+
+test('v3.4.4 Gate 1: friday:return-home shows non-destructive Lakeside Home overlay without closing live terminals/panels, and Esc or panel switch restores them intact', () => {
+  render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  // Open a live terminal panel + Group Chat panel, and simulate a live chat editor with draft focused inside Dock subtree.
+  act(() => {
+    harness.registeredWorkspaceActions?.openTaskSession?.(
+      { provider: 'claude', id: 'sess-live-1', label: '工程 2 号' },
+      'claudecodeui',
+      'task-management',
+      'local',
+    );
+    harness.openGroupChatCallback?.();
+  });
+
+  const dockSubtree = screen.getByTestId('workspace-dockview-subtree');
+  const fakeEditor = document.createElement('div');
+  fakeEditor.setAttribute('contenteditable', 'true');
+  fakeEditor.setAttribute('tabindex', '0');
+  fakeEditor.textContent = '未发送草稿';
+  const editorEnterSpy = vi.fn();
+  fakeEditor.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') editorEnterSpy();
+  });
+  screen.getByTestId('mock-group-chat-panel').appendChild(fakeEditor);
+  fakeEditor.focus();
+  expect(document.activeElement).toBe(fakeEditor);
+
+  expect(harness.dockApi?.panels.length).toBe(2);
+  expect(screen.queryByTestId('workspace-home-overlay')).toBeNull();
+
+  // Trigger Return Home -> overlay mounts LakesideHomeStage, Dock subtree becomes `inert`, and focus moves to Home!
+  act(() => {
+    window.dispatchEvent(new CustomEvent('friday:return-home'));
+  });
+  expect(screen.getByTestId('workspace-home-overlay')).toBeTruthy();
+  expect(dockSubtree.hasAttribute('inert')).toBe(true);
+  expect(dockSubtree.getAttribute('aria-hidden')).toBe('true');
+  expect(harness.dockApi?.panels.length).toBe(2);
+  expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
+  expect(document.activeElement).not.toBe(fakeEditor);
+
+  // Simulate Dialog unmount trying to return focus to the underlying editor -> focusin guard blocks it!
+  act(() => {
+    fakeEditor.focus();
+  });
+  expect(document.activeElement).not.toBe(fakeEditor);
+  expect(document.activeElement).toBe(screen.getByTestId('lakeside-home-menu-recent'));
+
+  // Pressing Enter while on Home overlay opens Level-2 submenu (0 accidental sends to editor) & preserves draft!
+  fireEvent.keyDown(document.activeElement ?? window, { key: 'Enter' });
+  expect(editorEnterSpy).toHaveBeenCalledTimes(0);
+  expect(fakeEditor.textContent).toBe('未发送草稿');
+  expect(screen.getByTestId('lakeside-home-submenu')).toBeTruthy();
+
+  // Esc steps back layer by layer: 1st Esc closes Level-2 -> Level-1; 2nd Esc dismisses overlay & restores focus to editor!
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.queryByTestId('lakeside-home-submenu')).toBeNull();
+  expect(screen.getByTestId('workspace-home-overlay')).toBeTruthy();
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.queryByTestId('workspace-home-overlay')).toBeNull();
+  expect(dockSubtree.hasAttribute('inert')).toBe(false);
+  expect(document.activeElement).toBe(fakeEditor);
+  expect(fakeEditor.textContent).toBe('未发送草稿');
+  expect(harness.dockApi?.panels.length).toBe(2);
+
+  // Trigger Return Home again -> re-clicking Group Chat from left rail dismisses overlay too!
+  act(() => {
+    window.dispatchEvent(new CustomEvent('friday:return-home'));
+  });
+  expect(screen.getByTestId('workspace-home-overlay')).toBeTruthy();
+  act(() => {
+    harness.openGroupChatCallback?.();
+  });
+  expect(screen.queryByTestId('workspace-home-overlay')).toBeNull();
+  expect(dockSubtree.hasAttribute('inert')).toBe(false);
+  expect(harness.dockApi?.panels.length).toBe(2);
 });

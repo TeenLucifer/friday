@@ -1,4 +1,8 @@
 export {
+  usePublishedAgentsSnapshot,
+  useTasksSafe,
+} from '@/modules/group-chat/chatContextMenuHelpers';
+export {
   buildAgentAvatarIndex,
   EMPTY_AGENT_AVATAR_INDEX,
   hydrateChannelWithAgentAvatarIndex,

@@ -106,7 +106,7 @@ type TaskDetailDrawerProps = {
 
 const PRIORITY_OPTIONS: ReadonlyArray<{ value: WorkbenchTaskPriority; label: string; dotClass: string }> = [
   { value: 'high', label: '高优先级', dotClass: 'bg-rose-500' },
-  { value: 'medium', label: '中优先级', dotClass: 'bg-amber-500' },
+  { value: 'medium', label: '中优先级', dotClass: 'bg-[var(--gba-gold-fill)]' },
   { value: 'low', label: '低优先级', dotClass: 'bg-slate-400' },
 ];
 
@@ -861,9 +861,9 @@ export default function TaskDetailDrawer({
     effectiveDrawerStatus === 'in_progress'
       ? 'bg-primary/15 text-primary'
       : effectiveDrawerStatus === 'in_review'
-        ? 'bg-amber-500/15 text-[#905800] dark:text-[#FFD16A]'
+        ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
         : effectiveDrawerStatus === 'done'
-          ? 'bg-emerald-500/15 text-[#007B56] dark:text-[#34D399]'
+          ? 'bg-emerald-500/15 text-[var(--gba-green)]'
           : 'bg-[var(--surface-active)] text-muted-foreground';
 
   const leadMember = useMemo(() => {
@@ -1110,7 +1110,7 @@ export default function TaskDetailDrawer({
         {isNodeOffline && (
           <div
             data-testid="drawer-offline-readonly-banner"
-            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-6 py-1.5 text-[12px] font-medium text-amber-700 dark:text-amber-300"
+            className="shrink-0 border-b border-[var(--gba-gold-fill)] bg-[var(--gba-warm)] px-6 py-1.5 text-[12px] font-medium text-[var(--gba-gold-text)]"
           >
             离线只读 · 该项目所属机器当前离线，可浏览本地镜像与成员/子任务，上线后恢复编辑。
           </div>
@@ -1237,7 +1237,7 @@ export default function TaskDetailDrawer({
 
                     <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
                       <span className="text-muted-foreground">已完成</span>
-                      <span className="font-pixel text-[13px] tabular-nums text-[#905800] dark:text-[#FFD16A]">
+                      <span className="font-pixel text-[13px] tabular-nums text-[var(--gba-gold-text)]">
                         {subtasks.length > 0 ? `${doneSubtasks} / ${subtasks.length}` : '—'}
                       </span>
                     </div>
@@ -1307,7 +1307,7 @@ export default function TaskDetailDrawer({
               ) : (
                 <>
                   {/* 042: Subtask Identity Card */}
-                  <div className="font-pixel text-[14px] uppercase tracking-wider text-[#905800] dark:text-[#FFD16A]">
+                  <div className="font-pixel text-[14px] uppercase tracking-wider text-[var(--gba-gold-text)]">
                     TASK
                   </div>
                   <h2 className="mt-2 text-[20px] font-semibold leading-snug text-foreground">
@@ -1441,7 +1441,7 @@ export default function TaskDetailDrawer({
               <div
                 role="tablist"
                 aria-label="项目详情页签"
-                className="flex min-h-[51px] items-center gap-[26px] border-b border-[var(--surface-hairline)]"
+                className="flex min-h-[51px] items-center gap-[26px] border-b border-[var(--surface-divider)]"
               >
                 {(
                   [
@@ -1485,7 +1485,7 @@ export default function TaskDetailDrawer({
                           <span
                             className={
                               tab.gold
-                                ? 'font-pixel text-[11px] tabular-nums text-[#905800] dark:text-[#FFD16A]'
+                                ? 'font-pixel text-[11px] tabular-nums text-[var(--gba-gold-text)]'
                                 : 'text-[12px] tabular-nums text-muted-foreground'
                             }
                           >
@@ -1681,6 +1681,7 @@ export default function TaskDetailDrawer({
                     agentById={agentById}
                     nodeNameById={nodeNameById}
                     selfPeerId={selfPeerId}
+                    isNodeOffline={checkNodeOffline}
                     busySessionIds={busySessionIds}
                     canStartDm={Boolean(groupChat)}
                     readOnly={isNodeOffline}

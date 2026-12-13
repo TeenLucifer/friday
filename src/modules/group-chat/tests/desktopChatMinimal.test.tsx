@@ -341,11 +341,11 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
       </div>,
     );
 
-    // 1. User message: soft translucent v3.3.0 bubble + YES Pikachu avatar on right (hidden when grouped), zero name/皮神 clutter, and NO redundant hover action bar.
+    // 1. User message: semantic self bubble (`--surface-self-bubble`) + YES Pikachu avatar on right (hidden when grouped), zero name/皮神 clutter, and NO redundant hover action bar.
     const userCard = screen.getByTestId('group-message-u-1');
     const userBubble = screen.getByTestId('group-message-bubble-u-1');
-    assert.ok(userBubble.className.includes('bg-primary/15'));
-    assert.ok(userBubble.className.includes('border-primary/25'));
+    assert.ok(userBubble.className.includes('bg-[var(--surface-self-bubble)]'));
+    assert.ok(userBubble.className.includes('dark:border-primary/25'));
     assert.equal(userBubble.className.includes('bg-[#2563EB]'), false);
     const userPikachu = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
     assert.ok(userPikachu);
@@ -360,8 +360,9 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     // 2. Owner/Agent message in group: 36px avatar + quiet gray name, --surface-bubble fill, zero Lv/创世神/MAC clutter, NO floating hover bar, wide table wrapped.
     const ownerCard = screen.getByTestId('group-message-a-1');
     const ownerBubble = screen.getByTestId('group-message-bubble-a-1');
-    assert.ok(ownerBubble.className.includes('bg-[var(--surface-bubble)]'));
-    assert.equal(ownerBubble.className.includes('border '), false);
+    assert.ok(ownerBubble.className.includes('bg-[var(--surface-peer-bubble,var(--surface-bubble))]'));
+    assert.ok(ownerBubble.className.includes('border-[var(--surface-hairline)]'));
+    assert.ok(ownerBubble.className.includes('dark:border-transparent'));
     assert.equal(screen.queryByTestId('group-message-hover-actions-a-1'), null);
     assert.ok(ownerCard.querySelector('[data-avatar-kind="pokemon"]')?.className.includes('h-9 w-9'));
     assert.ok(within(ownerCard).getByText('阿尔宙斯'));
@@ -652,15 +653,14 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.equal(arceusLv.textContent, 'Lv.24');
     const arceusEgg = screen.getByTestId('member-easter-egg-badge-local-_friday-sess-arceus');
     assert.equal(arceusEgg.textContent, '创世神');
-    assert.ok(arceusEgg.className.includes('text-[#905800]'));
-    assert.ok(arceusEgg.className.includes('dark:text-[#FFD16A]'));
+    assert.ok(arceusEgg.className.includes('text-[var(--gba-gold-text,#975800)]'));
     const arceusRow = screen.getByTestId('chat-member-row-local-_friday-sess-arceus');
     assert.equal(arceusRow.textContent?.includes('空闲'), false);
 
     const eng2Lv = screen.getByTestId('member-level-badge-local-task-management-sess-eng-2');
     assert.equal(eng2Lv.textContent, 'Lv.100');
     assert.equal(eng2Lv.getAttribute('data-max-level'), 'true');
-    assert.ok(eng2Lv.className.includes('text-amber-500'));
+    assert.ok(eng2Lv.className.includes('text-[var(--gba-gold-text,#975800)]'));
 
     // Switching to `文件` tab renders the single unified ProjectFilesPanel without duplicate bind bar.
     fireEvent.click(screen.getByTestId('group-chat-right-tab-files'));

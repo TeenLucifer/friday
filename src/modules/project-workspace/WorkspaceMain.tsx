@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from 'react';
 import {
   DockviewReact,
   themeDracula,
@@ -7,6 +15,7 @@ import {
   type DockviewReadyEvent,
   type IDockviewPanel,
   type IDockviewPanelHeaderProps,
+  type IWatermarkPanelProps,
 } from 'dockview-react';
 
 import CompanionTerminalDockHost, {
@@ -19,7 +28,6 @@ import {
   buildDockTabContextMenuItems,
   DockActionsProvider,
   DockHeaderActions,
-  DockWatermark,
   FileDockPanel,
   GroupChatDockPanel,
   KanbanDockPanel,
@@ -30,6 +38,11 @@ import {
   TerminalDockPanel,
   WorkspaceDefaultDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
+import {
+  FRIDAY_RETURN_HOME_EVENT,
+  LakesideHomeActionsProvider,
+  LakesideHomeStage,
+} from '@/modules/project-workspace/home';
 import {
   bufferPendingWorkbenchDetail,
   consumeActiveWorkbenchReturnTo,
@@ -165,11 +178,18 @@ function WorkspaceMain({
   } = manager;
 
   const [hideTabBar, setHideTabBar] = useState(false);
+  const [isHomeOverlayOpen, setIsHomeOverlayOpen] = useState(false);
+  const isHomeOverlayOpenRef = useRef(false);
+  isHomeOverlayOpenRef.current = isHomeOverlayOpen;
   const [companionOpen, setCompanionOpen] = useState(false);
   const [companionDockMode, setCompanionDockMode] = useState<CompanionDockMode>('bottom');
   const [companionBottomPct, setCompanionBottomPct] = useState(42);
   const [companionRightPx, setCompanionRightPx] = useState(540);
   const chromeContainerRef = useRef<HTMLDivElement | null>(null);
+  const dockSubtreeRef = useRef<HTMLDivElement | null>(null);
+  const homeOverlayRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusTargetRef = useRef<HTMLElement | null>(null);
+  const shouldRestoreFocusOnCloseRef = useRef(false);
   const chromeDockApiRef = useRef<DockviewApi | null>(null);
   const chromeDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
   const lastTerminalCountRef = useRef<number>(-1);
@@ -232,14 +252,30 @@ function WorkspaceMain({
       subscribe(
         api.onDidActivePanelChange?.((activeEvent) => {
           const panel = activeEvent?.panel ?? null;
+          if (panel) {
+            setIsHomeOverlayOpen(false);
+          }
           if (panel && isTerminalDockPanel(panel)) {
             lastFocusedTerminalPanelIdRef.current = panel.id;
           }
           syncDockChromeState(readDockPanelComponent(panel));
         }),
       );
-      subscribe(api.onDidAddPanel?.(() => syncDockChromeState()));
-      subscribe(api.onDidRemovePanel?.(() => syncDockChromeState()));
+      subscribe(
+        api.onDidAddPanel?.(() => {
+          setIsHomeOverlayOpen(false);
+          syncDockChromeState();
+        }),
+      );
+      subscribe(
+        api.onDidRemovePanel?.(() => {
+          const remaining = Array.isArray(api.panels) ? api.panels.length : 0;
+          if (remaining === 0) {
+            setIsHomeOverlayOpen(false);
+          }
+          syncDockChromeState();
+        }),
+      );
       subscribe(api.onDidAddGroup?.(() => syncDockChromeState()));
       subscribe(api.onDidRemoveGroup?.(() => syncDockChromeState()));
       subscribe(api.onDidLayoutChange?.(() => syncDockChromeState()));
@@ -258,12 +294,106 @@ function WorkspaceMain({
     [bindChromeListeners, handleDockReady],
   );
 
+  const dismissHomeOverlay = useCallback((restoreFocus = false) => {
+    shouldRestoreFocusOnCloseRef.current = restoreFocus;
+    setIsHomeOverlayOpen(false);
+    const api = chromeDockApiRef.current;
+    const activePanel = api?.activePanel ?? api?.panels?.[0] ?? null;
+    const component = readDockPanelComponent(activePanel);
+    if (activePanel && component) {
+      const params = (activePanel.params ?? {}) as {
+        nodeId?: string;
+        session?: { id?: string | null } | null;
+      };
+      window.dispatchEvent(
+        new CustomEvent(ACTIVE_DOCK_PANEL_EVENT, {
+          detail: {
+            component,
+            panelId: activePanel.id ?? null,
+            sessionId: params.session?.id ?? null,
+            nodeId: params.nodeId ?? null,
+          },
+        }),
+      );
+      syncDockChromeState(component);
+    }
+  }, [syncDockChromeState]);
+
+  // Track the last focused element inside the Dockview subtree so returning from Home via Esc
+  // restores focus cleanly back to the user's live editor/terminal.
+  useEffect(() => {
+    const dockEl = dockSubtreeRef.current;
+    if (!dockEl) return undefined;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (isHomeOverlayOpenRef.current) {
+        // Guard against delayed focus return (e.g. CommandPalette Dialog unmount restoring focus to underlying chat editor).
+        target.blur();
+        const primaryHomeBtn = homeOverlayRef.current?.querySelector<HTMLElement>(
+          '[data-home-menu-row="primary"]',
+        );
+        primaryHomeBtn?.focus();
+        return;
+      }
+      restoreFocusTargetRef.current = target;
+    };
+    dockEl.addEventListener('focusin', onFocusIn, true);
+    return () => dockEl.removeEventListener('focusin', onFocusIn, true);
+  }, []);
+
+  // Synchronously toggle `inert` on the underlying Dockview subtree before any sibling Dialog
+  // unmount useEffect can return focus to a covered editor or terminal.
+  useLayoutEffect(() => {
+    const dockEl = dockSubtreeRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (!dockEl) return;
+    if (isHomeOverlayOpen) {
+      if (
+        document.activeElement instanceof HTMLElement
+        && dockEl.contains(document.activeElement)
+      ) {
+        restoreFocusTargetRef.current = document.activeElement;
+        document.activeElement.blur();
+      }
+      dockEl.inert = true;
+      dockEl.setAttribute('inert', '');
+      const focusHome = () => {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && dockEl.contains(active)) {
+          active.blur();
+        }
+        const primaryHomeBtn = homeOverlayRef.current?.querySelector<HTMLElement>(
+          '[data-home-menu-row="primary"]',
+        );
+        primaryHomeBtn?.focus();
+      };
+      focusHome();
+      const rafId = window.requestAnimationFrame(focusHome);
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
+    dockEl.inert = false;
+    dockEl.removeAttribute('inert');
+    if (shouldRestoreFocusOnCloseRef.current) {
+      shouldRestoreFocusOnCloseRef.current = false;
+      const target = restoreFocusTargetRef.current;
+      if (target && target.isConnected && dockEl.contains(target)) {
+        target.focus();
+      }
+    }
+    return undefined;
+  }, [isHomeOverlayOpen]);
+
   useEffect(() => {
     const handleActiveDockPanelEvent = (event: Event) => {
       const parsed = parseActiveDockPanelEvent(event);
+      if (parsed?.component && parsed.component !== 'home') {
+        setIsHomeOverlayOpen(false);
+      }
       syncDockChromeState(parsed?.component ?? null);
     };
     const handleFocusExistingTerminal = () => {
+      setIsHomeOverlayOpen(false);
       const api = chromeDockApiRef.current;
       if (!api) {
         openNewTerminal();
@@ -284,6 +414,7 @@ function WorkspaceMain({
       syncDockChromeState('terminal');
     };
     const handleOpenWorkbenchDetail = (event: Event) => {
+      setIsHomeOverlayOpen(false);
       const parsed = parseWorkbenchDetailNavEvent((event as CustomEvent<unknown>).detail);
       if (parsed?.__replayed) return;
       if (parsed) {
@@ -295,6 +426,7 @@ function WorkspaceMain({
       openKanban();
     };
     const handleWorkbenchDetailReturn = (event: Event) => {
+      setIsHomeOverlayOpen(false);
       const explicit = (event as CustomEvent<{ returnTo?: WorkbenchDetailReturnTarget | null }>).detail?.returnTo;
       const stored = consumeActiveWorkbenchReturnTo();
       const target = explicit ?? stored;
@@ -307,15 +439,36 @@ function WorkspaceMain({
         openQuotaBoard();
       }
     };
+    const handleOpenCompanionTerminal = () => {
+      setIsHomeOverlayOpen(false);
+    };
+    const handleReturnHome = () => {
+      // Non-destructive return home: NEVER close live Dockview panels (preserves active terminals & unsaved code editor drafts).
+      const api = chromeDockApiRef.current;
+      const hasOpenPanels = Boolean(api && Array.isArray(api.panels) && api.panels.length > 0);
+      if (hasOpenPanels) {
+        setIsHomeOverlayOpen(true);
+      }
+      window.dispatchEvent(
+        new CustomEvent(ACTIVE_DOCK_PANEL_EVENT, {
+          detail: { component: 'home', panelId: null, sessionId: null, nodeId: null },
+        }),
+      );
+      syncDockChromeState('home');
+    };
     window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
     window.addEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
     window.addEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
     window.addEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
+    window.addEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpenCompanionTerminal);
+    window.addEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     return () => {
       window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
       window.removeEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
       window.removeEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
       window.removeEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
+      window.removeEventListener(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, handleOpenCompanionTerminal);
+      window.removeEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     };
   }, [openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
 
@@ -383,6 +536,22 @@ function WorkspaceMain({
     [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTabContextMenu],
   );
 
+  const lakesideHomeActions = useMemo(
+    () => ({
+      openKanban: () => {
+        setIsHomeOverlayOpen(false);
+        openKanban();
+      },
+      openGroupChat: () => {
+        setIsHomeOverlayOpen(false);
+        openGroupChat();
+      },
+      hasBackgroundPanels: isHomeOverlayOpen,
+      onDismissHomeOverlay: () => dismissHomeOverlay(true),
+    }),
+    [dismissHomeOverlay, isHomeOverlayOpen, openGroupChat, openKanban],
+  );
+
   const isSideDocked = companionOpen && companionDockMode === 'right';
   const openCompanionPlainShell = useCallback(() => {
     window.dispatchEvent(
@@ -405,20 +574,41 @@ function WorkspaceMain({
         data-testid="workspace-dockview-container"
         data-mobile={isMobile ? 'true' : 'false'}
         data-tabs-hidden={hideTabBar ? 'true' : 'false'}
-        className={`workspace-dockview min-h-0 min-w-0 flex-1 overflow-hidden ${
+        data-home-overlay={isHomeOverlayOpen ? 'true' : 'false'}
+        className={`workspace-dockview relative min-h-0 min-w-0 flex-1 overflow-hidden ${
           hideTabBar ? 'workspace-dockview--tabs-hidden' : ''
         }`}
       >
         <DockActionsProvider value={{ ...dockActions, openNewTerminal: openCompanionPlainShell }}>
-          <DockviewReact
-            theme={isDarkMode ? themeDracula : themeLight}
-            components={DOCK_COMPONENTS}
-            tabComponents={DOCK_TAB_COMPONENTS}
-            defaultTabComponent={WorkspaceDefaultDockTab}
-            rightHeaderActionsComponent={DockHeaderActions}
-            watermarkComponent={DockWatermark}
-            onReady={handleWrappedDockReady}
-          />
+          <LakesideHomeActionsProvider value={lakesideHomeActions}>
+            <div
+              ref={dockSubtreeRef}
+              data-testid="workspace-dockview-subtree"
+              aria-hidden={isHomeOverlayOpen || undefined}
+              className="h-full w-full"
+            >
+              <DockviewReact
+                theme={isDarkMode ? themeDracula : themeLight}
+                components={DOCK_COMPONENTS}
+                tabComponents={DOCK_TAB_COMPONENTS}
+                defaultTabComponent={WorkspaceDefaultDockTab}
+                rightHeaderActionsComponent={DockHeaderActions}
+                watermarkComponent={LakesideHomeStage}
+                onReady={handleWrappedDockReady}
+              />
+            </div>
+            {isHomeOverlayOpen && (
+              <div
+                ref={homeOverlayRef}
+                data-testid="workspace-home-overlay"
+                className="absolute inset-0 z-30 bg-[var(--surface-chat)]"
+              >
+                <LakesideHomeStage
+                  containerApi={(chromeDockApiRef.current ?? {}) as IWatermarkPanelProps['containerApi']}
+                />
+              </div>
+            )}
+          </LakesideHomeActionsProvider>
         </DockActionsProvider>
         <AppContextMenu
           anchor={tabContextMenu.state?.anchor ?? null}

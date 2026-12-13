@@ -642,6 +642,7 @@ function TeamBoard({
     const easterEggTitle = getPokemonEasterEggTitle(pokemon.id);
     const cardKey = getAgentKey(agent, selfPeerId);
     const isCardSelected = detailAgentKey === cardKey;
+    const isOfflineVisual = isArchivedCard || isAgentOffline;
 
     return (
       <div
@@ -661,26 +662,40 @@ function TeamBoard({
             setDetailAgentKey(cardKey);
           }
         }}
-        className={`friday-gba-card group relative flex min-h-[132px] cursor-pointer flex-col justify-between px-[17px] pb-[14px] pt-[16px] text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
-          isArchivedCard || isAgentOffline ? 'opacity-70 hover:opacity-95' : ''
+        style={{ clipPath: 'none' }}
+        className={`friday-gba-card group relative flex min-h-[132px] cursor-pointer flex-col justify-between overflow-visible px-[17px] pb-[14px] pt-[16px] text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+          isOfflineVisual ? 'opacity-85 hover:opacity-100' : ''
         }`}
       >
-        {/* Top identity: 52px sprite (56px slot) + 3-line text stack */}
+        {/* Top identity: top-left straddling pixel Pokéball + 52px sprite (56px slot) + 3-line text stack */}
         <div className="flex items-start gap-4">
           <div className="relative flex w-[56px] shrink-0 items-center justify-center">
-            <span className={isAgentOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
+            <img
+              src="/favicon.svg"
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              data-testid={`team-card-pokeball-${agent.id}`}
+              className="pointer-events-none absolute -left-[24px] -top-[22px] h-[44px] w-[44px] select-none opacity-80 saturate-[0.55] [image-rendering:pixelated]"
+            />
+            <span
+              data-offline-sprite={isOfflineVisual ? 'true' : 'false'}
+              className={`relative z-[1] shrink-0 translate-x-[4px] translate-y-[5px] ${
+                isOfflineVisual ? 'opacity-75 saturate-[0.35]' : ''
+              }`}
+            >
               <PokemonAvatar
                 spec={pokemon}
                 size="lg"
                 boxClassName="h-[52px] w-[52px]"
-                status={liveStatus === 'offline' ? 'offline' : null}
+                status={null}
               />
             </span>
             {liveStatus === 'busy' && (
               <span
                 aria-hidden="true"
                 data-avatar-status-badge="busy"
-                className="pointer-events-none absolute -bottom-0.5 right-0 inline-flex h-[18px] w-[18px] items-center justify-center rounded-[2px] bg-[var(--surface-bubble)] p-0.5 ring-1 ring-emerald-500/40"
+                className="pointer-events-none absolute -bottom-0.5 right-0 z-[2] inline-flex h-[18px] w-[18px] items-center justify-center rounded-[2px] bg-[var(--surface-bubble)] p-0.5 ring-1 ring-emerald-500/40"
               >
                 <PixelBusyMatrix className="h-[14px] w-[14px]" />
               </span>
@@ -697,7 +712,7 @@ function TeamBoard({
                 {isRealPm && (
                   <span
                     data-testid={`team-card-pm-${agent.id}`}
-                    className="font-pixel shrink-0 text-[11px] leading-none text-[#905800] dark:text-[#FFD16A]"
+                    className="font-pixel shrink-0 text-[11px] leading-none text-[var(--gba-gold-text)]"
                   >
                     PM
                   </span>
@@ -705,7 +720,7 @@ function TeamBoard({
                 {easterEggTitle && (
                   <span
                     data-testid={`team-card-easter-egg-${agent.id}`}
-                    className="shrink-0 text-[14px] font-medium leading-none text-[#905800] dark:text-[#FFD16A]"
+                    className="shrink-0 text-[14px] font-medium leading-none text-[var(--gba-gold-text)]"
                   >
                     {easterEggTitle}
                   </span>
@@ -718,7 +733,7 @@ function TeamBoard({
                 title={`LV.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
                 className={`font-pixel shrink-0 text-[14px] leading-none tabular-nums ${
                   progression.isMaxLevel
-                    ? 'text-[#905800] dark:text-[#FFD16A]'
+                    ? 'text-[var(--gba-gold-text)]'
                     : 'text-foreground'
                 }`}
               >
@@ -735,7 +750,7 @@ function TeamBoard({
                     <span aria-hidden="true" className="shrink-0 opacity-60">·</span>
                     <span
                       data-testid={`team-card-status-text-${agent.id}`}
-                      className="shrink-0 font-medium text-[#007B56] dark:text-[#34D399]"
+                      className="shrink-0 font-medium text-[var(--gba-green)]"
                     >
                       工作中
                     </span>
@@ -770,7 +785,7 @@ function TeamBoard({
                         evolutions: progression.availableEvolutions,
                       })
                     }
-                    className="animate-pulse rounded-sm bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-400/35 dark:text-amber-200"
+                    className="animate-pulse rounded-sm bg-[var(--gba-warm)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--gba-gold-text)] ring-1 ring-[var(--gba-gold-fill)] transition-opacity hover:opacity-90"
                   >
                     进化
                   </button>
@@ -1072,7 +1087,7 @@ function TeamBoard({
                           dept.isOffline
                             ? 'bg-[var(--surface-bubble)] text-muted-foreground'
                             : dept.isRemote
-                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                              ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
                               : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                         }`}
                       >

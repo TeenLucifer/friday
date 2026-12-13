@@ -198,11 +198,11 @@ test('a stored value written by a newer client falls back to following the syste
   assert.equal(result.current.isDarkMode, true);
 });
 
-test('syncs all theme-color meta tags to #0D0F14 / #F4F5F7 and preserves black-translucent status bar in both themes', () => {
+test('syncs all theme-color meta tags to #0D0F14 / #F3F6FA and preserves black-translucent status bar in both themes', () => {
   const lightMeta = document.createElement('meta');
   lightMeta.setAttribute('name', 'theme-color');
   lightMeta.setAttribute('media', '(prefers-color-scheme: light)');
-  lightMeta.setAttribute('content', '#F4F5F7');
+  lightMeta.setAttribute('content', '#F3F6FA');
 
   const darkMeta = document.createElement('meta');
   darkMeta.setAttribute('name', 'theme-color');
@@ -216,8 +216,8 @@ test('syncs all theme-color meta tags to #0D0F14 / #F4F5F7 and preserves black-t
   document.head.append(lightMeta, darkMeta, statusMeta);
   try {
     const { result } = renderHook(() => useTheme(), { wrapper });
-    assert.equal(lightMeta.getAttribute('content'), '#F4F5F7');
-    assert.equal(darkMeta.getAttribute('content'), '#F4F5F7');
+    assert.equal(lightMeta.getAttribute('content'), '#F3F6FA');
+    assert.equal(darkMeta.getAttribute('content'), '#F3F6FA');
     assert.equal(statusMeta.getAttribute('content'), 'black-translucent');
 
     act(() => {

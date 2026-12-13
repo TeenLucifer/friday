@@ -266,12 +266,12 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
   return (
     <div
       data-testid="mobile-file-preview-view"
-      className="flex h-full w-full flex-col overflow-hidden bg-[#F4F5F7] text-[#111827] dark:bg-[#0D0F14] dark:text-[#F3F4F6]"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)] text-foreground"
     >
       {/* Topbar */}
       <header
         data-testid="mobile-file-preview-topbar"
-        className="shrink-0 bg-[#FFFFFF] dark:bg-[#171B24]"
+        className="shrink-0 border-b border-[var(--surface-divider)] bg-[var(--surface-card)] dark:border-transparent"
         style={{ paddingTop: 'env(safe-area-inset-top)' }}
       >
         <div className="flex h-12 items-center justify-between px-1">
@@ -280,7 +280,7 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
             data-testid="mobile-file-preview-back"
             aria-label="返回"
             onClick={onBack}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#111827] active:bg-black/[0.06] dark:text-[#F3F4F6] dark:active:bg-white/[0.08]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-foreground active:bg-[var(--surface-hover)]"
           >
             <ChevronLeft className="h-6 w-6" />
           </button>
@@ -292,7 +292,7 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
             >
               {title}
             </h1>
-            <div className="max-w-full truncate text-[11px] leading-tight text-[#7C8598]">
+            <div className="max-w-full truncate text-[11px] leading-tight text-muted-foreground">
               {filePath}
             </div>
           </div>
@@ -304,7 +304,7 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
               aria-label={wrapLines ? '切换横向滚动' : '切换自动换行'}
               onClick={() => setWrapLines((prev) => !prev)}
               className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full ${
-                wrapLines ? 'text-[#2563EB] dark:text-[#60A5FA]' : 'text-[#7C8598]'
+                wrapLines ? 'text-[var(--gba-blue)]' : 'text-muted-foreground'
               }`}
             >
               <WrapText className="h-5 w-5" />
@@ -323,7 +323,7 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
         {activeState.status === 'loading' ? (
           <div
             data-testid="mobile-file-preview-loading"
-            className="flex h-full flex-col items-center justify-center gap-2 text-[13px] text-[#7C8598]"
+            className="flex h-full flex-col items-center justify-center gap-2 text-[13px] text-muted-foreground"
           >
             <PixelBusyMatrix className="h-5 w-5" />
             <span>加载中…</span>
@@ -333,12 +333,12 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
             data-testid="mobile-file-preview-error"
             className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
           >
-            <AlertCircle className="h-8 w-8 text-[#7C8598]" />
-            <p className="text-[14px] text-[#7C8598]">{activeState.message}</p>
+            <AlertCircle className="h-8 w-8 text-muted-foreground" />
+            <p className="text-[14px] text-muted-foreground">{activeState.message}</p>
             <button
               type="button"
               onClick={() => setReloadNonce((n) => n + 1)}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-[#2563EB] px-4 py-1.5 text-[14px] font-medium text-white active:opacity-85"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-[14px] font-medium text-primary-foreground active:opacity-85"
             >
               <RefreshCw className="h-4 w-4" />
               <span>重试</span>
@@ -347,16 +347,16 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
         ) : activeState.status === 'binary' ? (
           <div
             data-testid="mobile-file-preview-binary"
-            className="friday-gba-card bg-[#FFFFFF] px-4 py-10 text-center text-[14px] text-[#7C8598] dark:bg-[#171B24]"
+            className="friday-gba-card bg-[var(--surface-card)] px-4 py-10 text-center text-[14px] text-muted-foreground"
           >
             暂不支持在手机端预览该二进制文件
           </div>
         ) : isMarkdown ? (
           <article
             data-testid="mobile-file-preview-markdown"
-            className="friday-gba-card bg-[#FFFFFF] p-4 dark:bg-[#171B24]"
+            className="friday-gba-card bg-[var(--surface-card)] p-4"
           >
-            <div className="prose prose-sm max-w-none break-words text-[15px] leading-[1.6] text-[#111827] dark:prose-invert prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:text-[#E5E7EB] dark:prose-code:bg-white/[0.08] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto">
+            <div className="prose prose-sm max-w-none break-words text-[15px] leading-[1.6] text-foreground dark:prose-invert prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.08] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto">
               <ReactMarkdown
                 remarkPlugins={REMARK_PLUGINS}
                 rehypePlugins={REHYPE_PLUGINS}
@@ -369,10 +369,10 @@ export const MobileFilePreviewView = memo(function MobileFilePreviewView({
         ) : (
           <div
             data-testid="mobile-file-preview-text"
-            className="friday-gba-card bg-[#FFFFFF] p-3.5 dark:bg-[#171B24]"
+            className="friday-gba-card bg-[var(--surface-card)] p-3.5"
           >
             <pre
-              className={`max-w-full overflow-x-auto font-mono text-[13px] leading-relaxed text-[#111827] dark:text-[#E5E7EB] ${
+              className={`max-w-full overflow-x-auto font-mono text-[13px] leading-relaxed text-foreground ${
                 wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
               }`}
             >

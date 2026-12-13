@@ -515,7 +515,7 @@ export function TaskContextQuickActions({
                     <span>{displayLabel}</span>
                     {git && git.total > 0 && (
                       <span
-                        className={`rounded bg-amber-500/15 px-1 text-[9px] font-semibold tabular-nums text-amber-600 dark:text-amber-400 ${
+                        className={`rounded bg-[var(--gba-warm)] px-1 text-[9px] font-semibold tabular-nums text-[var(--gba-gold-text)] ${
                           isOwnRepo && !isNodeOffline
                             ? 'transition-opacity group-focus-within/repo:opacity-0 group-hover/repo:opacity-0'
                             : ''

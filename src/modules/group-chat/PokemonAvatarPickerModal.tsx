@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Shuffle } from 'lucide-react';
 
@@ -37,6 +37,8 @@ export type PokemonAvatarPickerModalProps = {
   currentProjectAvatar?: string | null;
   /** Optional project ID / channel ID seed for deterministic default Gym Badge highlight. */
   projectSeed?: string | null;
+  /** When true, omits the extra backdrop scrim so nested modals (e.g. Create/Edit Agent) keep a single 32% scrim layer. Auto-detected if omitted. */
+  nested?: boolean;
   onSelectPokemon?: (pokemonId: number) => void | Promise<void>;
   onSelectProjectAvatar?: (avatar: string) => void | Promise<void>;
   onClose: () => void;
@@ -213,6 +215,7 @@ export function PokemonAvatarPickerModal({
   currentPokemonId = null,
   currentProjectAvatar = null,
   projectSeed = null,
+  nested,
   onSelectPokemon,
   onSelectProjectAvatar,
   onClose,
@@ -224,16 +227,46 @@ export function PokemonAvatarPickerModal({
   const [selectedRegion, setSelectedRegion] = useState<GymBadgeRegionKey | null>(null);
   const [selectedProjectTab, setSelectedProjectTab] = useState<ProjectPickerTabKey | null>(null);
   const [hoveredPokemonId, setHoveredPokemonId] = useState<number | null>(null);
+  const [hasUnderlyingDialog, setHasUnderlyingDialog] = useState(false);
 
+  // Detect whether another modal scrim/dialog is already open beneath this picker so we never stack two 32% scrims.
+  useLayoutEffect(() => {
+    if (!open || nested !== undefined || typeof document === 'undefined') {
+      setHasUnderlyingDialog(false);
+      return;
+    }
+    const existingScrims = document.querySelectorAll('[data-friday-scrim="true"]');
+    const hasExistingScrim = Array.from(existingScrims).some(
+      (el) => el.getAttribute('data-testid') !== 'pokemon-avatar-picker-modal',
+    );
+    if (hasExistingScrim) {
+      setHasUnderlyingDialog(true);
+      return;
+    }
+    const existingDialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+    const foundOther = Array.from(existingDialogs).some(
+      (el) => el.getAttribute('data-testid') !== 'pokemon-avatar-picker-modal',
+    );
+    setHasUnderlyingDialog(foundOther);
+  }, [nested, open]);
+
+  const isNestedBackdrop = nested ?? hasUnderlyingDialog;
+
+  // Capture-phase Escape handler ensures Esc dismisses ONLY this top picker without closing an underlying modal.
   useEffect(() => {
     if (!open) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !savingKey) {
-        onClose();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        if (!savingKey) {
+          onClose();
+        }
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose, open, savingKey]);
 
   const hasCustomProjectAvatar = mode === 'project' && Boolean(currentProjectAvatar?.trim());
@@ -436,16 +469,22 @@ export function PokemonAvatarPickerModal({
   const modalContent = (
     <div
       data-testid="pokemon-avatar-picker-modal"
+      data-friday-scrim={isNestedBackdrop ? undefined : 'true'}
+      data-nested-scrim={isNestedBackdrop ? 'true' : 'false'}
       role="dialog"
       aria-modal="true"
       aria-label={resolvedTitle}
-      className="fixed inset-0 z-[9950] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      className={`fixed inset-0 z-[9950] flex items-center justify-center p-4 ${
+        isNestedBackdrop
+          ? 'bg-transparent'
+          : 'bg-[var(--surface-scrim,rgba(15,23,42,0.32))] backdrop-blur-[1px]'
+      }`}
       onClick={() => {
         if (!savingKey) onClose();
       }}
     >
       <div
-        className="flex h-[min(560px,82vh)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
+        className="flex h-[min(560px,82vh)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-card,var(--surface-sidebar))] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         {/* Header */}
@@ -820,7 +859,7 @@ export function PokemonAvatarPickerModal({
                             {entry.easterEggTitle && (
                               <span
                                 data-testid={`pokemon-picker-easter-egg-${entry.id}`}
-                                className="max-w-full truncate rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                                className="max-w-full truncate rounded-md bg-[#FFF4D8] px-1.5 py-0.5 text-[9px] font-semibold leading-none text-[var(--gba-gold-text,#975800)] dark:bg-[#FFD16A]/15"
                               >
                                 {entry.easterEggTitle}
                               </span>
