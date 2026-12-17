@@ -1,5 +1,11 @@
-import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
+import { isValidPokemonOrMegaId } from '@/modules/group-chat/pokemonAvatars';
+import {
+  getMegaVariantMapSnapshot,
+  resolveActiveAgentMegaFormId,
+  type MegaVariantMap,
+} from '@/shared/megaVariantStore';
 import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
+import { getNodeProviderProbes, type SharedProviderProbeInfo } from '@/shared/providerProbesStore';
 import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 
 export type AgentAvatarSourceProject = {
@@ -15,6 +21,8 @@ export type AgentAvatarSourceRecord = {
   sessionId?: string | null;
   isCoordinator?: boolean;
   provider?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
   status?: string | null;
   alive?: boolean;
   busy?: boolean;
@@ -59,10 +67,19 @@ export const EMPTY_AGENT_AVATAR_INDEX: AgentAvatarIndex = {
 };
 
 function readValidPokemonId(value?: number | null): number | null {
-  return typeof value === 'number' && Number.isInteger(value) && value >= POKEDEX_MIN_ID && value <= POKEDEX_MAX_ID
-    ? value
-    : null;
+  return isValidPokemonOrMegaId(value) ? value : null;
 }
+
+export type BuildAgentAvatarIndexOptions = {
+  /**
+   * When true, substitutes active Mega Evolution / Primal Reversion `formId` for eligible non-archived
+   * agents currently running on their engine/model's highest reasoning tier.
+   */
+  resolveMega?: boolean;
+  providersByNode?: ReadonlyMap<string, readonly SharedProviderProbeInfo[]>;
+  megaVariantMap?: MegaVariantMap;
+  selfPeerId?: string;
+};
 
 function readValidPokemonLevel(value?: number | null): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100
@@ -86,18 +103,48 @@ function hasAnyIndexEntries(index?: AgentAvatarIndex | null): index is AgentAvat
 }
 
 /** Builds a node-scoped authoritative metadata + `avatarPokemonId` lookup from `/api/agents?scope=all` records. */
-export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]): AgentAvatarIndex {
+export function buildAgentAvatarIndex(
+  agents: readonly AgentAvatarSourceRecord[],
+  options?: BuildAgentAvatarIndexOptions,
+): AgentAvatarIndex {
   const byAgentId = new Map<string, number>();
   const bySessionId = new Map<string, number>();
   const metaByAgentId = new Map<string, AuthoritativeAgentMeta>();
   const metaBySessionId = new Map<string, AuthoritativeAgentMeta>();
+  const shouldResolveMega = options?.resolveMega === true;
+  const megaVariantMap = shouldResolveMega
+    ? (options?.megaVariantMap ?? getMegaVariantMapSnapshot())
+    : undefined;
 
   for (const agent of agents) {
     const normNode = normalizeAvatarNodeId(agent.nodeId);
     const cleanId = agent.id?.trim();
     const cleanSessionRaw = agent.sessionId?.trim() || null;
     const cleanSessionLower = cleanSessionRaw?.toLowerCase() || '';
-    const avatarId = readValidPokemonId(agent.avatarPokemonId);
+    const baseAvatarId = readValidPokemonId(agent.avatarPokemonId);
+    let avatarId = baseAvatarId;
+    if (shouldResolveMega && baseAvatarId !== null && agent.status !== 'archived') {
+      const nodeProbes = options?.providersByNode?.get(normNode) ?? getNodeProviderProbes(normNode);
+      const activeMegaFormId = resolveActiveAgentMegaFormId(
+        {
+          id: cleanId ?? null,
+          nodeId: normNode,
+          provider: agent.provider ?? 'agy',
+          model: agent.model ?? null,
+          reasoningEffort: agent.reasoningEffort ?? null,
+          avatarPokemonId: baseAvatarId,
+          status: agent.status ?? undefined,
+        },
+        {
+          availableProviders: nodeProbes,
+          megaVariantMap,
+          selfPeerId: options?.selfPeerId,
+        },
+      );
+      if (activeMegaFormId !== null) {
+        avatarId = activeMegaFormId;
+      }
+    }
     const validLevel = readValidPokemonLevel(agent.level);
     const isMaxLevel = typeof agent.isMaxLevel === 'boolean'
       ? agent.isMaxLevel

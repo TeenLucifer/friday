@@ -416,7 +416,7 @@ function resolveLastSenderDisplayName(
   return rawSender;
 }
 
-/** Left column of the 3-column desktop IM workspace: channel search, + DM launcher, pinned main group, and transparent DM list. */
+/** Left column of the 3-column desktop IM workspace: channel search, + DM launcher, groups and transparent DM list. */
 export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   channels,
   activeChannelId,
@@ -765,8 +765,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const msgA = getLastMessageTs(a);
       const msgB = getLastMessageTs(b);
       if (msgA !== msgB) return msgB - msgA;
-      if (a.id === GROUP_MAIN_CHANNEL_ID && b.id !== GROUP_MAIN_CHANNEL_ID) return -1;
-      if (b.id === GROUP_MAIN_CHANNEL_ID && a.id !== GROUP_MAIN_CHANNEL_ID) return 1;
       const createdA = getCreatedTs(a);
       const createdB = getCreatedTs(b);
       if (createdA !== createdB) return createdB - createdA;
@@ -856,10 +854,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const rawArchived: GroupChannelSummary[] = [];
 
     for (const ch of filteredChannels) {
-      if (ch.id === GROUP_MAIN_CHANNEL_ID) {
-        activeFlat.push(ch);
-        continue;
-      }
       if (isArchivedProjectChannel(ch)) {
         if (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)) {
           rawArchived.push(ch);
@@ -873,7 +867,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         rawOversightDms.push(ch);
         continue;
       }
-      if (!isProjectGroupChannel(ch)) {
+      if (ch.id !== GROUP_MAIN_CHANNEL_ID && !isProjectGroupChannel(ch)) {
         if (
           isEmptyUnreadDmChannel(ch)
           && ch.id !== activeChannelId
@@ -979,10 +973,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         unpin(channel.id);
       }
       if (activeChannelId && channel.id === activeChannelId) {
-        onSelectChannel(GROUP_MAIN_CHANNEL_ID);
+        const next = flatActiveChannels.find((item) => item.id !== channel.id && !isChannelHidden(item, hiddenMap));
+        onSelectChannel(next?.id ?? '');
       }
     },
-    [activeChannelId, groupChatContext, hideChannel, onSelectChannel, pinnedSet, unpin],
+    [activeChannelId, flatActiveChannels, groupChatContext, hiddenMap, hideChannel, onSelectChannel, pinnedSet, unpin],
   );
 
   const handleMarkChannelRead = useCallback(
@@ -1045,7 +1040,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   );
 
   // Locked v3.4.2 channel context menus (strictly NO channel/chat delete anywhere):
-  // - Main group: 标为已读 (when unread)
+  // - Main group: 置顶 / 标为已读 (if unread) / 不显示
   // - Active project group: 置顶 / 标为已读 (if unread) / 项目详情 / 不显示
   // - Archived project group: 项目详情 / 取消归档 / 不显示
   // - DM (1v1 & oversight): 置顶 / 标为已读 (if unread & non-oversight) / 不显示
@@ -1056,7 +1051,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
     const isProjectGroup = isProjectGroupChannel(channel);
     const isArchivedProject = isArchivedProjectChannel(channel);
-    const isPinned = !isMainGroup && pinnedSet.has(channel.id);
+    const isPinned = pinnedSet.has(channel.id);
     const hasUnread = (channel.unreadCount ?? 0) > 0;
     const ownerNodeId = resolveChannelOwnerNodeId(channel);
     const isNodeOffline =
@@ -1066,18 +1061,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         || Boolean(tasksCtx?.snapshotsByNode?.[ownerNodeId]?.isOffline)
         || Boolean(tasksCtx?.getNodeSnapshot?.(ownerNodeId)?.isOffline)
       );
-
-    if (isMainGroup) {
-      if (!hasUnread) return [];
-      return [
-        {
-          id: 'mark-read',
-          label: '标为已读',
-          icon: <CheckCheck className="h-3.5 w-3.5" />,
-          onSelect: () => handleMarkChannelRead(channel),
-        },
-      ];
-    }
 
     if (isArchivedProject) {
       return [
@@ -1192,7 +1175,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       && (Boolean(channel.ownerOffline)
         || isRemoteNodeOffline(resolveChannelOwnerNodeId(channel), offlineRemoteNodeIds));
     const isGroupRow = channel.kind === 'group' || isProjectGroup;
-    const isPinned = !isMainGroup && pinnedSet.has(channel.id);
+    const isPinned = pinnedSet.has(channel.id);
     const busyMemberNames = isGroupRow ? (busyMembersByGroupChannel.get(channel.id) ?? []) : [];
     const display = resolveChannelDisplay(channel, agentAvatarIndex);
     const timeLabel = formatShortChannelTime(channel.lastMessageAt);

@@ -3,20 +3,24 @@ import { useEffect, useState } from 'react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import CompanionTerminalDockHost, {
+  buildFallbackProject,
   type CompanionDockMode,
   FRIDAY_OPEN_COMPANION_TERMINAL_EVENT,
 } from '@/modules/project-workspace/CompanionTerminalDockHost';
 import { api, publishAgentsSnapshot } from '@/shared/api';
+import type { Project } from '@/shared/types';
 
 const harness = vi.hoisted(() => ({
   mountCount: 0,
   unmountCount: 0,
   killSpies: new Map<string, ReturnType<typeof vi.fn>>(),
   lastAutoFocus: new Map<string, boolean>(),
+  lastProjectByAgent: new Map<string, Project>(),
   latestBindCallback: null as ((sessionId: string, provider: string) => void) | null,
   nodes: [
     { id: 'local', displayName: 'MacBook Air', status: 'online' as const, isLocal: true },
     { id: 'node-linux', displayName: '小新 Linux', status: 'online' as const, isLocal: false },
+    { id: 'node-win', displayName: 'Win 主机', status: 'online' as const, isLocal: false, platform: 'win32' },
   ],
 }));
 
@@ -31,6 +35,7 @@ vi.mock('@/modules/nodes', () => ({
 
 vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
   default: function MockCompanionTerminal({
+    project,
     session,
     initialTerminalId,
     agentId,
@@ -40,6 +45,7 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
     onSessionIdentified,
     onRegisterKill,
   }: {
+    project?: Project;
     session?: { id: string } | null;
     initialTerminalId?: string;
     agentId?: string;
@@ -51,6 +57,9 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
   }) {
     const key = initialTerminalId ?? 'unknown';
     harness.lastAutoFocus.set(key, Boolean(autoFocusOnActivate));
+    if (agentId && project) {
+      harness.lastProjectByAgent.set(agentId, project);
+    }
     harness.latestBindCallback = onSessionIdentified ?? null;
     useEffect(() => {
       harness.mountCount += 1;
@@ -597,7 +606,7 @@ describe('CompanionTerminalDockHost (v3.4.2 Scheme A)', () => {
       expect(updateSpy).toHaveBeenCalledTimes(1);
       expect(updateSpy).toHaveBeenLastCalledWith(
         'mew-qa-a',
-        { sessionId: 'codex-handoff-1', provider: 'codex', launchCwd: '/tmp/wb/agents/mew-qa-a' },
+        { sessionId: 'codex-handoff-1', provider: 'codex' },
         undefined,
       );
 
@@ -655,6 +664,143 @@ describe('CompanionTerminalDockHost (v3.4.2 Scheme A)', () => {
       r2.unmount();
     } finally {
       updateSpy.mockRestore();
+      publishAgentsSnapshot([]);
+    }
+  });
+
+  test('marks synthesized fallback project for unbound remote agent without workspaceDir while preserving explicit cwd and local workspaceDir', () => {
+    harness.lastProjectByAgent.clear();
+    const winRootProject: Project = {
+      projectId: 'win-wb',
+      displayName: 'workbench',
+      path: 'D:\\workbench',
+      fullPath: 'D:\\workbench',
+      nodeId: 'node-win',
+    };
+    const macRootProject: Project = {
+      projectId: 'mac-wb',
+      displayName: 'workbench',
+      path: '/Users/dev/workbench',
+      fullPath: '/Users/dev/workbench',
+      nodeId: 'local',
+    };
+
+    // Direct buildFallbackProject unit assertions
+    const fallbackWin = buildFallbackProject('node-win', '', '裂空座', macRootProject, [macRootProject], 'local', winRootProject);
+    expect(fallbackWin.isFallbackProject).toBe(true);
+    expect(fallbackWin.fullPath).toBe('D:\\workbench');
+
+    const explicitWin = buildFallbackProject(
+      'node-win',
+      'D:\\workbench\\agents\\agent-e70247',
+      '裂空座',
+      macRootProject,
+      [macRootProject],
+      'local',
+      winRootProject,
+    );
+    expect(explicitWin.isFallbackProject).toBeUndefined();
+    expect(explicitWin.fullPath).toBe('D:\\workbench\\agents\\agent-e70247');
+
+    // CompanionTerminalDockHost end-to-end tab resolution:
+    // Remote replicated agent has `workspaceDir: ''`, local agent has real `workspaceDir`.
+    publishAgentsSnapshot([
+      {
+        nodeId: 'node-win',
+        id: 'agent-e70247',
+        name: '裂空座',
+        provider: 'codex',
+        sessionId: null,
+        workspaceDir: '',
+      } as never,
+      {
+        nodeId: 'local',
+        id: 'local-charizard',
+        name: '喷火龙',
+        provider: 'agy',
+        sessionId: null,
+        workspaceDir: '/Users/dev/workbench/agents/local-charizard',
+      } as never,
+    ]);
+
+    function RemoteFallbackWrapper() {
+      const [open, setOpen] = useState(false);
+      const [dockMode, setDockMode] = useState<CompanionDockMode>('bottom');
+      return (
+        <CompanionTerminalDockHost
+          projects={[macRootProject]}
+          selectedProject={macRootProject}
+          resolveNodeProject={(nodeId) => (nodeId === 'node-win' ? winRootProject : macRootProject)}
+          open={open}
+          dockMode={dockMode}
+          bottomHeightPct={42}
+          rightWidthPx={540}
+          onOpenChange={setOpen}
+          onDockModeChange={setDockMode}
+          onBottomHeightPctChange={vi.fn()}
+          onRightWidthPxChange={vi.fn()}
+        />
+      );
+    }
+
+    try {
+      const view = render(<RemoteFallbackWrapper />);
+
+      // 1. Remote unbound agent with empty cwd & empty replicated workspaceDir -> fallback-flagged project
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: {
+              nodeId: 'node-win',
+              agentId: 'agent-e70247',
+              provider: 'codex',
+              cwd: '',
+              label: '裂空座',
+            },
+          }),
+        );
+      });
+      const rayquazaProject = harness.lastProjectByAgent.get('agent-e70247');
+      expect(rayquazaProject?.isFallbackProject).toBe(true);
+      expect(rayquazaProject?.fullPath).toBe('D:\\workbench');
+
+      // 2. Local unbound agent opened without detail.cwd picks up real live workspaceDir -> NOT fallback
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: {
+              nodeId: 'local',
+              agentId: 'local-charizard',
+              provider: 'agy',
+              label: '喷火龙',
+            },
+          }),
+        );
+      });
+      const charizardProject = harness.lastProjectByAgent.get('local-charizard');
+      expect(charizardProject?.isFallbackProject).toBeUndefined();
+      expect(charizardProject?.fullPath).toBe('/Users/dev/workbench/agents/local-charizard');
+
+      // 3. Remote agent with explicit real cwd -> NOT fallback
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(FRIDAY_OPEN_COMPANION_TERMINAL_EVENT, {
+            detail: {
+              nodeId: 'node-win',
+              agentId: 'agent-explicit-win',
+              provider: 'codex',
+              cwd: 'D:\\workbench\\agents\\agent-explicit-win',
+              label: '显式目录远端',
+            },
+          }),
+        );
+      });
+      const explicitProject = harness.lastProjectByAgent.get('agent-explicit-win');
+      expect(explicitProject?.isFallbackProject).toBeUndefined();
+      expect(explicitProject?.fullPath).toBe('D:\\workbench\\agents\\agent-explicit-win');
+
+      view.unmount();
+    } finally {
       publishAgentsSnapshot([]);
     }
   });

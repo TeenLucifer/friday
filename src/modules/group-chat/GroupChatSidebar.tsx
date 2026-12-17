@@ -84,6 +84,7 @@ import {
   PixelBusyMatrix,
   type LightboxImageItem,
 } from '@/shared/ui';
+import { inferRepoNameFromCwd } from '@/shared/utils';
 
 const ALL_HISTORY_HINT_MIN_COUNT = 10;
 const CONSECUTIVE_GROUP_WINDOW_MS = 3 * 60 * 1_000;
@@ -142,18 +143,6 @@ function formatTimeDivider(iso: string, isFirstOnToday = false): string {
     && date.getDate() === now.getDate();
   if (sameDay) return isFirstOnToday ? `今天 ${time}` : time;
   return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
-}
-
-function inferRepoNameFromCwd(
-  cwd: string | undefined,
-  availableRepos: readonly { name: string }[],
-): string | undefined {
-  if (!cwd) return undefined;
-  const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!normalized) return undefined;
-  const leaf = normalized.split('/').pop() || '';
-  if (!leaf) return undefined;
-  return availableRepos.some((repo) => repo.name === leaf) ? leaf : undefined;
 }
 
 function isSameSender(prev: GroupMessage, curr: GroupMessage): boolean {
@@ -698,8 +687,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         || matchedTaskSession?.provider
         || null;
       const resolvedCwd =
-        matchedAgent?.launchCwd?.trim()
-        || matchedAgent?.workspaceDir?.trim()
+        matchedAgent?.workspaceDir?.trim()
         || authMeta?.workspaceDir?.trim()
         || undefined;
       const inferredRepoFromCwd = inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
@@ -860,8 +848,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         || matchedTaskSession?.provider
         || null;
       const resolvedCwd =
-        matchedAgent?.launchCwd?.trim()
-        || matchedAgent?.workspaceDir?.trim()
+        matchedAgent?.workspaceDir?.trim()
         || authMeta?.workspaceDir?.trim()
         || undefined;
       const inferredRepoFromCwd = inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
@@ -1302,8 +1289,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       });
       const resolvedAgentId = member.agentId?.trim() || matchedAgent?.id?.trim() || authMeta?.id?.trim() || null;
       const resolvedCwd =
-        matchedAgent?.launchCwd?.trim()
-        || matchedAgent?.workspaceDir?.trim()
+        matchedAgent?.workspaceDir?.trim()
         || authMeta?.workspaceDir?.trim()
         || null;
       return {
@@ -1622,6 +1608,14 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     },
     [agentAvatarIndex, composer, effectiveMemberNodes],
   );
+
+  if (!activeChannelId) {
+    return (
+      <section data-testid="group-chat-panel" className="flex h-full items-center justify-center text-sm text-muted-foreground">
+        请选择会话，或搜索已隐藏的会话
+      </section>
+    );
+  }
 
   return (
     <section

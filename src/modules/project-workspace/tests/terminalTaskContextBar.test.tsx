@@ -842,7 +842,6 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
       {
         sessionId: 'real-sess-999',
         provider: 'codex',
-        launchCwd: '/Users/dev/workbench/agents/agent-new-1',
       },
       undefined,
     );
@@ -927,20 +926,9 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(harness.dockApi?.panels[0]?.id).toBe('kanban');
     expect(harness.dockApi?.panels[0]?.title).toBe('工作台');
 
-    // Unified top bar: single-select soft borderless node pill switcher (no "全部" multi-select button) + unified search forwards to BOTH boards.
-    expect(screen.queryByTestId('workbench-node-filter-all')).toBeNull();
-    const nodeTabList = screen.getByTestId('workbench-node-tabs');
-    expect(nodeTabList.getAttribute('role')).toBe('tablist');
-    const localTab = screen.getByTestId('workbench-node-filter-local');
-    const winTab = screen.getByTestId('workbench-node-filter-win-1');
-    expect(localTab.getAttribute('role')).toBe('tab');
-    expect(winTab.getAttribute('role')).toBe('tab');
-    expect(localTab.querySelector('[data-pixel-icon="pokeball"]')).toBeNull();
-    expect(localTab.querySelector('span.rounded-full')).toBeTruthy();
-    expect(localTab.className.includes('friday-gba-card')).toBe(true);
-    expect(localTab.getAttribute('data-selected')).toBe('true');
-    expect(localTab.getAttribute('aria-selected')).toBe('true');
-    expect(winTab.getAttribute('aria-selected')).toBe('false');
+    // Workbench follows the global machine, without a second switcher.
+    expect(screen.queryByTestId('workbench-node-tabs')).toBeNull();
+    expect(screen.queryByTestId('workbench-node-filter-local')).toBeNull();
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
     expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('local');
 
@@ -948,19 +936,11 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-search')).toBe('工程');
     expect(screen.getByTestId('mock-team-board').getAttribute('data-search')).toBe('工程');
 
-    // Clicking WIN tab switches global activeNodeId via setActiveNodeId('win-1') and syncs BOTH boards to ['win-1'].
-    fireEvent.click(winTab);
-    expect(harness.setActiveNodeIdSpy).toHaveBeenCalledWith('win-1');
-    expect(winTab.getAttribute('aria-selected')).toBe('true');
-    expect(localTab.getAttribute('aria-selected')).toBe('false');
+    act(() => harness.setActiveNodeIdSpy('win-1'));
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('win-1');
     expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('win-1');
 
-    // Clicking MAC tab switches back to 'local'.
-    fireEvent.click(localTab);
-    expect(harness.setActiveNodeIdSpy).toHaveBeenCalledWith('local');
-    expect(localTab.getAttribute('aria-selected')).toBe('true');
-    expect(winTab.getAttribute('aria-selected')).toBe('false');
+    act(() => harness.setActiveNodeIdSpy('local'));
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
     expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('local');
 

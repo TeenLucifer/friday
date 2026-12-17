@@ -158,7 +158,9 @@ export default function SidebarContent({
   // Controlled chat channel filter driven by the unified drawer search input.
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   // Controlled files tree filename search query & toolbar action triggers.
-  const [filesSearchQuery, setFilesSearchQuery] = useState('');
+  const [fileSearch, setFileSearch] = useState({ nodeId: activeNodeId, query: '' });
+  const filesSearchQuery = fileSearch.nodeId === activeNodeId ? fileSearch.query : '';
+  const setFilesSearchQuery = (query: string) => setFileSearch({ nodeId: activeNodeId, query });
   const [filesRefreshNonce, setFilesRefreshNonce] = useState(0);
   const [filesCollapseAllNonce, setFilesCollapseAllNonce] = useState(0);
   const [filesCreateFolderNonce, setFilesCreateFolderNonce] = useState(0);

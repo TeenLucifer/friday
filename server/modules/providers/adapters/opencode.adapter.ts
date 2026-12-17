@@ -12,6 +12,7 @@ import {
 import type {
   AgentProviderAdapter,
   HandoffDigestResult,
+  ProviderDefaultsProbeResult,
   ProviderInstallProbe,
   ProviderLaunchContext,
   ProviderLaunchSpec,
@@ -340,6 +341,20 @@ export class OpenCodeProviderAdapter implements AgentProviderAdapter {
     }
 
     return models;
+  }
+
+  async probeDefaults(options?: ProviderModelProbeOptions): Promise<ProviderDefaultsProbeResult> {
+    const baseConfig = readUserBaseOpenCodeConfig({
+      homeDir: options?.homeDir,
+      env: options?.env,
+      excludeConfigPath: '',
+    });
+    const rawModel = typeof baseConfig.model === 'string' ? sanitizeSafeModelId(baseConfig.model) : null;
+    const defaultModel = rawModel && rawModel.includes('/') ? rawModel : null;
+    return {
+      defaultModel,
+      defaultReasoningEffort: null,
+    };
   }
 
   syncWorkspaceRulesFile(_workspaceDir: string): void {

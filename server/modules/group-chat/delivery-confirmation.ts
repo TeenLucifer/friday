@@ -28,6 +28,7 @@ export type PendingDeliveryConfirmation = {
   confirmKey: string;
   wakeKey: string;
   taskId: string;
+  agentId?: string;
   channelId: string;
   provider: DispatchProvider;
   sessionId: string | null;
@@ -56,6 +57,7 @@ type DeliveryCheckOutcome =
 export type ScheduleDeliveryConfirmationParams = {
   wakeKey: string;
   taskId: string;
+  agentId?: string;
   channelId: string;
   provider: DispatchProvider;
   sessionId: string | null;
@@ -324,6 +326,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       confirmKey,
       wakeKey: params.wakeKey,
       taskId: params.taskId,
+      agentId: params.agentId,
       channelId: params.channelId,
       provider: params.provider,
       sessionId: params.sessionId,
@@ -387,9 +390,11 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       try {
         const retryResult = dispatchPty({
           taskId: conf.taskId,
+          activeChannelId: conf.channelId,
           provider: conf.provider,
           sessionId: conf.sessionId ?? undefined,
           cwd: conf.cwd,
+          agentId: conf.agentId,
           prompt: conf.prompt,
           onSessionBound: conf.onSessionBound,
         });

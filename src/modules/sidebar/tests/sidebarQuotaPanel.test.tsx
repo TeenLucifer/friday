@@ -7,7 +7,10 @@ import QuotaBoardPanel from '@/modules/sidebar/QuotaBoardPanel';
 import SidebarActivityRail, { resolveActiveRailItem } from '@/modules/sidebar/SidebarActivityRail';
 import { resetQuotaStoreForTests } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import {
+  buildQuotaRowTooltip,
   formatBalanceMeta,
+  formatCompactQuotaRowLabel,
+  formatCompactResetCountdown,
   formatEndpointHost,
   formatRelativeUpdatedAt,
   formatResetClock,
@@ -335,7 +338,7 @@ test('Quota formatting helpers handle thresholds, reset countdown/clock, dedupli
   ];
   assert.deepEqual(
     sortQuotaItems(unsorted).map((item) => `${item.provider}:${item.nodeId}`),
-    ['agy:local', 'codex:local', 'claude:local', 'claude:win-1'],
+    ['codex:local', 'agy:local', 'claude:local', 'claude:win-1'],
   );
 });
 
@@ -371,6 +374,9 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
 
   mockQuotaGet
     .mockResolvedValueOnce(makeJsonResponse(initialPayload))
+    .mockResolvedValueOnce(makeJsonResponse(initialPayload))
+    .mockResolvedValueOnce(makeJsonResponse({ ...initialPayload, items: [] }))
+    .mockResolvedValueOnce(makeJsonResponse(initialPayload))
     .mockResolvedValueOnce(makeJsonResponse(refreshedPayload));
 
   const { rerender } = render(<QuotaBoardPanel />);
@@ -379,55 +385,31 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
     assert.ok(screen.getByTestId('quota-provider-section-agy-local'));
   });
 
-  // Verify initial fetch used scope=all without refresh=1.
-  assert.deepEqual(mockQuotaGet.mock.calls[0]?.[0], { scope: 'all', refresh: undefined });
-
-  // Verify toolbar uses shared single-select NodePillSwitcher (replaces old static node badges), with local first then remote sorted by displayName.
-  const panel = screen.getByTestId('quota-board-panel');
-  const grid = screen.getByTestId('quota-board-grid');
-  assert.ok(grid.className.includes('lg:grid-cols-2'));
-  assert.equal(grid.className.includes('xl:grid-cols-3'), false);
-  assert.equal(screen.getByTestId('quota-active-section-heading').textContent, '已启用');
-  assert.equal(screen.queryByTestId('quota-board-node-badges'), null);
-  const switcher = screen.getByTestId('quota-board-node-switcher');
-  assert.equal(switcher.getAttribute('role'), 'tablist');
-  const nodeTabs = within(switcher).getAllByRole('tab');
-  assert.deepEqual(
-    nodeTabs.map((tab) => tab.getAttribute('data-testid')),
-    ['quota-node-filter-local', 'quota-node-filter-linux-1', 'quota-node-filter-win-1'],
-  );
-  assert.equal(screen.getByTestId('quota-node-filter-local').getAttribute('aria-selected'), 'true');
-  assert.equal(screen.getByTestId('quota-node-filter-win-1').getAttribute('aria-selected'), 'false');
-  assert.ok(screen.getByTestId('quota-node-filter-local').textContent?.includes('MAC'));
-  assert.ok(screen.getByTestId('quota-node-filter-local').textContent?.includes('MacBook'));
-  assert.ok(screen.getByTestId('quota-node-filter-linux-1').textContent?.includes('LINUX'));
-  assert.ok(screen.getByTestId('quota-node-filter-win-1').textContent?.includes('WIN'));
-  assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
+  assert.deepEqual(mockQuotaGet.mock.calls[0]?.[0], { nodeId: 'local', scope: 'local', refresh: undefined, fast: true });
+  assert.ok(screen.getByTestId('quota-machine').textContent?.includes('MacBook'));
+  assert.equal(screen.queryByTestId('quota-board-node-switcher'), null);
+  assert.ok(screen.getByTestId('quota-board-grid').className.includes('md:grid-cols-3'));
   assert.equal(screen.getByTestId('quota-updated-at').textContent, '刚刚');
-
-  // Verify canonical card order filtered to active 'local' node: AGY -> Codex -> Claude (MAC), excluding WIN card.
-  const sectionIds = Array.from(panel.querySelectorAll('section[data-provider]')).map((el) =>
-    el.getAttribute('data-testid'),
-  );
-  assert.deepEqual(sectionIds, [
-    'quota-provider-section-agy-local',
-    'quota-provider-section-codex-local',
-    'quota-provider-section-claude-local',
-  ]);
+  assert.deepEqual(Array.from(screen.getByTestId('quota-board-grid').querySelectorAll('section[data-provider]'))
+    .map((el) => el.getAttribute('data-provider')), ['codex', 'agy', 'claude']);
   assert.equal(screen.queryByTestId('quota-provider-section-claude-win-1'), null);
 
-  // Verify AGY full non-truncated group headings, localized Chinese descriptions, and color tones.
+  // Verify AGY Plan B compact bars: verbose group headings & inline model lists are omitted and moved into row hover tooltips.
   const agySection = screen.getByTestId('quota-provider-section-agy-local');
-  assert.ok(within(agySection).getByText('Gemini Models'));
-  assert.ok(within(agySection).getByText('该分组包含模型：Gemini 4 Neon, Gemini 3 Pro'));
-  assert.ok(within(agySection).getByText('Claude and GPT models'));
-  assert.ok(within(agySection).getByText('该分组包含模型：Claude Opus, GPT-5'));
+  assert.equal(within(agySection).queryByText('Gemini Models'), null);
+  assert.equal(within(agySection).queryByText('该分组包含模型：Gemini 4 Neon, Gemini 3 Pro'), null);
+  assert.equal(within(agySection).queryByText('Claude and GPT models'), null);
+  assert.equal(within(agySection).queryByText('该分组包含模型：Claude Opus, GPT-5'), null);
+  assert.ok(within(agySection).getByText('Gemini 5h'));
+  assert.ok(within(agySection).getByText('Claude 5h'));
+  assert.ok((screen.getByTestId('quota-window-agy-gemini-5h').getAttribute('title') ?? '').includes('该分组包含模型：Gemini 4 Neon, Gemini 3 Pro'));
+  assert.ok((screen.getByTestId('quota-window-agy-claude-5h').getAttribute('title') ?? '').includes('该分组包含模型：Claude Opus, GPT-5'));
   assert.equal(screen.getByTestId('quota-window-bar-agy-gemini-5h').getAttribute('data-tone'), 'healthy');
   assert.equal(screen.getByTestId('quota-window-bar-agy-claude-5h').getAttribute('data-tone'), 'warning');
-  assert.ok(within(agySection).getByText('剩 15%'));
+  assert.ok(within(agySection).getByText('15%'));
   assert.ok((screen.getByTestId('quota-window-reset-agy-claude-5h').textContent ?? '').includes('即将重置'));
 
-  // Verify Codex omits duplicate "Codex Pro" group title and duplicate "Credits Credits" note, while displaying concrete reset clock.
+  // Verify Codex omits duplicate "Codex Pro" group title and duplicate "Credits Credits" note, while displaying compact countdown + full reset tooltip.
   const codexSection = screen.getByTestId('quota-provider-section-codex-local');
   assert.equal(within(codexSection).queryByText('Codex Pro'), null);
   assert.equal(within(codexSection).getAllByText('Credits').length, 1);
@@ -437,11 +419,12 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(within(codexSection).getByText('37,186.56'));
   const codex5hResetEl = screen.getByTestId('quota-window-reset-codex-5h');
   const codex5hResetText = codex5hResetEl.textContent ?? '';
-  assert.ok(codex5hResetText.includes('46m 后重置'));
+  assert.equal(codex5hResetText, '46m');
   assert.equal(codex5hResetText.includes('·'), false);
+  assert.ok((codex5hResetEl.getAttribute('title') ?? '').includes('46m 后重置'));
   assert.ok((codex5hResetEl.getAttribute('title') ?? '').includes('·'));
   const codexWeekResetText = screen.getByTestId('quota-window-reset-codex-week').textContent ?? '';
-  assert.ok(codexWeekResetText.includes('5天22h 后重置'));
+  assert.equal(codexWeekResetText, '5d22h');
 
   // Verify Claude MAC balance display (redundant per-card MAC badge omitted when top switcher already scopes to single node).
   const claudeMac = screen.getByTestId('quota-provider-section-claude-local');
@@ -450,57 +433,40 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(within(claudeMac).getByText('deepseek-flash'));
   assert.ok(within(claudeMac).getByText('¥51.89'));
 
-  // Switch to WIN node via NodePillSwitcher -> filters to WIN cards only (never renders low-quota pill).
-  fireEvent.click(screen.getByTestId('quota-node-filter-win-1'));
-  assert.deepEqual(mockSetActiveNodeId.mock.calls.at(-1), ['win-1']);
+  mockActiveNodeId = 'win-1';
   rerender(<QuotaBoardPanel />);
-
-  assert.equal(screen.getByTestId('quota-node-filter-win-1').getAttribute('aria-selected'), 'true');
-  assert.equal(Boolean(screen.queryByTestId('quota-provider-section-agy-local')), false);
-  assert.equal(Boolean(screen.queryByTestId('quota-board-low-pill')), false);
-
-  // Verify Claude WIN unsupported muted state is folded under「未启用通道 (1)」by default, and expanding strips query params from endpoint and omits redundant WIN badge.
-  const winInactiveToggle = screen.getByTestId('quota-inactive-channels-toggle');
-  assert.equal(winInactiveToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(winInactiveToggle.textContent?.includes('未启用通道 (1)'));
-  assert.equal(screen.queryByTestId('quota-provider-section-claude-win-1'), null);
-
-  fireEvent.click(winInactiveToggle);
-  assert.equal(winInactiveToggle.getAttribute('aria-expanded'), 'true');
-  const claudeWin = screen.getByTestId('quota-provider-section-claude-win-1');
-  assert.equal(Boolean(screen.queryByTestId('quota-platform-badge-claude-win-1')), false);
-  assert.ok(screen.getByTestId('quota-muted-state-claude-win-1'));
-  assert.ok(within(claudeWin).getByText('中转站未提供余额查询接口'));
-  const endpointEl = within(claudeWin).getByText('relay.example.com');
-  assert.equal(endpointEl.getAttribute('title'), 'relay.example.com');
+  assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
+  const claudeWin = await screen.findByTestId('quota-provider-section-claude-win-1');
+  assert.ok(within(claudeWin).getByText('当前通道不支持额度查询'));
+  assert.equal(within(claudeWin).getByText('relay.example.com').title, 'relay.example.com');
   assert.equal(claudeWin.textContent?.includes('should-hide'), false);
-
-  // Switch to Linux node with zero quota items -> displays concise empty state without redundant 6-badge list.
-  fireEvent.click(screen.getByTestId('quota-node-filter-linux-1'));
+  assert.equal(mockQuotaGet.mock.calls[1][0].nodeId, 'win-1');
+  mockActiveNodeId = 'linux-1';
   rerender(<QuotaBoardPanel />);
-  assert.ok(screen.getByTestId('quota-empty-state').textContent?.includes('未检测到可用 Agent'));
-  assert.equal(screen.queryByTestId('quota-supported-agents'), null);
-
-  // Switch back to local node and test manual refresh.
-  fireEvent.click(screen.getByTestId('quota-node-filter-local'));
+  assert.ok((await screen.findByTestId('quota-empty-state')).textContent?.includes('未检测到可用 Agent'));
+  mockActiveNodeId = 'local';
   rerender(<QuotaBoardPanel />);
-
-  // Clicking manual refresh calls api.quota.get({ scope: 'all', refresh: true }) and updates view.
+  await screen.findByTestId('quota-provider-section-codex-local');
+  assert.equal(mockSetActiveNodeId.mock.calls.length, 0);
   await act(async () => {
     fireEvent.click(screen.getByTestId('quota-refresh-btn'));
   });
   await waitFor(() => {
-    assert.ok(within(screen.getByTestId('quota-provider-section-agy-local')).getByText('剩 75%'));
+    assert.ok(within(screen.getByTestId('quota-provider-section-agy-local')).getByText('75%'));
   });
-  assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { scope: 'all', refresh: true });
+  assert.deepEqual(mockQuotaGet.mock.calls.at(-1)?.[0], { nodeId: 'local', scope: 'local', refresh: true });
   assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
 });
 
-test('QuotaBoardPanel renders unconfigured, auth_expired, error states and supports inline retry', async () => {
+test('QuotaBoardPanel renders real sanitized errorMessage with fallbacks and supports independent single-provider retry', async () => {
   const nowIso = new Date().toISOString();
+  let resolveAgyRetry!: (res: Response) => void;
+  let resolveClaudeRetry!: (res: Response) => void;
+
   mockQuotaGet
     .mockResolvedValueOnce(
       makeJsonResponse({
+        nodeId: 'local',
         queriedAt: nowIso,
         cached: false,
         lowestRemainingPercent: null,
@@ -544,13 +510,82 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
             balances: [],
             lowestRemainingPercent: null,
             fetchedAt: nowIso,
-            errorMessage: '网络超时',
+            errorMessage: '查询超时（20s），请检查代理或网络后重试',
+          },
+          {
+            provider: 'gemini',
+            displayName: 'Gemini',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            platform: 'darwin',
+            installed: true,
+            status: 'error',
+            groups: [],
+            balances: [],
+            lowestRemainingPercent: null,
+            fetchedAt: nowIso,
+            errorMessage: '   ',
+          },
+          {
+            provider: 'pi',
+            displayName: 'Pi',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            platform: 'darwin',
+            installed: true,
+            status: 'auth_expired',
+            groups: [],
+            balances: [],
+            lowestRemainingPercent: null,
+            fetchedAt: nowIso,
           },
         ],
       }),
     )
-    .mockResolvedValueOnce(
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveAgyRetry = resolve; }))
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveClaudeRetry = resolve; }));
+
+  render(<QuotaBoardPanel />);
+
+  await waitFor(() => {
+    assert.ok(screen.getByTestId('quota-error-state-agy-local'));
+  });
+
+  // Real sanitized errorMessage is shown for both auth_expired and error; empty falls back to defaults.
+  assert.ok(screen.getByText('OAuth Token 已过期，请重新登录'));
+  assert.ok(screen.getByText('查询超时（20s），请检查代理或网络后重试'));
+  assert.ok(within(screen.getByTestId('quota-error-state-gemini-local')).getByText('额度查询失败'));
+  assert.ok(within(screen.getByTestId('quota-error-state-pi-local')).getByText('登录凭证已过期，请重新登录'));
+  assert.equal(screen.getByTestId('quota-inactive-channels').hasAttribute('open'), false);
+  fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
+  assert.ok(screen.getByTestId('quota-muted-state-codex-local'));
+  assert.ok(screen.getByText('未激活'));
+
+  // Clicking AGY retry only requests provider='agy' and does NOT block Claude retry.
+  fireEvent.click(screen.getByTestId('quota-retry-btn-agy-local'));
+  assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], {
+    nodeId: 'local',
+    scope: 'local',
+    refresh: true,
+    provider: 'agy',
+  });
+  assert.equal((screen.getByTestId('quota-retry-btn-agy-local') as HTMLButtonElement).disabled, true);
+  assert.equal((screen.getByTestId('quota-retry-btn-claude-local') as HTMLButtonElement).disabled, false);
+
+  // Trigger Claude retry concurrently while AGY retry is still pending.
+  fireEvent.click(screen.getByTestId('quota-retry-btn-claude-local'));
+  assert.deepEqual(mockQuotaGet.mock.calls[2]?.[0], {
+    nodeId: 'local',
+    scope: 'local',
+    refresh: true,
+    provider: 'claude',
+  });
+  assert.equal((screen.getByTestId('quota-retry-btn-claude-local') as HTMLButtonElement).disabled, true);
+
+  await act(async () => {
+    resolveAgyRetry(
       makeJsonResponse({
+        nodeId: 'local',
         queriedAt: nowIso,
         cached: false,
         lowestRemainingPercent: 90,
@@ -584,29 +619,152 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
         ],
       }),
     );
-
-  render(<QuotaBoardPanel />);
-
-  await waitFor(() => {
-    assert.ok(screen.getByTestId('quota-error-state-agy-local'));
   });
 
-  assert.ok(screen.getByText('OAuth Token 已过期，请重新登录'));
-  assert.equal(screen.queryByTestId('quota-muted-state-codex-local'), null);
-  fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
-  assert.ok(screen.getByTestId('quota-muted-state-codex-local'));
-  assert.ok(screen.getByText('未检测到本地配置'));
+  await waitFor(() => {
+    assert.ok(screen.getByText('90%'));
+  });
+  // Claude card stays intact and still waiting for its own retry.
   assert.ok(screen.getByTestId('quota-error-state-claude-local'));
-  assert.ok(screen.getByText('网络超时'));
+  assert.equal((screen.getByTestId('quota-retry-btn-claude-local') as HTMLButtonElement).disabled, true);
 
   await act(async () => {
-    fireEvent.click(screen.getByTestId('quota-retry-btn-agy-local'));
+    resolveClaudeRetry(
+      makeJsonResponse({
+        nodeId: 'local',
+        queriedAt: nowIso,
+        cached: false,
+        lowestRemainingPercent: 55,
+        items: [
+          {
+            provider: 'claude',
+            displayName: 'Claude',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            platform: 'darwin',
+            installed: true,
+            status: 'ok',
+            groups: [
+              {
+                name: 'Claude',
+                windows: [
+                  {
+                    id: 'claude-5h',
+                    label: '5h 额度',
+                    remainingPercent: 55,
+                    usedPercent: 45,
+                    resetAt: null,
+                  },
+                ],
+              },
+            ],
+            balances: [],
+            lowestRemainingPercent: 55,
+            fetchedAt: nowIso,
+          },
+        ],
+      }),
+    );
   });
 
   await waitFor(() => {
-    assert.ok(screen.getByText('剩 90%'));
+    assert.ok(screen.getByText('55%'));
   });
-  assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { scope: 'all', refresh: true });
+  // AGY remains merged alongside Claude.
+  assert.ok(screen.getByText('90%'));
+});
+
+test('single-provider retry rejects stale A → B → A responses and survives a late silent auto-poll', async () => {
+  const { fetchProviderQuota, fetchQuotaSnapshot } = await import('@/modules/sidebar/hooks/useQuotaSnapshot');
+  const nowIso = new Date().toISOString();
+  const initial = buildSampleQuotaResponse(Date.now());
+  initial.items = initial.items.map((item) =>
+    item.provider === 'codex' && item.nodeId === 'local'
+      ? { ...item, status: 'error', errorMessage: '连接被重置（ECONNRESET）', groups: [], balances: [], lowestRemainingPercent: null }
+      : item,
+  );
+
+  // 1) Stale single-provider retry across node switch A -> B -> A must be aborted and ignored.
+  const resolvers: Array<(res: Response) => void> = [];
+  mockQuotaGet
+    .mockResolvedValueOnce(makeJsonResponse({ ...initial, nodeId: 'local' }))
+    .mockImplementation(() => new Promise<Response>((resolve) => resolvers.push(resolve)));
+
+  const { rerender } = render(<QuotaBoardPanel />);
+  await screen.findByTestId('quota-error-state-codex-local');
+  fireEvent.click(screen.getByTestId('quota-retry-btn-codex-local'));
+  const retrySignal = mockQuotaGet.mock.calls[1]?.[1]?.signal as AbortSignal;
+  assert.equal(retrySignal.aborted, false);
+
+  mockActiveNodeId = 'win-1';
+  rerender(<QuotaBoardPanel />);
+  assert.equal(retrySignal.aborted, true);
+
+  mockActiveNodeId = 'local';
+  rerender(<QuotaBoardPanel />);
+  // Resolve local reload (resolvers[2]) with initial error state, then resolve stale retry (resolvers[0]) with ok.
+  await act(async () => {
+    resolvers[2](makeJsonResponse({ ...initial, nodeId: 'local' }));
+  });
+  await screen.findByTestId('quota-error-state-codex-local');
+  await act(async () => {
+    resolvers[0](
+      makeJsonResponse({
+        nodeId: 'local',
+        queriedAt: nowIso,
+        cached: false,
+        lowestRemainingPercent: 88,
+        items: [{ ...initial.items[1], status: 'ok', errorMessage: null, lowestRemainingPercent: 88 }],
+      }),
+    );
+  });
+  // Stale retry from previous A lifecycle must NOT overwrite current A state.
+  assert.ok(screen.getByTestId('quota-error-state-codex-local'));
+
+  // 2) A late silent auto-poll started before a single-provider retry must not revert the newer card.
+  let resolveSilent!: (res: Response) => void;
+  let resolveFreshRetry!: (res: Response) => void;
+  mockQuotaGet
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveSilent = resolve; }))
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFreshRetry = resolve; }));
+
+  const silentPromise = fetchQuotaSnapshot({ silent: true });
+  const retryPromise = fetchProviderQuota('codex');
+
+  await act(async () => {
+    resolveFreshRetry(
+      makeJsonResponse({
+        nodeId: 'local',
+        queriedAt: nowIso,
+        cached: false,
+        lowestRemainingPercent: 77,
+        items: [
+          {
+            provider: 'codex',
+            displayName: 'Codex',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            platform: 'darwin',
+            installed: true,
+            status: 'ok',
+            groups: [{ name: 'Codex', windows: [{ id: 'c5', label: '5h 额度', remainingPercent: 77, usedPercent: 23, resetAt: null }] }],
+            balances: [],
+            lowestRemainingPercent: 77,
+            fetchedAt: nowIso,
+          },
+        ],
+      }),
+    );
+  });
+  await retryPromise;
+  await screen.findByText('77%');
+
+  await act(async () => {
+    resolveSilent(makeJsonResponse({ ...initial, nodeId: 'local' }));
+  });
+  await silentPromise;
+  // Codex must remain at 77% rather than reverting to the older silent poll's error state.
+  assert.ok(screen.getByText('77%'));
 });
 
 test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and never renders low-quota alert dot or suffix', () => {
@@ -828,326 +986,299 @@ test('useQuotaSnapshot shares a single ref-counted poll timer and rejects stale 
   assert.equal(staleResult, null);
 });
 
-test('useQuotaSnapshot immediately filters offline remote node items, recomputes lowestRemainingPercent, and triggers refresh on onlineNodeKey change', async () => {
-  const now = Date.now();
-  const initialQuota = buildSampleQuotaResponse(now);
-  initialQuota.items.push({
-    provider: 'codex',
-    displayName: 'Codex',
-    nodeId: 'win-1',
-    nodeName: 'Win 工作机',
-    platform: 'win32',
-    installed: true,
-    status: 'ok',
-    planLabel: 'Pro',
-    groups: [
-      {
-        name: 'Codex Pro',
-        windows: [{ id: 'win-codex-5h', label: '5h 额度', remainingPercent: 5, usedPercent: 95, resetAt: null }],
-      },
-    ],
-    balances: [],
-    lowestRemainingPercent: 5,
-    fetchedAt: new Date(now).toISOString(),
+test('offline, missing and reconnected selection rejects stale A → B → A responses even if fetch ignores abort', async () => {
+  const pending: Array<(value: Response) => void> = [];
+  mockQuotaGet.mockImplementation(() => new Promise<Response>((resolve) => pending.push(resolve)));
+  const { rerender } = render(<QuotaBoardPanel />);
+  const show = (id: string) => {
+    mockActiveNodeId = id;
+    rerender(<QuotaBoardPanel />);
+  };
+  show('win-1');
+  show('local');
+  assert.deepEqual(mockQuotaGet.mock.calls.map(([params]) => params.nodeId), ['local', 'win-1', 'local']);
+  assert.equal(mockQuotaGet.mock.calls[0][1].signal.aborted, true);
+  const payload = buildSampleQuotaResponse(Date.now());
+  await act(async () => pending[2](makeJsonResponse(payload)));
+  await act(async () => {
+    pending[0](makeJsonResponse({ ...payload, items: [] }));
+    pending[1](makeJsonResponse({ ...payload, items: [] }));
   });
-  initialQuota.lowestRemainingPercent = 5;
-
-  mockQuotaGet.mockImplementation(async () => makeJsonResponse(initialQuota));
-
-  const { useQuotaSnapshot } = await import('@/modules/sidebar/hooks/useQuotaSnapshot');
-  function QuotaProbe() {
-    const { data, lowestRemainingPercent } = useQuotaSnapshot({ autoFetch: true, silent: true, pollIntervalMs: 0 });
-    return (
-      <div>
-        <span data-testid="probe-item-nodes">{(data?.items ?? []).map((i) => `${i.nodeId}:${i.provider}`).join(',')}</span>
-        <span data-testid="probe-lowest">{lowestRemainingPercent === null ? 'null' : String(lowestRemainingPercent)}</span>
-      </div>
-    );
-  }
-
-  const { rerender } = render(<QuotaProbe />);
-  await waitFor(() => {
-    assert.equal(screen.getByTestId('probe-lowest').textContent, '5');
-    assert.ok(screen.getByTestId('probe-item-nodes').textContent?.includes('win-1:codex'));
-  });
-  assert.equal(mockQuotaGet.mock.calls.length, 1);
-
-  // Transition win-1 offline -> offline items disappear immediately and lowestRemainingPercent recomputes to local 15%, while background refresh=true fires.
-  mockNodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
-    { id: 'win-1', displayName: 'Win 工作机', isLocal: false, status: 'offline', platform: 'win32' },
-    { id: 'linux-1', displayName: 'Linux 小新', isLocal: false, status: 'online', platform: 'linux' },
-  ];
-  rerender(<QuotaProbe />);
-
-  await waitFor(() => {
-    assert.equal(screen.getByTestId('probe-lowest').textContent, '15');
-    assert.equal(screen.getByTestId('probe-item-nodes').textContent?.includes('win-1:'), false);
-    assert.equal(mockQuotaGet.mock.calls.length, 2);
-  });
-  assert.deepEqual(mockQuotaGet.mock.calls[1][0], { scope: 'all', refresh: true });
+  assert.ok(screen.getByTestId('quota-provider-section-agy-local'));
+  show('unknown');
+  mockNodes[1].status = 'offline';
+  show('win-1');
+  assert.equal(pending.length, 3);
+  assert.equal(screen.queryByTestId('quota-board-grid'), null);
+  assert.ok(screen.getByText(/已离线/));
+  mockNodes[1].status = 'online';
+  show('win-1');
+  assert.equal(mockQuotaGet.mock.calls[3][0].nodeId, 'win-1');
 });
 
-test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/3+ grid layout, and renders 0-installed supported agents empty state', async () => {
-  // Helper assertions (v3.4.3 C11: 2-column 612px content-fit grid, never xl:grid-cols-3)
-  assert.equal(getQuotaGridClassName(1).includes('max-w-[612px]'), true);
-  assert.equal(getQuotaGridClassName(1).includes('items-start'), true);
-  assert.equal(getQuotaGridClassName(1).includes('lg:grid-cols-2'), false);
-  assert.equal(getQuotaGridClassName(2).includes('lg:grid-cols-2'), true);
-  assert.equal(getQuotaGridClassName(2).includes('items-start'), true);
-  assert.equal(getQuotaGridClassName(2).includes('xl:grid-cols-3'), false);
-  assert.equal(getQuotaGridClassName(3).includes('lg:grid-cols-2'), true);
-  assert.equal(getQuotaGridClassName(3).includes('xl:grid-cols-3'), false);
+test('one to six providers keep three desktop tracks, fold missing and inactive engines, never fold active unsupported', async () => {
+  const payload = buildSampleQuotaResponse(Date.now());
+  const items = (['gemini', 'pi', 'opencode', 'claude', 'codex', 'agy'] as const).map((provider) => ({
+    ...payload.items[0], provider, displayName: provider, nodeId: 'local', enabled: true,
+  }));
+  assert.ok(getQuotaGridClassName().includes('md:grid-cols-3'));
+  assert.equal(formatEndpointHost('invalid?secret'), null);
+  assert.equal(shouldDisplayQuotaCard({ ...items[0], installed: false }), false);
+  assert.equal(shouldDisplayQuotaCard({ ...items[1], enabled: false }), false);
+  assert.equal(shouldDisplayQuotaCard(items[2]), true);
+  for (const count of [1, 2, 3, 4, 5, 6, 0]) {
+    resetQuotaStoreForTests();
+    mockQuotaGet.mockResolvedValueOnce(makeJsonResponse({ ...payload, items: items.map((item, index) => ({
+      ...item, installed: index < count || index === 1, enabled: index < count,
+    })) }));
+    const { unmount } = render(<QuotaBoardPanel />);
+    await screen.findByTestId('quota-updated-at');
+    const grid = screen.queryByTestId('quota-board-grid');
+    assert.equal(grid?.childElementCount ?? 0, count);
+    if (grid) assert.ok(grid.className.includes('md:grid-cols-3'));
+    assert.equal(screen.queryByText('其他额度'), null);
+    if (count < 6) {
+      const folded = screen.getByTestId('quota-inactive-channels');
+      assert.equal(folded.hasAttribute('open'), false);
+      fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
+      assert.equal(folded.hasAttribute('open'), true);
+      assert.equal(screen.getByTestId('quota-inactive-channels-list').childElementCount, 6 - count);
+    }
+    unmount();
+  }
+});
 
-  assert.equal(
-    shouldDisplayQuotaCard({
-      provider: 'opencode',
-      displayName: 'OpenCode',
-      nodeId: 'linux-1',
-      nodeName: 'Linux 小新',
-      installed: false,
-      status: 'unconfigured',
-      groups: [],
-      balances: [],
-      lowestRemainingPercent: null,
-      fetchedAt: '2026-12-12T10:00:00.000Z',
-    }),
-    false,
-  );
-  // Even if installed === false, valid balance data keeps the card visible.
-  assert.equal(
-    shouldDisplayQuotaCard({
-      provider: 'claude',
-      displayName: 'Claude',
-      nodeId: 'linux-1',
-      nodeName: 'Linux 小新',
-      installed: false,
-      status: 'ok',
-      groups: [],
-      balances: [{ currency: 'CNY', amount: 25, display: '¥25.00' }],
-      lowestRemainingPercent: null,
-      fetchedAt: '2026-12-12T10:00:00.000Z',
-    }),
-    true,
-  );
-  // Installed but unconfigured / auth_expired / unsupported stays visible.
-  assert.equal(
-    shouldDisplayQuotaCard({
-      provider: 'gemini',
-      displayName: 'Gemini CLI',
-      nodeId: 'local',
-      nodeName: 'MacBook',
-      installed: true,
-      status: 'unconfigured',
-      groups: [],
-      balances: [],
-      lowestRemainingPercent: null,
-      fetchedAt: '2026-12-12T10:00:00.000Z',
-    }),
-    true,
-  );
+test('cold-entry SWR fetches fast=1 first, paints stale snapshot immediately, and silently upgrades to live values', async () => {
+  const nowMs = Date.now();
+  const stalePayload = {
+    ...buildSampleQuotaResponse(nowMs - 120_000),
+    cached: true,
+    stale: true,
+  };
+  const livePayload = {
+    ...buildSampleQuotaResponse(nowMs),
+    cached: false,
+    stale: false,
+    items: buildSampleQuotaResponse(nowMs).items.map((item) =>
+      item.provider === 'agy'
+        ? {
+            ...item,
+            lowestRemainingPercent: 93,
+            groups: [
+              {
+                name: 'Gemini Models',
+                windows: [
+                  {
+                    id: 'agy-gemini-5h',
+                    label: '5h 额度',
+                    remainingPercent: 93,
+                    usedPercent: 7,
+                    resetAt: new Date(nowMs + 180 * 60_000).toISOString(),
+                  },
+                ],
+              },
+            ],
+          }
+        : item,
+    ),
+  };
 
-  // 6-provider canonical sort order
-  const sixUnsorted: ProviderQuotaSnapshot[] = (['gemini', 'pi', 'opencode', 'claude', 'codex', 'agy'] as const).map(
-    (provider) => ({
-      provider,
-      displayName: provider,
-      nodeId: 'local',
-      nodeName: 'MacBook',
-      installed: true,
-      status: 'ok',
-      groups: [],
-      balances: [],
-      lowestRemainingPercent: null,
-      fetchedAt: '2026-12-12T10:00:00.000Z',
-    }),
-  );
-  assert.deepEqual(
-    sortQuotaItems(sixUnsorted).map((i) => i.provider),
-    ['agy', 'codex', 'claude', 'opencode', 'pi', 'gemini'],
-  );
+  let resolveLive!: (res: Response) => void;
+  mockQuotaGet
+    .mockResolvedValueOnce(makeJsonResponse(stalePayload))
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveLive = resolve; }));
 
-  const nowIso = new Date().toISOString();
-  mockQuotaGet.mockResolvedValueOnce(
-    makeJsonResponse({
-      queriedAt: nowIso,
-      cached: false,
-      lowestRemainingPercent: null,
-      items: [
-        // local node: 2 installed cards (Claude ok + OpenCode unconfigured) and 4 uninstalled cards -> 2-column grid
-        {
-          provider: 'agy',
-          displayName: 'AGY',
-          nodeId: 'local',
-          nodeName: 'MacBook',
-          platform: 'darwin',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        {
-          provider: 'codex',
-          displayName: 'Codex',
-          nodeId: 'local',
-          nodeName: 'MacBook',
-          platform: 'darwin',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        {
-          provider: 'claude',
-          displayName: 'Claude',
-          nodeId: 'local',
-          nodeName: 'MacBook',
-          platform: 'darwin',
-          installed: true,
-          status: 'ok',
-          planLabel: 'Moonshot / Kimi',
-          groups: [],
-          balances: [{ currency: 'CNY', amount: 88.5, display: '¥88.50' }],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        {
-          provider: 'opencode',
-          displayName: 'OpenCode',
-          nodeId: 'local',
-          nodeName: 'MacBook',
-          platform: 'darwin',
-          installed: true,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-          errorMessage: '未检测到 OpenCode 模型配置，请运行 opencode auth login',
-        },
-        {
-          provider: 'pi',
-          displayName: 'Pi',
-          nodeId: 'local',
-          nodeName: 'MacBook',
-          platform: 'darwin',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        {
-          provider: 'gemini',
-          displayName: 'Gemini CLI',
-          nodeId: 'local',
-          nodeName: 'MacBook',
-          platform: 'darwin',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        // linux-1 ("Linux 小新"): ONLY Claude installed -> 1-card max-w-lg layout
-        {
-          provider: 'agy',
-          displayName: 'AGY',
-          nodeId: 'linux-1',
-          nodeName: 'Linux 小新',
-          platform: 'linux',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        {
-          provider: 'claude',
-          displayName: 'Claude',
-          nodeId: 'linux-1',
-          nodeName: 'Linux 小新',
-          platform: 'linux',
-          installed: true,
-          status: 'ok',
-          planLabel: 'DeepSeek',
-          groups: [],
-          balances: [{ currency: 'CNY', amount: 18.2, display: '¥18.20' }],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        // win-1: ALL uninstalled -> 0-installed empty state listing supported agents
-        {
-          provider: 'agy',
-          displayName: 'AGY',
-          nodeId: 'win-1',
-          nodeName: 'Win 工作机',
-          platform: 'win32',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-        {
-          provider: 'claude',
-          displayName: 'Claude',
-          nodeId: 'win-1',
-          nodeName: 'Win 工作机',
-          platform: 'win32',
-          installed: false,
-          status: 'unconfigured',
-          groups: [],
-          balances: [],
-          lowestRemainingPercent: null,
-          fetchedAt: nowIso,
-        },
-      ],
-    }),
-  );
+  render(<QuotaBoardPanel />);
 
-  const { rerender } = render(<QuotaBoardPanel />);
+  // Stale snapshot paints immediately with zero skeleton, shows non-blocking background refresh badge, and triggers silent full fetch.
+  await screen.findByTestId('quota-provider-section-agy-local');
+  assert.equal(screen.queryByTestId('quota-loading-skeleton'), null);
+  assert.ok(screen.getByTestId('quota-stale-refreshing'));
+  assert.equal((screen.getByTestId('quota-refresh-btn') as HTMLButtonElement).disabled, false);
 
   await waitFor(() => {
-    assert.ok(screen.getByTestId('quota-provider-section-claude-local'));
+    assert.equal(mockQuotaGet.mock.calls.length, 2);
   });
+  assert.deepEqual(mockQuotaGet.mock.calls[0]?.[0], { nodeId: 'local', scope: 'local', refresh: undefined, fast: true });
+  assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { nodeId: 'local', scope: 'local', refresh: undefined });
 
-  // 1 active card on local (`claude`) + 1 unconfigured channel (`opencode`) folded into「未启用通道 (1)」; 4 uninstalled cards hidden.
-  const localGrid = screen.getByTestId('quota-board-grid');
-  assert.equal(localGrid.getAttribute('data-card-count'), '1');
-  assert.equal(localGrid.className.includes('max-w-[612px]'), true);
-  assert.equal(screen.queryByTestId('quota-provider-section-opencode-local'), null);
-  const localInactiveToggle = screen.getByTestId('quota-inactive-channels-toggle');
-  assert.ok(localInactiveToggle.textContent?.includes('未启用通道 (1)'));
-  fireEvent.click(localInactiveToggle);
-  assert.ok(screen.getByTestId('quota-provider-section-opencode-local'));
-  assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
-  assert.equal(screen.queryByTestId('quota-provider-section-codex-local'), null);
-  assert.equal(screen.queryByTestId('quota-provider-section-pi-local'), null);
-  assert.equal(screen.queryByTestId('quota-provider-section-gemini-local'), null);
+  // Live silent follow-up seamlessly upgrades card values and clears the background refresh hint.
+  await act(async () => {
+    resolveLive(makeJsonResponse(livePayload));
+  });
+  await screen.findByText('93%');
+  assert.equal(screen.queryByTestId('quota-stale-refreshing'), null);
+});
 
-  // Switch to Linux 小新 -> 1 installed card -> max-w-[612px] single-card content-fit layout
-  fireEvent.click(screen.getByTestId('quota-node-filter-linux-1'));
-  rerender(<QuotaBoardPanel />);
-  const linuxGrid = screen.getByTestId('quota-board-grid');
-  assert.equal(linuxGrid.getAttribute('data-card-count'), '1');
-  assert.equal(linuxGrid.className.includes('max-w-[612px]'), true);
-  assert.equal(linuxGrid.className.includes('lg:grid-cols-2'), false);
-  assert.ok(screen.getByTestId('quota-provider-section-claude-linux-1'));
-  assert.equal(screen.queryByTestId('quota-provider-section-agy-linux-1'), null);
+test('same-node unmount preserves cache for 0ms remount, refreshes after 60s or when stale, and still wipes on machine switch', async () => {
+  let fakeNow = 1_700_000_000_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+  try {
+    const initialPayload = { ...buildSampleQuotaResponse(fakeNow), cached: false, stale: false };
+    const refreshedPayload = {
+      ...buildSampleQuotaResponse(fakeNow + 65_000),
+      cached: false,
+      stale: false,
+      items: buildSampleQuotaResponse(fakeNow + 65_000).items.map((item) =>
+        item.provider === 'agy'
+          ? {
+              ...item,
+              lowestRemainingPercent: 42,
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  windows: [
+                    {
+                      id: 'agy-gemini-5h',
+                      label: '5h 额度',
+                      remainingPercent: 42,
+                      usedPercent: 58,
+                      resetAt: new Date(fakeNow + 180 * 60_000).toISOString(),
+                    },
+                  ],
+                },
+              ],
+            }
+          : item,
+      ),
+    };
 
-  // Switch to Win 工作机 -> 0 installed -> concise empty state without redundant 6-badge supported list
-  fireEvent.click(screen.getByTestId('quota-node-filter-win-1'));
-  rerender(<QuotaBoardPanel />);
-  const emptyState = screen.getByTestId('quota-empty-state');
-  assert.ok(emptyState.textContent?.includes('未检测到可用 Agent'));
-  assert.equal(screen.queryByTestId('quota-supported-agents'), null);
+    mockQuotaGet
+      .mockResolvedValueOnce(makeJsonResponse(initialPayload))
+      .mockResolvedValueOnce(makeJsonResponse(refreshedPayload))
+      .mockResolvedValueOnce(makeJsonResponse({ ...initialPayload, nodeId: 'win-1', items: [] }));
+
+    // 1) Initial mount loads data via fast=1.
+    const first = render(<QuotaBoardPanel />);
+    await screen.findByTestId('quota-provider-section-agy-local');
+    assert.equal(mockQuotaGet.mock.calls.length, 1);
+    first.unmount();
+
+    // 2) Same-node remount within 60s renders synchronously (0ms, zero skeleton, zero extra fetch).
+    fakeNow += 10_000;
+    const second = render(<QuotaBoardPanel />);
+    assert.equal(screen.queryByTestId('quota-loading-skeleton'), null);
+    assert.ok(screen.getByTestId('quota-provider-section-agy-local'));
+    assert.equal(mockQuotaGet.mock.calls.length, 1);
+    second.unmount();
+
+    // 3) Same-node remount after >= 60s still paints cached cards immediately AND triggers silent background refresh.
+    fakeNow += 60_000;
+    const third = render(<QuotaBoardPanel />);
+    assert.equal(screen.queryByTestId('quota-loading-skeleton'), null);
+    assert.ok(screen.getByTestId('quota-provider-section-agy-local'));
+    await screen.findByText('42%');
+    assert.equal(mockQuotaGet.mock.calls.length, 2);
+    assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { nodeId: 'local', scope: 'local', refresh: undefined });
+    third.unmount();
+
+    // 4) Switching to another machine while unmounted immediately wipes local cache (no cross-machine leak).
+    mockActiveNodeId = 'win-1';
+    const fourth = render(<QuotaBoardPanel />);
+    assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
+    await waitFor(() => {
+      assert.equal(mockQuotaGet.mock.calls.length, 3);
+    });
+    assert.deepEqual(mockQuotaGet.mock.calls[2]?.[0], { nodeId: 'win-1', scope: 'local', refresh: undefined, fast: true });
+    fourth.unmount();
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test('v3.5.10 Plan B compact label/countdown formatters and active-card per-provider refresh button work cleanly', async () => {
+  const nowMs = Date.parse('2026-12-15T15:00:00.000Z');
+  assert.equal(formatCompactResetCountdown(new Date(nowMs + 25 * 60_000).toISOString(), nowMs), '25m');
+  assert.equal(formatCompactResetCountdown(new Date(nowMs + (4 * 60 + 47) * 60_000).toISOString(), nowMs), '4h47m');
+  assert.equal(formatCompactResetCountdown(new Date(nowMs + (5 * 24 + 6) * 3600_000).toISOString(), nowMs), '5d06h');
+  assert.equal(formatCompactResetCountdown(new Date(nowMs + 30_000).toISOString(), nowMs), '即将重置');
+
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'Gemini Models', windows: [{ id: 'g5', label: '5h 额度', remainingPercent: 98, usedPercent: 2, resetAt: null, windowSeconds: 18000 }] }, { id: 'g5', label: '5h 额度', windowSeconds: 18000 }),
+    'Gemini 5h',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'Gemini Models', windows: [{ id: 'gw', label: '周额度', remainingPercent: 87, usedPercent: 13, resetAt: null, windowSeconds: 604800 }] }, { id: 'gw', label: '周额度', windowSeconds: 604800 }),
+    'Gemini 周',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'Claude and GPT models', windows: [{ id: 'c5', label: '5h 额度', remainingPercent: 100, usedPercent: 0, resetAt: null, windowSeconds: 18000 }] }, { id: 'c5', label: '5h 额度', windowSeconds: 18000 }),
+    'Claude 5h',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'Claude Models', windows: [{ id: 'cw', label: '周额度', remainingPercent: 100, usedPercent: 0, resetAt: null, windowSeconds: 604800 }] }, { id: 'cw', label: '周额度', windowSeconds: 604800 }),
+    'Claude 周',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'Pro Argon', windows: [{ id: 'pro_argon_weekly', label: '周额度', remainingPercent: 100, usedPercent: 0, resetAt: null, windowSeconds: 604800 }] }, { id: 'pro_argon_weekly', label: '周额度', windowSeconds: 604800 }),
+    'Pro Argon',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('codex', { name: 'Codex Pro', windows: [] }, { id: 'codex-5h', label: '5h 额度', windowSeconds: 18000 }),
+    '5h',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('claude', { name: 'Claude', windows: [] }, { id: 'seven_day_opus', label: 'Opus 周额度', windowSeconds: 604800 }),
+    'Opus 周',
+  );
+  // API channels whose group/window falls back to a bare host/IP/URL collapse to `额度` instead of duplicating host subtitle.
+  assert.equal(
+    formatCompactQuotaRowLabel('claude', { name: '127.0.0.1', windows: [] }, { id: '127.0.0.1', label: '127.0.0.1', windowSeconds: undefined }),
+    '额度',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('codex', { name: '127.0.0.1:8080', windows: [] }, { id: 'relay', label: '127.0.0.1:8080 额度', windowSeconds: undefined }),
+    '额度',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'api.deepseek.com', windows: [] }, { id: 'q', label: 'api.deepseek.com', windowSeconds: undefined }),
+    '额度',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('agy', { name: 'localhost:3000', windows: [] }, { id: 'w5h', label: '5h 额度', windowSeconds: 18000 }),
+    '5h',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('claude', { name: 'Relay', windows: [] }, { id: 'url', label: 'https://relay.example.com/v1', windowSeconds: undefined }),
+    '额度',
+  );
+  assert.equal(
+    formatCompactQuotaRowLabel('codex', { name: 'Relay', windows: [] }, { id: 'gpt41', label: 'GPT-4.1', windowSeconds: undefined }),
+    'GPT-4.1',
+  );
+  const tooltip = buildQuotaRowTooltip(
+    { name: 'Gemini Models', description: 'Models within this group: Gemini 4 Neon, Gemini 3 Pro' },
+    { label: '5h 额度', resetAt: new Date(nowMs + 46 * 60_000).toISOString() },
+    nowMs,
+  );
+  assert.ok(tooltip.includes('该分组包含模型：Gemini 4 Neon, Gemini 3 Pro'));
+
+  // Active card ↻ button triggers single-provider refresh (`provider=agy`) only, and label column widths adapt per card (`w-[32px]` vs `w-[78px]`).
+  const initial = buildSampleQuotaResponse(nowMs);
+  mockQuotaGet
+    .mockResolvedValueOnce(makeJsonResponse(initial))
+    .mockResolvedValueOnce(makeJsonResponse({
+      ...initial,
+      items: initial.items.filter((i) => i.provider === 'agy' && i.nodeId === 'local'),
+    }));
+  render(<QuotaBoardPanel />);
+  await screen.findByTestId('quota-active-refresh-agy-local');
+
+  const codexLabelSpan = screen.getByTestId('quota-window-codex-5h').querySelector('span');
+  const agyLabelSpan = screen.getByTestId('quota-window-agy-gemini-5h').querySelector('span');
+  assert.ok((codexLabelSpan?.className ?? '').includes('w-[32px]'));
+  assert.ok(!(codexLabelSpan?.className ?? '').includes('w-[78px]'));
+  assert.ok((agyLabelSpan?.className ?? '').includes('w-[78px]'));
+  assert.ok(!(agyLabelSpan?.className ?? '').includes('w-[32px]'));
+
+  fireEvent.click(screen.getByTestId('quota-active-refresh-agy-local'));
+  await waitFor(() => {
+    assert.equal(mockQuotaGet.mock.calls.length, 2);
+  });
+  assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], {
+    nodeId: 'local',
+    scope: 'local',
+    refresh: true,
+    provider: 'agy',
+  });
 });

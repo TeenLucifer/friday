@@ -11,6 +11,7 @@ import {
   getPokemonRegionInfo,
   isValidPokemonId,
 } from '@/modules/agents/pokemon-catalog.js';
+import { hashFnv1a32 } from '@/shared/utils.js';
 
 export const POKEMON_PERSONA_START_MARKER = '<!-- friday:pokemon-persona:start -->';
 export const POKEMON_PERSONA_END_MARKER = '<!-- friday:pokemon-persona:end -->';
@@ -481,15 +482,6 @@ const STAGE_MODIFIERS: Readonly<Record<PokemonEvolutionStage, readonly StageModi
     },
   ],
 };
-
-function hashFnv1a32(input: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return hash >>> 0;
-}
 
 function resolveEvolutionStage(
   pokemonId: number,

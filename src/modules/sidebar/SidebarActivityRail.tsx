@@ -1,5 +1,5 @@
-import { memo } from 'react';
-import type { ReactNode } from 'react';
+import { cloneElement, memo, useCallback, useEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from 'react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
@@ -82,6 +82,9 @@ type RailIconButtonProps = {
   activeBarTestId?: string;
   onClick: () => void;
   children: ReactNode;
+  item?: RailItem;
+  lifted?: boolean;
+  translate?: number;
 };
 
 function RailIconButton({
@@ -92,18 +95,28 @@ function RailIconButton({
   activeBarTestId,
   onClick,
   children,
+  item,
+  lifted,
+  translate,
 }: RailIconButtonProps) {
   const isToggle = active !== undefined;
   return (
     <button
       type="button"
       data-testid={testId}
+      data-rail-item={item}
+      data-rail-lifted={lifted || undefined}
+      style={translate !== undefined
+        ? { transform: `translateY(${translate}px) scale(${lifted ? 1.08 : 1})` }
+        : undefined}
       data-active={active ? 'true' : undefined}
       aria-label={label}
       {...(isToggle ? { 'aria-pressed': active } : {})}
       title={title ?? label}
       onClick={onClick}
-      className="friday-rail-entry transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)] active:translate-y-px"
+      className={`friday-rail-entry touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)] ${lifted
+        ? 'z-20 cursor-grabbing bg-[var(--surface-rail)] shadow-lg ring-2 ring-[var(--gba-blue)]'
+        : translate === undefined ? 'active:translate-y-px' : 'motion-safe:transition-transform motion-safe:duration-150'}`}
     >
       {active && activeBarTestId && (
         <span
@@ -166,13 +179,171 @@ function PixelSettingsIcon({ className = 'h-4 w-4 shrink-0' }: { className?: str
   );
 }
 
-/**
- * Permanent 44px desktop GBA pixel Activity Rail docked at the far left edge:
- * - Top 40px FRIDAY Poké Ball brand & Node Switcher.
- * - Upper navigation (5 full-color 24px pixel icons + golden `▶` active cursor):
- *   消息 (Chat), 工作台 (Bag), 额度 (Energy Gauge), 精灵图鉴 (Red Pokédex), 终端 (Pixel Terminal + emerald count badge).
- * - Lower utility: 设置 (Settings; theme switch moved into Settings → 外观, collapse via active icon click or ⌘B).
- */
+const RAIL_ORDER_KEY = 'friday:sidebar:rail-order:v1';
+const RAIL_ITEMS = ['chat', 'tasks', 'files', 'quota', 'pokedex', 'terminal'] as const;
+type RailItem = typeof RAIL_ITEMS[number];
+type RailPress = {
+  pointer: number;
+  startX: number;
+  startY: number;
+  button: HTMLButtonElement;
+  index: number;
+  slots: DOMRect[];
+  timer: number;
+  active: boolean;
+};
+
+function readRailOrder(): RailItem[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(RAIL_ORDER_KEY) || 'null');
+    if (Array.isArray(saved)) {
+      const known = saved.filter((id): id is RailItem => RAIL_ITEMS.includes(id));
+      return [...new Set([...known, ...RAIL_ITEMS])];
+    }
+  } catch { /* Storage can be disabled or contain a malformed preference. */ }
+  return [...RAIL_ITEMS];
+}
+
+function RailNavigation({ entries }: { entries: Record<RailItem, ReactElement<RailIconButtonProps> | null | undefined> }) {
+  // Persist all six positions, including a temporarily unavailable chat entry.
+  const [order, setOrder] = useState(readRailOrder);
+  // Keep DOM order stable during capture. Only the floating icon and gap move until release.
+  const [drag, setDrag] = useState<{ from: number; to: number; offset: number; pitch: number } | null>(null);
+  const press = useRef<RailPress | null>(null);
+  const suppressClick = useRef(false);
+  const visible = order.filter((id) => entries[id]);
+  const hasChat = Boolean(entries.chat);
+
+  const cancel = useCallback(() => {
+    const p = press.current;
+    if (!p) return;
+    press.current = null;
+    window.clearTimeout(p.timer);
+    suppressClick.current = true;
+    if (p.button.hasPointerCapture?.(p.pointer)) p.button.releasePointerCapture(p.pointer);
+    setDrag(null);
+  }, []);
+
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && press.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      }
+    };
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', escape, true);
+    document.addEventListener('visibilitychange', cancel);
+    return () => {
+      cancel();
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', escape, true);
+      document.removeEventListener('visibilitychange', cancel);
+    };
+  }, [cancel, hasChat]);
+
+  function start(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || event.isPrimary === false || press.current) return;
+    const button = (event.target as Element).closest<HTMLButtonElement>('button[data-rail-item]');
+    if (!button) return;
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[data-rail-item]'));
+    const index = items.indexOf(button);
+    if (index < 0) return;
+    suppressClick.current = false;
+    button.setPointerCapture?.(event.pointerId);
+    const p: RailPress = {
+      pointer: event.pointerId, startX: event.clientX, startY: event.clientY,
+      button, index, slots: [], active: false,
+      timer: window.setTimeout(() => {
+        // Measure after the hold so a previous reorder cannot distort the slot spacing.
+        const slots = items.map((item) => item.getBoundingClientRect());
+        p.slots = slots;
+        p.active = true;
+        setDrag({ from: index, to: index, offset: 0, pitch: slots[1].top - slots[0].top });
+      }, 320),
+    };
+    press.current = p;
+  }
+
+  function track(event: ReactPointerEvent<HTMLDivElement>, release: boolean) {
+    const p = press.current;
+    if (!p || event.pointerId !== p.pointer) return;
+    const delta = event.clientY - p.startY;
+    if (!p.active) {
+      if (Math.hypot(delta, event.clientX - p.startX) > 6) return cancel();
+      if (release) {
+        window.clearTimeout(p.timer);
+        press.current = null;
+      }
+      return;
+    }
+    const first = p.slots[0];
+    const last = p.slots[p.slots.length - 1];
+    const outside = event.clientX < first.left - 16 || event.clientX > first.right + 16
+      || event.clientY < first.top - 12 || event.clientY > last.bottom + 12;
+    const from = p.index;
+    const pitch = p.slots[1].top - first.top;
+    const offset = Math.max(first.top - p.slots[from].top, Math.min(last.top - p.slots[from].top, delta));
+    const to = outside || !pitch ? from : Math.round(from + offset / pitch);
+    if (!release) {
+      setDrag({ from, to, offset, pitch });
+      return;
+    }
+    cancel();
+    if (from === to) return;
+    const sorted = [...visible];
+    const [moved] = sorted.splice(from, 1);
+    sorted.splice(to, 0, moved);
+    let index = 0;
+    const next = order.map((id) => entries[id] ? sorted[index++] : id);
+    setOrder(next);
+    try { localStorage.setItem(RAIL_ORDER_KEY, JSON.stringify(next)); } catch { /* Keep in-memory order. */ }
+  }
+
+  return (
+    <div
+      className="relative flex w-full flex-1 flex-col items-center gap-[11px] pb-2.5 pt-[29px]"
+      onPointerDown={start}
+      onPointerMove={(event) => track(event, false)}
+      onPointerUp={(event) => track(event, true)}
+      onPointerCancel={(event) => { if (event.pointerId === press.current?.pointer) cancel(); }}
+      onLostPointerCapture={(event) => { if (event.pointerId === press.current?.pointer) cancel(); }}
+      onContextMenu={(event) => { if (press.current?.active) event.preventDefault(); }}
+      onClickCapture={(event) => {
+        // The click generated after pointerup must not navigate. Keyboard clicks have detail zero.
+        if (suppressClick.current && event.detail !== 0) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
+      {drag && (
+        <span aria-hidden="true" data-rail-drop={visible[drag.to]}
+          className="pointer-events-none absolute top-[29px] h-10 w-10 border border-dashed border-[var(--gba-blue)] bg-primary/10"
+          style={{ transform: `translateY(${drag.to * drag.pitch}px)` }} />
+      )}
+      {visible.map((id, index) => {
+        const lifted = drag?.from === index;
+        let translate = 0;
+        if (drag) {
+          if (lifted) translate = drag.offset;
+          else if (index > drag.from && index <= drag.to) translate = -drag.pitch;
+          else if (index < drag.from && index >= drag.to) translate = drag.pitch;
+        }
+        const entry = entries[id];
+        return entry && cloneElement(entry, {
+          key: id,
+          item: id,
+          lifted,
+          translate: drag ? translate : undefined,
+        });
+      })}
+    </div>
+  );
+}
+
+/** Desktop workspace navigation with a fixed node switcher and settings button. */
 function SidebarActivityRail({
   activeMode,
   sidebarVisible,
@@ -199,6 +370,101 @@ function SidebarActivityRail({
   const isQuotaActive = activeRailItem === 'quota';
   const isPokedexActive = activeRailItem === 'pokedex';
 
+  const entries = {
+    chat: groupChat && (
+      <RailIconButton
+        testId="rail-mode-chat"
+        label="消息"
+        title="消息（点当前图标或 ⌘B 收放列表）"
+        active={isChatActive}
+        activeBarTestId="rail-active-bar-chat"
+        onClick={() => onSelectMode('chat')}
+      >
+        <PixelRailChatIcon className="h-6 w-6" />
+        {totalUnread > 0 && (
+          <span
+            data-testid="rail-chat-unread-badge"
+            className="absolute right-0.5 top-0.5 z-10 flex h-3.5 min-w-[14px] items-center justify-center bg-[#D73447] px-1 text-[9px] font-semibold tabular-nums leading-none text-white outline outline-1 outline-[var(--surface-rail)]"
+            style={{ clipPath: 'var(--gba-cut-sm)' }}
+          >
+            {totalUnread > 99 ? '99+' : totalUnread}
+          </span>
+        )}
+      </RailIconButton>
+    ),
+    tasks: (
+      <RailIconButton
+        testId="rail-mode-tasks"
+        label="工作台"
+        title="工作台（项目与人员）"
+        active={isTasksActive}
+        activeBarTestId="rail-active-bar-tasks"
+        onClick={() => onSelectMode('tasks')}
+      >
+        <PixelRailBagIcon className="h-6 w-6" />
+      </RailIconButton>
+    ),
+    files: (
+      <RailIconButton
+        testId="rail-mode-files"
+        label="文件"
+        title="文件（点当前图标或 ⌘B 收放文件树）"
+        active={isFilesActive}
+        activeBarTestId="rail-active-bar-files"
+        onClick={() => onSelectMode('files')}
+      >
+        <PixelRailFilesIcon className="h-6 w-6" />
+      </RailIconButton>
+    ),
+    quota: (
+      <RailIconButton
+        testId="rail-mode-quota"
+        label="额度"
+        title="额度"
+        active={isQuotaActive}
+        activeBarTestId="rail-active-bar-quota"
+        onClick={() => onOpenQuotaBoard?.()}
+      >
+        <PixelRailGaugeIcon className="h-6 w-6" />
+      </RailIconButton>
+    ),
+    pokedex: (
+      <RailIconButton
+        testId="rail-open-pokedex"
+        label="精灵图鉴"
+        title="精灵图鉴"
+        active={isPokedexActive}
+        activeBarTestId="rail-active-bar-pokedex"
+        onClick={() => onOpenPokedexBoard?.()}
+      >
+        <PixelRailDexIcon className="h-6 w-6" />
+      </RailIconButton>
+    ),
+    terminal: (
+      <RailIconButton
+        testId="rail-new-terminal"
+        label="终端"
+        title={
+          activeTerminalCount > 0
+            ? `终端抽屉（${activeTerminalCount} 个运行中 · Ctrl+\`）`
+            : '打开终端 (Ctrl+`)'
+        }
+        onClick={onNewTerminal}
+      >
+        <PixelRailTerminalIcon className="h-6 w-6" />
+        {activeTerminalCount > 0 && (
+          <span
+            data-testid="rail-terminal-count-badge"
+            className="absolute right-0.5 top-0.5 z-10 flex h-3.5 min-w-[14px] items-center justify-center bg-[var(--gba-green)] px-1 text-[9px] font-semibold tabular-nums leading-none text-[var(--surface-rail)] outline outline-1 outline-[var(--surface-rail)]"
+            style={{ clipPath: 'var(--gba-cut-sm)' }}
+          >
+            {activeTerminalCount > 99 ? '99+' : activeTerminalCount}
+          </span>
+        )}
+      </RailIconButton>
+    ),
+  };
+
   return (
     <nav
       data-testid="sidebar-activity-rail"
@@ -210,96 +476,7 @@ function SidebarActivityRail({
 
       <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />
 
-      {/* Upper 5 pixel navigation icons (first item starts at y=70px, 51px vertical pitch = 40px + 11px gap) */}
-      <div className="flex w-full flex-1 flex-col items-center gap-[11px] pb-2.5 pt-[29px]">
-        {groupChat && (
-          <RailIconButton
-            testId="rail-mode-chat"
-            label="消息"
-            title="消息（点当前图标或 ⌘B 收放列表）"
-            active={isChatActive}
-            activeBarTestId="rail-active-bar-chat"
-            onClick={() => onSelectMode('chat')}
-          >
-            <PixelRailChatIcon className="h-6 w-6" />
-            {totalUnread > 0 && (
-              <span
-                data-testid="rail-chat-unread-badge"
-                className="absolute right-0.5 top-0.5 z-10 flex h-3.5 min-w-[14px] items-center justify-center bg-[#D73447] px-1 text-[9px] font-semibold tabular-nums leading-none text-white outline outline-1 outline-[var(--surface-rail)]"
-                style={{ clipPath: 'var(--gba-cut-sm)' }}
-              >
-                {totalUnread > 99 ? '99+' : totalUnread}
-              </span>
-            )}
-          </RailIconButton>
-        )}
-
-        <RailIconButton
-          testId="rail-mode-tasks"
-          label="工作台"
-          title="工作台（项目与人员）"
-          active={isTasksActive}
-          activeBarTestId="rail-active-bar-tasks"
-          onClick={() => onSelectMode('tasks')}
-        >
-          <PixelRailBagIcon className="h-6 w-6" />
-        </RailIconButton>
-
-        <RailIconButton
-          testId="rail-mode-files"
-          label="文件"
-          title="文件（点当前图标或 ⌘B 收放文件树）"
-          active={isFilesActive}
-          activeBarTestId="rail-active-bar-files"
-          onClick={() => onSelectMode('files')}
-        >
-          <PixelRailFilesIcon className="h-6 w-6" />
-        </RailIconButton>
-
-        <RailIconButton
-          testId="rail-mode-quota"
-          label="额度"
-          title="额度"
-          active={isQuotaActive}
-          activeBarTestId="rail-active-bar-quota"
-          onClick={() => onOpenQuotaBoard?.()}
-        >
-          <PixelRailGaugeIcon className="h-6 w-6" />
-        </RailIconButton>
-
-        <RailIconButton
-          testId="rail-open-pokedex"
-          label="精灵图鉴"
-          title="精灵图鉴"
-          active={isPokedexActive}
-          activeBarTestId="rail-active-bar-pokedex"
-          onClick={() => onOpenPokedexBoard?.()}
-        >
-          <PixelRailDexIcon className="h-6 w-6" />
-        </RailIconButton>
-
-        <RailIconButton
-          testId="rail-new-terminal"
-          label="终端"
-          title={
-            activeTerminalCount > 0
-              ? `终端抽屉（${activeTerminalCount} 个运行中 · Ctrl+\`）`
-              : '打开终端 (Ctrl+`)'
-          }
-          onClick={onNewTerminal}
-        >
-          <PixelRailTerminalIcon className="h-6 w-6" />
-          {activeTerminalCount > 0 && (
-            <span
-              data-testid="rail-terminal-count-badge"
-              className="absolute right-0.5 top-0.5 z-10 flex h-3.5 min-w-[14px] items-center justify-center bg-[var(--gba-green)] px-1 text-[9px] font-semibold tabular-nums leading-none text-[var(--surface-rail)] outline outline-1 outline-[var(--surface-rail)]"
-              style={{ clipPath: 'var(--gba-cut-sm)' }}
-            >
-              {activeTerminalCount > 99 ? '99+' : activeTerminalCount}
-            </span>
-          )}
-        </RailIconButton>
-      </div>
+      <RailNavigation entries={entries} />
 
       {/* Lower utility dock: Settings only */}
       <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />

@@ -2,7 +2,6 @@ import {
   OWNER_NODE_OFFLINE_CODE,
   USER_GLOBAL_ID,
 } from '@shared/sync-contract';
-
 import { getStoredAuthToken } from '@/shared/authToken';
 import type { LLMProvider } from '@/shared/types';
 import { IS_PLATFORM } from '@/shared/utils';

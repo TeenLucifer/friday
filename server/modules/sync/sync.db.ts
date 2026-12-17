@@ -441,8 +441,10 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     if (!ownerPeerId || !agentId) return false;
     const rev = Math.max(1, asInt(p.rev, 1));
     const existing = db
-      .prepare('SELECT rev FROM replicated_agents WHERE owner_peer_id = ? AND agent_id = ?')
-      .get(ownerPeerId, agentId) as { rev: number } | undefined;
+      .prepare('SELECT rev, model, reasoning_effort FROM replicated_agents WHERE owner_peer_id = ? AND agent_id = ?')
+      .get(ownerPeerId, agentId) as
+      | { rev: number; model: string | null; reasoning_effort: string | null }
+      | undefined;
     if (existing && existing.rev >= rev) {
       return false;
     }
@@ -466,11 +468,20 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const status = p.status === 'archived' ? 'archived' : 'active';
     const boundSessionId = asNullableString(p.boundSessionId);
     const provider = asNonEmptyString(p.provider, 'agy');
+    // Backwards-compatible with legacy peers (e.g. v3.5.13) that omit `model` / `reasoningEffort`:
+    // preserve existing column values on update (NULL on new insert), while honoring explicit string or null.
+    const hasModelField = Object.prototype.hasOwnProperty.call(p, 'model') && p.model !== undefined;
+    const hasReasoningEffortField =
+      Object.prototype.hasOwnProperty.call(p, 'reasoningEffort') && p.reasoningEffort !== undefined;
+    const model = hasModelField ? asNullableString(p.model) : (existing?.model ?? null);
+    const reasoningEffort = hasReasoningEffortField
+      ? asNullableString(p.reasoningEffort)
+      : (existing?.reasoning_effort ?? null);
     db.prepare(
       `INSERT INTO replicated_agents (
          owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-         everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(owner_peer_id, agent_id) DO UPDATE SET
          name = excluded.name,
          is_coordinator = excluded.is_coordinator,
@@ -482,6 +493,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
          status = excluded.status,
          bound_session_id = excluded.bound_session_id,
          provider = excluded.provider,
+         model = excluded.model,
+         reasoning_effort = excluded.reasoning_effort,
          rev = excluded.rev,
          deleted_at = excluded.deleted_at,
          updated_hlc = excluded.updated_hlc`,
@@ -498,6 +511,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       status,
       boundSessionId,
       provider,
+      model,
+      reasoningEffort,
       rev,
       deletedAt,
       op.hlc,
@@ -1432,7 +1447,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const rows = db
       .prepare(
         `SELECT owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-                everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
+                everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
          FROM replicated_agents
          ${whereSql}
          ORDER BY owner_peer_id ASC, agent_id ASC`,
@@ -1450,6 +1465,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         status: 'active' | 'archived';
         bound_session_id: string | null;
         provider: string;
+        model: string | null;
+        reasoning_effort: string | null;
         rev: number;
         deleted_at: string | null;
         updated_hlc: string;
@@ -1467,6 +1484,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       status: row.status,
       boundSessionId: row.bound_session_id,
       provider: row.provider,
+      model: row.model ?? null,
+      reasoningEffort: row.reasoning_effort ?? null,
       rev: row.rev,
       deletedAt: row.deleted_at,
       updatedHlc: row.updated_hlc,
@@ -1478,7 +1497,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const row = db
       .prepare(
         `SELECT owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-                everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
+                everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
          FROM replicated_agents
          WHERE owner_peer_id = ? AND agent_id = ?`,
       )
@@ -1495,6 +1514,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         status: 'active' | 'archived';
         bound_session_id: string | null;
         provider: string;
+        model: string | null;
+        reasoning_effort: string | null;
         rev: number;
         deleted_at: string | null;
         updated_hlc: string;
@@ -1513,6 +1534,8 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       status: row.status,
       boundSessionId: row.bound_session_id,
       provider: row.provider,
+      model: row.model ?? null,
+      reasoningEffort: row.reasoning_effort ?? null,
       rev: row.rev,
       deletedAt: row.deleted_at,
       updatedHlc: row.updated_hlc,

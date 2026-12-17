@@ -12,7 +12,7 @@ import {
 } from '@/modules/group-chat/context/GroupChatContext';
 import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
 import { GroupChatPanel } from '@/modules/group-chat/GroupChatSidebar';
-import { getComposerText, setComposerText } from '@/modules/group-chat/tests/tiptapTestHelpers';
+import { setComposerText } from '@/modules/group-chat/tests/tiptapTestHelpers';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,

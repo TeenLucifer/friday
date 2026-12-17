@@ -116,7 +116,8 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
         cwd: dir,
         prompt: '请帮我查一下今天的日志',
         timing: { submitDelayMs: 0, pasteChunkDelayMs: 0, busyGraceMs: 0 },
-      }, { resolveProviderSessionId: (sid) => sid, handoffAgentsRepository: agentsRepository });
+      }, { resolveProviderSessionId: (sid) => sid, handoffAgentsRepository: agentsRepository,
+        getAgentById: (id) => agentsRepository.getAgent(id), getLocalNodeId: () => 'node-local-test' });
       assert.equal(turn1.status, 'reused');
       await new Promise((resolve) => setTimeout(resolve, 30));
       const turn1Payload = writtenChunks.join('');
@@ -144,7 +145,8 @@ describe('pty-dispatch.service (CR-7 lazy handoff single-shot injection)', () =>
         cwd: dir,
         prompt: '第二轮普通对话',
         timing: { submitDelayMs: 0, pasteChunkDelayMs: 0, busyGraceMs: 0 },
-      }, { resolveProviderSessionId: (sid) => sid, handoffAgentsRepository: agentsRepository });
+      }, { resolveProviderSessionId: (sid) => sid, handoffAgentsRepository: agentsRepository,
+        getAgentById: (id) => agentsRepository.getAgent(id), getLocalNodeId: () => 'node-local-test' });
       assert.equal(turn2.status, 'reused');
       const turn2Payload = writtenChunks.join('');
       assert.ok(!turn2Payload.includes(HANDOFF_START_MARKER));

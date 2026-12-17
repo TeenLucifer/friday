@@ -82,7 +82,7 @@ export function pressComposerBackspace(element: Element): void {
     if (editor.state.doc !== beforeDoc || keyEvent.defaultPrevented) {
       return;
     }
-    const { from, to, empty } = editor.state.selection;
+    const { from, empty } = editor.state.selection;
     if (!empty) {
       editor.commands.deleteSelection();
     } else if (from > 1) {

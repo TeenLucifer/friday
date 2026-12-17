@@ -38,7 +38,7 @@ describe('v2.9.0 target-node ConPTY detection & remote API nodeId passthrough', 
       false,
     );
 
-    // Mac browser connecting to remote Windows node -> MUST enable ConPTY (even before path is known).
+    // Mac browser connecting to remote Windows node -> MUST enable ConPTY even when projectPath is '' or '.' (unbound agent init).
     assert.equal(
       shouldUseWindowsConpty({
         targetPlatform: 'win32',
@@ -47,6 +47,25 @@ describe('v2.9.0 target-node ConPTY detection & remote API nodeId passthrough', 
         browserIsWindows: false,
       }),
       true,
+    );
+    assert.equal(
+      shouldUseWindowsConpty({
+        targetPlatform: 'win32',
+        projectPath: '.',
+        isRemote: true,
+        browserIsWindows: false,
+      }),
+      true,
+    );
+    // Remote POSIX node with empty projectPath -> MUST NOT enable ConPTY even from a Windows browser.
+    assert.equal(
+      shouldUseWindowsConpty({
+        targetPlatform: 'linux',
+        projectPath: '',
+        isRemote: true,
+        browserIsWindows: true,
+      }),
+      false,
     );
     // Mac browser connecting to remote Windows path when platform metadata is absent -> falls back to path check.
     assert.equal(

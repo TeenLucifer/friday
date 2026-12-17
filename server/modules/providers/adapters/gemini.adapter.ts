@@ -7,6 +7,7 @@ import { registerGeminiWorkbenchMcps } from '@/modules/group-chat/index.js';
 import type {
   AgentProviderAdapter,
   HandoffDigestResult,
+  ProviderDefaultsProbeResult,
   ProviderInstallProbe,
   ProviderLaunchContext,
   ProviderLaunchSpec,
@@ -79,6 +80,34 @@ export class GeminiProviderAdapter implements AgentProviderAdapter {
     }
 
     return models;
+  }
+
+  async probeDefaults(options?: ProviderModelProbeOptions): Promise<ProviderDefaultsProbeResult> {
+    const env = options?.env ?? process.env;
+    const homeDir = options?.homeDir ?? os.homedir();
+    const geminiHome = env.GEMINI_CLI_HOME?.trim() || homeDir;
+    const settingsPath = path.join(geminiHome, '.gemini', 'settings.json');
+
+    let defaultModel: string | null = null;
+    try {
+      const stat = fs.statSync(settingsPath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 2 * 1024 * 1024) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+        const modelSection = parsed.model;
+        if (typeof modelSection === 'string') {
+          defaultModel = sanitizeSafeModelId(modelSection);
+        } else if (modelSection && typeof modelSection === 'object' && !Array.isArray(modelSection)) {
+          defaultModel = sanitizeSafeModelId((modelSection as Record<string, unknown>).name);
+        }
+      }
+    } catch {
+      // Missing or unreadable settings.json returns null.
+    }
+
+    return {
+      defaultModel: defaultModel ?? null,
+      defaultReasoningEffort: null,
+    };
   }
 
   syncWorkspaceRulesFile(workspaceDir: string): void {

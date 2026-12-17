@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import Database from 'better-sqlite3';
 
+import { migrateV210ToV300 } from '@/modules/database/migrate-v2-to-v3.js';
 import { runMigrations } from '@/modules/database/migrations.js';
 import { createGroupChatRepository } from '@/modules/database/repositories/group-chat.db.js';
 import { createWorkbenchAgentsRepository } from '@/modules/database/repositories/agents.db.js';
@@ -391,4 +392,39 @@ it('upgrades local, archived, mirrored and replayed employee identities twice wi
     assert.deepEqual(rows.map((x) => JSON.parse(x)), [{ name: '远端总控', isCoordinator: true }, { isCoordinator: false }, { memberRole: 'pm' }]);
     assert.deepEqual(db.pragma('foreign_key_check'), []);
   }
+});
+
+it('idempotently adds model & reasoning_effort columns to replicated_agents and seeds them in migrateV210ToV300', (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  db.exec(INIT_SCHEMA_SQL);
+  db.exec('ALTER TABLE replicated_agents DROP COLUMN model;');
+  db.exec('ALTER TABLE replicated_agents DROP COLUMN reasoning_effort;');
+
+  runMigrations(db);
+  runMigrations(db);
+
+  const migratedCols = (
+    db.prepare('PRAGMA table_info(replicated_agents)').all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  assert.ok(migratedCols.includes('model'), 'runMigrations must idempotently add replicated_agents.model');
+  assert.ok(
+    migratedCols.includes('reasoning_effort'),
+    'runMigrations must idempotently add replicated_agents.reasoning_effort',
+  );
+
+  db.prepare(
+    `INSERT INTO workbench_agents (id, node_id, name, is_coordinator, provider, model, reasoning_effort, session_id, avatar_pokemon_id, exp_tokens, everstone, status)
+     VALUES ('_friday', 'node-seed', '固拉多', 1, 'agy', 'gemini-4-carbon', 'high', 'sess-seed', 383, 500000, 0, 'active')`,
+  ).run();
+  migrateV210ToV300({
+    db,
+    selfPeerId: 'node-seed',
+    selfDisplayName: 'Win-Seed',
+    selfPlatform: 'win32',
+  });
+  const seededRep = db
+    .prepare('SELECT model, reasoning_effort FROM replicated_agents WHERE owner_peer_id = ? AND agent_id = ?')
+    .get('node-seed', '_friday') as { model: string | null; reasoning_effort: string | null } | undefined;
+  assert.deepEqual(seededRep, { model: 'gemini-4-carbon', reasoning_effort: 'high' });
 });

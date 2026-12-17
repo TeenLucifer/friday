@@ -412,22 +412,6 @@ export function buildInlineMentionPlan(
   };
 }
 
-/**
- * Pre-scans `content` against resolved structured `mentionBadges` to identify which
- * structured mentions will render in-place inside the message body and which unmatched
- * mentions should still be displayed in the fallback top strip (e.g. Agent MCP messages).
- */
-export function partitionInlineAndFallbackMentions(
-  content: string,
-  badges: readonly ResolvedStructuredMentionBadge[],
-  context?: ResolveStructuredMentionContext,
-): {
-  inlineMatchedIds: Set<string>;
-  fallbackBadges: ResolvedStructuredMentionBadge[];
-} {
-  return buildInlineMentionPlan(content, badges, context);
-}
-
 function hasClassName(node: HastElementNode, targetClass: string): boolean {
   const raw = node.properties?.className;
   if (Array.isArray(raw)) {

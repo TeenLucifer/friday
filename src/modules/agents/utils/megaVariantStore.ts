@@ -1,0 +1,15 @@
+export {
+  __resetMegaVariantStoreForTests,
+  getMegaVariantKey,
+  getMegaVariantMapSnapshot,
+  MEGA_VARIANT_STORAGE_KEY,
+  resolveActiveAgentMegaForm,
+  resolveActiveAgentMegaFormId,
+  setPreferredMegaVariant,
+  subscribeMegaVariantMap,
+  togglePreferredMegaVariant,
+  useMegaVariantMap,
+  type DualMegaVariant,
+  type MegaResolvableAgent,
+  type MegaVariantMap,
+} from '@/shared/megaVariantStore';

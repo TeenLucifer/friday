@@ -184,7 +184,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
 
   // Register stable Workbench host mount, replay any buffered cold-start cross-page target
   // exactly once (after child KanbanBoard/TeamBoard effects attach their listeners), switch
-  // to the matching tab (`projects` vs `team`), and sync the active node pill.
+  // to the matching tab (`projects` vs `team`), and sync the global machine.
   useEffect(() => {
     const unregister = registerWorkbenchHostMount();
     const pending = consumePendingWorkbenchDetail();
@@ -224,7 +224,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         if (!api.isGroupActive) api.setActive();
       }}
     >
-      {/* Unified 66px GBA top bar: `项目 | 人员` 16px tabs + single-node switcher + 244×40 search + rightmost action portal slot */}
+      {/* Unified 66px GBA top bar: `项目 | 人员` 16px tabs + 244×40 search + rightmost action portal slot */}
       <div
         data-testid="workbench-filter-bar"
         className="flex h-[66px] shrink-0 flex-nowrap items-center justify-between gap-4 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]"
@@ -264,14 +264,6 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             })}
           </div>
 
-          <NodePillSwitcher
-            selectedNodeId={normalizedActiveNodeId}
-            onSelectNode={setActiveNodeId}
-            ariaLabel="节点切换"
-            containerTestId="workbench-node-tabs"
-            testIdPrefix="workbench-node-filter"
-            className="min-w-0 shrink overflow-hidden"
-          />
         </div>
 
         <div className="flex shrink-0 items-center gap-2.5">
@@ -643,6 +635,12 @@ export function QuotaBoardDockTab({ api, containerApi }: IDockviewPanelHeaderPro
 
 /** Dockview content renderer for the wide-screen Coding Agent Quota Board. */
 export function QuotaBoardDockPanel({ api }: IDockviewPanelProps) {
+  // Drop any open credential form when Dockview hides the quota page.
+  const [visible, setVisible] = useState(() => api.isVisible !== false);
+  useEffect(() => {
+    const listener = api.onDidVisibilityChange?.(() => setVisible(api.isVisible));
+    return () => listener?.dispose();
+  }, [api]);
   return (
     <div
       className="h-full w-full overflow-hidden bg-[var(--surface-chat)]"
@@ -651,7 +649,7 @@ export function QuotaBoardDockPanel({ api }: IDockviewPanelProps) {
       }}
     >
       <WorkspaceErrorBoundary showDetails>
-        <QuotaBoardPanel />
+        {visible && <QuotaBoardPanel />}
       </WorkspaceErrorBoundary>
     </div>
   );

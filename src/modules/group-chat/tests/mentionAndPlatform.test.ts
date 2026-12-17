@@ -13,6 +13,11 @@ import {
   parseStructuredMentionId,
   resolveStructuredMentionBadges,
 } from '@/modules/group-chat/structuredMentions';
+import {
+  candidateToMentionAttrs,
+  FRIDAY_MENTION_NODE_NAME,
+  serializeComposerDoc,
+} from '@/modules/group-chat/tiptap/composerDocCodec';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberRecord, GroupMessage } from '@/shared/types';
 
@@ -257,4 +262,156 @@ test('group-chat node key normalization keeps hub distinct from local to prevent
   assert.equal(hubBusyKey, 'hub:proj-1:sess-1');
   assert.equal(localBusyKey, 'local:proj-1:sess-1');
   assert.notEqual(hubBusyKey, localBusyKey);
+});
+
+test('main and project composers keep exact peer and agent IDs in first mention order', () => {
+  setCurrentSelfPeerId('node-A');
+  const members: GroupMemberRecord[] = [
+    { nodeId: 'node-A', agentId: 'qa-A', sessionId: 'sid-1' },
+    { nodeId: 'node-A', agentId: 'qa-a', sessionId: 'sid-2' },
+    { nodeId: 'node-a', agentId: 'qa-A', sessionId: 'sid-3' },
+  ].map(({ nodeId, agentId, sessionId }) => ({
+    memberId: `${nodeId}:${agentId}:${sessionId}`,
+    nodeId, nodeName: nodeId, agentId, taskId: agentId, taskTitle: '测试员',
+    taskStatus: 'in_progress', repos: [], sessionId, provider: 'codex', sessionLabel: null,
+    role: 'member', mentionHandle: '@测试员', alive: true, busy: false, state: 'idle',
+    lastMessageAt: null, messageCount: 0,
+  }));
+  const ids = members.map((m) => `agent:${m.nodeId}:${m.agentId}`);
+  for (const id of ['group', 'project:case']) {
+    const activeChannel: GroupChannelSummary = {
+      id, kind: 'group', title: '测试群',
+      participants: id === 'group' ? [] : members.map((m, i) => ({
+        key: ids[i], kind: 'task', nodeId: m.nodeId, agentId: m.agentId,
+        taskId: m.taskId, sessionId: m.sessionId, label: m.taskTitle,
+      })),
+      createdAt: '2026-12-14T00:00:00.000Z', updatedAt: '2026-12-14T00:00:00.000Z',
+      lastMessageSortKey: null, lastMessagePreview: '', lastMessageAt: null, lastSenderName: null, unreadCount: 0,
+    };
+    const candidates = buildMentionCandidates({ activeChannel, members, unassignedTasks: [] });
+    for (const order of [ids, [...ids].reverse()]) {
+      const content = [...order, ...order].map((target) => {
+        const candidate = candidates.find((c) => c.mentionTarget === target);
+        assert.ok(candidate, `${id} missing ${target}`);
+        return { type: FRIDAY_MENTION_NODE_NAME, attrs: candidateToMentionAttrs(candidate) };
+      });
+      const doc = { type: 'doc', content: [{ type: 'paragraph', content }] };
+      assert.deepEqual(serializeComposerDoc(doc).mentionIds, order);
+    }
+  }
+});
+
+test('resolveBusyChannelByMember prefers authoritative activeChannelId over newer @ in main group and falls back when archived or absent', () => {
+  const now = Date.parse('2026-12-15T16:10:00.000Z');
+  const projectChannelId = 'project:a1d4a500-7b2e-4c91-8a11-000000000003';
+  const projectGroup: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    projectStatus: 'in_progress',
+    participants: [
+      {
+        key: 'agent:local:eng-1',
+        kind: 'task',
+        nodeId: 'local',
+        agentId: 'eng-1',
+        taskId: 'eng-1',
+        sessionId: 'sess-eng1',
+        label: '工程 1 号',
+      },
+    ],
+    createdAt: '2026-12-15T15:00:00.000Z',
+    updatedAt: '2026-12-15T16:05:00.000Z',
+    lastMessageSortKey: '0000000000010:0000:msg-proj',
+    lastMessagePreview: '请修复 v3.5.11',
+    lastMessageAt: '2026-12-15T16:05:00.000Z',
+    lastSenderName: '代欧奇希斯',
+    unreadCount: 0,
+  };
+  const mainGroup: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-15T15:00:00.000Z',
+    updatedAt: '2026-12-15T16:09:30.000Z',
+    lastMessageSortKey: '0000000000020:0000:msg-main',
+    lastMessagePreview: '@工程 1 号 顺便看看总群',
+    lastMessageAt: '2026-12-15T16:09:30.000Z',
+    lastSenderName: '老板',
+    unreadCount: 1,
+  };
+  const laterMainMention: GroupMessage = {
+    msgUid: 'msg-main',
+    sortKey: '0000000000020:0000:msg-main',
+    channelId: 'group',
+    senderType: 'user',
+    senderName: '老板',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: null,
+    taskTitle: null,
+    sessionId: null,
+    provider: null,
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '@工程 1 号 顺便看看总群',
+    artifacts: [],
+    mentions: ['agent:local:eng-1'],
+    needsUserAttention: false,
+    createdAt: '2026-12-15T16:09:30.000Z',
+  };
+  const baseMember: GroupMemberRecord = {
+    memberId: 'local:eng-1:sess-eng1',
+    agentId: 'eng-1',
+    mentionId: 'agent:local:eng-1',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'eng-1',
+    taskTitle: '工程 1 号',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-eng1',
+    provider: 'codex',
+    sessionLabel: '工程 1 号',
+    role: 'member',
+    mentionHandle: '@工程 1 号',
+    alive: true,
+    busy: true,
+    activeChannelId: projectChannelId,
+    state: 'running',
+    lastMessageAt: null,
+    messageCount: 1,
+  };
+
+  // Authoritative activeChannelId stays anchored to project group despite newer @ in main group.
+  const anchored = resolveBusyChannelByMember(
+    [mainGroup, projectGroup],
+    [baseMember],
+    { group: [laterMainMention] },
+    now,
+  );
+  assert.equal(anchored.get(getMemberBusyKey(baseMember)), projectChannelId);
+
+  // Archived activeChannelId is ignored and falls back to timestamp heuristic (`group`).
+  const archivedProject: GroupChannelSummary = { ...projectGroup, projectStatus: 'archived' };
+  const fromArchived = resolveBusyChannelByMember(
+    [mainGroup, archivedProject],
+    [baseMember],
+    { group: [laterMainMention] },
+    now,
+  );
+  assert.equal(fromArchived.get(getMemberBusyKey(baseMember)), 'group');
+
+  // Absent activeChannelId preserves existing timestamp heuristic (`group`).
+  const withoutExplicit = resolveBusyChannelByMember(
+    [mainGroup, projectGroup],
+    [{ ...baseMember, activeChannelId: null }],
+    { group: [laterMainMention] },
+    now,
+  );
+  assert.equal(withoutExplicit.get(getMemberBusyKey(baseMember)), 'group');
 });

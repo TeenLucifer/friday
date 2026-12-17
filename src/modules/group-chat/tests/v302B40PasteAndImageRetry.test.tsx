@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { createRef } from 'react';
 
+import { createRef } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 
-import { EMPTY_AGENT_AVATAR_INDEX } from '@/modules/group-chat/agentAvatarIndex';
 import {
   CHAT_IMAGE_MAX_BYTES,
   clearAssetImageUrlCache,

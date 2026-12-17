@@ -395,10 +395,10 @@ test('SidebarAgentsPanel and TeamBoard display 0-member online nodes with 暂无
   assert.equal(screen.getByTestId('agents-dept-empty-node-linux').textContent, '暂无成员');
   assert.equal(screen.getByTestId('team-dept-empty-node-linux').textContent, '暂无成员');
 
-  // Clicking terminal on Win agent uses node-win's snapshot repos (`win-repo`), not local repos.
+  // Clicking terminal on Win agent uses the remote personal directory even when launchCwd still names a repo.
   fireEvent.click(screen.getByTestId('team-card-terminal-win-1'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
-  assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'win-repo');
+  assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'D:/workbench/agents/win-1');
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[3], 'node-win');
 
   // Filter TeamBoard to node-win, then take node-win offline -> deptFilter resets to 'all' and local dept reappears.

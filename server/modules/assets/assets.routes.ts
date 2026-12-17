@@ -71,7 +71,7 @@ const attachmentUpload = multer({
 });
 
 /**
- * Stores chat image attachments in the global `~/.cloudcli/assets` folder and
+ * Stores chat image attachments in the assets directory (default `~/.friday/assets`) and
  * returns their absolute paths for use in provider prompts and chat history.
  */
 router.post('/images', createAssetUploadMiddleware(upload.array('images', IMAGE_UPLOAD_LIMITS.files), {

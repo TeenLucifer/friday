@@ -1,3 +1,4 @@
+export { encodeClaudeProjectDirName, resolveClaudeProjectDirs } from './services/claude-project-dirs.js';
 export { sessionSynchronizerService } from './services/session-synchronizer.service.js';
 export { sessionsService } from './services/sessions.service.js';
 
@@ -40,6 +41,7 @@ export {
   type HandoffDigestExtractorFn,
   type HandoffDigestResult,
   type ProviderBusyProbeResult,
+  type ProviderDefaultsProbeResult,
   type ProviderDispatchProfile,
   type ProviderInstallProbe,
   type ProviderLaunchContext,

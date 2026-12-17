@@ -205,6 +205,7 @@ type AgentIdentitySnapshot = {
   provider?: string | null;
   sessionId?: string | null;
   name?: string | null;
+  workspaceDir?: string | null;
   previousSessionId?: string | null;
 };
 
@@ -229,10 +230,17 @@ function readProjectNodeId(project: Project | null | undefined): string | undefi
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
+function isPlaceholderCwd(cwd: string | null | undefined): boolean {
+  const trimmed = cwd?.trim() ?? '';
+  return !trimmed || trimmed === '.' || trimmed === './';
+}
+
 /**
  * Resolves a node-safe Project target for a companion terminal tab.
  * Remote nodes MUST NEVER inherit the local Mac `selectedProject` path (which causes `Invalid project path` on Linux/Win);
  * instead they resolve their own `workbenchRoot` or fall back to `.` for the remote server to resolve safely.
+ * Any synthesized/fallback target (i.e. when no explicit real `cwd` was supplied) is flagged with
+ * `isFallbackProject: true` so agent WS `init` sends `projectPath: ''` rather than a guessed root.
  */
 export function buildFallbackProject(
   nodeId: string,
@@ -245,7 +253,7 @@ export function buildFallbackProject(
 ): Project {
   const normalizedNode = normalizePeerId(nodeId, selfPeerId);
   const trimmedCwd = cwd?.trim();
-  if (trimmedCwd) {
+  if (trimmedCwd && !isPlaceholderCwd(trimmedCwd)) {
     const leaf = trimmedCwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop() || 'Shell';
     return {
       projectId: `companion:${normalizedNode}:${trimmedCwd}`,
@@ -257,26 +265,26 @@ export function buildFallbackProject(
     };
   }
   if (resolvedNodeProject) {
-    return resolvedNodeProject;
+    return { ...resolvedNodeProject, isFallbackProject: true };
   }
   const nodeMatchedProject = projects.find((candidate) => {
     const candidateNode = readProjectNodeId(candidate);
     return Boolean(candidateNode && normalizePeerId(candidateNode, selfPeerId) === normalizedNode);
   });
   if (nodeMatchedProject) {
-    return nodeMatchedProject;
+    return { ...nodeMatchedProject, isFallbackProject: true };
   }
   if (isLocalNode(normalizedNode, selfPeerId)) {
     const selectedNode = readProjectNodeId(selectedProject);
     if (selectedProject && (!selectedNode || isLocalNode(selectedNode, selfPeerId))) {
-      return selectedProject;
+      return { ...selectedProject, isFallbackProject: true };
     }
     const localFallback = projects.find((candidate) => {
       const candidateNode = readProjectNodeId(candidate);
       return !candidateNode || isLocalNode(candidateNode, selfPeerId);
     });
     if (localFallback) {
-      return localFallback;
+      return { ...localFallback, isFallbackProject: true };
     }
   }
   return {
@@ -286,6 +294,7 @@ export function buildFallbackProject(
     path: '.',
     fullPath: '.',
     nodeId: normalizedNode,
+    isFallbackProject: true,
   };
 }
 
@@ -618,7 +627,6 @@ function CompanionTerminalDockHost({
 
       if (targetTab.agentId && previousSessionId !== cleanSessionId) {
         const boundAgentId = targetTab.agentId;
-        const boundCwd = targetTab.cwd;
         const targetNodeId = normalizePeerId(targetTab.nodeId, selfPeerId);
         recordConfirmedAgentTransition({
           nodeId: targetNodeId,
@@ -634,7 +642,6 @@ function CompanionTerminalDockHost({
             {
               sessionId: cleanSessionId,
               provider: supportedProvider,
-              ...(boundCwd ? { launchCwd: boundCwd } : {}),
             },
             isRemoteNode(targetNodeId, selfPeerId) ? targetNodeId : undefined,
           )
@@ -731,20 +738,27 @@ function CompanionTerminalDockHost({
       const id = isPlainShell
         ? `shell:${normalizedNode}:${terminalId}`
         : `agent:${normalizedNode}:${resolvedAgentId || 'session'}:${trimmedSessionId || terminalId}`;
-      const resolvedNodeProj = !detail.project && !detail.cwd?.trim()
+      const explicitDetailCwd = !isPlaceholderCwd(detail.cwd) ? detail.cwd!.trim() : undefined;
+      const liveAgentCwd = !isPlainShell && !explicitDetailCwd && !isPlaceholderCwd(matchedLiveAgent?.workspaceDir)
+        ? matchedLiveAgent!.workspaceDir!.trim()
+        : undefined;
+      const effectiveCwd = explicitDetailCwd ?? liveAgentCwd;
+      const useDetailProject = Boolean(detail.project && (!detail.project.isFallbackProject || !effectiveCwd));
+      const resolvedNodeProj = !useDetailProject && !effectiveCwd
         ? resolveNodeProject?.(normalizedNode) ?? null
         : null;
       const project =
-        detail.project
-        ?? buildFallbackProject(
-          normalizedNode,
-          detail.cwd,
-          detail.label,
-          selectedProject,
-          projects,
-          selfPeerId,
-          resolvedNodeProj,
-        );
+        useDetailProject && detail.project
+          ? detail.project
+          : buildFallbackProject(
+              normalizedNode,
+              effectiveCwd,
+              detail.label,
+              selectedProject,
+              projects,
+              selfPeerId,
+              resolvedNodeProj,
+            );
       const nodeInfo = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalizedNode);
       const defaultShellLabel = nodeInfo && !nodeInfo.isLocal
         ? `Shell · ${nodeInfo.displayName}`
@@ -796,7 +810,7 @@ function CompanionTerminalDockHost({
         provider: detail.provider,
         taskId: detail.taskId,
         agentId: resolvedAgentId,
-        cwd: detail.cwd?.trim() || undefined,
+        cwd: effectiveCwd,
         avatarPokemonId: resolvedAvatarId ?? null,
         label,
         autoFocus: Boolean(detail.focus),
@@ -1110,6 +1124,7 @@ function CompanionTerminalDockHost({
           provider: typeof rec.provider === 'string' ? rec.provider : null,
           sessionId: rec.sessionId === null ? null : typeof rec.sessionId === 'string' ? rec.sessionId : undefined,
           name: typeof rec.name === 'string' ? rec.name : null,
+          workspaceDir: typeof rec.workspaceDir === 'string' && rec.workspaceDir.trim() ? rec.workspaceDir.trim() : null,
         });
       }
       return list;

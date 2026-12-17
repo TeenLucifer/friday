@@ -444,8 +444,8 @@ test('handleShellConnection detects external AGY lock both pre-spawn and at runt
 test('/api/tasks/:taskId/dispatch external HTTP endpoints are decommissioned and return 410 Gone across all methods', async () => {
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cloudcli-dispatch-gone-'));
   const tokenFile = path.join(tempRoot, 'local-dispatch-token');
-  const prevTokenPath = process.env.CLOUDCLI_DISPATCH_TOKEN_PATH;
-  process.env.CLOUDCLI_DISPATCH_TOKEN_PATH = tokenFile;
+  const prevTokenPath = process.env.FRIDAY_DISPATCH_TOKEN_PATH;
+  process.env.FRIDAY_DISPATCH_TOKEN_PATH = tokenFile;
 
   const app = express();
   app.use(express.json());
@@ -513,9 +513,9 @@ test('/api/tasks/:taskId/dispatch external HTTP endpoints are decommissioned and
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevTokenPath === undefined) {
-      delete process.env.CLOUDCLI_DISPATCH_TOKEN_PATH;
+      delete process.env.FRIDAY_DISPATCH_TOKEN_PATH;
     } else {
-      process.env.CLOUDCLI_DISPATCH_TOKEN_PATH = prevTokenPath;
+      process.env.FRIDAY_DISPATCH_TOKEN_PATH = prevTokenPath;
     }
     await fs.rm(tempRoot, { recursive: true, force: true });
   }

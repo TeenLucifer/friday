@@ -461,8 +461,9 @@ describe('v3.3.0 Track B: switch-provider state machine, CR-4/CR-8 guards, CR-10
       // Backward compatibility: `wakeForHandoff: false` still does NOT dispatch any background turn.
       const oldClaude = process.env.CLAUDE_CONFIG_DIR;
       process.env.CLAUDE_CONFIG_DIR = root;
-      await fs.mkdir(path.join(root, 'projects'), { recursive: true });
-      await fs.copyFile(silentSource, path.join(root, 'projects', 'sess-new-gemini.jsonl'));
+      const bucket = path.join(root, 'projects', freshResult.agent.workspaceDir.replace(/[^a-zA-Z0-9]/g, '-'));
+      await fs.mkdir(bucket, { recursive: true });
+      await fs.copyFile(silentSource, path.join(bucket, 'sess-new-gemini.jsonl'));
       const coldResult = await service.switchAgentProvider('eng-silent-fresh', {
         targetProvider: 'codex',
         generateHandoff: false,

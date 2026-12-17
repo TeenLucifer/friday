@@ -310,6 +310,8 @@ CREATE TABLE IF NOT EXISTS agent_session_history (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_session_history_agent
     ON agent_session_history(agent_id, ended_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_session_history_native
+    ON agent_session_history(node_id, provider, session_id, agent_id);
 
 CREATE TABLE IF NOT EXISTS workbench_project_members (
     project_node_id TEXT NOT NULL DEFAULT '',
@@ -430,6 +432,8 @@ CREATE TABLE IF NOT EXISTS replicated_agents (
     status TEXT NOT NULL DEFAULT 'active',
     bound_session_id TEXT,
     provider TEXT NOT NULL DEFAULT 'agy',
+    model TEXT,
+    reasoning_effort TEXT,
     rev INTEGER NOT NULL DEFAULT 1,
     deleted_at TEXT,
     updated_hlc TEXT NOT NULL DEFAULT '',

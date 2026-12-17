@@ -308,7 +308,7 @@ export type CreatePiSessionBusyReaderOptions = {
 
 /**
  * Builds a cached 0ms reader for Pi's `friday-pi-bridge.ts` runtime status files
- * (`~/.cloudcli/runtime-status/pi-<pid>.json`), mirroring Claude Code's session liveness probe.
+ * (`~/.friday/runtime-status/pi-<pid>.json`), mirroring Claude Code's session liveness probe.
  */
 export function createPiSessionBusyReader(
   options?: CreatePiSessionBusyReaderOptions,

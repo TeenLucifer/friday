@@ -87,27 +87,62 @@ export async function probeAvailableProviders(
     const settled = await Promise.allSettled(
       targetAdapters.map(async (adapter): Promise<ProviderInstallProbe> => {
         const probe = await adapter.probeInstalled(options.env, options.platform);
+        const probeOptions = {
+          binaryPath: probe.binaryPath,
+          env: options.env,
+          platform: options.platform,
+          homeDir: options.homeDir,
+        };
+
+        let models: ProviderModelOption[];
         if (probe.models !== undefined) {
-          return probe;
-        }
-        if (!probe.installed || !probe.supportsManagedAgent || typeof adapter.probeModels !== 'function') {
-          return { ...probe, models: [] };
-        }
-        let models: ProviderModelOption[] = [];
-        try {
-          const discovered = await adapter.probeModels({
-            binaryPath: probe.binaryPath,
-            env: options.env,
-            platform: options.platform,
-            homeDir: options.homeDir,
-          });
-          if (Array.isArray(discovered)) {
-            models = discovered;
-          }
-        } catch {
+          models = probe.models;
+        } else if (!probe.installed || !probe.supportsManagedAgent || typeof adapter.probeModels !== 'function') {
           models = [];
+        } else {
+          models = [];
+          try {
+            const discovered = await adapter.probeModels(probeOptions);
+            if (Array.isArray(discovered)) {
+              models = discovered;
+            }
+          } catch {
+            models = [];
+          }
         }
-        return { ...probe, models };
+
+        let defaultModel: string | null = probe.defaultModel ?? null;
+        let defaultReasoningEffort: string | null = probe.defaultReasoningEffort ?? null;
+        const hasPrepopulatedDefaults =
+          probe.defaultModel !== undefined || probe.defaultReasoningEffort !== undefined;
+
+        if (
+          !hasPrepopulatedDefaults
+          && probe.installed
+          && probe.supportsManagedAgent
+          && typeof adapter.probeDefaults === 'function'
+        ) {
+          try {
+            const discoveredDefaults = await adapter.probeDefaults({
+              ...probeOptions,
+              discoveredModels: models,
+            });
+            if (discoveredDefaults && typeof discoveredDefaults === 'object') {
+              defaultModel = discoveredDefaults.defaultModel ?? null;
+              defaultReasoningEffort = discoveredDefaults.defaultReasoningEffort ?? null;
+            }
+          } catch {
+            defaultModel = null;
+            defaultReasoningEffort = null;
+          }
+        }
+
+        return {
+          ...probe,
+          models,
+          defaultModel,
+          defaultReasoningEffort,
+        };
       }),
     );
     const providers: ProviderInstallProbe[] = settled.map((result, idx) => {
@@ -125,6 +160,8 @@ export async function probeAvailableProviders(
         version: null,
         supportsManagedAgent: false,
         models: [],
+        defaultModel: null,
+        defaultReasoningEffort: null,
         diagnostics: `探测 ${cliLabel} 失败`,
       };
     });

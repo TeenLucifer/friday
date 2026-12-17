@@ -444,7 +444,6 @@ describe('FRIDAY v3.4.5 Track 2 (#3 Companion Unification, #5 Sync ResizeObserve
         {
           sessionId: 'cold-bound-sess-42',
           provider: 'codex',
-          launchCwd: '/Users/wangjintao/workbench/friday',
         },
         undefined,
       );

@@ -18,6 +18,7 @@ import type {
   ReadClaudeSessionBusyFn,
   ReadPiSessionBusyFn,
 } from '@/modules/websocket/services/provider-busy-probe.js';
+import { isExecutableFile } from '@/shared/cli-paths.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import { parseIncomingJsonObject } from '@/shared/utils.js';
 
@@ -44,6 +45,8 @@ export type ShellIncomingMessage = {
 
 /** Server-internal launch options that MUST NEVER be accepted from external WS payloads. */
 export type ShellBuildInternalOptions = {
+  /** Set only by the PTY pool for a named agent. Codex otherwise prompts to reuse its historical directory. */
+  agentWorkspace?: boolean;
   /** Per-agent Claude Code `--mcp-config` path carrying signed `X-Friday-Actor-Token`. */
   claudeMcpConfigPath?: string;
   /** Server-materialized Pi `-e <extPath>` extension script path. */
@@ -108,7 +111,6 @@ export type ShellWebSocketDependencies = {
     provider?: string | null;
     sessionId?: string | null;
     workspaceDir?: string | null;
-    launchCwd?: string | null;
     isCoordinator?: boolean;
     model?: string | null;
     reasoningEffort?: string | null;
@@ -136,12 +138,16 @@ export type ShellWebSocketDependencies = {
   };
   /** Reads Claude Code's real-time session busy state from `~/.claude/sessions/` (overrideable in tests). */
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
-  /** Reads Pi's real-time session busy state from `~/.cloudcli/runtime-status/pi-<pid>.json` (overrideable in tests). */
+  /** Reads Pi's real-time session busy state from `~/.friday/runtime-status/pi-<pid>.json` (overrideable in tests). */
   readPiSessionBusy?: ReadPiSessionBusyFn;
   /** Resolves shell executable and login arguments for plain interactive terminals (overrideable in tests). */
   resolvePlainShellLaunch?: () => PlainShellLaunch;
   /** Pre-trusts a Claude workspace directory in `~/.claude.json` (overrideable in tests). */
   ensureClaudeProjectTrusted?: (cwd: string) => boolean;
+  /** Pre-trusts a Codex workspace directory in `~/.codex/config.toml` (overrideable in tests). */
+  ensureCodexProjectTrusted?: (cwd: string) => boolean;
+  /** Override `$CODEX_HOME` directory for Codex trust pre-write (overrideable in tests). */
+  codexHome?: string;
   /** Verifies that `~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl` exists before `--resume` (overrideable in tests). */
   hasClaudeSessionTranscript?: (cwd: string, sessionId: string) => boolean;
   /** Override `~/.claude` config directory for Claude transcript & drift tracking (overrideable in tests). */
@@ -154,15 +160,6 @@ export type ShellWebSocketDependencies = {
   sessionDiscoveryHomeDir?: string;
   /** Override environment for OpenCode/Gemini session discovery trackers (overrideable in tests). */
   sessionDiscoveryEnv?: NodeJS.ProcessEnv;
-  /**
-   * Resolves persisted local agent directories (`launchCwd`, `workspaceDir`) for
-   * a `(provider, sessionIds)` pair when cold-starting with a stale/moved `projectPath`
-   * (overrideable in tests).
-   */
-  resolveAgentFallbackDirectories?: (
-    provider: string,
-    sessionIds: string[],
-  ) => Array<string | null | undefined>;
 };
 
 export type ShellLaunch = {
@@ -350,17 +347,6 @@ export function shouldAutoOpenUrlFromOutput(value: string): boolean {
     normalizedOutput.includes('press enter to open') ||
     normalizedOutput.includes('open_url:')
   );
-}
-
-function isExecutableFile(filePath: string): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return false;
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function isExistingRegularFile(filePath: string): boolean {
@@ -714,7 +700,8 @@ export function buildShellCommand(
       os.platform() === 'win32'
         ? "tui.terminal_title=['session-id']"
         : 'tui.terminal_title=["session-id"]';
-    const identityFlag = ` -c ${quoteShellArgument(titleConfig)}`;
+    const directoryFlag = internalOptions?.agentWorkspace ? ` -C ${quoteShellArgument(projectPath)}` : '';
+    const identityFlag = `${directoryFlag} -c ${quoteShellArgument(titleConfig)}`;
     const bypassFlag = readBoolean(message.bypassPermissions)
       ? ' --dangerously-bypass-approvals-and-sandbox'
       : '';

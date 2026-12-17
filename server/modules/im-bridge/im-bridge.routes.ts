@@ -3,13 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 
 import type { FeishuBridgeMode } from '@/modules/database/index.js';
 import type { ImBridgeService } from '@/modules/im-bridge/im-bridge.service.js';
-import { AppError, asyncHandler } from '@/shared/utils.js';
-
-function readBody(req: Request): Record<string, unknown> {
-  return typeof req.body === 'object' && req.body !== null
-    ? (req.body as Record<string, unknown>)
-    : {};
-}
+import { AppError, asyncHandler, readBody } from '@/shared/utils.js';
 
 function parseMode(raw: unknown): FeishuBridgeMode | undefined {
   if (raw === 'lark-cli' || raw === 'sdk') return raw;

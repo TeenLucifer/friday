@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 
 import { WebSocket } from 'ws';
 
@@ -50,7 +50,7 @@ async function waitForMessage(
     if (matched) return matched;
     await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error(`Timed out waiting for message. Received: ${JSON.stringify(ws.messages)}`);
+  throw new Error(`Timed out waiting for message. Received: ${JSON.stringify(ws.messages, (key, value) => key === 'content' ? undefined : value)}`);
 }
 
 test('real Neovim E2E: bidirectional jump, CursorMoved, edit->u->redo->:w BufModifiedSet, dirty buffer switch, CJK+space path, out-of-root drop, vim fallback, and exit', async (t) => {
@@ -284,4 +284,300 @@ test('real Neovim E2E: bidirectional jump, CursorMoved, edit->u->redo->:w BufMod
     }
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
+});
+
+async function withTestEditor(
+  t: TestContext,
+  run: (ctx: {
+    ws: ReturnType<typeof createFakeWs>;
+    bridge: EditorSyncBridge;
+    syncSessionId: string;
+    rpc: NvimRpcClient;
+    a: string;
+    b: string;
+  }) => Promise<void>,
+  initArgs: string[] = [],
+) {
+  if (!hasRealNvim()) return t.skip('nvim binary not available in test environment');
+
+  // The workspace policy forbids os.tmpdir() on Windows and Linux.
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(process.cwd(), '.friday-block-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const a = path.join(root, 'A.md');
+  const b = path.join(root, '中文 B.md');
+  fs.writeFileSync(a, 'one\ntwo\n');
+  fs.writeFileSync(b, 'other\n');
+  const syncSessionId = `block_${process.pid}_${Date.now()}`;
+  const service = createEditorSyncService({ workbenchRoot: root });
+  const { ipcAddress, supportsLivePreview } = await service.prepareSession({ syncSessionId, filePath: a });
+  assert.equal(supportsLivePreview, true);
+  assert.ok(ipcAddress);
+  const proc = spawn('nvim', ['--headless', '-u', 'NONE', '-i', 'NONE', '-n', ...initArgs, '--listen', ipcAddress, a],
+    { cwd: root, stdio: 'ignore' });
+  const bridge = new EditorSyncBridge({ service });
+  const ws = createFakeWs();
+  let driver: NvimRpcClient | undefined;
+  try {
+    handleEditorSyncWebSocketConnection(ws as never, bridge);
+    ws.emit('message', JSON.stringify({ type: 'attach', syncSessionId }));
+    await waitForMessage(ws, (m) => m.type === 'status' && m.state === 'connected');
+    const rpc = await NvimRpcClient.connect(ipcAddress, {
+      onNotification: () => undefined, onClose: () => undefined,
+    });
+    driver = rpc;
+    await run({ ws, bridge, syncSessionId, rpc, a, b });
+  } finally {
+    ws.emit('close');
+    bridge.disposeAll();
+    driver?.notify('nvim_command', ['qa!']);
+    if (proc.exitCode === null && proc.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => proc.kill(), 1500);
+        proc.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    driver?.close();
+  }
+}
+
+test('Neovim waiting for a key preserves the dirty window, even if blocking starts after the mode probe', async (t) => {
+  await withTestEditor(t, async ({ ws, bridge, syncSessionId, rpc, a, b }) => {
+    const sendJump = (filePath: string, rev: string) =>
+      ws.emit('message', JSON.stringify({ type: 'jump', filePath, rev, line: 0 }));
+    const input = async (keys: string, blocking: boolean) => {
+      await rpc.request('nvim_input', [keys]);
+      for (let i = 0; i < 100; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const mode = await rpc.request('nvim_get_mode') as { mode: string; blocking: boolean };
+        if (mode.blocking === blocking && mode.mode === (keys.startsWith('<Esc>') ? 'n' : 'v')) return;
+      }
+      assert.fail('test Neovim did not reach expected mode');
+    };
+    await rpc.request('nvim_exec_lua', [
+      "vim.api.nvim_buf_set_lines(0,0,1,false,{'draft'}); vim.api.nvim_win_set_cursor(0,{2,0})", [],
+    ]);
+    await waitForMessage(ws, (m) => m.type === 'cursor' && m.modified && m.line === 2);
+    await input('v', false);
+    sendJump(a, 'visual');
+    await waitForMessage(ws, (m) => m.type === 'jumped' && m.rev === 'visual');
+    await input('g', true);
+
+    let race = false;
+    let luaSent = 0;
+    const request = NvimRpcClient.prototype.request;
+    t.mock.method(NvimRpcClient.prototype, 'request', async function (this: NvimRpcClient, method: string, params?: unknown[], timeout?: number) {
+      if (this !== rpc && method === 'nvim_exec_lua') luaSent++;
+      const result = await request.call(this, method, params, timeout);
+      if (this !== rpc && method === 'nvim_get_mode' && race) {
+        race = false;
+        await input('vg', true);
+      }
+      return result;
+    });
+    for (const rev of ['already-blocked', 'race']) {
+      race = rev === 'race';
+      sendJump(b, rev);
+      const error = await waitForMessage(ws, (m) => m.type === 'error' && m.rev === rev);
+      assert.equal(error.type, 'error');
+      assert.equal(error.code, 'JUMP_BLOCKED');
+      assert.match(error.message, /Esc/);
+      assert.equal(error.filePath, a);
+      assert.equal(error.line, 2);
+      assert.equal(error.modified, true);
+      assert.equal(luaSent, rev === 'race' ? 1 : 0);
+      assert.equal((await rpc.request('nvim_get_mode') as { blocking: boolean }).blocking, true);
+      ws.messages.length = 0;
+      await input('<Esc><Esc>', false);
+      // An RPC on the original channel drains any previously queued Lua.
+      await bridge.refresh(syncSessionId, a);
+      if (rev === 'race') {
+        await waitForMessage(ws, (m) => m.type === 'cursor' && m.filePath === a && m.modified);
+      }
+      assert.equal(await rpc.request('nvim_eval', ['expand("%:t")']), 'A.md');
+      assert.equal(await rpc.request('nvim_eval', ['&modified']), 1);
+      assert.equal(await rpc.request('nvim_eval', ['getline(1)']), 'draft');
+      assert.equal(ws.messages.some((m) => m.type === 'cursor' && m.filePath === b), false);
+      luaSent = 0;
+    }
+    // A request that expired in the WS queue must not execute even after Esc.
+    const stale = await bridge.jump(syncSessionId, { filePath: b, line: 1, receivedAt: Date.now() - 10_000 });
+    assert.ok(!stale.ok && stale.code === 'JUMP_BLOCKED');
+    assert.equal(luaSent, 0);
+    sendJump(b, 'retry');
+    await waitForMessage(ws, (m) => m.type === 'jumped' && m.rev === 'retry');
+    sendJump(a, 'return');
+    await waitForMessage(ws, (m) => m.type === 'jumped' && m.rev === 'return');
+    assert.equal(await rpc.request('nvim_eval', ['getline(1)']), 'draft');
+    assert.equal(fs.readFileSync(a, 'utf8'), 'one\ntwo\n');
+    assert.equal(fs.readFileSync(b, 'utf8'), 'other\n');
+    assert.equal(ws.messages.some((m) => m.type === 'status' && m.state === 'disconnected'), false);
+  });
+});
+
+// Hide the optional event even on older installations. All edits and events still
+// run in the real headless editor, including undo and redo with no cursor movement.
+test('Neovim without BufModifiedSet attaches and reports dirty transitions and saves', async (t) => {
+  const mask = `
+    local exists = vim.fn.exists
+    vim.fn.exists = function(key)
+      if key == '##BufModifiedSet' then return 0 end
+      return exists(key)
+    end
+    local create = vim.api.nvim_create_autocmd
+    vim.api.nvim_create_autocmd = function(events, opts)
+      if events == 'BufModifiedSet' or (type(events) == 'table' and vim.tbl_contains(events, 'BufModifiedSet')) then
+        error('Invalid event: BufModifiedSet')
+      end
+      return create(events, opts)
+    end
+  `;
+  await withTestEditor(t, async ({ ws, rpc, a }) => {
+    for (const [keys, modified] of [['rX', true], ['u', false], ['<C-r>', true]] as const) {
+      ws.messages.length = 0;
+      await rpc.request('nvim_input', [keys]);
+      await waitForMessage(ws, (m) => m.type === 'modified' && m.filePath === a && m.modified === modified);
+      assert.equal(ws.messages.some((m) => m.type === 'saved'), false);
+    }
+    ws.messages.length = 0;
+    await rpc.request('nvim_command', ['write']);
+    await waitForMessage(ws, (m) => m.type === 'saved' && m.filePath === a && !m.modified);
+    assert.match(fs.readFileSync(a, 'utf8'), /^Xne/);
+    ws.messages.length = 0;
+    await rpc.request('nvim_input', ['it']);
+    await waitForMessage(ws, (m) => m.type === 'modified' && m.filePath === a && m.modified);
+    await rpc.request('nvim_input', ['ext<Esc>']);
+    await waitForMessage(ws, (m) => m.type === 'cursor' && m.filePath === a && m.modified);
+    await rpc.request('nvim_command', ['setlocal nomodified']);
+    await waitForMessage(ws, (m) => m.type === 'modified' && m.filePath === a && !m.modified);
+    assert.deepEqual(ws.messages.filter((m) => m.type === 'modified').map((m) => m.modified), [true, false]);
+    assert.equal(ws.messages.some((m) => m.type === 'saved' || (m.type === 'status' && m.state === 'disconnected')), false);
+  }, ['--cmd', 'lua ' + mask.replace(/\s+/g, ' ')]);
+});
+
+function subscribe(ws: ReturnType<typeof createFakeWs>, subscriptionId: string, filePath: string) {
+  ws.emit('message', JSON.stringify({ type: 'preview-subscribe', subscriptionId, filePath }));
+}
+
+function unsubscribe(ws: ReturnType<typeof createFakeWs>, subscriptionId: string) {
+  ws.emit('message', JSON.stringify({ type: 'preview-unsubscribe', subscriptionId }));
+}
+
+test('Markdown preview is targeted, debounced, read-only and follows dirty state and disk refresh', async (t) => {
+  await withTestEditor(t, async ({ ws, rpc, a, b, syncSessionId, bridge }) => {
+    const other = createFakeWs();
+    handleEditorSyncWebSocketConnection(other as never, bridge);
+    other.emit('message', JSON.stringify({ type: 'attach', syncSessionId }));
+    await waitForMessage(other, (m) => m.type === 'status' && m.state === 'connected');
+    const edit = (text: string) => rpc.request('nvim_buf_set_lines', [0, 0, -1, true, [text]]);
+    await edit('草稿');
+    subscribe(ws, 'first', a);
+    const first = await waitForMessage(ws, (m) => m.type === 'preview');
+    assert.equal(first.type, 'preview');
+    assert.equal(first.filePath, a);
+    assert.equal(first.subscriptionId, 'first');
+    assert.equal(first.content, '草稿');
+    assert.equal(first.modified, true);
+    assert.ok(Number.isSafeInteger(first.changedtick));
+    ws.messages.length = 0;
+    for (const text of ['# 草稿1', '# 草稿2', '# 内容 😀']) {
+      await edit(text);
+      await new Promise((resolve) => setTimeout(resolve, 55));
+    }
+    assert.equal(ws.messages.some((m) => m.type === 'preview'), false);
+    const final = await waitForMessage(ws, (m) => m.type === 'preview');
+    assert.equal(final.type, 'preview');
+    assert.equal(final.content, '# 内容 😀');
+    assert.ok(final.changedtick > first.changedtick);
+    assert.equal(ws.messages.filter((m) => m.type === 'preview').length, 1);
+    assert.equal(other.messages.some((m) => m.type === 'preview'), false);
+    assert.equal(fs.readFileSync(a, 'utf8'), 'one\ntwo\n');
+    const position = await rpc.request('nvim_win_get_cursor', [0]);
+    fs.writeFileSync(a + '.new', 'outside replacement\n');
+    fs.renameSync(a + '.new', a);
+    assert.equal(await bridge.refresh(syncSessionId, a), false);
+    subscribe(other, 'first', a);
+    await waitForMessage(other, (m) => m.type === 'preview' && m.content === '# 内容 😀' && m.modified);
+    assert.deepEqual(await rpc.request('nvim_win_get_cursor', [0]), position);
+    unsubscribe(ws, 'first');
+    ws.messages.length = 0;
+    await rpc.request('nvim_command', ['write!']);
+    await waitForMessage(other, (m) => m.type === 'preview' && !m.modified && m.content === '# 内容 😀');
+    fs.writeFileSync(a + '.new', 'reloaded\ntext\n');
+    fs.renameSync(a + '.new', a);
+    assert.equal(await bridge.refresh(syncSessionId, a), true);
+    await waitForMessage(other, (m) => m.type === 'preview' && !m.modified && m.content === 'reloaded\ntext');
+    assert.equal(ws.messages.some((m) => m.type === 'preview'), false);
+    await edit('never send after switching buffers');
+    ws.emit('message', JSON.stringify({ type: 'jump', rev: 42, filePath: b }));
+    await waitForMessage(ws, (m) => m.type === 'jumped' && m.rev === 42);
+    await waitForMessage(other, (m) => m.type === 'preview-error' && m.code === 'PREVIEW_NOT_CURRENT');
+    await edit('other buffer');
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    assert.equal(other.messages.some((m) => m.type === 'preview' && m.content.includes('buffer')), false);
+    other.emit('close');
+  });
+});
+
+test('Markdown preview enforces identity, UTF-8 byte cap and subscription lifetime', async (t) => {
+  await withTestEditor(t, async ({ ws, rpc, a, b }) => {
+    const error = (id: string, code: string) => waitForMessage(ws,
+      (m) => m.type === 'preview-error' && m.subscriptionId === id && m.code === code);
+    subscribe(ws, 'non-md', a + 'x');
+    await error('non-md', 'PREVIEW_INVALID_PATH');
+    subscribe(ws, 'outside', path.join(path.dirname(a), '..', 'other.md'));
+    await error('outside', 'PREVIEW_INVALID_PATH');
+    subscribe(ws, 'other', b);
+    await error('other', 'PREVIEW_NOT_CURRENT');
+    assert.equal(ws.messages.some((m) => m.type === 'preview'), false);
+    const write = (bytes: number) => rpc.request('nvim_exec_lua', [
+      "vim.api.nvim_buf_set_lines(0,0,-1,true,{string.rep('a',...) .. '中'})", [bytes - 3],
+    ]);
+    await write(1024 * 1024 + 1);
+    subscribe(ws, 'old', a);
+    subscribe(ws, 'new', a);
+    unsubscribe(ws, 'old');
+    const large = await error('new', 'PREVIEW_TOO_LARGE');
+    assert.ok(large.type === 'preview-error' && Number.isSafeInteger(large.changedtick));
+    assert.equal(ws.messages.some((m) => 'subscriptionId' in m && m.subscriptionId === 'old'), false);
+    assert.equal(ws.messages.some((m) => m.type === 'preview'), false);
+    await write(1024 * 1024);
+    const exact = await waitForMessage(ws, (m) => m.type === 'preview');
+    assert.equal(exact.type, 'preview');
+    assert.equal(exact.subscriptionId, 'new');
+    assert.equal(Buffer.byteLength(exact.content), 1024 * 1024);
+    ws.messages.length = 0;
+    await rpc.request('nvim_buf_set_lines', [0, 0, -1, true, ['']]);
+    await waitForMessage(ws, (m) => m.type === 'preview' && m.content === '');
+    ws.messages.length = 0;
+    await write(8);
+    ws.emit('message', JSON.stringify({ type: 'detach' }));
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    assert.equal(ws.messages.some((m) => m.type === 'preview' || m.type === 'preview-error'), false);
+  });
+});
+
+test('Markdown preview tracks insert mode, undo and redo, and rejects redirected symlinks', async (t) => {
+  await withTestEditor(t, async ({ ws, rpc, a, b }) => {
+    const alias = path.join(path.dirname(a), 'draft.MD');
+    if (process.platform !== 'win32') fs.symlinkSync(a, alias);
+    subscribe(ws, 'typing', process.platform === 'win32' ? a : alias);
+    const expectText = async (text: string, modified: boolean) => {
+      await waitForMessage(ws, (m) => m.type === 'preview' && m.content === text && m.modified === modified);
+      ws.messages.length = 0;
+    };
+    await expectText('one\ntwo', false);
+    await rpc.request('nvim_input', ['iabc']);
+    await expectText('abcone\ntwo', true);
+    await rpc.request('nvim_input', ['<Esc>u']);
+    await expectText('one\ntwo', false);
+    await rpc.request('nvim_input', ['<C-r>']);
+    await expectText('abcone\ntwo', true);
+    if (process.platform !== 'win32') {
+      fs.unlinkSync(alias);
+      fs.symlinkSync(b, alias);
+      await rpc.request('nvim_input', ['u']);
+      await waitForMessage(ws, (m) => m.type === 'preview-error' && m.code === 'PREVIEW_INVALID_PATH');
+      assert.equal(ws.messages.some((m) => m.type === 'preview'), false);
+    }
+  });
 });

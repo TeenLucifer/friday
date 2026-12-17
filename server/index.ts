@@ -10,8 +10,8 @@ import http from 'http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 
-import { resolveFridayDataDir } from '@/shared/data-dir.js';
-import { AppError, findApplicationRoot, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from '@/shared/utils.js';
+import { assertNoUnmigratedLegacyDataDir, resolveFridayDataDir } from '@/shared/data-dir.js';
+import { AppError, findApplicationRoot, getErrorMessage, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from '@/shared/utils.js';
 import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
@@ -21,6 +21,7 @@ import {
     broadcastToConnectedClients,
     createWebSocketServer,
     dispatchManagedPtySession,
+    registerQuotaLaunchEnvProvider,
     shutdownManagedPtys,
 } from '@/modules/websocket/index.js';
 
@@ -100,7 +101,9 @@ function resolveShellProviderSessionId(sessionId: string): string | null {
 
 const WORKBENCH_ROOT = process.env.WORKBENCH_ROOT || path.resolve(APP_ROOT, '..');
 const INITIAL_SERVER_PORT = Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001;
-// Ensure ~/.cloudcli/local-dispatch-token and ~/.cloudcli/node-token exist on boot.
+// Refuse to bootstrap tokens or an empty ~/.friday directory if an unmigrated legacy ~/.cloudcli/auth.db exists.
+assertNoUnmigratedLegacyDataDir();
+// Ensure ~/.friday/local-dispatch-token and ~/.friday/node-token exist on boot.
 getOrCreateLocalDispatchToken();
 getOrCreateNodeToken();
 const nodesModule = createNodesModule({ serverPort: INITIAL_SERVER_PORT });
@@ -145,7 +148,30 @@ const imBridgeModule = createImBridgeModule({
 });
 const quotaModule = createQuotaModule({
     nodesService: nodesModule.service,
+    sessionsDeps: {
+        shellDependencies: {
+            resolveProviderSessionId: resolveShellProviderSessionId,
+            resolveCodexSessionIdPrefix: (prefix) => sessionsDb.findCodexSessionByPrefix(prefix)?.provider_session_id ?? null,
+        },
+    },
+    routerOptions: {
+        writeAuthMiddleware: (req, res, next) => {
+            const authReq = req as typeof req & { isLocalDispatch?: boolean };
+            if (authReq.isLocalDispatch) {
+                res.status(403).json({
+                    ok: false,
+                    error: {
+                        code: 'QUOTA_RELAY_FORBIDDEN',
+                        message: '账号池写操作仅允许已鉴权用户会话或配对节点访问',
+                    },
+                });
+                return;
+            }
+            void authenticateToken(req, res, next);
+        },
+    },
 });
+registerQuotaLaunchEnvProvider((provider) => quotaModule.service.getLaunchEnv(provider));
 const editorSyncModule = createEditorSyncModule({
     workbenchRoot: WORKBENCH_ROOT,
 });
@@ -434,13 +460,13 @@ app.use('/api/tasks', authenticateToken, parseAuthenticatedBody, tasksModule.rou
 // FRIDAY 2.0 Persistent Agents API Routes (JWT, X-Node-Token, or loopback dispatch token)
 app.use('/api/agents', authenticateTokenOrLocalDispatch, parseAuthenticatedBody, agentsModule.router);
 
-// Coding Agent Quota API Routes (JWT, X-Node-Token, or loopback dispatch token)
-app.use('/api/quota', authenticateTokenOrLocalDispatch, quotaModule.router);
+// Coding Agent Quota & Account Pool API Routes (GET: JWT/X-Node-Token/loopback dispatch; writes: strict JWT/X-Node-Token)
+app.use('/api/quota', authenticateTokenOrLocalDispatch, parsePublicBody, quotaModule.router);
 
 // Projects API Routes (protected)
 app.use('/api/projects', authenticateToken, parseAuthenticatedBody, projectModuleRoutes);
 
-// Chat attachment upload/serving (global ~/.cloudcli/assets store, protected)
+// Chat attachment upload/serving (protected, defaults to ~/.friday/assets)
 app.use('/api/assets', authenticateToken, parseAuthenticatedBody, assetsRoutes);
 
 // Git API Routes (protected)
@@ -486,7 +512,7 @@ app.use(express.static(path.join(APP_ROOT, 'dist'), {
 // Frontend now uses window.location for WebSocket URLs
 
 // Chat uploads live under /api/assets (server/modules/assets), which stores
-// images and general files in the global ~/.cloudcli/assets folder.
+// images and general files in the assets subdirectory of the FRIDAY data directory (default ~/.friday/assets).
 
 // Serve React app for all other routes (excluding static files)
 app.get('*', (req, res) => {
@@ -564,10 +590,6 @@ function getErrorCode(error: unknown): string | undefined {
         return undefined;
     }
     return String(error.code);
-}
-
-function getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 async function writeLocalServerMarker() {
@@ -705,7 +727,24 @@ async function startServer() {
             });
         });
 
-        // Clean up runtime resources on shutdown (idempotent & re-entry safe)
+        // Clean up runtime resources on shutdown (idempotent & re-entry safe, bounded <1s for SIGTERM)
+        const awaitBounded = async (work: Promise<unknown>, timeoutMs: number): Promise<void> => {
+            await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, timeoutMs);
+                timer.unref?.();
+                work.then(
+                    () => {
+                        clearTimeout(timer);
+                        resolve();
+                    },
+                    (err) => {
+                        clearTimeout(timer);
+                        console.error('[Shutdown] Cleanup step failed:', getErrorMessage(err));
+                        resolve();
+                    },
+                );
+            });
+        };
         let shutdownPromise: Promise<void> | null = null;
         const shutdownRuntimeServices = async () => {
             if (shutdownPromise) {
@@ -713,7 +752,7 @@ async function startServer() {
             }
             shutdownPromise = (async () => {
                 try {
-                    await imBridgeModule.stop();
+                    await awaitBounded(imBridgeModule.stop(), 400);
                 } catch (err) {
                     console.error('[ImBridge] Error stopping IM bridge during shutdown:', getErrorMessage(err));
                 }
@@ -733,7 +772,7 @@ async function startServer() {
                     console.error('[GroupChat] Error stopping coordinator during shutdown:', getErrorMessage(err));
                 }
                 try {
-                    await closeSessionsWatcher();
+                    await awaitBounded(closeSessionsWatcher(), 300);
                 } catch (err) {
                     console.error('[SessionsWatcher] Error closing sessions watcher during shutdown:', getErrorMessage(err));
                 }
@@ -753,8 +792,15 @@ async function startServer() {
                     console.error('[ShellPTY] Error shutting down managed PTYs during shutdown:', getErrorMessage(err));
                 }
                 try {
+                    for (const client of wss.clients) {
+                        try {
+                            client.terminate();
+                        } catch {
+                            // Best-effort WebSocket client termination before closing server.
+                        }
+                    }
                     await new Promise<void>((resolve) => {
-                        const timer = setTimeout(resolve, 2_000);
+                        const timer = setTimeout(resolve, 500);
                         timer.unref?.();
                         wss.close(() => {
                             clearTimeout(timer);
@@ -766,8 +812,9 @@ async function startServer() {
                 }
                 try {
                     await new Promise<void>((resolve) => {
-                        const timer = setTimeout(resolve, 3_000);
+                        const timer = setTimeout(resolve, 800);
                         timer.unref?.();
+                        server.closeIdleConnections?.();
                         server.closeAllConnections?.();
                         server.close(() => {
                             clearTimeout(timer);
@@ -783,7 +830,7 @@ async function startServer() {
                     console.error('[Database] Error closing SQLite connection during shutdown:', getErrorMessage(err));
                 }
                 try {
-                    await removeLocalServerMarker();
+                    await awaitBounded(removeLocalServerMarker(), 200);
                 } catch (err) {
                     console.error('[Local Server] Error removing server marker during shutdown:', getErrorMessage(err));
                 }

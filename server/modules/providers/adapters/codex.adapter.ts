@@ -3,11 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import TOML from '@iarna/toml';
+
 import { FRIDAY_ACTOR_TOKEN_ENV } from '@/modules/auth/index.js';
 import { registerWorkbenchMcpsForLocalClients } from '@/modules/group-chat/index.js';
 import type {
   AgentProviderAdapter,
   HandoffDigestResult,
+  ProviderDefaultsProbeResult,
   ProviderInstallProbe,
   ProviderLaunchContext,
   ProviderLaunchSpec,
@@ -170,6 +173,67 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
     return models;
   }
 
+  async probeDefaults(options?: ProviderModelProbeOptions): Promise<ProviderDefaultsProbeResult> {
+    const env = options?.env ?? process.env;
+    const homeDir = options?.homeDir ?? os.homedir();
+    const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, '.codex');
+    const configPath = path.join(codexHome, 'config.toml');
+
+    let defaultModel: string | null = null;
+    let defaultReasoningEffort: string | null = null;
+
+    // Read ONLY top-level `model` and `model_reasoning_effort` from config.toml (never inspect secrets).
+    try {
+      const stat = fs.statSync(configPath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 256 * 1024) {
+        const content = fs.readFileSync(configPath, 'utf8');
+        let parsedTopLevel: Record<string, unknown> | null = null;
+        try {
+          const parsed = TOML.parse(content);
+          if (parsed && typeof parsed === 'object') {
+            parsedTopLevel = parsed as Record<string, unknown>;
+          }
+        } catch {
+          parsedTopLevel = null;
+        }
+        if (parsedTopLevel) {
+          defaultModel = sanitizeSafeModelId(parsedTopLevel.model);
+          defaultReasoningEffort = sanitizeSafeReasoningEffort(parsedTopLevel.model_reasoning_effort);
+        } else {
+          // Fallback: scan ONLY top-level lines before the first `[table]` header.
+          const rootLines: string[] = [];
+          for (const line of content.split(/\r?\n/)) {
+            if (/^\s*\[/.test(line)) break;
+            rootLines.push(line);
+          }
+          const rootSection = rootLines.join('\n');
+          const modelMatch = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+          const effortMatch = /^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+          defaultModel = sanitizeSafeModelId(modelMatch?.[1]);
+          defaultReasoningEffort = sanitizeSafeReasoningEffort(effortMatch?.[1]);
+        }
+      }
+    } catch {
+      // Missing or unreadable config.toml falls through to models_cache.json fallback below.
+    }
+
+    if (!defaultModel || !defaultReasoningEffort) {
+      const models = options?.discoveredModels ?? (await this.probeModels(options));
+      if (!defaultModel) {
+        defaultModel = sanitizeSafeModelId(models[0]?.id);
+      }
+      if (!defaultReasoningEffort && defaultModel) {
+        const matched = models.find((item) => item.id === defaultModel);
+        defaultReasoningEffort = sanitizeSafeReasoningEffort(matched?.defaultReasoningEffort);
+      }
+    }
+
+    return {
+      defaultModel: defaultModel ?? null,
+      defaultReasoningEffort: defaultReasoningEffort ?? null,
+    };
+  }
+
   syncWorkspaceRulesFile(_workspaceDir: string): void {
     // Codex natively reads AGENTS.md.
   }
@@ -207,7 +271,7 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
       ctx.platform === 'win32'
         ? "tui.terminal_title=['session-id']"
         : 'tui.terminal_title=["session-id"]';
-    args.push('-c', titleConfig);
+    args.push('-C', ctx.workspaceDir, '-c', titleConfig);
     args.push(...buildProviderModelLaunchArgs('codex', ctx));
 
     for (const dir of sanitizeAddDirs(ctx.addDirs)) {

@@ -45,14 +45,12 @@ let cachedLocalDispatchToken: { path: string; value: string } | null = null;
 let cachedNodeToken: { path: string; value: string } | null = null;
 
 function getDefaultLocalDispatchTokenPath(): string {
-  return process.env.FRIDAY_DISPATCH_TOKEN_PATH
-    || process.env.CLOUDCLI_DISPATCH_TOKEN_PATH
+  return process.env.FRIDAY_DISPATCH_TOKEN_PATH?.trim()
     || path.join(resolveFridayDataDir(), LOCAL_DISPATCH_TOKEN_FILENAME);
 }
 
 function getDefaultNodeTokenPath(): string {
-  return process.env.FRIDAY_NODE_TOKEN_PATH
-    || process.env.CLOUDCLI_NODE_TOKEN_PATH
+  return process.env.FRIDAY_NODE_TOKEN_PATH?.trim()
     || path.join(resolveFridayDataDir(), NODE_TOKEN_FILENAME);
 }
 

@@ -1,7 +1,7 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
-import type { Project, ProjectSession, QuickSettingsTab, SlashCommand } from '@/shared/types';
+import type { Project, ProjectSession } from '@/shared/types';
 
 //----------------- SESSION ACTIVITY ------------
 
@@ -39,13 +39,13 @@ export function cn(...inputs: ClassValue[]) {
  * contexts where the async Clipboard API is unavailable. Private to `copyTextToClipboard`.
  */
 function fallbackCopyToClipboard(text: string): boolean {
-  if (!text || typeof document === 'undefined') {
+  if (!text || typeof document === 'undefined' || !document.body) {
     return false;
   }
 
   const textarea = document.createElement('textarea');
   textarea.value = text;
-  textarea.setAttribute('readonly', '');
+  textarea.setAttribute('readonly', 'true');
   textarea.style.position = 'fixed';
   textarea.style.opacity = '0';
   textarea.style.pointerEvents = 'none';
@@ -56,7 +56,7 @@ function fallbackCopyToClipboard(text: string): boolean {
 
   let copied = false;
   try {
-    copied = document.execCommand('copy');
+    copied = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
   } catch {
     copied = false;
   } finally {
@@ -160,23 +160,57 @@ export const getPageTitle = (
 
 // ---------------------------
 
-//----------------- SLASH COMMANDS ------------
+//----------------- WORKSPACE & PERSISTED UI PREFERENCES ------------
 
-/**
- * Whether a slash command is a provider skill (as opposed to a built-in or a
- * custom `.md` command). Skills are mapped with `type: 'skill'`; the metadata
- * check catches entries that only carry the skill marker there. Used wherever
- * commands are grouped or executed differently by kind.
- */
-export const isSkillCommand = (command: SlashCommand): boolean =>
-  command.type === 'skill' || command.metadata?.type === 'skill';
+/** Infers a matching repository name from the trailing directory segment of a working directory path. */
+export function inferRepoNameFromCwd(
+  cwd: string | undefined,
+  availableRepos: ReadonlySet<string> | readonly { name: string }[],
+): string | undefined {
+  if (!cwd) return undefined;
+  const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return undefined;
+  const leaf = normalized.split('/').pop() || '';
+  if (!leaf) return undefined;
+  if (availableRepos instanceof Set) {
+    return availableRepos.has(leaf) ? leaf : undefined;
+  }
+  return (availableRepos as readonly { name: string }[]).some((repo) => repo.name === leaf)
+    ? leaf
+    : undefined;
+}
 
-// ---------------------------
+/** Reads a JSON-persisted `Record<string, boolean>` map from `localStorage`, returning `{}` on error. */
+export function readPersistedBooleanMap(storageKey: string): Record<string, boolean> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
 
-//----------------- QUICK SETTINGS PANEL ------------
+/** Writes a `Record<string, boolean>` map to `localStorage`, ignoring quota/sandbox errors. */
+export function writePersistedBooleanMap(
+  storageKey: string,
+  next: Record<string, boolean>,
+): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(storageKey, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota, private-mode, or test environment errors.
+  }
+}
 
-/** DOM id of a quick settings tab button; pairs with `getQuickSettingsTabPanelId` for aria-controls / aria-labelledby. */
-export const getQuickSettingsTabId = (tab: QuickSettingsTab): string => `quick-settings-tab-${tab}`;
 
-/** DOM id of the tabpanel a quick settings tab controls; pairs with `getQuickSettingsTabId`. */
-export const getQuickSettingsTabPanelId = (tab: QuickSettingsTab): string => `quick-settings-tabpanel-${tab}`;

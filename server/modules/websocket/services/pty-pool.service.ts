@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,12 @@ import {
   COORDINATOR_TASK_ID,
   PTY_BUFFER_LIMIT_BYTES,
 } from '@shared/protocol.js';
+import {
+  isQuotaPoolProvider,
+  sanitizeLaunchEnvPatch,
+  type QuotaLaunchEnvPatch,
+  type QuotaPoolProviderId,
+} from '@shared/quota-contract.js';
 import { syncAgentLocalSkills } from '@/modules/agents/index.js';
 import {
   FRIDAY_ACTOR_TOKEN_ENV,
@@ -27,7 +33,9 @@ import {
   normalizeSupportedAgentProvider,
   OPENCODE_CONFIG_ENV,
   readAgyConversationSummary,
+  resolveCodexCommandLine,
   resolvePiSessionFilePath,
+  sanitizeSafeModelId,
   SUPPORTED_AGENT_PROVIDERS,
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
@@ -35,6 +43,7 @@ import {
   hasClaudeSessionTranscript,
   startClaudeSessionDriftTracker,
 } from '@/modules/websocket/services/claude-project-trust.js';
+import { ensureCodexProjectTrusted } from '@/modules/websocket/services/codex-project-trust.js';
 import {
   createDec2026SyncCoalescer,
   type Dec2026SyncCoalescer,
@@ -60,7 +69,9 @@ import {
   clampTerminalDimension,
   isSafeAgentId,
   readBoolean,
+  readString,
   resolvePlainShellLaunch,
+  resolveResumeSessionId,
   resolveWindowsPowerShellPath,
   type ShellBuildInternalOptions,
   type ShellColorScheme,
@@ -122,6 +133,7 @@ export type PtySessionEntry = {
   provider: string;
   taskId: string | null;
   agentId: string | null;
+  activeChannelId?: string | null;
   createdAt: number;
   lastOutputAt: number | null;
   lastDispatchedAt: number | null;
@@ -150,6 +162,13 @@ export type PtySessionEntry = {
   syncCoalescer: Dec2026SyncCoalescer;
   cleanupTracker?: () => void;
   checkClaudeSessionDrift?: () => void;
+  /** Account metadata stamped at PTY spawn time from the local quota account vault. */
+  quotaAccountId?: string | null;
+  quotaIdentityKey?: string | null;
+  quotaAccountRevision?: number | null;
+  bypassPermissions?: boolean;
+  termCols?: number;
+  termRows?: number;
 };
 
 export type HotPtyEvictionReason = 'idle_ttl' | 'lru_cap';
@@ -197,6 +216,7 @@ export type ManagedPtyStatusSnapshot = {
   alive: boolean;
   attachedClients: number;
   busy: boolean;
+  activeChannelId?: string | null;
   state: 'running' | 'idle' | 'exited' | 'external_locked' | 'unknown';
   turnCompleted: boolean | null;
   recentOutput: string;
@@ -253,6 +273,27 @@ export const ptySessionsMap = new Map<string, PtySessionEntry>();
 const hotPtyProtectionChecks = new Set<HotPtyProtectionCheck>();
 const managedPtyLifecycleListeners = new Set<(event: ManagedPtyLifecycleEvent) => void>();
 let hotPtySweeperTimer: ReturnType<typeof setInterval> | null = null;
+
+export type QuotaLaunchEnvProvider = (provider: QuotaPoolProviderId) => QuotaLaunchEnvPatch | null;
+
+let registeredQuotaLaunchEnvProvider: QuotaLaunchEnvProvider | null = null;
+
+/**
+ * Registers the local node's synchronous non-secret launch env provider for pool-managed CLIs
+ * (`codex | agy | claude`). Returns an unregister callback for clean test teardown.
+ */
+export function registerQuotaLaunchEnvProvider(providerFn: QuotaLaunchEnvProvider | null): () => void {
+  registeredQuotaLaunchEnvProvider = providerFn;
+  return () => {
+    if (registeredQuotaLaunchEnvProvider === providerFn) {
+      registeredQuotaLaunchEnvProvider = null;
+    }
+  };
+}
+
+export function getRegisteredQuotaLaunchEnvProvider(): QuotaLaunchEnvProvider | null {
+  return registeredQuotaLaunchEnvProvider;
+}
 
 /** Reads `FRIDAY_MAX_HOT_PTYS` (positive integer), falling back to `DEFAULT_MAX_HOT_PTYS` (10). */
 export function resolveMaxHotPtys(env: NodeJS.ProcessEnv = process.env): number {
@@ -604,8 +645,7 @@ export type VerifiedShellAgent = {
   isCoordinator: boolean;
   provider: string;
   sessionId: string | null;
-  workspaceDir: string | null;
-  launchCwd: string | null;
+  workspaceDir: string;
   model: string | null;
   reasoningEffort: string | null;
 };
@@ -640,7 +680,7 @@ function lookupAgent(id: string, getAgentById: ShellWebSocketDependencies['getAg
 export function verifyAgentIdentityForShellInit(options: {
   agentId: string | null | undefined;
   provider: string;
-  projectPath: string;
+  projectPath?: string;
   requestedNodeId?: string | null;
   requestedSessionIds?: Array<string | null | undefined>;
   localNodeId?: string | null;
@@ -666,7 +706,7 @@ export function verifyAgentIdentityForShellInit(options: {
   }
 
   const agentRecord = lookupAgent(cleanAgentId, options.getAgentById);
-  if (!agentRecord || !agentRecord.id?.trim()) {
+  if (!agentRecord || agentRecord.id?.trim() !== cleanAgentId) {
     return { status: 'rejected', reason: 'not_found' };
   }
   if (agentRecord.status?.trim().toLowerCase() === 'archived') {
@@ -697,19 +737,11 @@ export function verifyAgentIdentityForShellInit(options: {
     ),
   );
 
-  // Enforce strict cwd matching on unbound cold starts to prevent spawning fresh processes in
-  // unrelated directories, while allowing already-bound authoritative session entry points
-  // (e.g. home stage, profile modal, kanban/task drawer, or moved legacy directories) to pass
-  // through to Priority 1 live reattach / Priority 2 fallbackDir.
-  const allowedDirs = [agentRecord.launchCwd, agentRecord.workspaceDir]
-    .map((dir) => normalizePathForAgentLookup(dir))
-    .filter(Boolean);
-  const requestedDir = normalizePathForAgentLookup(options.projectPath);
-  if (
-    !hasMatchingAuthoritativeSession
-    && allowedDirs.length > 0
-    && (!requestedDir || !allowedDirs.includes(requestedDir))
-  ) {
+  const workspaceDir = agentRecord.workspaceDir?.trim();
+  if (!workspaceDir || !path.isAbsolute(workspaceDir)) return { status: 'rejected', reason: 'cwd_mismatch' };
+  // Only an authoritative session may reconnect from a panel with a stale directory.
+  if (!hasMatchingAuthoritativeSession && options.projectPath
+    && normalizePathForAgentLookup(options.projectPath) !== normalizePathForAgentLookup(workspaceDir)) {
     return { status: 'rejected', reason: 'cwd_mismatch' };
   }
 
@@ -721,8 +753,7 @@ export function verifyAgentIdentityForShellInit(options: {
       isCoordinator: agentRecord.isCoordinator ?? (agentRecord.id.trim() === COORDINATOR_TASK_ID),
       provider: agentProvider || requestedProvider,
       sessionId: normalizedSessionId,
-      workspaceDir: agentRecord.workspaceDir?.trim() || null,
-      launchCwd: agentRecord.launchCwd?.trim() || null,
+      workspaceDir: path.resolve(workspaceDir),
       model: agentRecord.model?.trim() || null,
       reasoningEffort: agentRecord.reasoningEffort?.trim() || null,
     },
@@ -771,7 +802,6 @@ export function findManagedPtyByVerifiedAgent(options: {
   agentId: string;
   provider: string;
   projectPath: string;
-  allowedDirs?: Array<string | null | undefined>;
   expectedSessionId?: string | null;
 }): [string, PtySessionEntry] | null {
   const cleanAgentId = options.agentId.trim();
@@ -779,11 +809,6 @@ export function findManagedPtyByVerifiedAgent(options: {
   if (!cleanAgentId || !targetProvider || targetProvider === 'plain-shell') return null;
 
   const requestedDir = normalizePathForAgentLookup(options.projectPath);
-  const allowedDirSet = new Set(
-    [options.projectPath, ...(options.allowedDirs ?? [])]
-      .map((dir) => normalizePathForAgentLookup(dir))
-      .filter(Boolean),
-  );
   const expectedSid = normalizeSessionLookupId(options.expectedSessionId);
 
   let bestEntry: [string, PtySessionEntry] | null = null;
@@ -796,7 +821,7 @@ export function findManagedPtyByVerifiedAgent(options: {
     if (session.agentId?.trim() !== cleanAgentId) continue;
 
     const sessionDir = normalizePathForAgentLookup(session.projectPath);
-    if (allowedDirSet.size > 0 && !allowedDirSet.has(sessionDir)) continue;
+    if (requestedDir !== sessionDir) continue;
 
     const entrySids = [
       normalizeSessionLookupId(session.providerSessionId),
@@ -836,7 +861,7 @@ export function findManagedPtyByVerifiedAgent(options: {
  * Exported for unit tests and consumed by `handleShellConnection`.
  */
 export function applyBrowserUserInputState(
-  state: { lastUserInputAt: number | null; hasUnsubmittedUserInput: boolean },
+  state: { lastUserInputAt: number | null; hasUnsubmittedUserInput: boolean; activeChannelId?: string | null },
   rawInput: string,
   now = Date.now(),
 ): void {
@@ -861,6 +886,9 @@ export function applyBrowserUserInputState(
     const code = ch.charCodeAt(0);
     if (ch === '\r' || ch === '\n' || code === 0x03 || code === 0x15) {
       hasUnsubmitted = false;
+      if ((ch === '\r' || ch === '\n' || code === 0x03) && 'activeChannelId' in state) {
+        state.activeChannelId = null;
+      }
       continue;
     }
     if (code >= 0x20 || code === 0x08 || code === 0x7f) {
@@ -929,6 +957,7 @@ export function isManagedPtyBusy(
 
     if (wasBusy) {
       session.busyStartedAt = null;
+      session.activeChannelId = null;
       emitManagedPtyLifecycle({
         type: 'turn_idle',
         ptyKey: session.ptyKey,
@@ -974,6 +1003,7 @@ export function isManagedPtyBusy(
 
     if (wasBusy) {
       session.busyStartedAt = null;
+      session.activeChannelId = null;
       emitManagedPtyLifecycle({
         type: 'turn_idle',
         ptyKey: session.ptyKey,
@@ -1006,6 +1036,7 @@ export function isManagedPtyBusy(
         return true;
       }
       session.busyStartedAt = null;
+      session.activeChannelId = null;
       emitManagedPtyLifecycle({
         type: 'turn_idle',
         ptyKey: session.ptyKey,
@@ -1061,7 +1092,6 @@ function resolveLocalSelfPeerIdForPty(): string {
   }
   const nodesFilePath =
     process.env.FRIDAY_NODES_PATH
-    || process.env.CLOUDCLI_NODES_PATH
     || path.join(resolveFridayDataDir(), 'nodes.json');
   try {
     if (fs.existsSync(nodesFilePath)) {
@@ -1158,8 +1188,6 @@ export function resolveAuthoritativeAgentForShell(options: {
           typeof ag.sessionId === 'string'
           && lowerSids.has(ag.sessionId.trim().toLowerCase())
           && (!candidateProvider || !ag.provider || ag.provider.toLowerCase() === candidateProvider.toLowerCase()),
-      ) ?? localAgents.find(
-        (ag) => typeof ag.sessionId === 'string' && lowerSids.has(ag.sessionId.trim().toLowerCase()),
       );
       if (matchedBySid) {
         return {
@@ -1170,7 +1198,7 @@ export function resolveAuthoritativeAgentForShell(options: {
       }
     }
 
-    // 2. Unbound/fresh/restarted agent shell: match by authoritative workspaceDir first, then launchCwd.
+    // 2. Unbound/fresh/restarted agent shell: match only a personal workspace.
     const normalizedProjectPath = normalizePathForAgentLookup(projectPath);
     if (normalizedProjectPath) {
       const activeLocal = localAgents.filter((ag) => ag.status !== 'archived');
@@ -1183,30 +1211,6 @@ export function resolveAuthoritativeAgentForShell(options: {
           agentId: byWorkspace.id,
           isCoordinator: byWorkspace.isCoordinator,
         };
-      }
-      const launchCwdMatches = activeLocal.filter(
-        (ag) => normalizePathForAgentLookup(ag.launchCwd) === normalizedProjectPath,
-      );
-      if (launchCwdMatches.length === 1) {
-        const only = launchCwdMatches[0];
-        return {
-          peerId: only.nodeId?.trim() && only.nodeId !== 'local' ? only.nodeId.trim() : peerId,
-          agentId: only.id,
-          isCoordinator: only.isCoordinator,
-        };
-      }
-      if (launchCwdMatches.length > 1 && candidateProvider) {
-        const providerMatches = launchCwdMatches.filter(
-          (ag) => ag.provider?.toLowerCase() === candidateProvider.toLowerCase(),
-        );
-        if (providerMatches.length === 1) {
-          const only = providerMatches[0];
-          return {
-            peerId: only.nodeId?.trim() && only.nodeId !== 'local' ? only.nodeId.trim() : peerId,
-            agentId: only.id,
-            isCoordinator: only.isCoordinator,
-          };
-        }
       }
     }
   } catch {
@@ -1307,6 +1311,78 @@ function resolveActorIdentityForManagedPty(options: {
   return null;
 }
 
+function readQuotaLaunchPatch(provider: QuotaPoolProviderId): QuotaLaunchEnvPatch | null {
+  try {
+    const raw = registeredQuotaLaunchEnvProvider?.(provider);
+    return raw ? sanitizeLaunchEnvPatch(raw) : null;
+  } catch {
+    throw new Error('无法核实本机号池的启动身份，已取消启动。请检查账号和密钥环后重试。');
+  }
+}
+
+// Never pass account material, PTY auth or the user's prompt to a capability probe.
+function probeCodex(command: string[], args: string[]): string {
+  const result = spawnSync(command[0], [...command.slice(1), ...args], {
+    encoding: 'utf8', windowsHide: true, timeout: 2000, killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024,
+    env: {
+      PATH: process.env.PATH, HOME: process.env.HOME, SystemRoot: process.env.SystemRoot,
+      USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMPDIR: process.env.TMPDIR,
+    },
+  });
+  return result.status === 0 ? result.stdout : '';
+}
+
+function confirmedOfficialModel(command: string[], agentModel?: string | null): string | null {
+  const candidate = sanitizeSafeModelId(agentModel);
+  if (!candidate) return null;
+  try {
+    // The CLI's offline catalog can confirm an explicit selection, never infer
+    // an account's entitlement or default from ordering / a previous API run.
+    const catalog = JSON.parse(probeCodex(command, ['debug', 'models', '--bundled']));
+    if (Array.isArray(catalog?.models) && catalog.models.some(
+      (entry: { slug?: string; visibility?: string }) => entry?.slug === candidate && entry.visibility === 'list',
+    )) return candidate;
+  } catch {
+    // Older CLIs may not provide a bundled catalog.
+  }
+  return null;
+}
+
+// Use the exact executable (including any npm wrapper) the PTY will run.
+// Never retry without isolation or forward raw CLI diagnostics to the socket.
+export function prepareManagedCodexLaunch(
+  patch: QuotaLaunchEnvPatch,
+  agentModel: string | null | undefined,
+  resume: boolean,
+  resolveCommand = resolveCodexCommandLine,
+): { command: string[]; model: string | null } {
+  const { accountId, identityKey, kind, model } = patch;
+  if (!accountId?.trim() || !identityKey?.trim() || (kind !== 'api' && kind !== 'official')) {
+    throw new Error('Codex 号池身份不完整，请重新确认当前账号。');
+  }
+  let command: string[] | null;
+  try {
+    command = resolveCommand();
+    const args = ['--no-daemon', ...(resume ? ['resume'] : []), '--help'];
+    const help = command?.[0] ? probeCodex(command, args) : '';
+    if (!command || !/(?:^|\s)--no-daemon\b/.test(help) || !/(?:^|\s)-m[,\s]/.test(help)) {
+      throw new Error();
+    }
+  } catch {
+    throw new Error('无法确认 Codex 支持 --no-daemon 和 -m，请检查或升级 CLI 后重试。');
+  }
+  const target = kind === 'official' && !model
+    ? confirmedOfficialModel(command, agentModel)
+    : sanitizeSafeModelId(model);
+  if (!target && (kind === 'api' || resume || model != null)) {
+    throw new Error(kind === 'api'
+      ? '请在额度页编辑 Codex API 账号并填写有效模型，或切回原账号后重试。'
+      : '无法确认 Codex 官方模型，请在人员设置中选择官方模型，或切回原账号后重试。');
+  }
+  return { command: [...command, '--no-daemon'], model: target };
+}
+
 export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   sessionEntry: PtySessionEntry;
   claudeColorScheme: ShellColorScheme | null;
@@ -1334,14 +1410,18 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     const record = workbenchAgentsDb.getBoundResumeRecord(agentId, provider);
     if (record && (record.sessionId !== resumeSessionId || !record.transcriptPath
       || !fs.existsSync(record.transcriptPath) || fs.statSync(record.transcriptPath).size === 0
-      || (provider === 'claude' && !hasClaudeSessionTranscript(resolvedProjectPath, resumeSessionId, {
-        claudeConfigDir: dependencies.claudeConfigDir,
-      })))) {
+    )) {
       throw new Error('上次会话不可读，请重试或选择新建会话');
+    }
+    if (provider === 'claude') {
+      const readable = dependencies.hasClaudeSessionTranscript?.(resolvedProjectPath, resumeSessionId)
+        ?? hasClaudeSessionTranscript(resolvedProjectPath, resumeSessionId, { claudeConfigDir: dependencies.claudeConfigDir });
+      if (!readable) throw new Error('Claude 原会话不可读，请重试或选择新建');
     }
     if (provider === 'pi') {
       const sessionFile = resolvePiSessionFilePath(resumeSessionId, resolvedProjectPath);
-      if (!fs.existsSync(sessionFile) || !fs.statSync(sessionFile).size) throw new Error('Pi 原会话不存在');
+      const stat = fs.lstatSync(sessionFile, { throwIfNoEntry: false });
+      if (!stat?.isFile() || !stat.size) throw new Error('Pi 原会话不存在');
     }
   }
   // Never install on behalf of inferred task/cwd identities. Interactive shells
@@ -1358,7 +1438,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   let actorToken: string | undefined;
   // Server-generated only; NEVER read from external WS `message` payload (v3.1.0 P0-2 / v3.3.0 CR-1).
   let adapterEnv: Record<string, string> = {};
-  const internalBuildOptions: ShellBuildInternalOptions = {};
+  const internalBuildOptions: ShellBuildInternalOptions = { agentWorkspace: Boolean(agentId && !options.isLoginCommand) };
   let effectiveAgentId = agentId;
   let effectiveTaskId = taskId;
 
@@ -1470,8 +1550,46 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     }
   }
 
+  const launchDependencies = { ...dependencies };
+  if (agentId && resumeSessionId) launchDependencies.resolveProviderSessionId = () => resumeSessionId;
+  const customShell = readString(message.initialCommand) && !readBoolean(message.hasSession);
+  if (provider === 'codex' && !isPlainShellProvider && !customShell && !options.isLoginCommand) {
+    const preTrustCodexWorkspace =
+      dependencies.ensureCodexProjectTrusted
+      ?? ((dir: string) =>
+        ensureCodexProjectTrusted(dir, {
+          codexHome: dependencies.codexHome,
+          homeDir: dependencies.sessionDiscoveryHomeDir,
+          env: dependencies.sessionDiscoveryEnv,
+        }));
+    try {
+      preTrustCodexWorkspace(resolvedProjectPath);
+    } catch {
+      // Best-effort Codex pre-trust must never abort PTY launch.
+    }
+  }
+  const quotaLaunchPatch = !isPlainShellProvider && !customShell && !options.isLoginCommand && isQuotaPoolProvider(provider)
+    ? readQuotaLaunchPatch(provider)
+    : null;
+  if (provider === 'codex' && quotaLaunchPatch?.accountId != null) {
+    const resume = Boolean(resumeSessionId || readBoolean(message.hasSession));
+    if (resume) {
+      if (!resumeSessionId || resolveResumeSessionId(message, launchDependencies) !== resumeSessionId) {
+        throw new Error('无法核实 Codex 原会话编号，已取消续接。');
+      }
+      launchDependencies.resolveProviderSessionId = () => resumeSessionId;
+    }
+    // One authoritative snapshot for both PTY metadata and argv. Never inherit
+    // the previous account's stored model, even when resuming the same ID.
+    const launch = prepareManagedCodexLaunch(
+      quotaLaunchPatch, internalBuildOptions.model, resume, dependencies.resolveCodexCommandLine,
+    );
+    internalBuildOptions.model = launch.model;
+    launchDependencies.resolveCodexCommandLine = () => launch.command;
+  }
   const hasInternalBuildOptions = Boolean(
-    internalBuildOptions.claudeMcpConfigPath
+    internalBuildOptions.agentWorkspace
+    || internalBuildOptions.claudeMcpConfigPath
     || internalBuildOptions.piExtensionPath
     || internalBuildOptions.piSessionFilePath
     || internalBuildOptions.model
@@ -1485,7 +1603,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     agyLogFile,
   } = buildShellCommand(
     message,
-    agentId && resumeSessionId ? { ...dependencies, resolveProviderSessionId: () => resumeSessionId } : dependencies,
+    launchDependencies,
     resolvedProjectPath,
     hasInternalBuildOptions ? internalBuildOptions : undefined,
   );
@@ -1541,6 +1659,36 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   const termCols = clampTerminalDimension(message.cols, 80, 10, 500);
   const termRows = clampTerminalDimension(message.rows, 24, 4, 200);
 
+  const spawnEnv: Record<string, string | undefined> = {
+    ...augmentedEnv,
+    ...(plainShellLaunch?.envShell ? { SHELL: plainShellLaunch.envShell } : {}),
+    ...adapterEnv,
+    ...(actorToken ? { [FRIDAY_ACTOR_TOKEN_ENV]: actorToken } : {}),
+    [pathKey]: augmentedEnv[pathKey],
+    TERM: 'xterm-256color',
+    COLORTERM: 'truecolor',
+    FORCE_COLOR: '3',
+    ...(colorScheme ? { COLORFGBG: colorScheme === 'light' ? '0;15' : '15;0' } : {}),
+  };
+  if (quotaLaunchPatch) {
+    for (const unsetKey of quotaLaunchPatch.unset) {
+      delete spawnEnv[unsetKey];
+    }
+    for (const [key, value] of Object.entries(quotaLaunchPatch.set)) {
+      spawnEnv[key] = value;
+    }
+  }
+
+  // The executable probe can overlap a switch by another server process.
+  // Do not stamp or launch a stale account/model pair.
+  if (provider === 'codex' && quotaLaunchPatch?.accountId != null) {
+    const latest = readQuotaLaunchPatch(provider);
+    if (!latest || latest.accountId !== quotaLaunchPatch.accountId
+      || latest.identityKey !== quotaLaunchPatch.identityKey || latest.revision !== quotaLaunchPatch.revision
+      || latest.kind !== quotaLaunchPatch.kind || latest.model !== quotaLaunchPatch.model) {
+      throw new Error('Codex 当前账号或模型已变化，已取消启动。请刷新后重试。');
+    }
+  }
   // The CLI can create its rollout before spawn returns.
   const spawnedAt = Date.now();
   const shellProcess = (dependencies.spawnPty ?? pty.spawn)(shell, shellArgs, {
@@ -1549,17 +1697,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     cols: termCols,
     rows: termRows,
     cwd: resolvedProjectPath,
-    env: {
-      ...augmentedEnv,
-      ...(plainShellLaunch?.envShell ? { SHELL: plainShellLaunch.envShell } : {}),
-      ...adapterEnv,
-      ...(actorToken ? { [FRIDAY_ACTOR_TOKEN_ENV]: actorToken } : {}),
-      [pathKey]: augmentedEnv[pathKey],
-      TERM: 'xterm-256color',
-      COLORTERM: 'truecolor',
-      FORCE_COLOR: '3',
-      ...(colorScheme ? { COLORFGBG: colorScheme === 'light' ? '0;15' : '15;0' } : {}),
-    },
+    env: spawnEnv,
   });
 
   const sessionEntry: PtySessionEntry = {
@@ -1579,6 +1717,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     provider,
     taskId: effectiveTaskId,
     agentId: effectiveAgentId?.trim() || null,
+    activeChannelId: null,
     createdAt: spawnedAt,
     lastOutputAt: null,
     lastDispatchedAt: null,
@@ -1602,6 +1741,12 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     pendingOutputStartedAt: 0,
     cursorHiddenDuringCoalesce: false,
     lastOutputSentAt: 0,
+    quotaAccountId: quotaLaunchPatch?.accountId ?? null,
+    quotaIdentityKey: quotaLaunchPatch?.identityKey ?? null,
+    quotaAccountRevision: quotaLaunchPatch ? quotaLaunchPatch.revision : null,
+    bypassPermissions: readBoolean(message.bypassPermissions),
+    termCols,
+    termRows,
     syncCoalescer: createDec2026SyncCoalescer({
       stripSyncMarkers: true,
       onModeQuery: (reply) => {
@@ -1783,6 +1928,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
           const nextBusy = match[2] === 'working';
           session.busyStartedAt = nextBusy ? (session.busyStartedAt ?? Date.now()) : null;
           if (wasBusy && !nextBusy) {
+            if (!session.pendingInjection) {
+              session.activeChannelId = null;
+            }
             emitManagedPtyLifecycle({
               type: 'turn_idle',
               ptyKey,
@@ -1874,6 +2022,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     }
     if (session) {
       session.exited = true;
+      session.activeChannelId = null;
     }
     if (session?.hibernating) {
       return;
@@ -2380,6 +2529,7 @@ export function getManagedPtySnapshot(options: {
       alive: false,
       attachedClients: 0,
       busy: externalRunning,
+      activeChannelId: null,
       state: externalRunning ? 'external_locked' : agySummary ? 'exited' : 'unknown',
       turnCompleted,
       recentOutput: agySummary?.lastTranscriptEntry?.textPreview ?? agySummary?.preview ?? '',
@@ -2425,6 +2575,7 @@ export function getManagedPtySnapshot(options: {
     alive: true,
     attachedClients: matchedSession.ws && matchedSession.ws.readyState === WebSocket.OPEN ? 1 : 0,
     busy,
+    activeChannelId: busy ? (matchedSession.activeChannelId ?? null) : null,
     state,
     turnCompleted: agyTurnCompleted,
     recentOutput: extractRecentOutput(matchedSession.buffer),

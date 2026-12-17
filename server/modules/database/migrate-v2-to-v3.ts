@@ -16,6 +16,8 @@ import {
   USER_GLOBAL_ID,
 } from '@shared/sync-contract.js';
 import { runMigrations } from '@/modules/database/migrations.js';
+import { tableExists } from '@/modules/database/sqlite-helpers.js';
+import { resolveFridayDatabasePath, resolveFridayDataDir } from '@/shared/data-dir.js';
 
 export type MigrateV210ToV300Options = {
   db?: Database;
@@ -69,13 +71,6 @@ type LegacyNodesFile = {
 const V3_MIGRATION_CONFIG_KEY = 'v3_local_first_migrated_at';
 const INSTANCE_EPOCH_CONFIG_KEY = 'sync_instance_epoch';
 const LOCAL_CHANGE_SEQ_CONFIG_KEY = 'sync_local_change_seq';
-
-function tableExists(db: Database, name: string): boolean {
-  const row = db
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-    .get(name) as { name: string } | undefined;
-  return Boolean(row);
-}
 
 function parseJsonArray<T = unknown>(raw: string | null | undefined): T[] {
   if (!raw) return [];
@@ -815,7 +810,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
       if (tableExists(db, 'workbench_agents')) {
         const localAgents = db
           .prepare(
-            `SELECT id, node_id, name, is_coordinator, provider, session_id, avatar_pokemon_id, exp_tokens, everstone, status
+            `SELECT id, node_id, name, is_coordinator, provider, model, reasoning_effort, session_id, avatar_pokemon_id, exp_tokens, everstone, status
              FROM workbench_agents WHERE node_id = ?`,
           )
           .all(selfPeerId) as Array<{
@@ -824,6 +819,8 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             name: string;
             is_coordinator: number;
             provider: string;
+            model: string | null;
+            reasoning_effort: string | null;
             session_id: string | null;
             avatar_pokemon_id: number | null;
             exp_tokens: number;
@@ -846,6 +843,8 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             status: ag.status,
             boundSessionId: ag.session_id,
             provider: ag.provider,
+            model: ag.model ?? null,
+            reasoningEffort: ag.reasoning_effort ?? null,
             rev: 1,
             deletedAt: null,
           };
@@ -853,8 +852,8 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
           db.prepare(
             `INSERT OR REPLACE INTO replicated_agents (
                owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-               everstone, status, bound_session_id, provider, rev, deleted_at, updated_hlc
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)`,
+               everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)`,
           ).run(
             selfPeerId,
             ag.id,
@@ -868,6 +867,8 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             ag.status,
             ag.session_id,
             ag.provider,
+            ag.model ?? null,
+            ag.reasoning_effort ?? null,
             hlc,
           );
           report.seededAgents += 1;
@@ -1191,7 +1192,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
 }
 
 // Standalone CLI execution support:
-// `npx tsx server/modules/database/migrate-v2-to-v3.ts --db ~/.cloudcli/auth.db --nodes ~/.cloudcli/nodes.json`
+// `npx tsx server/modules/database/migrate-v2-to-v3.ts --db ~/.friday/auth.db --nodes ~/.friday/nodes.json`
 function runCliIfDirect(): void {
   const entry = process.argv[1];
   if (!entry) return;
@@ -1199,8 +1200,8 @@ function runCliIfDirect(): void {
   if (import.meta.url !== entryHref) return;
 
   const args = process.argv.slice(2);
-  let dbPath = process.env.DATABASE_PATH || path.join(os.homedir(), '.cloudcli', 'auth.db');
-  let nodesFilePath = process.env.FRIDAY_NODES_PATH || path.join(os.homedir(), '.cloudcli', 'nodes.json');
+  let dbPath = resolveFridayDatabasePath();
+  let nodesFilePath = process.env.FRIDAY_NODES_PATH?.trim() || path.join(resolveFridayDataDir(), 'nodes.json');
   let selfPeerId: string | undefined;
 
   for (let i = 0; i < args.length; i += 1) {

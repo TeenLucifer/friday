@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+
 import { useMobileMenuHandlers } from '@/modules/project-workspace/hooks/useMobileMenuHandlers';
 
 type MobileMenuButtonProps = {
@@ -6,7 +7,7 @@ type MobileMenuButtonProps = {
   compact?: boolean;
 };
 
-/** Rendered by WorkspaceHeader and WorkspaceStateView to open the sidebar drawer on mobile. */
+/** Rendered by WorkspaceHeader to open the sidebar drawer on mobile. */
 export default function MobileMenuButton({ onMenuClick, compact = false }: MobileMenuButtonProps) {
   const { t } = useTranslation();
   const { handleMobileMenuClick, handleMobileMenuTouchEnd } = useMobileMenuHandlers(onMenuClick);

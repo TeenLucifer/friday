@@ -1,3 +1,4 @@
+import { resolveEffectiveAgentModelAndEffort } from '@shared/pokemonMega';
 import {
   AGENT_POKEMON_POOL,
   FRIDAY_POKEMON,
@@ -38,10 +39,144 @@ export type ProviderModelOption = {
   supportedReasoningEfforts?: string[];
 };
 
-/** Provider probe entry enriched with optional dynamically discovered models & reasoning efforts. */
+/** Provider probe entry enriched with optional dynamically discovered models & default model/effort metadata. */
 export type AgentProviderProbeWithModels = ProviderInstallProbe & {
   models?: ProviderModelOption[];
+  defaultModel?: string | null;
+  defaultReasoningEffort?: string | null;
 };
+
+/** Alias exposing the canonical available-provider info contract consumed across Agent UI components. */
+export type AvailableProviderInfo = AgentProviderProbeWithModels;
+
+/**
+ * Mega / Primal form descriptor accepted by `AgentHeroCard` (aligned 1:1 with `shared/pokemonMega.ts`
+ * so wiring full-site Mega transformation after Track A merges requires zero prop reshaping).
+ */
+export type AgentHeroMegaForm = {
+  basePokemonId: number;
+  formId: number;
+  variant: 'default' | 'x' | 'y';
+  kind: 'mega' | 'primal';
+  chineseName: string;
+  englishName?: string;
+  types: readonly string[];
+  ability: string;
+  /** Optional custom sprite URL; defaults to `/avatars/pokemon/${formId}.png`. */
+  src?: string;
+};
+
+/** Resolved effective runtime engine, model, reasoning effort, and max-tier flag for display & Mega detection. */
+export type ResolvedAgentRuntime = {
+  provider: string;
+  model: string | null;
+  reasoningEffort: string | null;
+  isMaxTier: boolean;
+};
+
+/**
+ * Returns the selectable models advertised by a provider probe.
+ * When `probe.defaultModel` is present but absent from `probe.models` (e.g. custom CLI config),
+ * synthesizes a leading selectable entry so the UI still preselects the real active model.
+ */
+export function resolveProviderSelectableModels(
+  probe: AvailableProviderInfo | null | undefined,
+): ProviderModelOption[] {
+  const base = probe?.models ?? [];
+  const defaultModel = typeof probe?.defaultModel === 'string' ? probe.defaultModel.trim() : '';
+  if (!defaultModel || base.some((entry) => entry.id === defaultModel)) {
+    return base;
+  }
+  const defaultEffort =
+    typeof probe?.defaultReasoningEffort === 'string' && probe.defaultReasoningEffort.trim()
+      ? probe.defaultReasoningEffort.trim()
+      : null;
+  return [
+    {
+      id: defaultModel,
+      ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+    },
+    ...base,
+  ];
+}
+
+/**
+ * Resolves the real preselected model ID for a provider probe:
+ * prefers `probe.defaultModel` when non-empty, falling back to the first discovered model, or `''` if none exist.
+ */
+export function resolveDefaultModelForProvider(
+  probe: AvailableProviderInfo | null | undefined,
+): string {
+  const selectable = resolveProviderSelectableModels(probe);
+  if (selectable.length === 0) return '';
+  const defaultModel = typeof probe?.defaultModel === 'string' ? probe.defaultModel.trim() : '';
+  if (defaultModel && selectable.some((entry) => entry.id === defaultModel)) {
+    return defaultModel;
+  }
+  return selectable[0]?.id ?? '';
+}
+
+/**
+ * Resolves the real preselected reasoning effort for `(probe, modelId)`:
+ * 1. `probe.defaultReasoningEffort` if present in the model's `supportedReasoningEfforts`;
+ * 2. `model.defaultReasoningEffort` if present in `supportedReasoningEfforts`;
+ * 3. First item in `supportedReasoningEfforts`;
+ * 4. `''` when the model does not support independent reasoning tiers.
+ */
+export function resolveDefaultEffortForModel(
+  probe: AvailableProviderInfo | null | undefined,
+  modelId: string,
+): string {
+  const cleanModel = modelId.trim();
+  if (!cleanModel) return '';
+  const selectable = resolveProviderSelectableModels(probe);
+  const matched = selectable.find((entry) => entry.id === cleanModel);
+  const supported = matched?.supportedReasoningEfforts ?? [];
+  if (supported.length === 0) return '';
+
+  const providerDefault =
+    typeof probe?.defaultReasoningEffort === 'string' ? probe.defaultReasoningEffort.trim() : '';
+  if (providerDefault && supported.includes(providerDefault)) {
+    return providerDefault;
+  }
+
+  const modelDefault =
+    typeof matched?.defaultReasoningEffort === 'string' ? matched.defaultReasoningEffort.trim() : '';
+  if (modelDefault && supported.includes(modelDefault)) {
+    return modelDefault;
+  }
+
+  return supported[0] ?? '';
+}
+
+/**
+ * Resolves an Agent's effective `(provider, model, reasoningEffort, isMaxTier)` via
+ * `@shared/pokemonMega`'s `resolveEffectiveAgentModelAndEffort` for 100% server-client parity.
+ */
+export function resolveEffectiveAgentRuntime(
+  agent: {
+    provider?: string | null;
+    model?: string | null;
+    reasoningEffort?: string | null;
+  },
+  probe?: AvailableProviderInfo | null,
+): ResolvedAgentRuntime {
+  const provider = (agent.provider ?? 'agy').trim().toLowerCase() || 'agy';
+  const resolved = resolveEffectiveAgentModelAndEffort({
+    agentModel: agent.model,
+    agentReasoningEffort: agent.reasoningEffort,
+    providerDefaultModel: probe?.defaultModel ?? null,
+    providerDefaultReasoningEffort: probe?.defaultReasoningEffort ?? null,
+    models: probe?.models ?? null,
+  });
+
+  return {
+    provider,
+    model: resolved.model,
+    reasoningEffort: resolved.reasoningEffort,
+    isMaxTier: resolved.isMaxTier,
+  };
+}
 
 const REASONING_EFFORT_LABELS: Record<string, string> = {
   off: '关闭 (off)',
@@ -205,7 +340,6 @@ export type CreateAgentInput = {
   model?: string | null;
   reasoningEffort?: string | null;
   avatarPokemonId?: number | null;
-  launchCwd?: string;
   initialProjects?: Array<{
     projectId: string;
     projectNodeId?: string;
@@ -224,7 +358,6 @@ export type UpdateAgentInput = {
   avatarPokemonId?: number | null;
   everstone?: boolean;
   status?: AgentStatus;
-  launchCwd?: string;
 };
 
 export type AddProjectMemberInput = {
@@ -546,6 +679,24 @@ export function normalizeProviderProbeList(payload: unknown): {
     if (!isSupportedAgentProvider(rawProvider) || seen.has(rawProvider)) continue;
     seen.add(rawProvider);
     const models = normalizeProviderModels(rec.models);
+    const rawDefaultModel =
+      'defaultModel' in rec ? rec.defaultModel : rec.default_model;
+    const defaultModel =
+      typeof rawDefaultModel === 'string' && rawDefaultModel.trim()
+        ? rawDefaultModel.trim()
+        : rawDefaultModel === null
+          ? null
+          : undefined;
+    const rawDefaultEffort =
+      'defaultReasoningEffort' in rec
+        ? rec.defaultReasoningEffort
+        : rec.default_reasoning_effort;
+    const defaultReasoningEffort =
+      typeof rawDefaultEffort === 'string' && rawDefaultEffort.trim()
+        ? rawDefaultEffort.trim()
+        : rawDefaultEffort === null
+          ? null
+          : undefined;
     probes.push({
       provider: rawProvider,
       installed: Boolean(rec.installed),
@@ -554,6 +705,8 @@ export function normalizeProviderProbeList(payload: unknown): {
       supportsManagedAgent: rec.supportsManagedAgent === undefined ? true : Boolean(rec.supportsManagedAgent),
       diagnostics: typeof rec.diagnostics === 'string' && rec.diagnostics.trim() ? rec.diagnostics.trim() : undefined,
       ...(models !== undefined ? { models } : {}),
+      ...(defaultModel !== undefined ? { defaultModel } : {}),
+      ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
     });
   }
 

@@ -23,6 +23,7 @@ import {
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/schema.js';
+import { escapeSqlLikePattern, tableExists } from '@/modules/database/sqlite-helpers.js';
 
 const SQLITE_UUID_SQL = `
 lower(hex(randomblob(4))) || '-' ||
@@ -49,13 +50,6 @@ const addColumnToTableIfNotExists = (
     db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnType}`);
   }
 };
-
-const tableExists = (db: Database, tableName: string): boolean =>
-  Boolean(
-    db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(tableName)
-  );
 
 const getTableInfo = (db: Database, tableName: string): TableInfoRow[] =>
   db.prepare(`PRAGMA table_info(${tableName})`).all() as TableInfoRow[];
@@ -981,9 +975,6 @@ function migrateAgentIdentity(db: Database, backup: MigrationBackupGuard): void 
   })();
 }
 
-const escapeSqlLikePattern = (raw: string): string =>
-  raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-
 type LegacyDmParticipantJson = {
   key?: unknown;
   kind?: unknown;
@@ -1725,6 +1716,11 @@ export const runMigrations = (db: Database) => {
     addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'deleted_at', 'TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_channel_sort_key ON group_messages(channel_id, sort_key DESC)');
     db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
+    {
+      const repAgentCols = getTableInfo(db, 'replicated_agents').map((col) => col.name);
+      addColumnToTableIfNotExists(db, 'replicated_agents', repAgentCols, 'model', 'TEXT');
+      addColumnToTableIfNotExists(db, 'replicated_agents', repAgentCols, 'reasoning_effort', 'TEXT');
+    }
     recalculateReplicatedAgentsProgression(db);
 
     db.exec('CREATE INDEX IF NOT EXISTS idx_session_ids_lookup ON sessions(session_id)');

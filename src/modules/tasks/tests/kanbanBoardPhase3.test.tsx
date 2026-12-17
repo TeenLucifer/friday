@@ -12,27 +12,6 @@ import {
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
 
-type CapturedDndProps = {
-  onDragEnd?: (event: {
-    active: { id: string };
-    over: { id: string; data: { current?: { columnStatus?: string } } } | null;
-  }) => void;
-};
-
-let capturedDndProps: CapturedDndProps = {};
-
-vi.mock('@dnd-kit/core', async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    DndContext: (props: CapturedDndProps & { children: React.ReactNode }) => {
-      capturedDndProps = props;
-      return <div data-testid="mock-dnd-context">{props.children}</div>;
-    },
-    DragOverlay: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
-  };
-});
-
 type MockTasksContextValue = {
   tasks: WorkbenchTask[];
   activeNodeId: string;
@@ -361,7 +340,6 @@ function createContext(tasks: WorkbenchTask[]): MockTasksContextValue {
 
 beforeEach(() => {
   setCurrentSelfPeerId('local');
-  capturedDndProps = {};
   mockStartDmChannel.mockReset();
   mockStartDmChannel.mockResolvedValue({ id: 'dm:test-channel' });
   mockOpenGroupChat.mockReset();

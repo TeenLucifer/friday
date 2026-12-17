@@ -714,14 +714,12 @@ export function useDockviewPanelManager({
       if (!previous || previous.sessionId !== sessionId) {
         if (taskMeta?.agentId) {
           const boundAgentId = taskMeta.agentId;
-          const boundCwd = taskMeta.cwd;
           void cloudcliApi.agents
             .update(
               boundAgentId,
               {
                 sessionId,
                 provider: toSupportedProvider(provider, 'claude'),
-                ...(boundCwd ? { launchCwd: boundCwd } : {}),
               },
               isRemoteNode(targetNodeId, selfId) ? targetNodeId : undefined,
             )

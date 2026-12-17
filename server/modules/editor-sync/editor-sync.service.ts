@@ -364,6 +364,7 @@ export function createEditorSyncService(options: EditorSyncServiceOptions = {}) 
       return {
         available: true,
         supportsJumpAck: true,
+        supportsLivePreview: true,
         editor: 'nvim',
         command,
         ipcAddress,

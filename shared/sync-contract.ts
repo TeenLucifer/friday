@@ -403,6 +403,8 @@ export type ReplicatedAgentRecord = {
   status: 'active' | 'archived';
   boundSessionId: string | null;
   provider: string;
+  model: string | null;
+  reasoningEffort: string | null;
   rev: number;
   deletedAt: string | null;
   updatedHlc: string;

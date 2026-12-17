@@ -10,7 +10,7 @@ import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 
 /**
  * Shared client helper for `POST /api/agents/:id/switch-provider` used by both
- * `AgentsContext` and standalone `AgentSwitchProviderModal` renders.
+ * `AgentsContext` and standalone `AgentRuntimeControlCard` renders.
  * Preserves HTTP status and structured error codes (e.g. `409 AGENT_BUSY_CONFIRM_REQUIRED`).
  */
 export async function submitSwitchAgentProvider(

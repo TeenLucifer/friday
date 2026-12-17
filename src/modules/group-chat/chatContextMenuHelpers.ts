@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 
 import type { AgentRecord } from '@/modules/agents';
 import { formatStructuredMentionPreview, type ResolveStructuredMentionContext } from '@/modules/group-chat/structuredMentions';
-import { useTasks, type NodeTaskSnapshot } from '@/modules/tasks';
+import { useTasks } from '@/modules/tasks';
 import { getFreshAgentsSnapshot, subscribeAgentsSnapshot } from '@/shared/api';
 import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
-import type { WorkbenchTask } from '@/shared/types';
+import { copyTextToClipboard } from '@/shared/utils';
+
+export { copyTextToClipboard };
 
 export type ComposerReplyQuote = {
   msgUid: string;
@@ -44,20 +46,6 @@ export function usePublishedAgentsSnapshot(): readonly AgentRecord[] {
   }, []);
 
   return agents;
-}
-
-/** Identifies coordinator (`总控` / `_friday`) entries which must never be deleted via context menus. */
-export function isCoordinatorMemberLike(target: {
-  isOwner?: boolean;
-  isCoordinator?: boolean;
-  agentId?: string | null;
-  taskId?: string | null;
-}): boolean {
-  if (target.isOwner) return true;
-  if (target.isCoordinator) return true;
-  if (target.taskId?.trim() === COORDINATOR_TASK_ID) return true;
-  if (target.agentId?.trim() === COORDINATOR_TASK_ID) return true;
-  return false;
 }
 
 /** Collapses message content into a clean single-line excerpt for the composer quote bar and Markdown blockquote prefix. */
@@ -101,42 +89,10 @@ export function buildQuoteExcerpt(
 }
 
 /** Formats the Phase 1 pure-frontend Markdown quote prefix prepended to outgoing messages. */
-export function formatQuotedReplyPrefix(quote: ComposerReplyQuote): string {
+export function formatQuotedReplyPrefix(quote: Pick<ComposerReplyQuote, 'senderName' | 'excerpt'>): string {
   const safeSender = quote.senderName.replace(/\r?\n+/g, ' ').replace(/\*/g, '').trim() || '成员';
   const safeExcerpt = quote.excerpt.replace(/\r?\n+/g, ' ').trim() || '…';
   return `> **${safeSender}**: ${safeExcerpt}\n\n`;
-}
-
-/** Copies plain text to clipboard via Navigator Clipboard API with an execCommand fallback. */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to legacy textarea copy fallback.
-  }
-
-  if (typeof document === 'undefined' || !document.body) {
-    return false;
-  }
-  try {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', 'true');
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    textarea.style.pointerEvents = 'none';
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 async function convertBlobToPngIfNeeded(blob: Blob): Promise<Blob> {
@@ -204,19 +160,6 @@ export async function copyImageAttachmentToClipboard(options: {
   return copiedText ? 'fallback-text' : 'failed';
 }
 
-/** Triggers a browser download for a loaded image blob URL. */
-export function downloadImageBlobUrl(blobUrl: string, filename: string): void {
-  if (!blobUrl || typeof document === 'undefined' || !document.body) return;
-  const link = document.createElement('a');
-  link.href = blobUrl;
-  link.download = filename.trim() || 'image.png';
-  link.rel = 'noopener noreferrer';
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-}
-
 /** Safely reads non-empty text currently selected in the browser window. */
 export function readCurrentWindowSelectionText(): string {
   if (typeof window === 'undefined' || typeof window.getSelection !== 'function') {
@@ -267,37 +210,6 @@ export function findMatchingAgentRecord(
       )
       ?? agents.find((a) => normalizePeerId(a.nodeId) === normNode && a.isCoordinator);
     if (coordinator) return coordinator;
-  }
-  return null;
-}
-
-/** Resolves a best-effort directory path for opening a project folder in the workspace repo drawer. */
-export function resolveProjectDirectoryPath(
-  taskId: string,
-  task: WorkbenchTask | null | undefined,
-  snapshot: NodeTaskSnapshot | null | undefined,
-): string | null {
-  const directTaskDir = task?.taskDir?.trim();
-  if (directTaskDir) return directTaskDir;
-  const firstRepo = task?.repos?.[0]?.trim();
-  if (firstRepo) {
-    if (/^(\/|[A-Za-z]:[\\/]|~[\\/]|~$)/.test(firstRepo)) {
-      return firstRepo;
-    }
-    const matchedRepo = snapshot?.availableRepos?.find(
-      (repo) => repo.name.toLowerCase() === firstRepo.toLowerCase(),
-    );
-    if (matchedRepo?.path?.trim()) {
-      return matchedRepo.path.trim();
-    }
-    if (snapshot?.workbenchRoot?.trim()) {
-      const root = snapshot.workbenchRoot.trim().replace(/[\\/]+$/, '');
-      return `${root}/${firstRepo}`;
-    }
-  }
-  if (snapshot?.workbenchRoot?.trim()) {
-    const root = snapshot.workbenchRoot.trim().replace(/[\\/]+$/, '');
-    return `${root}/tasks/${taskId}`;
   }
   return null;
 }

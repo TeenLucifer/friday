@@ -61,6 +61,15 @@ export {
 } from '@/modules/websocket/services/claude-project-trust.js';
 
 export {
+  ensureCodexProjectTrusted,
+  formatCodexProjectTableHeader,
+  normalizeCodexProjectKey,
+  resolveCodexConfigPath,
+  type CodexConfigPathOptions,
+  type EnsureCodexProjectTrustedOptions,
+} from '@/modules/websocket/services/codex-project-trust.js';
+
+export {
   createClaudeSessionBusyReader,
   readClaudeSessionBusy,
   type ClaudeSessionBusyLookup,
@@ -74,6 +83,7 @@ export {
   resolveWindowsPowerShellPath,
   type PlainShellLaunch,
   type ResolvePlainShellOptions,
+  type ShellWebSocketDependencies,
 } from '@/modules/websocket/services/shell-command-builder.js';
 
 export {
@@ -85,30 +95,39 @@ export {
   applyBrowserUserInputState,
   bindIndexedCodexShellSession,
   cleanupIdleUnboundDispatchPtys,
+  cleanupSessionResources,
   evictHotPtys,
   findManagedPtyBySessionId,
   getHotPtyLastActivityAt,
   getManagedPtySnapshot,
+  getRegisteredQuotaLaunchEnvProvider,
+  isManagedPtyBusy,
   isUserTypingActive,
+  killPtyProcessTree,
   listAllManagedPtySnapshots,
   listBusyClaudeShellSessions,
   listBusyCodexShellSessions,
   listManagedPtySnapshotsForTask,
+  ptySessionsMap,
   registerHotPtyProtectionCheck,
+  registerQuotaLaunchEnvProvider,
   resolveIdlePtyTtlMs,
   resolveMaxHotPtys,
   shutdownManagedPtys,
+  spawnManagedPtyEntry,
   startHotPtyPoolSweeper,
   stopHotPtyPoolSweeper,
   stopManagedPtysForAgent,
   subscribeManagedPtyLifecycle,
   type EvictHotPtysOptions,
+  type QuotaLaunchEnvProvider,
   type EvictHotPtysResult,
   type HotPtyEvictionReason,
   type HotPtyEvictionRecord,
   type HotPtyProtectionCheck,
   type ManagedPtyLifecycleEvent,
   type ManagedPtyStatusSnapshot,
+  type PtySessionEntry,
 } from '@/modules/websocket/services/pty-pool.service.js';
 
 export {
@@ -179,34 +198,6 @@ export function resolvePlainShellDefaultDirectory(options?: {
     }
   }
   return null;
-}
-
-function defaultResolveAgentFallbackDirectories(
-  provider: string,
-  sessionIds: string[],
-): Array<string | null | undefined> {
-  const normalizedProvider = provider.trim();
-  if (!normalizedProvider) return [];
-
-  const candidates: string[] = [];
-  const seen = new Set<string>();
-  for (const rawSessionId of sessionIds) {
-    const cleanSessionId = rawSessionId.trim();
-    if (!cleanSessionId) continue;
-    try {
-      const agent = workbenchAgentsDb.getAgentBySession(normalizedProvider, cleanSessionId);
-      if (!agent) continue;
-      for (const candidateDir of [agent.launchCwd, agent.workspaceDir]) {
-        const trimmedDir = candidateDir?.trim();
-        if (!trimmedDir || seen.has(trimmedDir)) continue;
-        seen.add(trimmedDir);
-        candidates.push(trimmedDir);
-      }
-    } catch {
-      // Best-effort read-only lookup: isolated unit tests without an initialized DB fall through safely.
-    }
-  }
-  return candidates;
 }
 
 /**
@@ -343,10 +334,19 @@ export function handleShellConnection(
             ? `_cmd_${Buffer.from(initialCommand).toString('base64')}`
             : '';
 
+        // Dock restores may carry only a native or indexed session ID. Resolve its local owner
+        // before computing the key, restarting the PTY or choosing a launch directory.
+        const sessionOwner = !requestedAgentId && !isPlainShell && !isLoginCommand && hasSession && sessionId
+          ? resolveAuthoritativeAgentForShell({
+              provider, sessionIds: [resumeSessionId, sessionId], projectPath: '', peerId: dependencies.getLocalNodeId?.(),
+              resolveAgentForShell: dependencies.resolveAgentForShell,
+            })
+          : null;
+        const explicitOrBoundId = requestedAgentId || sessionOwner?.agentId;
         const agentVerification =
-          !isPlainShell && !isLoginCommand && requestedAgentId
+          !isPlainShell && !isLoginCommand && explicitOrBoundId
             ? verifyAgentIdentityForShellInit({
-                agentId: requestedAgentId,
+                agentId: explicitOrBoundId,
                 provider,
                 projectPath,
                 requestedNodeId,
@@ -375,7 +375,7 @@ export function handleShellConnection(
         let effectiveSessionId = sessionId;
         let effectiveHasSession = hasSession;
         let effectiveResumeSessionId = resumeSessionId;
-        let effectiveMessage = data;
+        let effectiveMessage = verifiedAgent ? { ...data, agentId: verifiedAgent.id } : data;
         let verifiedLivePtyMatch: [string, PtySessionEntry] | null = null;
 
         if (verifiedAgent) {
@@ -412,8 +412,7 @@ export function handleShellConnection(
             verifiedLivePtyMatch = findManagedPtyByVerifiedAgent({
               agentId: verifiedAgent.id,
               provider,
-              projectPath,
-              allowedDirs: [verifiedAgent.launchCwd, verifiedAgent.workspaceDir],
+              projectPath: verifiedAgent.workspaceDir,
               expectedSessionId: effectiveResumeSessionId || sessionId,
             });
             if (!verifiedLivePtyMatch) {
@@ -436,7 +435,7 @@ export function handleShellConnection(
             effectiveSessionId = authoritativeSid;
             effectiveResumeSessionId = authoritativeSid;
             effectiveHasSession = true;
-            effectiveMessage = { ...data, sessionId: authoritativeSid, hasSession: true, trackNewSession: false };
+            effectiveMessage = { ...effectiveMessage, sessionId: authoritativeSid, hasSession: true, trackNewSession: false };
           }
         }
 
@@ -484,8 +483,7 @@ export function handleShellConnection(
           if (
             sessionMatch
             && (!verifiedAgent
-              || !sessionMatch[1].agentId
-              || sessionMatch[1].agentId.trim() === verifiedAgent.id)
+              || sessionMatch[1].agentId?.trim() === verifiedAgent.id)
           ) {
             retainedMatch = sessionMatch;
           }
@@ -494,15 +492,14 @@ export function handleShellConnection(
           retainedMatch = findManagedPtyByVerifiedAgent({
             agentId: verifiedAgent.id,
             provider,
-            projectPath,
-            allowedDirs: [verifiedAgent.launchCwd, verifiedAgent.workspaceDir],
+            projectPath: verifiedAgent.workspaceDir,
             expectedSessionId: effectiveSessionId,
           });
         }
 
         // Priority 1: Reattach an already-running managed PTY in memory before validating
         // the frontend's projectPath so moved/deleted legacy directories never block attaching
-        // to a live session (e.g., background-dispatched in the agent's current launchCwd).
+        // to a live session (e.g., background-dispatched in the agent's current workspace).
         if (retainedMatch && !isLoginCommand && !forceRestart) {
           const [retainedKey, retainedSession] = retainedMatch;
           if (retainedSession.externalLockDetected) {
@@ -522,59 +519,12 @@ export function handleShellConnection(
           }
         }
 
-        // Priority 2: Cold launch (or restart/mismatch) requires a valid existing directory.
-        // For a verified bound agent whose caller passed a generic entry dir (e.g. workbench root
-        // or a moved legacy path), resolve to the agent's own valid launchCwd / workspaceDir.
-        let resolvedProjectPath = path.resolve(projectPath);
-        let displayProjectPath = projectPath;
-        if (!isPlainShell && verifiedAgent) {
-          const agentDirs = [verifiedAgent.launchCwd, verifiedAgent.workspaceDir]
-            .map((dir) => (typeof dir === 'string' && dir.trim() && path.isAbsolute(dir.trim()) ? path.resolve(dir.trim()) : null))
-            .filter((dir): dir is string => Boolean(dir));
-          const requestedNorm =
-            os.platform() === 'win32' ? resolvedProjectPath.toLowerCase() : resolvedProjectPath;
-          const matchesAgentDir = agentDirs.some(
-            (dir) => (os.platform() === 'win32' ? dir.toLowerCase() : dir) === requestedNorm,
-          );
-          if (agentDirs.length > 0 && !matchesAgentDir) {
-            const preferredAgentDir = agentDirs.find((dir) => isExistingDirectory(dir));
-            if (preferredAgentDir) {
-              resolvedProjectPath = preferredAgentDir;
-              displayProjectPath = preferredAgentDir;
-            }
-          }
-        }
+        // Cold starts and restarts require the verified workspace or the requested directory.
+        const resolvedProjectPath = verifiedAgent?.workspaceDir ?? path.resolve(projectPath);
+        const displayProjectPath = verifiedAgent?.workspaceDir ?? projectPath;
         if (!isExistingDirectory(resolvedProjectPath)) {
-          let fallbackDir: string | null = null;
-          if (!isPlainShell && lookupIds.length > 0) {
-            const resolveFallbackDirs =
-              dependencies.resolveAgentFallbackDirectories ?? defaultResolveAgentFallbackDirectories;
-            const candidates = [
-              verifiedAgent?.launchCwd,
-              verifiedAgent?.workspaceDir,
-              ...resolveFallbackDirs(provider, lookupIds),
-            ];
-            for (const candidate of candidates) {
-              const trimmedCandidate = typeof candidate === 'string' ? candidate.trim() : '';
-              if (!trimmedCandidate || !path.isAbsolute(trimmedCandidate)) continue;
-              const resolvedCandidate = path.resolve(trimmedCandidate);
-              if (isExistingDirectory(resolvedCandidate)) {
-                fallbackDir = resolvedCandidate;
-                break;
-              }
-            }
-          }
-
-          if (fallbackDir) {
-            console.log(
-              `[INFO] Shell websocket fallback cwd provider=${provider} sessionId=${lookupIds[0]} stalePath=${resolvedProjectPath} fallbackPath=${fallbackDir}`,
-            );
-            resolvedProjectPath = fallbackDir;
-            displayProjectPath = fallbackDir;
-          } else {
-            ws.send(JSON.stringify({ type: 'error', message: 'Invalid project path' }));
-            return;
-          }
+          ws.send(JSON.stringify({ type: 'error', message: 'Invalid project path' }));
+          return;
         }
 
         const normalizedKeyPath = os.platform() === 'win32' ? resolvedProjectPath.toLowerCase() : resolvedProjectPath;

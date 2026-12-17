@@ -91,6 +91,10 @@ import {
   useContextMenu,
   type ContextMenuItem,
 } from '@/shared/ui';
+import {
+  readPersistedBooleanMap,
+  writePersistedBooleanMap,
+} from '@/shared/utils';
 
 export const CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY = 'friday.v3.chat.membersSidebarWidth';
 export const CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.chat.membersNodeExpanded';
@@ -129,34 +133,6 @@ function writePersistedSidebarWidth(width: number): void {
       CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY,
       String(clampSidebarWidth(width)),
     );
-  } catch {
-    // Ignore storage quota, private-mode, or test environment errors.
-  }
-}
-
-function readPersistedNodeExpandedMap(): Record<string, boolean> {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return {};
-    const raw = window.localStorage.getItem(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const next: Record<string, boolean> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'boolean') {
-        next[key] = value;
-      }
-    }
-    return next;
-  } catch {
-    return {};
-  }
-}
-
-function writePersistedNodeExpandedMap(next: Record<string, boolean>): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage quota, private-mode, or test environment errors.
   }
@@ -940,7 +916,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onOpenMessageTerminal,
   onToggleChannelPin,
   onToggleRepoDrawer,
-  onMentionMember,
   onFocusTask,
   onCollapse,
   activeTab,
@@ -949,7 +924,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onSelectedFilesRootPathChange,
   onInsertFileReference,
   onOpenTaskFile,
-  onOpenAdHocFilesRoot,
   adHocFilesRoot = null,
   searchInitialQuery = '',
   searchFocusToken = 0,
@@ -1012,7 +986,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const [sidebarWidth, setSidebarWidth] = useState<number>(readPersistedSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
-    readPersistedNodeExpandedMap,
+    () => readPersistedBooleanMap(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY),
   );
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
@@ -1110,7 +1084,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         ...prev,
         [nodeId]: !currentExpanded,
       };
-      writePersistedNodeExpandedMap(next);
+      writePersistedBooleanMap(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY, next);
       return next;
     });
   }, []);

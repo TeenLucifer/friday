@@ -17,7 +17,7 @@ import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDo
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
-import type { CodeEditorFile, Project } from '@/shared/types';
+import type { Project } from '@/shared/types';
 
 const state = vi.hoisted(() => ({
   activeNodeId: 'local',
@@ -768,4 +768,6 @@ test('opens and launches remote node peer _friday terminal and session with remo
   expect(terminalLaunch.nodeId).toBe('node-win');
   expect(terminalLaunch.taskId).toBe('_friday');
   expect(terminalLaunch.project?.fullPath).toBe('D:/workbench/tasks/_friday');
+  expect(terminalLaunch.project?.isFallbackProject).toBe(true);
+  expect(terminalLaunch.cwd).toBeUndefined();
 });

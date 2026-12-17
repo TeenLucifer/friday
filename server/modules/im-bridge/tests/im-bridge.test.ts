@@ -1026,4 +1026,101 @@ describe('FRIDAY v3.2.0 Feishu Coordinator-1v1 Bridge (Red Lines 1-7)', () => {
       await h.cleanup();
     }
   });
+
+  it('feishu-win-img regression: FeishuLarkCliTransport.sendImage uploads via --data - and stdin without bare JSON quotes in args and cleans up temp files', async () => {
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const calls: Array<{ args: string[]; cwd?: string; stdin?: string }> = [];
+    let uploadedTmpPath = '';
+
+    const transport = new FeishuLarkCliTransport({
+      execCli: async (args, opts) => {
+        calls.push({ args: [...args], cwd: opts?.cwd, stdin: opts?.stdin });
+        if (args[0] === 'im' && args[1] === 'images' && args[2] === 'create') {
+          const fileFlagIdx = args.indexOf('--file');
+          assert.ok(fileFlagIdx >= 0 && typeof args[fileFlagIdx + 1] === 'string');
+          const relFile = args[fileFlagIdx + 1];
+          assert.ok(relFile.startsWith('./friday-feishu-img-') && relFile.endsWith('.png'));
+          uploadedTmpPath = path.resolve(opts?.cwd ?? '', relFile);
+          assert.equal(fs.existsSync(uploadedTmpPath), true, 'temp image file must exist during upload');
+          assert.deepEqual(fs.readFileSync(uploadedTmpPath), pngBytes);
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, data: { image_key: 'img_v3_win_stdin_ok' } }),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'im' && args[1] === '+messages-send') {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, data: { message_id: 'om_win_img_sent_1' } }),
+            stderr: '',
+          };
+        }
+        throw new Error(`Unexpected lark-cli args: ${args.join(' ')}`);
+      },
+    });
+
+    const sent = await transport.sendImage('oc_win_p2p_1', pngBytes, 'screenshot.png');
+    assert.deepEqual(sent, {
+      messageId: 'om_win_img_sent_1',
+      imageKey: 'img_v3_win_stdin_ok',
+    });
+    assert.equal(calls.length, 2);
+
+    // 1. Upload call must pass `--data -` + stdin JSON, with zero bare JSON / double quotes in argv (immune to Windows cmd.exe stripping).
+    const uploadCall = calls[0];
+    const dataFlagIdx = uploadCall.args.indexOf('--data');
+    assert.ok(dataFlagIdx >= 0, 'upload must pass --data flag');
+    assert.equal(uploadCall.args[dataFlagIdx + 1], '-', 'upload must use --data - to read JSON from stdin');
+    assert.equal(uploadCall.stdin, JSON.stringify({ image_type: 'message' }));
+    assert.equal(uploadCall.cwd, os.tmpdir());
+    for (const arg of uploadCall.args) {
+      assert.equal(arg.includes('"'), false, `upload argv must not contain double quotes: ${arg}`);
+      assert.equal(arg.includes('{') || arg.includes('}'), false, `upload argv must not contain bare JSON: ${arg}`);
+    }
+
+    // 2. Send call must pass returned image_key and chat_id with zero bare JSON / double quotes in argv.
+    const sendCall = calls[1];
+    assert.deepEqual(sendCall.args, [
+      'im',
+      '+messages-send',
+      '--as',
+      'bot',
+      '--chat-id',
+      'oc_win_p2p_1',
+      '--image',
+      'img_v3_win_stdin_ok',
+      '--format',
+      'json',
+    ]);
+    assert.equal(sendCall.stdin, undefined);
+
+    // 3. Temp file must be removed after upload completes.
+    assert.ok(uploadedTmpPath);
+    assert.equal(fs.existsSync(uploadedTmpPath), false, 'temp image file must be cleaned up after sendImage');
+
+    // 4. Temp file must also be cleaned up if upload fails.
+    let failedTmpPath = '';
+    const failingTransport = new FeishuLarkCliTransport({
+      execCli: async (args, opts) => {
+        const fileFlagIdx = args.indexOf('--file');
+        failedTmpPath = path.resolve(opts?.cwd ?? '', args[fileFlagIdx + 1]);
+        assert.equal(fs.existsSync(failedTmpPath), true);
+        return {
+          code: 1,
+          stdout: JSON.stringify({ ok: false, error: 'upload failed' }),
+          stderr: 'upload failed',
+        };
+      },
+    });
+    await assert.rejects(
+      () => failingTransport.sendImage('oc_win_p2p_1', pngBytes, 'fail.webp'),
+      /upload failed/,
+    );
+    assert.ok(failedTmpPath.endsWith('.webp'));
+    assert.equal(fs.existsSync(failedTmpPath), false, 'temp image file must be cleaned up even on upload error');
+  });
 });

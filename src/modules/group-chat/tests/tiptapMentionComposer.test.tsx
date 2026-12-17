@@ -237,7 +237,7 @@ beforeEach(() => {
   );
   mockAuthenticatedFetch.mockResolvedValue(makeJsonResponse({ agents: [] }));
   mockUploadImages.mockResolvedValue(
-    makeJsonResponse({ images: [{ path: '/Users/dev/.cloudcli/assets/pasted.png' }] }),
+    makeJsonResponse({ images: [{ path: '/Users/dev/.friday/assets/pasted.png' }] }),
   );
   mockSendMessage.mockImplementation(async (body: { channelId?: string; content: string; mentions?: string[] }) =>
     makeJsonResponse({

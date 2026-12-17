@@ -8,7 +8,7 @@ import type {
   CliOutput,
   CliPackageMetadata,
 } from '@/shared/types.js';
-import { terminalTextStyles } from '@/shared/utils.js';
+import { isNewerVersion, terminalTextStyles } from '@/shared/utils.js';
 
 type CliServiceDependencies = {
   applicationRoot: string;
@@ -59,16 +59,6 @@ function parseCliArguments(argumentsList: string[]): ParsedCliArguments {
   }
 
   return parsedArguments;
-}
-
-function isNewerVersion(candidateVersion: string, currentVersion: string): boolean {
-  const candidateParts = candidateVersion.split('.').map(Number);
-  const currentParts = currentVersion.split('.').map(Number);
-  for (let partIndex = 0; partIndex < 3; partIndex += 1) {
-    if (candidateParts[partIndex] > currentParts[partIndex]) return true;
-    if (candidateParts[partIndex] < currentParts[partIndex]) return false;
-  }
-  return false;
 }
 
 function showStatus(dependencies: CliServiceDependencies): void {

@@ -158,10 +158,6 @@ export const MobileChannelListView = memo(function MobileChannelListView({
     }
 
     mainList.sort((a, b) => {
-      const aMain = a.id === GROUP_MAIN_CHANNEL_ID ? 1 : 0;
-      const bMain = b.id === GROUP_MAIN_CHANNEL_ID ? 1 : 0;
-      if (aMain !== bMain) return bMain - aMain;
-
       const aPinned = isPinned(a.id) ? 1 : 0;
       const bPinned = isPinned(b.id) ? 1 : 0;
       if (aPinned !== bPinned) return bPinned - aPinned;
@@ -267,7 +263,7 @@ export const MobileChannelListView = memo(function MobileChannelListView({
               const title = formatMobileChannelTitle(display.title, isProjectGroup);
               const timeText = formatMobileShortTime(channel.lastMessageAt || channel.updatedAt);
               const unreadCount = Math.max(0, channel.unreadCount ?? 0);
-              const pinned = channel.id === GROUP_MAIN_CHANNEL_ID || isPinned(channel.id);
+              const pinned = isPinned(channel.id);
               const isBusy = busyChannelIds.has(channel.id);
 
               const draftText = draftsByChannel?.[channel.id]?.text?.trim() || '';

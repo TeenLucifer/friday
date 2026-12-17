@@ -1,3 +1,4 @@
+import { getPokemonMegaFormById } from '@shared/pokemonMega';
 import {
   getPokemonAvatarForTask,
   getPokemonEasterEggTitle,
@@ -202,7 +203,9 @@ export function buildAllActiveLakesideCrew(params: {
       busy: isBusy,
       alive: Boolean(member.alive),
       isOwner: member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID,
-      isFloating: FLOATING_POKEMON_IDS.has(pokemon.id),
+      isFloating: FLOATING_POKEMON_IDS.has(
+        getPokemonMegaFormById(pokemon.id)?.basePokemonId ?? pokemon.id,
+      ),
     });
   }
 
@@ -215,10 +218,11 @@ export function buildAllActiveLakesideCrew(params: {
 
     const isOwner = agent.isCoordinator;
     const taskId = isOwner ? COORDINATOR_TASK_ID : agent.id;
-    const avatarId = agent.avatarPokemonId ?? lookupAuthoritativeAvatarPokemonId(
-      { nodeId, agentId: agent.id, taskId, sessionId: agent.sessionId },
-      agentAvatarIndex,
-    );
+    const avatarId =
+      lookupAuthoritativeAvatarPokemonId(
+        { nodeId, agentId: agent.id, taskId, sessionId: agent.sessionId },
+        agentAvatarIndex,
+      ) ?? agent.avatarPokemonId;
     const pokemon = getPokemonAvatarForTask(taskId, nodeId, agent.name, agent.sessionId, avatarId);
     byKey.set(key, {
       key,
@@ -235,7 +239,9 @@ export function buildAllActiveLakesideCrew(params: {
       busy: Boolean(agent.busy),
       alive: Boolean(agent.alive),
       isOwner,
-      isFloating: FLOATING_POKEMON_IDS.has(pokemon.id),
+      isFloating: FLOATING_POKEMON_IDS.has(
+        getPokemonMegaFormById(pokemon.id)?.basePokemonId ?? pokemon.id,
+      ),
     });
   }
 
@@ -349,7 +355,9 @@ export function buildRecentHomeProjects(params: {
           busy: Boolean(liveMatch?.alive && liveMatch?.busy),
           alive: Boolean(liveMatch?.alive),
           isOwner: participant.kind === 'owner' || pTaskId === COORDINATOR_TASK_ID,
-          isFloating: FLOATING_POKEMON_IDS.has(pokemon.id),
+          isFloating: FLOATING_POKEMON_IDS.has(
+            getPokemonMegaFormById(pokemon.id)?.basePokemonId ?? pokemon.id,
+          ),
         });
       }
     }

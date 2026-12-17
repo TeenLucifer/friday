@@ -13,23 +13,72 @@ import {
   collectGeminiQuota,
   collectOpenCodeQuota,
   collectPiQuota,
+  DEFAULT_AGY_COLLECTOR_TIMEOUT_MS,
+  DEFAULT_COLLECTOR_TIMEOUT_MS,
   defaultFetchJson,
+  defaultIsCommandInstalled,
   type ExecCommandResult,
   type HttpJsonRequestOptions,
   type HttpJsonResponse,
   type QuotaCollectorContext,
 } from '@/modules/quota/quota.collectors.js';
-import type {
-  ProviderQuotaSnapshot,
-  QuotaProviderId,
-  QuotaResponse,
-  QuotaScope,
+import {
+  inspectProviderSessions,
+  reopenProviderSessions,
+  type QuotaActiveAccountMeta,
+  type QuotaLastSwitchRecord,
+  type QuotaSessionsManagerDependencies,
+} from '@/modules/quota/quota.sessions.js';
+import {
+  isQuotaPoolProvider,
+  isQuotaProviderId,
+  QUOTA_TARGET_NODE_HEADER,
+  resolveProviderQuotaEnabled,
+  type ProviderQuotaSnapshot,
+  type QuotaAccountMutationResponse,
+  type QuotaAccountPoolState,
+  type QuotaActivateAccountRequest,
+  type QuotaActivateAccountResponse,
+  type QuotaCachedSnapshot,
+  type QuotaCaptureAccountRequest,
+  type QuotaCreateApiAccountRequest,
+  type QuotaDeleteAccountResponse,
+  type QuotaOfficialLoginCancelResponse,
+  type QuotaOfficialLoginFlowSnapshot,
+  type QuotaOfficialLoginPasteRequest,
+  type QuotaOfficialLoginStartRequest,
+  type QuotaPoolProviderId,
+  type QuotaProviderId,
+  type QuotaProviderSessionSummary,
+  type QuotaRefreshAccountRequest,
+  type QuotaRefreshAccountResponse,
+  type QuotaReopenSessionsRequest,
+  type QuotaResponse,
+  type QuotaScope,
+  type QuotaSessionReopenResponse,
+  type QuotaUpdateAccountRequest,
 } from '@/modules/quota/quota.types.js';
+import {
+  normalizeQuotaError,
+  QuotaControlError,
+  sanitizeLaunchEnvPatch,
+  type QuotaAccountVaultPort,
+  type QuotaActiveCollectorTarget,
+  type QuotaLaunchEnvPatch,
+} from '@/modules/quota/quota.vault-port.js';
+import { isTestEnvironment, resolveFridayDataDir } from '@/shared/data-dir.js';
+import { createQuotaAccountVault } from '@/modules/quota/accounts/index.js';
+import {
+  createOfficialLoginManager,
+  type OfficialLoginOptions,
+} from '@/modules/quota/accounts/official-login.js';
 
 const DEFAULT_CACHE_TTL_MS = 3 * 60 * 1000;
-const DEFAULT_COLLECTOR_TIMEOUT_MS = 8_000;
-const DEFAULT_REMOTE_TIMEOUT_MS = 10_000;
+const DEFAULT_REMOTE_TIMEOUT_MS = 28_000;
 const DEFAULT_OFFLINE_REMOTE_TIMEOUT_MS = 2_000;
+const DEFAULT_AUTO_REOPEN_POLL_INTERVAL_MS = 2_000;
+const DEFAULT_AUTO_REOPEN_MAX_DURATION_MS = 30 * 60 * 1000;
+const DEFAULT_AUTO_REOPEN_IDLE_DEBOUNCE_TICKS = 2;
 
 const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
   agy: 0,
@@ -45,6 +94,11 @@ const SUPPORTED_QUOTA_PROVIDER_IDS = new Set<string>(['agy', 'codex', 'claude', 
 export type QuotaServiceOptions = {
   nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>
     & Partial<Pick<NodesService, 'getSelfId' | 'onNodesChanged' | 'onNodeStatusChanged' | 'getLastKnownStatus'>>;
+  accountVault?: QuotaAccountVaultPort | null;
+  /** Disables default vault creation when `accountVault` is omitted (useful in tests). */
+  disableDefaultAccountVault?: boolean;
+  dataDir?: string;
+  env?: NodeJS.ProcessEnv;
   cacheTtlMs?: number;
   collectorTimeoutMs?: number;
   remoteTimeoutMs?: number;
@@ -56,17 +110,27 @@ export type QuotaServiceOptions = {
   execCommand?: (
     command: string,
     args: string[],
-    options: { timeoutMs: number },
+    options: { timeoutMs: number; env?: NodeJS.ProcessEnv; cwd?: string },
   ) => Promise<ExecCommandResult>;
   fetchJson?: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
   readTextFile?: (filePath: string) => Promise<string>;
   findRecentCodexSessionFiles?: (sessionsDir: string, limit: number) => Promise<string[]>;
   isCommandInstalled?: (commands: readonly string[]) => boolean;
+  readSystemProxy?: QuotaCollectorContext['readSystemProxy'];
   collectLocalSnapshots?: (ctx: QuotaCollectorContext) => Promise<ProviderQuotaSnapshot[]>;
+  sessionsDeps?: QuotaSessionsManagerDependencies;
+  officialLogin?: OfficialLoginOptions;
+  /** Poll interval in ms for post-switch background auto-reopen watcher (default 2_000ms). */
+  autoReopenPollIntervalMs?: number;
+  /** Max lifetime in ms for a post-switch background auto-reopen watcher (default 30 min). */
+  autoReopenMaxDurationMs?: number;
+  /** Consecutive idle+draft-free ticks required before background auto-reopen triggers (default 2). */
+  autoReopenIdleDebounceTicks?: number;
 };
 
 type CacheEntry = {
   cachedAtMs: number;
+  epochSignature: string;
   response: QuotaResponse;
 };
 
@@ -148,6 +212,8 @@ function makeFallbackErrorSnapshot(
   provider: QuotaProviderId,
   displayName: string,
   ctx: QuotaCollectorContext,
+  errorMessage?: string,
+  stale?: boolean,
 ): ProviderQuotaSnapshot {
   return {
     provider,
@@ -156,13 +222,16 @@ function makeFallbackErrorSnapshot(
     nodeName: ctx.nodeName,
     platform: ctx.platform,
     installed: true,
+    enabled: true,
+    supportsAccountPool: isQuotaPoolProvider(provider),
     status: 'error',
     source: `${provider}-collector`,
     groups: [],
     balances: [],
     lowestRemainingPercent: null,
     fetchedAt: (ctx.now ? ctx.now() : new Date()).toISOString(),
-    errorMessage: `查询 ${displayName} 额度异常`,
+    ...(stale ? { stale: true } : {}),
+    errorMessage: errorMessage || `查询 ${displayName} 额度异常`,
   };
 }
 
@@ -179,34 +248,172 @@ function isValidProviderSnapshot(candidate: unknown): candidate is ProviderQuota
   );
 }
 
-/** Coordinates read-only local quota collectors, 3-minute caching, in-flight coalescing, and cross-node aggregation. */
+function hasCacheBlockingError(items: readonly ProviderQuotaSnapshot[]): boolean {
+  return items.some((item) => item.installed && item.enabled !== false && item.status === 'error');
+}
+
+function buildCachedSnapshotFromProvider(snapshot: ProviderQuotaSnapshot): QuotaCachedSnapshot {
+  return {
+    status: snapshot.status,
+    planLabel: snapshot.planLabel ?? null,
+    endpoint: snapshot.endpoint ?? null,
+    groups: snapshot.groups,
+    balances: snapshot.balances,
+    lowestRemainingPercent: snapshot.lowestRemainingPercent,
+    capturedAt: snapshot.fetchedAt,
+    errorMessage: snapshot.errorMessage ?? null,
+  };
+}
+
+/**
+ * Coordinates local quota collectors, local account-pool control (mutex, revision
+ * isolation, anti-crosstalk refresh, active-only snapshot caching), honest
+ * live-session tracking, manual safe session reopen, and cross-node aggregation.
+ */
 export function createQuotaService(options: QuotaServiceOptions = {}) {
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   const collectorTimeoutMs = options.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
   const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS;
   const offlineRemoteTimeoutMs = options.offlineRemoteTimeoutMs ?? DEFAULT_OFFLINE_REMOTE_TIMEOUT_MS;
+  const autoReopenPollIntervalMs = options.autoReopenPollIntervalMs ?? DEFAULT_AUTO_REOPEN_POLL_INTERVAL_MS;
+  const autoReopenMaxDurationMs = options.autoReopenMaxDurationMs ?? DEFAULT_AUTO_REOPEN_MAX_DURATION_MS;
+  const autoReopenIdleDebounceTicks = Math.max(
+    1,
+    Math.floor(options.autoReopenIdleDebounceTicks ?? DEFAULT_AUTO_REOPEN_IDLE_DEBOUNCE_TICKS),
+  );
   const resolveNow = options.now ?? (() => new Date());
   const resolveLocalNodeName = options.getLocalNodeName ?? (() => getLocalMachineName());
   const resolveLocalPlatform = options.getLocalPlatform ?? (() => process.platform);
   const fetchJson = options.fetchJson ?? defaultFetchJson;
 
-  const cache = new Map<QuotaScope, CacheEntry>();
+  const cache = new Map<string, CacheEntry>();
   const inFlight = new Map<string, Promise<QuotaResponse>>();
+  const lastKnownLocalItems = new Map<QuotaProviderId, ProviderQuotaSnapshot>();
+  const providerEpochs: Record<QuotaPoolProviderId, number> = {
+    codex: 0,
+    agy: 0,
+    claude: 0,
+  };
+  const providerMutexes = new Map<QuotaPoolProviderId, Promise<void>>();
+  const lastSwitchByProvider = new Map<QuotaPoolProviderId, QuotaLastSwitchRecord>();
+
+  type AutoReopenWatcherState = {
+    provider: QuotaPoolProviderId;
+    targetRevision: number;
+    targetEpoch: number;
+    active: QuotaActiveAccountMeta;
+    lastSwitch: QuotaLastSwitchRecord;
+    vault: QuotaAccountVaultPort | null;
+    ignoredPtyKeys: Set<string>;
+    idleStreakByPtyKey: Map<string, number>;
+    timer: ReturnType<typeof setInterval>;
+    startedAtMs: number;
+    runningTick: boolean;
+    stopped: boolean;
+  };
+
+  const autoReopenWatchers = new Map<QuotaPoolProviderId, AutoReopenWatcherState>();
+
+  function cancelAutoReopenWatcher(provider: QuotaPoolProviderId): void {
+    const existing = autoReopenWatchers.get(provider);
+    if (!existing) return;
+    existing.stopped = true;
+    clearInterval(existing.timer);
+    autoReopenWatchers.delete(provider);
+  }
+
+  function cancelAllAutoReopenWatchers(): void {
+    for (const provider of [...autoReopenWatchers.keys()]) {
+      cancelAutoReopenWatcher(provider);
+    }
+  }
+
+  function isAutoReopenWatcherActive(provider: QuotaPoolProviderId): boolean {
+    const watcher = autoReopenWatchers.get(provider);
+    return Boolean(watcher && !watcher.stopped);
+  }
+
+  function withAutoReopenFlag(
+    provider: QuotaPoolProviderId,
+    sessions: QuotaProviderSessionSummary,
+  ): QuotaProviderSessionSummary {
+    return {
+      ...sessions,
+      autoReopenActive: isAutoReopenWatcherActive(provider),
+    };
+  }
+
+  // Construction performs no IO. The first synchronous spawn must see the same
+  // vault as later launches. Only its own ledger can trigger a keyring lookup.
+  const platform = resolveLocalPlatform();
+  const vaultPort = options.accountVault !== undefined ? options.accountVault
+    : options.disableDefaultAccountVault ? null
+    : createQuotaAccountVault({
+      homeDir: options.homeDir ?? os.homedir(),
+      dataDir: options.dataDir ?? resolveFridayDataDir({
+        homeDir: options.homeDir,
+        // Injected CLI environments may omit the outer test runner's flags.
+        env: options.env && isTestEnvironment() ? { ...options.env, NODE_ENV: 'test' } : options.env,
+      }),
+      env: options.env ?? process.env,
+      platform: platform === 'darwin' || platform === 'win32' || platform === 'linux'
+        ? platform : process.platform,
+      now: resolveNow,
+    });
 
   const invalidateAllScopeCache = (): void => {
-    cache.delete('all');
+    for (const key of cache.keys()) {
+      if (key.startsWith('all:')) {
+        cache.delete(key);
+      }
+    }
   };
   const unsubscribeNodesChanged = options.nodesService?.onNodesChanged?.(invalidateAllScopeCache) ?? null;
   const unsubscribeNodeStatusChanged = options.nodesService?.onNodeStatusChanged?.(invalidateAllScopeCache) ?? null;
 
   const resolveLocalNodeId = (): string => options.nodesService?.getSelfId?.() || 'node-self';
 
-  async function runLocalCollectors(): Promise<ProviderQuotaSnapshot[]> {
-    const ctx: QuotaCollectorContext = {
+  function getEpochSignature(): string {
+    return `${providerEpochs.codex}|${providerEpochs.agy}|${providerEpochs.claude}`;
+  }
+
+  function bumpProviderEpoch(provider: QuotaPoolProviderId): number {
+    cancelAutoReopenWatcher(provider);
+    providerEpochs[provider] += 1;
+    lastKnownLocalItems.delete(provider);
+    cache.clear();
+    return providerEpochs[provider];
+  }
+
+  async function withProviderLock<T>(
+    provider: QuotaPoolProviderId,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = providerMutexes.get(provider) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    providerMutexes.set(provider, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (providerMutexes.get(provider) === chained) {
+        providerMutexes.delete(provider);
+      }
+    }
+  }
+
+  function buildBaseCollectorContext(): QuotaCollectorContext {
+    return {
       nodeId: resolveLocalNodeId(),
       nodeName: resolveLocalNodeName(),
       platform: resolveLocalPlatform(),
       homeDir: options.homeDir ?? os.homedir(),
+      env: options.env,
       timeoutMs: collectorTimeoutMs,
       now: resolveNow,
       execCommand: options.execCommand,
@@ -214,33 +421,282 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
       readTextFile: options.readTextFile,
       findRecentCodexSessionFiles: options.findRecentCodexSessionFiles,
       isCommandInstalled: options.isCommandInstalled,
+      readSystemProxy: options.readSystemProxy,
+    };
+  }
+
+  function attachPoolAndSessions(
+    rawSnap: ProviderQuotaSnapshot,
+    provider: QuotaPoolProviderId,
+    poolSnapshot: Omit<QuotaAccountPoolState, 'sessions'> | null,
+  ): ProviderQuotaSnapshot {
+    const activeAccount = poolSnapshot?.accounts.find((a) => a.id === poolSnapshot?.activeAccountId) ?? null;
+    const lastSwitch = lastSwitchByProvider.get(provider) ?? null;
+    const sessions = withAutoReopenFlag(
+      provider,
+      inspectProviderSessions(
+        provider,
+        {
+          activeAccountId: poolSnapshot?.activeAccountId ?? null,
+          activeIdentityKey: poolSnapshot?.activeIdentityKey ?? null,
+          activeAccountLabel: activeAccount?.label ?? poolSnapshot?.currentUnmanaged?.suggestedLabel ?? null,
+          revision: poolSnapshot?.revision ?? 0,
+        },
+        lastSwitch,
+        { ...options.sessionsDeps, now: resolveNow },
+      ),
+    );
+
+    const fullPool: QuotaAccountPoolState | null = poolSnapshot
+      ? {
+          ...poolSnapshot,
+          sessions,
+        }
+      : null;
+
+    return {
+      ...rawSnap,
+      supportsAccountPool: true,
+      activeAccountId: poolSnapshot?.activeAccountId ?? rawSnap.activeAccountId ?? null,
+      activeAccountLabel: activeAccount?.label ?? rawSnap.activeAccountLabel ?? null,
+      activeAccountKind: poolSnapshot?.activeKind ?? rawSnap.activeAccountKind ?? null,
+      accountPool: fullPool,
+      enabled: resolveProviderQuotaEnabled({
+        installed: rawSnap.installed,
+        status: rawSnap.status,
+        accountPool: fullPool,
+      }),
+    };
+  }
+
+  async function collectSingleLocalProvider(
+    provider: QuotaProviderId,
+    vault: QuotaAccountVaultPort | null,
+    baseCtx: QuotaCollectorContext,
+  ): Promise<ProviderQuotaSnapshot> {
+    const runners: Record<
+      QuotaProviderId,
+      { displayName: string; run: (c: QuotaCollectorContext) => Promise<ProviderQuotaSnapshot> }
+    > = {
+      agy: { displayName: 'AGY', run: collectAgyQuota },
+      codex: { displayName: 'Codex', run: collectCodexQuota },
+      claude: { displayName: 'Claude', run: collectClaudeQuota },
+      opencode: { displayName: 'OpenCode', run: collectOpenCodeQuota },
+      pi: { displayName: 'Pi', run: collectPiQuota },
+      gemini: { displayName: 'Gemini CLI', run: collectGeminiQuota },
+    };
+    const spec = runners[provider];
+    const providerCtx: QuotaCollectorContext = {
+      ...baseCtx,
+      timeoutMs: options.collectorTimeoutMs
+        ?? (provider === 'agy' ? DEFAULT_AGY_COLLECTOR_TIMEOUT_MS : DEFAULT_COLLECTOR_TIMEOUT_MS),
     };
 
-    if (options.collectLocalSnapshots) {
-      return options.collectLocalSnapshots(ctx);
+    if (!vault || !isQuotaPoolProvider(provider)) {
+      try {
+        const snap = await spec.run(providerCtx);
+        return {
+          ...snap,
+          supportsAccountPool: isQuotaPoolProvider(provider),
+          enabled: resolveProviderQuotaEnabled({
+            installed: snap.installed,
+            status: snap.status,
+            accountPool: snap.accountPool,
+          }),
+        };
+      } catch {
+        return makeFallbackErrorSnapshot(provider, spec.displayName, providerCtx);
+      }
     }
 
-    const specs: Array<{
-      provider: QuotaProviderId;
-      displayName: string;
-      run: (c: QuotaCollectorContext) => Promise<ProviderQuotaSnapshot>;
-    }> = [
-      { provider: 'agy', displayName: 'AGY', run: collectAgyQuota },
-      { provider: 'codex', displayName: 'Codex', run: collectCodexQuota },
-      { provider: 'claude', displayName: 'Claude', run: collectClaudeQuota },
-      { provider: 'opencode', displayName: 'OpenCode', run: collectOpenCodeQuota },
-      { provider: 'pi', displayName: 'Pi', run: collectPiQuota },
-      { provider: 'gemini', displayName: 'Gemini CLI', run: collectGeminiQuota },
-    ];
+    // Probe before opening native credentials. A locked or absent keyring
+    // must never turn an uninstalled CLI into an installed error card.
+    const installed = providerCtx.isCommandInstalled?.([provider])
+      ?? (provider === 'agy' && providerCtx.execCommand ? true : defaultIsCommandInstalled([provider], providerCtx));
+    if (!installed) {
+      return {
+        provider, displayName: spec.displayName,
+        nodeId: providerCtx.nodeId, nodeName: providerCtx.nodeName, platform: providerCtx.platform,
+        installed: false, enabled: false, supportsAccountPool: true,
+        status: 'unconfigured', source: provider + '-cli',
+        fetchedAt: resolveNow().toISOString(), groups: [], balances: [], lowestRemainingPercent: null,
+        errorMessage: `未安装 ${spec.displayName} CLI`,
+      };
+    }
 
-    const settled = await Promise.allSettled(specs.map((spec) => spec.run(ctx)));
-    return settled.map((result, idx) => {
-      const spec = specs[idx]!;
-      if (result.status === 'fulfilled') {
-        return result.value;
+    // Active-only collection with strict before/after epoch + revision + identityKey verification.
+    // Merges pre-collection read+auto-record and post-collection check+snapshot writeback into 2 vault locks total.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const startEpoch = providerEpochs[provider];
+      let poolBefore: Omit<QuotaAccountPoolState, 'sessions'>;
+      let activeTarget: QuotaActiveCollectorTarget;
+      try {
+        if (vault.prepareQuotaCollection) {
+          const prepared = await vault.prepareQuotaCollection(provider);
+          poolBefore = prepared.pool;
+          activeTarget = prepared.target;
+        } else {
+          [poolBefore, activeTarget] = await Promise.all([
+            vault.getProviderPoolState(provider),
+            vault.resolveActiveCollectorTarget(provider),
+          ]);
+        }
+      } catch (error) {
+        const err = normalizeQuotaError(error);
+        return makeFallbackErrorSnapshot(
+          provider,
+          spec.displayName,
+          providerCtx,
+          err.message,
+        );
       }
-      return makeFallbackErrorSnapshot(spec.provider, spec.displayName, ctx);
-    });
+
+      let rawSnap: ProviderQuotaSnapshot;
+      try {
+        rawSnap = await spec.run({
+          ...providerCtx,
+          activeTarget,
+          disableCodexSessionFallback: true,
+        });
+      } catch {
+        rawSnap = makeFallbackErrorSnapshot(provider, spec.displayName, providerCtx);
+      }
+
+      const expectedAccountId = activeTarget.accountId ?? null;
+      const expectedIdentityKey = activeTarget.identityKey ?? null;
+      const epochMatchesBeforePost = providerEpochs[provider] === startEpoch;
+      if (!epochMatchesBeforePost && attempt === 0) {
+        continue;
+      }
+
+      if (vault.completeQuotaCollection) {
+        const cachedSnap =
+          epochMatchesBeforePost && expectedAccountId && expectedIdentityKey
+            ? buildCachedSnapshotFromProvider(rawSnap)
+            : null;
+        let completed: Awaited<ReturnType<NonNullable<QuotaAccountVaultPort['completeQuotaCollection']>>>;
+        try {
+          completed = await vault.completeQuotaCollection({
+            provider,
+            expectedRevision: poolBefore.revision,
+            expectedAccountId,
+            expectedIdentityKey,
+            snapshot: cachedSnap,
+          });
+        } catch (error) {
+          const err = normalizeQuotaError(error);
+          return makeFallbackErrorSnapshot(provider, spec.displayName, providerCtx, err.message);
+        }
+
+        const stateUnchanged =
+          providerEpochs[provider] === startEpoch
+          && poolBefore.revision === activeTarget.revision
+          && completed.unchanged;
+
+        if (!stateUnchanged) {
+          if (attempt === 0) {
+            continue;
+          }
+          const discardedSnap = makeFallbackErrorSnapshot(
+            provider,
+            spec.displayName,
+            providerCtx,
+            '账号刚刚发生切换，当前结果已作废，请刷新获取最新额度',
+            true,
+          );
+          return attachPoolAndSessions(discardedSnap, provider, completed.pool);
+        }
+
+        return attachPoolAndSessions(rawSnap, provider, completed.pool);
+      }
+
+      // Fallback path for synthetic/mock vaults that do not implement merged collection hooks.
+      let poolAfter: Omit<QuotaAccountPoolState, 'sessions'>;
+      try {
+        poolAfter = await vault.getProviderPoolState(provider);
+      } catch (error) {
+        const err = normalizeQuotaError(error);
+        return makeFallbackErrorSnapshot(provider, spec.displayName, providerCtx, err.message);
+      }
+
+      const stateUnchanged =
+        providerEpochs[provider] === startEpoch
+        && poolAfter.revision === poolBefore.revision
+        && poolAfter.revision === activeTarget.revision
+        && poolAfter.activeAccountId === expectedAccountId
+        && poolAfter.activeIdentityKey === expectedIdentityKey;
+
+      if (!stateUnchanged) {
+        if (attempt === 0) {
+          continue;
+        }
+        // 2nd attempt still encountered a concurrent switch: STRICTLY DISCARD stale body!
+        const discardedSnap = makeFallbackErrorSnapshot(
+          provider,
+          spec.displayName,
+          providerCtx,
+          '账号刚刚发生切换，当前结果已作废，请刷新获取最新额度',
+          true,
+        );
+        return attachPoolAndSessions(discardedSnap, provider, poolAfter);
+      }
+
+      let finalPool = poolAfter;
+      if (expectedAccountId && expectedIdentityKey) {
+        const cachedSnap = buildCachedSnapshotFromProvider(rawSnap);
+        try {
+          await vault.saveActiveQuotaSnapshot({
+            provider,
+            accountId: expectedAccountId,
+            identityKey: expectedIdentityKey,
+            snapshot: cachedSnap,
+          });
+          finalPool = {
+            ...poolAfter,
+            accounts: poolAfter.accounts.map((acc) =>
+              acc.id === expectedAccountId
+                ? { ...acc, cachedQuota: cachedSnap }
+                : acc,
+            ),
+          };
+        } catch {
+          // Best-effort snapshot persistence; never fail active quota response.
+        }
+      }
+
+      return attachPoolAndSessions(rawSnap, provider, finalPool);
+    }
+
+    return makeFallbackErrorSnapshot(provider, spec.displayName, providerCtx);
+  }
+
+  async function runLocalCollectors(providerFilter?: QuotaProviderId): Promise<ProviderQuotaSnapshot[]> {
+    const baseCtx = buildBaseCollectorContext();
+    if (options.collectLocalSnapshots) {
+      const customItems = await options.collectLocalSnapshots(baseCtx);
+      const filtered = providerFilter
+        ? customItems.filter((item) => item.provider === providerFilter)
+        : customItems;
+      return filtered.map((item) => ({
+        ...item,
+        supportsAccountPool: isQuotaPoolProvider(item.provider),
+        enabled: typeof item.enabled === 'boolean'
+          ? item.enabled
+          : resolveProviderQuotaEnabled({
+              installed: item.installed,
+              status: item.status,
+              accountPool: item.accountPool,
+            }),
+      }));
+    }
+
+    const providers: QuotaProviderId[] = providerFilter
+      ? [providerFilter]
+      : ['agy', 'codex', 'claude', 'opencode', 'pi', 'gemini'];
+
+    return Promise.all(
+      providers.map((p) => collectSingleLocalProvider(p, vaultPort, baseCtx)),
+    );
   }
 
   async function fetchRemoteNodeQuota(
@@ -253,11 +709,14 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     const effectiveTimeoutMs = isKnownOffline
       ? Math.min(remoteTimeoutMs, offlineRemoteTimeoutMs)
       : remoteTimeoutMs;
+    const targetPeerId = (node.peerId || node.id).trim();
     const res = await fetchJson(`${baseUrl}/api/quota${query}`, {
       timeoutMs: effectiveTimeoutMs,
       insecureTls: node.insecureTls,
+      bypassProxy: true,
       headers: {
         'X-Node-Token': node.token,
+        [QUOTA_TARGET_NODE_HEADER]: targetPeerId,
       },
     });
 
@@ -278,64 +737,1231 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         nodeId: node.id,
         nodeName: displayName,
         platform: item.platform?.trim() || node.platform?.trim() || 'unknown',
+        supportsAccountPool: isQuotaPoolProvider(item.provider),
+        enabled: typeof item.enabled === 'boolean'
+          ? item.enabled
+          : resolveProviderQuotaEnabled({
+              installed: item.installed,
+              status: item.status,
+              accountPool: item.accountPool,
+            }),
       }));
   }
 
-  async function executeQuotaQuery(scope: QuotaScope, refresh: boolean): Promise<QuotaResponse> {
-    const remoteNodes = scope === 'all' && options.nodesService
+  function syncFullScopeCacheEntry(
+    fullKey: 'local:*' | 'all:*',
+    updatedItem: ProviderQuotaSnapshot,
+    startSignature: string,
+    queriedAt: string,
+    normalizeAll: boolean,
+  ): void {
+    const existing = cache.get(fullKey);
+    if (!existing) return;
+    if (
+      existing.epochSignature !== startSignature
+      || resolveNow().getTime() - existing.cachedAtMs >= cacheTtlMs
+    ) {
+      cache.delete(fullKey);
+      return;
+    }
+    let replaced = false;
+    const merged = existing.response.items.map((item) => {
+      if (item.nodeId === updatedItem.nodeId && item.provider === updatedItem.provider) {
+        replaced = true;
+        return updatedItem;
+      }
+      return item;
+    });
+    if (!replaced) {
+      merged.push(updatedItem);
+    }
+    const nextItems = normalizeAll
+      ? normalizeAggregatedQuotaItems(merged, resolveLocalNodeId())
+      : merged;
+    if (hasCacheBlockingError(nextItems)) {
+      cache.delete(fullKey);
+      return;
+    }
+    cache.set(fullKey, {
+      cachedAtMs: existing.cachedAtMs,
+      epochSignature: existing.epochSignature,
+      response: {
+        ...existing.response,
+        items: nextItems,
+        lowestRemainingPercent: computeAggregateLowestPercent(nextItems),
+        queriedAt,
+      },
+    });
+  }
+
+  async function executeQuotaQuery(
+    scope: QuotaScope,
+    refresh: boolean,
+    providerFilter?: QuotaProviderId,
+  ): Promise<QuotaResponse> {
+    const startSignature = getEpochSignature();
+    const remoteNodes = scope === 'all' && !providerFilter && options.nodesService
       ? options.nodesService.listStoredRemoteNodes()
       : [];
 
     const [localItems, ...remoteSettled] = await Promise.all([
-      runLocalCollectors(),
+      runLocalCollectors(providerFilter),
       ...remoteNodes.map((node) => fetchRemoteNodeQuota(node, refresh).catch(() => [] as ProviderQuotaSnapshot[])),
     ]);
 
     const combined = [...localItems, ...remoteSettled.flat()];
-    const items = scope === 'all'
+    const items = scope === 'all' && !providerFilter
       ? normalizeAggregatedQuotaItems(combined, resolveLocalNodeId())
       : localItems;
 
     const response: QuotaResponse = {
+      nodeId: resolveLocalNodeId(),
+      nodeName: resolveLocalNodeName(),
+      platform: resolveLocalPlatform(),
       items,
       lowestRemainingPercent: computeAggregateLowestPercent(items),
       queriedAt: resolveNow().toISOString(),
       cached: false,
     };
 
-    cache.set(scope, {
-      cachedAtMs: resolveNow().getTime(),
-      response,
-    });
+    // Only write to cache if no account switch happened mid-flight AND no installed enabled provider failed!
+    if (getEpochSignature() === startSignature) {
+      for (const item of localItems) {
+        if (item.status !== 'error') {
+          lastKnownLocalItems.set(item.provider, item);
+        }
+      }
+      const cacheKey = `${scope}:${providerFilter ?? '*'}`;
+      const hasError = hasCacheBlockingError(items);
+      if (hasError) {
+        cache.delete(cacheKey);
+      } else {
+        cache.set(cacheKey, {
+          cachedAtMs: resolveNow().getTime(),
+          epochSignature: startSignature,
+          response,
+        });
+      }
+
+      if (providerFilter) {
+        const updatedItem = items.find((item) => item.provider === providerFilter);
+        if (hasError || !updatedItem) {
+          cache.delete('local:*');
+          cache.delete('all:*');
+        } else {
+          syncFullScopeCacheEntry('local:*', updatedItem, startSignature, response.queriedAt, false);
+          syncFullScopeCacheEntry('all:*', updatedItem, startSignature, response.queriedAt, true);
+        }
+      }
+    }
 
     return response;
   }
 
-  async function getQuota(params: { scope?: QuotaScope; refresh?: boolean } = {}): Promise<QuotaResponse> {
+  const POOL_PROVIDER_DISPLAY_NAMES: Record<QuotaPoolProviderId, string> = {
+    agy: 'AGY',
+    codex: 'Codex',
+    claude: 'Claude',
+  };
+
+  async function tryBuildFastLocalResponse(currentSignature: string): Promise<QuotaResponse | null> {
+    const baseCtx = buildBaseCollectorContext();
+    const poolProviders: readonly QuotaPoolProviderId[] = ['agy', 'codex', 'claude'];
+    const nonPoolProviders: readonly QuotaProviderId[] = ['opencode', 'pi', 'gemini'];
+    const items: ProviderQuotaSnapshot[] = [];
+    let hasAtLeastOneFastPoolItem = false;
+
+    for (const provider of poolProviders) {
+      const displayName = POOL_PROVIDER_DISPLAY_NAMES[provider];
+      if (!vaultPort) {
+        const lastKnown = lastKnownLocalItems.get(provider);
+        if (lastKnown && lastKnown.status !== 'error') {
+          items.push({ ...lastKnown, stale: true });
+          hasAtLeastOneFastPoolItem = true;
+        }
+        continue;
+      }
+
+      const installed = baseCtx.isCommandInstalled?.([provider])
+        ?? (provider === 'agy' && baseCtx.execCommand ? true : defaultIsCommandInstalled([provider], baseCtx));
+      if (!installed) {
+        items.push({
+          provider,
+          displayName,
+          nodeId: baseCtx.nodeId,
+          nodeName: baseCtx.nodeName,
+          platform: baseCtx.platform,
+          installed: false,
+          enabled: false,
+          supportsAccountPool: true,
+          status: 'unconfigured',
+          source: `${provider}-cli`,
+          fetchedAt: resolveNow().toISOString(),
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          errorMessage: `未安装 ${displayName} CLI`,
+        });
+        continue;
+      }
+
+      let pool: Omit<QuotaAccountPoolState, 'sessions'> | null = null;
+      try {
+        pool = await vaultPort.getProviderPoolState(provider);
+      } catch {
+        pool = null;
+      }
+      if (!pool) continue;
+
+      const activeAccount = pool.accounts.find((a) => a.id === pool.activeAccountId) ?? null;
+      const lastKnown = lastKnownLocalItems.get(provider);
+      const lastKnownMatchesPool = Boolean(
+        lastKnown
+        && lastKnown.status !== 'error'
+        && lastKnown.accountPool?.revision === pool.revision
+        && (lastKnown.accountPool?.activeAccountId ?? null) === pool.activeAccountId
+        && (lastKnown.accountPool?.activeIdentityKey ?? null) === pool.activeIdentityKey,
+      );
+
+      if (lastKnownMatchesPool && lastKnown) {
+        items.push(attachPoolAndSessions({ ...lastKnown, stale: true }, provider, pool));
+        hasAtLeastOneFastPoolItem = true;
+        continue;
+      }
+
+      if (activeAccount?.cachedQuota && activeAccount.cachedQuota.status !== 'error') {
+        const cq = activeAccount.cachedQuota;
+        items.push(
+          attachPoolAndSessions(
+            {
+              provider,
+              displayName,
+              nodeId: baseCtx.nodeId,
+              nodeName: baseCtx.nodeName,
+              platform: baseCtx.platform,
+              installed: true,
+              enabled: true,
+              supportsAccountPool: true,
+              status: cq.status,
+              source: `${provider}-vault-cache`,
+              planLabel: cq.planLabel ?? activeAccount.planLabel ?? null,
+              endpoint: cq.endpoint ?? activeAccount.baseUrl ?? null,
+              accountFingerprint: activeAccount.identityKey,
+              groups: structuredClone(cq.groups),
+              balances: structuredClone(cq.balances),
+              lowestRemainingPercent: cq.lowestRemainingPercent,
+              fetchedAt: cq.capturedAt,
+              stale: true,
+              ...(cq.errorMessage ? { errorMessage: cq.errorMessage } : {}),
+            },
+            provider,
+            pool,
+          ),
+        );
+        hasAtLeastOneFastPoolItem = true;
+        continue;
+      }
+
+      // Active account has no cachedQuota yet (e.g. freshly switched account): never serve an old
+      // account's data; emit a clean pending placeholder carrying the new activeAccountId & pool.
+      if (activeAccount || pool.currentUnmanaged) {
+        items.push(
+          attachPoolAndSessions(
+            {
+              provider,
+              displayName,
+              nodeId: baseCtx.nodeId,
+              nodeName: baseCtx.nodeName,
+              platform: baseCtx.platform,
+              installed: true,
+              enabled: true,
+              supportsAccountPool: true,
+              status: 'ok',
+              source: `${provider}-vault-pending`,
+              planLabel: activeAccount?.planLabel ?? pool.currentUnmanaged?.planLabel ?? null,
+              endpoint: activeAccount?.baseUrl ?? pool.currentUnmanaged?.baseUrl ?? null,
+              accountFingerprint: pool.activeIdentityKey,
+              groups: [],
+              balances: [],
+              lowestRemainingPercent: null,
+              fetchedAt: resolveNow().toISOString(),
+              stale: true,
+            },
+            provider,
+            pool,
+          ),
+        );
+      }
+    }
+
+    if (!hasAtLeastOneFastPoolItem) {
+      return null;
+    }
+
+    for (const provider of nonPoolProviders) {
+      const lastKnown = lastKnownLocalItems.get(provider);
+      if (lastKnown && lastKnown.status !== 'error') {
+        items.push({ ...lastKnown, stale: true });
+      }
+    }
+
+    // Revalidate epoch before serving SWR so an in-flight switch never leaks stale data.
+    if (getEpochSignature() !== currentSignature) {
+      return null;
+    }
+
+    return {
+      nodeId: baseCtx.nodeId,
+      nodeName: baseCtx.nodeName,
+      platform: baseCtx.platform,
+      items,
+      lowestRemainingPercent: computeAggregateLowestPercent(items),
+      queriedAt: resolveNow().toISOString(),
+      cached: true,
+      stale: true,
+    };
+  }
+
+  function withLiveLocalSessions(response: QuotaResponse): QuotaResponse {
+    const localNodeId = resolveLocalNodeId();
+    const deps = { ...options.sessionsDeps, now: resolveNow };
+    let changed = false;
+    const nextItems = response.items.map((item) => {
+      if (item.nodeId !== localNodeId || !isQuotaPoolProvider(item.provider) || !item.accountPool) {
+        return item;
+      }
+      const activeAccount = item.accountPool.accounts.find((a) => a.id === item.accountPool?.activeAccountId) ?? null;
+      const liveSessions = withAutoReopenFlag(
+        item.provider,
+        inspectProviderSessions(
+          item.provider,
+          {
+            activeAccountId: item.accountPool.activeAccountId,
+            activeIdentityKey: item.accountPool.activeIdentityKey,
+            activeAccountLabel:
+              activeAccount?.label
+              ?? item.activeAccountLabel
+              ?? item.accountPool.currentUnmanaged?.suggestedLabel
+              ?? null,
+            revision: item.accountPool.revision,
+          },
+          lastSwitchByProvider.get(item.provider) ?? null,
+          deps,
+        ),
+      );
+      changed = true;
+      return {
+        ...item,
+        accountPool: {
+          ...item.accountPool,
+          sessions: liveSessions,
+        },
+      };
+    });
+    if (!changed) return response;
+    return {
+      ...response,
+      items: nextItems,
+    };
+  }
+
+  function warmSingleProviderCache(
+    provider: QuotaPoolProviderId,
+    snapshot: ProviderQuotaSnapshot,
+    startSignature: string,
+  ): void {
+    if (getEpochSignature() !== startSignature) return;
+    if (snapshot.status !== 'error') {
+      lastKnownLocalItems.set(provider, snapshot);
+    }
+    const cacheKey = `local:${provider}`;
+    if (hasCacheBlockingError([snapshot])) {
+      cache.delete(cacheKey);
+      return;
+    }
+    const now = resolveNow();
+    cache.set(cacheKey, {
+      cachedAtMs: now.getTime(),
+      epochSignature: startSignature,
+      response: {
+        nodeId: resolveLocalNodeId(),
+        nodeName: resolveLocalNodeName(),
+        platform: resolveLocalPlatform(),
+        items: [snapshot],
+        lowestRemainingPercent: computeAggregateLowestPercent([snapshot]),
+        queriedAt: now.toISOString(),
+        cached: false,
+      },
+    });
+  }
+
+  async function getQuota(params: {
+    scope?: QuotaScope;
+    refresh?: boolean;
+    provider?: QuotaProviderId;
+    fast?: boolean;
+  } = {}): Promise<QuotaResponse> {
     const scope: QuotaScope = params.scope === 'all' ? 'all' : 'local';
     const refresh = Boolean(params.refresh);
+    const fast = Boolean(params.fast);
+    const providerFilter = params.provider && isQuotaProviderId(params.provider) ? params.provider : undefined;
+    const cacheKey = `${scope}:${providerFilter ?? '*'}`;
+    const currentSignature = getEpochSignature();
 
     if (!refresh) {
-      const existingCache = cache.get(scope);
-      if (existingCache && resolveNow().getTime() - existingCache.cachedAtMs < cacheTtlMs) {
+      const existingCache = cache.get(cacheKey);
+      if (
+        existingCache
+        && existingCache.epochSignature === currentSignature
+        && resolveNow().getTime() - existingCache.cachedAtMs < cacheTtlMs
+      ) {
+        const refreshedResponse = withLiveLocalSessions(existingCache.response);
         return {
-          ...existingCache.response,
+          ...refreshedResponse,
           cached: true,
+          ...(fast ? { stale: false } : {}),
         };
       }
     }
 
-    const flightKey = `${scope}:${refresh ? 'refresh' : 'normal'}`;
-    const existingFlight = inFlight.get(flightKey);
-    if (existingFlight) {
-      return existingFlight;
+    const flightKey = `${cacheKey}:${refresh ? 'refresh' : 'normal'}:${currentSignature}`;
+
+    if (fast && !refresh && !providerFilter && scope === 'local') {
+      const fastResponse = await tryBuildFastLocalResponse(currentSignature);
+      if (fastResponse) {
+        if (!inFlight.has(flightKey)) {
+          const bg = executeQuotaQuery('local', false, undefined).finally(() => {
+            inFlight.delete(flightKey);
+          });
+          inFlight.set(flightKey, bg);
+          bg.catch(() => { /* swallow background SWR refresh failure */ });
+        }
+        return fastResponse;
+      }
     }
 
-    const pending = executeQuotaQuery(scope, refresh).finally(() => {
+    const existingFlight = inFlight.get(flightKey);
+    if (existingFlight) {
+      const res = await existingFlight;
+      return fast ? { ...res, stale: false } : res;
+    }
+
+    const pending = executeQuotaQuery(scope, refresh, providerFilter).finally(() => {
       inFlight.delete(flightKey);
     });
     inFlight.set(flightKey, pending);
-    return pending;
+    const result = await pending;
+    return fast ? { ...result, stale: false } : result;
+  }
+
+  async function requireVault(): Promise<QuotaAccountVaultPort> {
+    const vault = vaultPort;
+    if (!vault) {
+      throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '本机账号存储模块尚未就绪');
+    }
+    return vault;
+  }
+
+  async function captureAccount(input: QuotaCaptureAccountRequest): Promise<QuotaAccountMutationResponse> {
+    const vault = await requireVault();
+    return withProviderLock(input.provider, async () => {
+      const captured = await vault.captureCurrentLogin({
+        provider: input.provider,
+        label: input.label,
+        expectedRevision: input.expectedRevision,
+      });
+      bumpProviderEpoch(input.provider);
+      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      const updatedAccount =
+        snapshot.accountPool?.accounts.find((a) => a.id === captured.account.id) ?? captured.account;
+      return {
+        ok: true,
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        revision: captured.revision,
+        account: updatedAccount,
+        snapshot,
+      };
+    });
+  }
+
+  function scheduleAutoReopenWatcher(params: {
+    provider: QuotaPoolProviderId;
+    active: QuotaActiveAccountMeta;
+    lastSwitch: QuotaLastSwitchRecord;
+    vault: QuotaAccountVaultPort | null;
+    ignoredPtyKeys: Set<string>;
+  }): void {
+    cancelAutoReopenWatcher(params.provider);
+
+    const targetEpoch = providerEpochs[params.provider];
+    const watcher: AutoReopenWatcherState = {
+      provider: params.provider,
+      targetRevision: params.active.revision,
+      targetEpoch,
+      active: params.active,
+      lastSwitch: params.lastSwitch,
+      vault: params.vault,
+      ignoredPtyKeys: new Set(params.ignoredPtyKeys),
+      idleStreakByPtyKey: new Map(),
+      startedAtMs: resolveNow().getTime(),
+      runningTick: false,
+      stopped: false,
+      timer: undefined as unknown as ReturnType<typeof setInterval>,
+    };
+
+    const runTick = async (): Promise<void> => {
+      if (watcher.stopped || watcher.runningTick) return;
+      if (
+        providerEpochs[watcher.provider] !== watcher.targetEpoch
+        || resolveNow().getTime() - watcher.startedAtMs >= autoReopenMaxDurationMs
+      ) {
+        cancelAutoReopenWatcher(watcher.provider);
+        return;
+      }
+
+      watcher.runningTick = true;
+      try {
+        // Re-verify live vault state still matches (provider, targetRevision, activeAccountId, activeIdentityKey).
+        if (watcher.vault) {
+          try {
+            const livePool = await watcher.vault.getProviderPoolState(watcher.provider);
+            if (
+              watcher.stopped
+              || providerEpochs[watcher.provider] !== watcher.targetEpoch
+              || livePool.revision !== watcher.targetRevision
+              || livePool.activeAccountId !== watcher.active.activeAccountId
+              || livePool.activeIdentityKey !== watcher.active.activeIdentityKey
+            ) {
+              cancelAutoReopenWatcher(watcher.provider);
+              return;
+            }
+          } catch {
+            // Keep watching if transient vault read fails; next tick will recheck or expire.
+            return;
+          }
+        }
+
+        const deps = { ...options.sessionsDeps, now: resolveNow };
+        const currentSummary = inspectProviderSessions(watcher.provider, watcher.active, watcher.lastSwitch, deps);
+        const liveKeys = new Set<string>();
+        const readyPtyKeys: string[] = [];
+        let hasWatchableRemaining = false;
+
+        for (const item of currentSummary.sessions) {
+          liveKeys.add(item.ptyKey);
+          if (!item.needsReopen || watcher.ignoredPtyKeys.has(item.ptyKey)) {
+            watcher.idleStreakByPtyKey.delete(item.ptyKey);
+            continue;
+          }
+          if (item.canReopenNow) {
+            const nextStreak = (watcher.idleStreakByPtyKey.get(item.ptyKey) ?? 0) + 1;
+            watcher.idleStreakByPtyKey.set(item.ptyKey, nextStreak);
+            if (nextStreak >= autoReopenIdleDebounceTicks) {
+              readyPtyKeys.push(item.ptyKey);
+            } else {
+              hasWatchableRemaining = true;
+            }
+          } else if (item.busy || item.hasDraft) {
+            // Reset debounce streak whenever session is busy or user has draft/typing.
+            watcher.idleStreakByPtyKey.set(item.ptyKey, 0);
+            hasWatchableRemaining = true;
+          } else {
+            // External locked or untracked sessionId: ignore for this switch round.
+            watcher.ignoredPtyKeys.add(item.ptyKey);
+            watcher.idleStreakByPtyKey.delete(item.ptyKey);
+          }
+        }
+
+        for (const trackedKey of [...watcher.idleStreakByPtyKey.keys()]) {
+          if (!liveKeys.has(trackedKey)) {
+            watcher.idleStreakByPtyKey.delete(trackedKey);
+          }
+        }
+
+        if (readyPtyKeys.length > 0 && !watcher.stopped) {
+          await withProviderLock(watcher.provider, async () => {
+            if (watcher.stopped || providerEpochs[watcher.provider] !== watcher.targetEpoch) {
+              return;
+            }
+            const res = await reopenProviderSessions({
+              nodeId: resolveLocalNodeId(),
+              provider: watcher.provider,
+              ptyKeys: readyPtyKeys,
+              active: watcher.active,
+              lastSwitch: watcher.lastSwitch,
+              vault: watcher.vault,
+              deps,
+            });
+            for (const row of res.results) {
+              if (row.outcome === 'reopened') {
+                watcher.idleStreakByPtyKey.delete(row.ptyKey);
+              } else if (
+                row.outcome === 'failed'
+                || row.outcome === 'incompatible'
+                || row.outcome === 'skipped_locked'
+              ) {
+                watcher.ignoredPtyKeys.add(row.ptyKey);
+                watcher.idleStreakByPtyKey.delete(row.ptyKey);
+              } else if (row.outcome === 'skipped_busy' || row.outcome === 'skipped_draft') {
+                watcher.idleStreakByPtyKey.set(row.ptyKey, 0);
+                hasWatchableRemaining = true;
+              }
+            }
+            const postHasWatchable = res.sessions.sessions.some(
+              (s) => s.needsReopen && !watcher.ignoredPtyKeys.has(s.ptyKey) && (s.canReopenNow || s.busy || s.hasDraft),
+            );
+            if (!postHasWatchable) {
+              hasWatchableRemaining = false;
+            }
+          });
+        }
+
+        if (!hasWatchableRemaining) {
+          cancelAutoReopenWatcher(watcher.provider);
+        }
+      } catch {
+        // Best-effort background watcher; never crash the server process.
+      } finally {
+        watcher.runningTick = false;
+      }
+    };
+
+    watcher.timer = setInterval(() => {
+      void runTick();
+    }, autoReopenPollIntervalMs);
+    watcher.timer.unref();
+    autoReopenWatchers.set(params.provider, watcher);
+  }
+
+  async function runPostSwitchAutoReopen(params: {
+    provider: QuotaPoolProviderId;
+    active: QuotaActiveAccountMeta;
+    lastSwitch: QuotaLastSwitchRecord;
+    vault: QuotaAccountVaultPort | null;
+  }): Promise<{
+    autoReopen: QuotaSessionReopenResponse | null;
+    sessions: QuotaProviderSessionSummary;
+  }> {
+    const deps = { ...options.sessionsDeps, now: resolveNow };
+    const initialSessions = inspectProviderSessions(params.provider, params.active, params.lastSwitch, deps);
+    if (initialSessions.liveTotal === 0 || initialSessions.staleCount === 0) {
+      cancelAutoReopenWatcher(params.provider);
+      return { autoReopen: null, sessions: withAutoReopenFlag(params.provider, initialSessions) };
+    }
+
+    const ignoredPtyKeys = new Set<string>();
+    for (const s of initialSessions.sessions) {
+      if (s.needsReopen && !s.canReopenNow && !s.busy && !s.hasDraft) {
+        ignoredPtyKeys.add(s.ptyKey);
+      }
+    }
+
+    let autoReopen: QuotaSessionReopenResponse | null = null;
+    let latestSessions = initialSessions;
+    const eligiblePtyKeys = initialSessions.sessions
+      .filter((s) => s.canReopenNow)
+      .map((s) => s.ptyKey);
+
+    if (eligiblePtyKeys.length > 0) {
+      try {
+        const reopenRes = await reopenProviderSessions({
+          nodeId: resolveLocalNodeId(),
+          provider: params.provider,
+          ptyKeys: eligiblePtyKeys,
+          active: params.active,
+          lastSwitch: params.lastSwitch,
+          vault: params.vault,
+          deps,
+        });
+        autoReopen = reopenRes;
+        latestSessions = reopenRes.sessions;
+        for (const row of reopenRes.results) {
+          if (
+            row.outcome === 'failed'
+            || row.outcome === 'incompatible'
+            || row.outcome === 'skipped_locked'
+          ) {
+            ignoredPtyKeys.add(row.ptyKey);
+          }
+        }
+      } catch {
+        // Auto-reopen failure MUST NEVER break a successful account switch (`ok: true`).
+        latestSessions = inspectProviderSessions(params.provider, params.active, params.lastSwitch, deps);
+      }
+    }
+
+    const hasDeferredBusyOrDraft = latestSessions.busyCount > 0 || latestSessions.draftCount > 0;
+    if (hasDeferredBusyOrDraft) {
+      scheduleAutoReopenWatcher({
+        provider: params.provider,
+        active: params.active,
+        lastSwitch: params.lastSwitch,
+        vault: params.vault,
+        ignoredPtyKeys,
+      });
+    } else {
+      cancelAutoReopenWatcher(params.provider);
+    }
+
+    const decoratedSessions = withAutoReopenFlag(params.provider, latestSessions);
+    const decoratedAutoReopen = autoReopen
+      ? { ...autoReopen, sessions: withAutoReopenFlag(params.provider, autoReopen.sessions) }
+      : null;
+
+    return { autoReopen: decoratedAutoReopen, sessions: decoratedSessions };
+  }
+
+  async function refreshAccount(
+    accountId: string,
+    input: QuotaRefreshAccountRequest,
+  ): Promise<QuotaRefreshAccountResponse> {
+    const vault = await requireVault();
+    if (!vault.resolveAccountCollectorTarget || !vault.saveAccountQuotaSnapshot) {
+      throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '当前账号存储不支持单账号刷新');
+    }
+
+    const resolved = await vault.resolveAccountCollectorTarget({
+      provider: input.provider,
+      accountId,
+      expectedRevision: input.expectedRevision,
+    });
+
+    // Active account: run normal single-provider live refresh and update active snapshot.
+    if (resolved.isActive) {
+      const refreshed = await getQuota({ scope: 'local', refresh: true, provider: input.provider });
+      const snapshot = refreshed.items.find((item) => item.provider === input.provider);
+      if (!snapshot) {
+        throw new QuotaControlError('QUOTA_INTERNAL_ERROR', '未能刷新当前活跃账号额度');
+      }
+      const updatedAccount =
+        snapshot.accountPool?.accounts.find((a) => a.id === accountId) ?? resolved.account;
+      return {
+        ok: true,
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        accountId,
+        revision: snapshot.accountPool?.revision ?? resolved.revision,
+        account: updatedAccount,
+        snapshot,
+      };
+    }
+
+    // AGY official standby account: explicitly unsupported (never fake client or silently switch).
+    if (input.provider === 'agy' && resolved.target.mode === 'official') {
+      throw new QuotaControlError(
+        'QUOTA_STANDBY_REFRESH_UNSUPPORTED',
+        'AGY 官方备用号需切到该号后才能查最新额度',
+      );
+    }
+
+    const baseCtx = buildBaseCollectorContext();
+    const providerCtx: QuotaCollectorContext = {
+      ...baseCtx,
+      timeoutMs: options.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS,
+      activeTarget: resolved.target,
+      disableCodexSessionFallback: true,
+      standbyTargetOnly: true,
+    };
+
+    const standbyRunners: Record<QuotaPoolProviderId, (c: QuotaCollectorContext) => Promise<ProviderQuotaSnapshot>> = {
+      agy: collectAgyQuota,
+      codex: collectCodexQuota,
+      claude: collectClaudeQuota,
+    };
+
+    let standbySnap: ProviderQuotaSnapshot;
+    if (resolved.target.mode === 'official' && !resolved.target.accessToken?.trim()) {
+      standbySnap = {
+        provider: input.provider,
+        displayName: POOL_PROVIDER_DISPLAY_NAMES[input.provider],
+        nodeId: baseCtx.nodeId,
+        nodeName: baseCtx.nodeName,
+        platform: baseCtx.platform,
+        installed: true,
+        enabled: true,
+        supportsAccountPool: true,
+        status: 'auth_expired',
+        source: `${input.provider}-standby`,
+        groups: [],
+        balances: [],
+        lowestRemainingPercent: null,
+        fetchedAt: resolveNow().toISOString(),
+        errorMessage: '备用号登录凭证已失效，请切到该号后重新登录',
+      };
+    } else {
+      try {
+        standbySnap = await standbyRunners[input.provider](providerCtx);
+      } catch {
+        standbySnap = makeFallbackErrorSnapshot(
+          input.provider,
+          POOL_PROVIDER_DISPLAY_NAMES[input.provider],
+          providerCtx,
+        );
+      }
+    }
+
+    const cachedSnap = buildCachedSnapshotFromProvider(standbySnap);
+    const saved = await vault.saveAccountQuotaSnapshot({
+      provider: input.provider,
+      accountId,
+      identityKey: resolved.target.identityKey ?? resolved.account.identityKey,
+      snapshot: cachedSnap,
+    });
+
+    // Build complete provider snapshot preserving active account's metrics untouched and ONLY
+    // updating `accountPool` with the refreshed standby account's `cachedQuota`.
+    // NEVER mutate `lastKnownLocalItems` or active account's `cachedQuota`.
+    const pool = saved.pool;
+    const currentSig = getEpochSignature();
+    const findMatchingCachedItem = (): ProviderQuotaSnapshot | null => {
+      const candidates: Array<ProviderQuotaSnapshot | undefined> = [
+        cache.get(`local:${input.provider}`)?.epochSignature === currentSig
+          ? cache.get(`local:${input.provider}`)?.response.items.find((i) => i.provider === input.provider)
+          : undefined,
+        cache.get('local:*')?.epochSignature === currentSig
+          ? cache.get('local:*')?.response.items.find((i) => i.provider === input.provider)
+          : undefined,
+        lastKnownLocalItems.get(input.provider),
+      ];
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        if (
+          candidate.accountPool?.revision === pool.revision
+          && (candidate.accountPool?.activeAccountId ?? null) === pool.activeAccountId
+          && (candidate.accountPool?.activeIdentityKey ?? null) === pool.activeIdentityKey
+        ) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+
+    const existingActiveSnap = findMatchingCachedItem();
+    const activeAccount = pool.accounts.find((a) => a.id === pool.activeAccountId) ?? null;
+    const baseActiveSnap: ProviderQuotaSnapshot = existingActiveSnap
+      ? { ...existingActiveSnap }
+      : activeAccount?.cachedQuota
+        ? {
+            provider: input.provider,
+            displayName: POOL_PROVIDER_DISPLAY_NAMES[input.provider],
+            nodeId: baseCtx.nodeId,
+            nodeName: baseCtx.nodeName,
+            platform: baseCtx.platform,
+            installed: true,
+            enabled: true,
+            supportsAccountPool: true,
+            status: activeAccount.cachedQuota.status,
+            source: `${input.provider}-vault-cache`,
+            planLabel: activeAccount.cachedQuota.planLabel ?? activeAccount.planLabel ?? null,
+            endpoint: activeAccount.cachedQuota.endpoint ?? activeAccount.baseUrl ?? null,
+            accountFingerprint: activeAccount.identityKey,
+            groups: structuredClone(activeAccount.cachedQuota.groups),
+            balances: structuredClone(activeAccount.cachedQuota.balances),
+            lowestRemainingPercent: activeAccount.cachedQuota.lowestRemainingPercent,
+            fetchedAt: activeAccount.cachedQuota.capturedAt,
+            ...(activeAccount.cachedQuota.errorMessage ? { errorMessage: activeAccount.cachedQuota.errorMessage } : {}),
+          }
+        : {
+            provider: input.provider,
+            displayName: POOL_PROVIDER_DISPLAY_NAMES[input.provider],
+            nodeId: baseCtx.nodeId,
+            nodeName: baseCtx.nodeName,
+            platform: baseCtx.platform,
+            installed: true,
+            enabled: true,
+            supportsAccountPool: true,
+            status: activeAccount ? 'ok' : 'unconfigured',
+            source: `${input.provider}-vault-cache`,
+            planLabel: activeAccount?.planLabel ?? null,
+            endpoint: activeAccount?.baseUrl ?? null,
+            accountFingerprint: pool.activeIdentityKey,
+            groups: [],
+            balances: [],
+            lowestRemainingPercent: null,
+            fetchedAt: resolveNow().toISOString(),
+          };
+
+    const updatedSnapshot = attachPoolAndSessions(baseActiveSnap, input.provider, pool);
+
+    // Update ONLY `accountPool` in warm response cache entries (keeping active metrics & lastKnownLocalItems untouched).
+    if (getEpochSignature() === currentSig && updatedSnapshot.accountPool) {
+      for (const [key, entry] of cache.entries()) {
+        if (entry.epochSignature !== currentSig) continue;
+        const idx = entry.response.items.findIndex(
+          (i) => i.nodeId === baseCtx.nodeId && i.provider === input.provider,
+        );
+        if (idx === -1) continue;
+        const nextItems = entry.response.items.map((item, i) =>
+          i === idx ? { ...item, accountPool: updatedSnapshot.accountPool } : item,
+        );
+        cache.set(key, {
+          ...entry,
+          response: {
+            ...entry.response,
+            items: nextItems,
+          },
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      nodeId: resolveLocalNodeId(),
+      provider: input.provider,
+      accountId,
+      revision: pool.revision,
+      account: saved.account,
+      snapshot: updatedSnapshot,
+    };
+  }
+
+  async function createApiAccount(input: QuotaCreateApiAccountRequest): Promise<QuotaAccountMutationResponse> {
+    const vault = await requireVault();
+    return withProviderLock(input.provider, async () => {
+      let prevAccountId: string | null = null;
+      let prevAccountLabel: string | null = null;
+      if (input.activate) {
+        try {
+          const prePool = await vault.getProviderPoolState(input.provider);
+          prevAccountId = prePool.activeAccountId;
+          prevAccountLabel = prePool.accounts.find((a) => a.id === prevAccountId)?.label ?? null;
+        } catch {
+          // Ignore best-effort pre-switch label lookup.
+        }
+      }
+      const created = await vault.createApiAccount({
+        provider: input.provider,
+        label: input.label,
+        baseUrl: input.baseUrl,
+        apiKey: input.apiKey,
+        model: input.model,
+        protocol: input.protocol,
+        wireProtocol: input.wireProtocol,
+        activate: input.activate,
+        expectedRevision: input.expectedRevision,
+      });
+      bumpProviderEpoch(input.provider);
+      let autoReopen: QuotaSessionReopenResponse | null = null;
+      if (created.activated) {
+        const switchRecord: QuotaLastSwitchRecord = {
+          provider: input.provider,
+          previousAccountId: prevAccountId,
+          previousAccountLabel: prevAccountLabel,
+          targetAccountId: created.account.id,
+          targetAccountLabel: created.account.label,
+          revision: created.revision,
+          switchedAt: resolveNow().toISOString(),
+        };
+        lastSwitchByProvider.set(input.provider, switchRecord);
+        if (prevAccountId !== created.account.id) {
+          const outcome = await runPostSwitchAutoReopen({
+            provider: input.provider,
+            active: {
+              activeAccountId: created.account.id,
+              activeIdentityKey: created.account.identityKey,
+              activeAccountLabel: created.account.label,
+              revision: created.revision,
+            },
+            lastSwitch: switchRecord,
+            vault,
+          });
+          autoReopen = outcome.autoReopen;
+        }
+      }
+      const postSwitchSignature = getEpochSignature();
+      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      if (created.activated) {
+        warmSingleProviderCache(input.provider, snapshot, postSwitchSignature);
+      }
+      const updatedAccount =
+        snapshot.accountPool?.accounts.find((a) => a.id === created.account.id) ?? created.account;
+      return {
+        ok: true,
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        revision: created.revision,
+        account: updatedAccount,
+        snapshot,
+        ...(autoReopen !== null ? { autoReopen } : {}),
+      };
+    });
+  }
+
+  async function updateAccount(
+    accountId: string,
+    input: QuotaUpdateAccountRequest,
+  ): Promise<QuotaAccountMutationResponse> {
+    const vault = await requireVault();
+    return withProviderLock(input.provider, async () => {
+      const updated = await vault.updateAccount({
+        provider: input.provider,
+        accountId,
+        label: input.label,
+        baseUrl: input.baseUrl,
+        apiKey: input.apiKey,
+        model: input.model,
+        protocol: input.protocol,
+        wireProtocol: input.wireProtocol,
+        expectedRevision: input.expectedRevision,
+      });
+      bumpProviderEpoch(input.provider);
+      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      const latestAccount =
+        snapshot.accountPool?.accounts.find((a) => a.id === updated.account.id) ?? updated.account;
+      return {
+        ok: true,
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        revision: updated.revision,
+        account: latestAccount,
+        snapshot,
+      };
+    });
+  }
+
+  async function deleteAccount(input: {
+    provider: QuotaPoolProviderId;
+    accountId: string;
+    expectedRevision?: number;
+  }): Promise<QuotaDeleteAccountResponse> {
+    const vault = await requireVault();
+    return withProviderLock(input.provider, async () => {
+      const deleted = await vault.deleteAccount({
+        provider: input.provider,
+        accountId: input.accountId,
+        expectedRevision: input.expectedRevision,
+      });
+      bumpProviderEpoch(input.provider);
+      const lastSwitch = lastSwitchByProvider.get(input.provider);
+      if (lastSwitch?.previousAccountId === deleted.deletedAccountId) {
+        lastSwitchByProvider.set(input.provider, {
+          ...lastSwitch,
+          previousAccountId: null,
+          previousAccountLabel: null,
+        });
+      }
+      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      return {
+        ok: true,
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        revision: deleted.revision,
+        deletedAccountId: deleted.deletedAccountId,
+        snapshot,
+      };
+    });
+  }
+
+  async function activateAccount(
+    accountId: string,
+    input: QuotaActivateAccountRequest,
+  ): Promise<QuotaActivateAccountResponse> {
+    const vault = await requireVault();
+    const idempotencyKey = input.idempotencyKey?.trim() || undefined;
+
+    // Always delegate target/revision/identity/idempotency verification to the vault
+    // inside the per-provider mutex so cross-process switches can never be bypassed by stale memory cache.
+    return withProviderLock(input.provider, async () => {
+      const result = await vault.activateAccount({
+        provider: input.provider,
+        accountId,
+        expectedRevision: input.expectedRevision,
+        idempotencyKey,
+      });
+
+      let autoReopen: QuotaSessionReopenResponse | null = null;
+      let autoReopenSessions: QuotaProviderSessionSummary | null = null;
+      if (!result.alreadyActive) {
+        bumpProviderEpoch(input.provider);
+        const switchRecord: QuotaLastSwitchRecord = {
+          provider: input.provider,
+          previousAccountId: result.previousAccountId,
+          previousAccountLabel: result.previousAccountLabel,
+          targetAccountId: result.activeAccount.id,
+          targetAccountLabel: result.activeAccount.label,
+          revision: result.revision,
+          switchedAt: resolveNow().toISOString(),
+        };
+        lastSwitchByProvider.set(input.provider, switchRecord);
+        const outcome = await runPostSwitchAutoReopen({
+          provider: input.provider,
+          active: {
+            activeAccountId: result.activeAccount.id,
+            activeIdentityKey: result.activeAccount.identityKey,
+            activeAccountLabel: result.activeAccount.label,
+            revision: result.revision,
+          },
+          lastSwitch: switchRecord,
+          vault,
+        });
+        autoReopen = outcome.autoReopen;
+        autoReopenSessions = outcome.sessions;
+      }
+
+      const postSwitchSignature = getEpochSignature();
+      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      warmSingleProviderCache(input.provider, snapshot, postSwitchSignature);
+      const sessions = snapshot.accountPool?.sessions ?? autoReopenSessions ?? withAutoReopenFlag(
+        input.provider,
+        inspectProviderSessions(
+          input.provider,
+          {
+            activeAccountId: result.activeAccount.id,
+            activeIdentityKey: result.activeAccount.identityKey,
+            activeAccountLabel: result.activeAccount.label,
+            revision: result.revision,
+          },
+          lastSwitchByProvider.get(input.provider) ?? null,
+          { ...options.sessionsDeps, now: resolveNow },
+        ),
+      );
+      const latestAccount =
+        snapshot.accountPool?.accounts.find((a) => a.id === result.activeAccount.id) ?? result.activeAccount;
+
+      return {
+        ok: true,
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        revision: result.revision,
+        alreadyActive: result.alreadyActive,
+        previousAccountId: result.previousAccountId,
+        previousAccountLabel: result.previousAccountLabel,
+        activeAccountId: result.activeAccount.id,
+        account: latestAccount,
+        snapshot,
+        sessions,
+        autoReopen,
+      };
+    });
+  }
+
+  async function reopenSessions(input: QuotaReopenSessionsRequest): Promise<QuotaSessionReopenResponse> {
+    const vault = vaultPort;
+    return withProviderLock(input.provider, async () => {
+      const poolState = vault ? await vault.getProviderPoolState(input.provider) : null;
+      if (
+        typeof input.expectedRevision === 'number'
+        && poolState
+        && poolState.revision !== input.expectedRevision
+      ) {
+        throw new QuotaControlError(
+          'QUOTA_REVISION_CONFLICT',
+          '账号状态已发生变化，请刷新后再执行重开生效',
+          { revision: poolState.revision },
+        );
+      }
+
+      const activeAccount = poolState?.accounts.find((a) => a.id === poolState.activeAccountId) ?? null;
+      const lastSwitch = lastSwitchByProvider.get(input.provider) ?? null;
+
+      const reopened = await reopenProviderSessions({
+        nodeId: resolveLocalNodeId(),
+        provider: input.provider,
+        ptyKeys: input.ptyKeys,
+        agentIds: input.agentIds,
+        active: {
+          activeAccountId: poolState?.activeAccountId ?? null,
+          activeIdentityKey: poolState?.activeIdentityKey ?? null,
+          activeAccountLabel: activeAccount?.label ?? poolState?.currentUnmanaged?.suggestedLabel ?? null,
+          revision: poolState?.revision ?? 0,
+        },
+        lastSwitch,
+        vault,
+        deps: { ...options.sessionsDeps, now: resolveNow },
+      });
+      if (reopened.sessions.staleCount === 0) {
+        cancelAutoReopenWatcher(input.provider);
+      }
+      return {
+        ...reopened,
+        sessions: withAutoReopenFlag(input.provider, reopened.sessions),
+      };
+    });
+  }
+
+  /**
+   * Synchronous non-secret launch env resolver for `pty-pool.service.ts`.
+   * NEVER swallows vault load or read errors: if the local vault fails to load or
+   * throws (e.g. keyring locked / corrupt managed state), the error propagates so
+   * managed CLI launch refuses to proceed with stale credentials.
+   */
+  function getLaunchEnv(provider: QuotaPoolProviderId): QuotaLaunchEnvPatch | null {
+    if (!vaultPort) return null;
+    try {
+      return sanitizeLaunchEnvPatch(vaultPort.getLaunchEnv(provider));
+    } catch (error) {
+      throw normalizeQuotaError(error);
+    }
+  }
+
+  const officialLoginManager = createOfficialLoginManager({
+    getLocalNodeId: resolveLocalNodeId,
+    getLocalPlatform: resolveLocalPlatform,
+    homeDir: options.homeDir ?? os.homedir(),
+    env: options.env,
+    now: resolveNow,
+    vault: vaultPort,
+    isCommandInstalled: options.isCommandInstalled,
+    readSystemProxy: options.readSystemProxy,
+    withProviderLock,
+    onAccountActivated: async (record) => {
+      const switchRecord: QuotaLastSwitchRecord = {
+        provider: record.provider,
+        previousAccountId: record.previousAccountId,
+        previousAccountLabel: record.previousAccountLabel,
+        targetAccountId: record.targetAccountId,
+        targetAccountLabel: record.targetAccountLabel,
+        revision: record.revision,
+        switchedAt: resolveNow().toISOString(),
+      };
+      lastSwitchByProvider.set(record.provider, switchRecord);
+      const outcome = await runPostSwitchAutoReopen({
+        provider: record.provider,
+        active: {
+          activeAccountId: record.targetAccountId,
+          activeIdentityKey: record.targetIdentityKey,
+          activeAccountLabel: record.targetAccountLabel,
+          revision: record.revision,
+        },
+        lastSwitch: switchRecord,
+        vault: vaultPort,
+      });
+      return outcome.autoReopen;
+    },
+    bumpProviderEpoch,
+    refreshProviderSnapshot: async (provider) => {
+      const refreshed = await getQuota({ scope: 'local', refresh: true, provider });
+      return refreshed.items.find((item) => item.provider === provider) ?? null;
+    },
+    options: options.officialLogin,
+  });
+
+  async function startOfficialLogin(
+    input: QuotaOfficialLoginStartRequest & { isRemoteProxy?: boolean },
+  ): Promise<QuotaOfficialLoginFlowSnapshot> {
+    return officialLoginManager.startLogin(input);
+  }
+
+  function getOfficialLoginFlow(
+    flowId: string,
+    provider?: QuotaPoolProviderId,
+  ): QuotaOfficialLoginFlowSnapshot {
+    return officialLoginManager.getFlow(flowId, provider);
+  }
+
+  async function submitOfficialLoginPaste(
+    flowId: string,
+    input: QuotaOfficialLoginPasteRequest,
+  ): Promise<QuotaOfficialLoginFlowSnapshot> {
+    return officialLoginManager.submitPaste(flowId, input);
+  }
+
+  async function cancelOfficialLogin(
+    flowId: string,
+    provider?: QuotaPoolProviderId,
+  ): Promise<QuotaOfficialLoginCancelResponse> {
+    return officialLoginManager.cancelLogin(flowId, provider);
   }
 
   function clearCache(): void {
@@ -343,12 +1969,27 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   }
 
   function dispose(): void {
+    cancelAllAutoReopenWatchers();
+    officialLoginManager.dispose();
     unsubscribeNodesChanged?.();
     unsubscribeNodeStatusChanged?.();
   }
 
   return {
+    getLocalNodeId: resolveLocalNodeId,
     getQuota,
+    captureAccount,
+    createApiAccount,
+    updateAccount,
+    deleteAccount,
+    activateAccount,
+    refreshAccount,
+    reopenSessions,
+    startOfficialLogin,
+    getOfficialLoginFlow,
+    submitOfficialLoginPaste,
+    cancelOfficialLogin,
+    getLaunchEnv,
     clearCache,
     dispose,
   };

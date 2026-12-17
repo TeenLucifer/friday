@@ -236,9 +236,6 @@ export function useShellTerminal({
     return nodes.find((node) => normalizePeerId(node.id, selfPeerId) === normalizedNodeId)?.platform;
   }, [getNodePlatform, nodes, normalizedNodeId, selfPeerId]);
   const targetNodePlatformRef = useRef(targetNodePlatform);
-  useEffect(() => {
-    targetNodePlatformRef.current = targetNodePlatform;
-  }, [targetNodePlatform]);
   const [isInitialized, setIsInitialized] = useState(false);
   // Shows a compact scroll-to-bottom helper only when the viewport is scrolled above live output.
   const [isScrolledUp, setIsScrolledUp] = useState(false);
@@ -260,6 +257,21 @@ export function useShellTerminal({
   const webglUnavailableRef = useRef(false);
   const selectedProjectKey = selectedProject?.fullPath || selectedProject?.path || '';
   const hasSelectedProject = Boolean(selectedProject);
+  useEffect(() => {
+    targetNodePlatformRef.current = targetNodePlatform;
+    const currentTerminal = terminalRef.current;
+    if (!currentTerminal || currentTerminal.options.windowsPty) {
+      return;
+    }
+    const shouldEnableConpty = shouldUseWindowsConpty({
+      targetPlatform: targetNodePlatform,
+      projectPath: selectedProjectKey,
+      isRemote: isRemoteNode(normalizedNodeId, selfPeerId),
+    });
+    if (shouldEnableConpty) {
+      currentTerminal.options.windowsPty = { backend: 'conpty' as const, buildNumber: 22621 };
+    }
+  }, [normalizedNodeId, selectedProjectKey, selfPeerId, targetNodePlatform, terminalRef]);
 
   const syncTerminalLayout = useCallback((options?: SyncTerminalLayoutOptions) => {
     syncLayoutFnRef.current?.(options);
@@ -938,13 +950,17 @@ export function useShellTerminal({
         wasVisible = false;
         return;
       }
+      // A split handle moves faster than the trailing debounce. Sample its latest
+      // geometry on a bounded timer and send each changed size to the same PTY.
+      const continuous = Boolean(terminalContainer.closest('[data-shell-resize="continuous"]'));
       if (fitTimeoutRef.current !== null) {
+        if (continuous) return;
         window.clearTimeout(fitTimeoutRef.current);
       }
 
       fitTimeoutRef.current = window.setTimeout(() => {
         fitTimeoutRef.current = null;
-        syncTerminalSize();
+        syncTerminalSize({ immediatePtyResize: continuous });
       }, TERMINAL_FIT_DELAY_MS);
     });
 

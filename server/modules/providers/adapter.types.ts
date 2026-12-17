@@ -47,6 +47,13 @@ export type ProviderModelProbeOptions = {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  /** Optional already-discovered models from `probeModels()` to avoid duplicate CLI spawns inside `probeDefaults()`. */
+  discoveredModels?: readonly ProviderModelOption[];
+};
+
+export type ProviderDefaultsProbeResult = {
+  defaultModel?: string | null;
+  defaultReasoningEffort?: string | null;
 };
 
 export type ProviderInstallProbe = {
@@ -58,6 +65,10 @@ export type ProviderInstallProbe = {
   supportsManagedAgent: boolean;
   /** Optional dynamically discovered models & supported reasoning efforts for this engine on this node. */
   models?: ProviderModelOption[];
+  /** Real default model configured in this CLI on this node (`null` when unconfigured/unavailable). */
+  defaultModel?: string | null;
+  /** Real default reasoning effort configured in this CLI on this node (`null` when unconfigured/unsupported). */
+  defaultReasoningEffort?: string | null;
   /** Optional UI guidance when missing or degraded (MUST NEVER contain secrets). */
   diagnostics?: string;
 };
@@ -145,6 +156,9 @@ export interface AgentProviderAdapter {
 
   /** Dynamically probes selectable models and reasoning efforts for this engine (best-effort, bounded timeout). */
   probeModels?(options?: ProviderModelProbeOptions): Promise<ProviderModelOption[]>;
+
+  /** Probes this engine's real configured default model & reasoning effort without fabricating values or leaking secrets. */
+  probeDefaults?(options?: ProviderModelProbeOptions): Promise<ProviderDefaultsProbeResult>;
 
   /** Aligns the workspace rules file with the single source of truth `AGENTS.md` (cross-platform, zero symlinks). */
   syncWorkspaceRulesFile(workspaceDir: string): void;

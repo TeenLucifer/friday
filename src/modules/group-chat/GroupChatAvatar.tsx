@@ -31,6 +31,7 @@ import {
   getAvatarFallbackInitial,
   getPokemonAvatarById,
   getPokemonAvatarForTask,
+  isValidPokemonOrMegaId,
   POKEDEX_MAX_ID,
   POKEDEX_MIN_ID,
   USER_AVATAR_SRC,
@@ -227,12 +228,10 @@ export function readChannelAvatar(channel?: (GroupChannelSummary & { avatar?: st
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
 }
 
-/** Safely reads a valid 1..1025 `avatarPokemonId` from a participant, member, or message record. */
+/** Safely reads a valid 1..1025 or Mega/Primal `avatarPokemonId` from a participant, member, or message record. */
 export function readAvatarPokemonId(record?: { avatarPokemonId?: number | null } | null): number | null {
   const id = record?.avatarPokemonId;
-  return typeof id === 'number' && Number.isInteger(id) && id >= POKEDEX_MIN_ID && id <= POKEDEX_MAX_ID
-    ? id
-    : null;
+  return isValidPokemonOrMegaId(id) ? id : null;
 }
 
 /** Resolves an explicit custom `avatarPokemonId` for a channel participant (preferring authoritative full-network `agentAvatarIndex`, then participant, then live `members`). */

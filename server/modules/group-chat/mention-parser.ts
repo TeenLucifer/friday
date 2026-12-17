@@ -168,9 +168,9 @@ export function validateAndNormalizeMentions(
       invalid.push(trimmed);
       continue;
     }
-    const dedupeKey = parsed.canonical.toLowerCase();
-    if (!seen.has(dedupeKey)) {
-      seen.add(dedupeKey);
+    // Parsing normalizes the syntax. Peer and agent IDs remain case-sensitive.
+    if (!seen.has(parsed.canonical)) {
+      seen.add(parsed.canonical);
       valid.push(parsed.canonical);
     }
   }
@@ -217,11 +217,11 @@ export function messageMentionsLocalOwner(
   const selfPeerId = options.selfPeerId.trim();
   if (!selfPeerId) return false;
 
-  const coordIdsLower = new Set<string>([OWNER_TASK_ID]);
+  const coordIds = new Set<string>([OWNER_TASK_ID]);
   if (options.localCoordinatorAgentIds) {
     for (const id of options.localCoordinatorAgentIds) {
-      const clean = id?.trim().toLowerCase();
-      if (clean) coordIdsLower.add(clean);
+      const clean = id?.trim();
+      if (clean) coordIds.add(clean);
     }
   }
 
@@ -235,7 +235,7 @@ export function messageMentionsLocalOwner(
     if (parsed.kind === 'session' && parsed.taskId === OWNER_TASK_ID) {
       return true;
     }
-    if (parsed.kind === 'agent' && coordIdsLower.has(parsed.agentId.toLowerCase())) {
+    if (parsed.kind === 'agent' && coordIds.has(parsed.agentId)) {
       return true;
     }
   }
@@ -265,23 +265,67 @@ export function evaluateUserNotificationReason(
   return null;
 }
 
-/** Formats user-facing notification title & preview copy for a group/DM/project message. */
-export function buildNotificationCopy(message: GroupMessageRecord): { title: string; body: string } {
-  const scopeLabel = message.taskTitle || message.taskId || message.senderName;
-  const ownerLabel = message.senderName?.trim() || OWNER_DISPLAY_NAME;
-  const isProjectGroup = isProjectGroupChannelId(message.channelId);
-  const isDm = message.channelId !== MAIN_GROUP_CHANNEL_ID && !isProjectGroup;
-  const title = message.senderType === 'owner'
-    ? (isDm ? `${ownerLabel} · 私聊提醒` : isProjectGroup ? `${ownerLabel} · 项目群提醒` : `${ownerLabel} · 工作群提醒`)
-    : message.senderType === 'system'
-      ? `异常提醒 · ${scopeLabel}`
-      : (isDm ? `私聊提醒 · ${scopeLabel}` : isProjectGroup ? `项目群提醒 · ${scopeLabel}` : `需要关注 · ${scopeLabel}`);
+function stripProjectGroupTitleSuffix(rawTitle?: string | null): string | null {
+  if (typeof rawTitle !== 'string') return null;
+  const cleaned = rawTitle.trim().replace(/\s*[·•]\s*项目群$/, '').trim();
+  return cleaned || null;
+}
 
-  const rawBody = message.content.trim()
-    || message.conclusion?.trim()
-    || message.background?.trim()
-    || '工作群有需要您关注的新进展';
-  const compact = rawBody.replace(/\s+/g, ' ');
-  const body = compact.length > 160 ? `${compact.slice(0, 157)}...` : compact;
-  return { title, body };
+/**
+ * Formats minimalist Plan-C notification title & body copy for a group/DM/project message.
+ * Strictly zero message-body leakage and zero redundant channel/app prefixes.
+ */
+export function buildNotificationCopy(
+  message: GroupMessageRecord,
+  options?: { channelTitle?: string | null },
+): { title: string; body: string } {
+  const cleanChannelTitle = stripProjectGroupTitleSuffix(options?.channelTitle);
+  const senderLabel =
+    message.senderName?.trim()
+    || (message.senderType === 'owner'
+      ? OWNER_DISPLAY_NAME
+      : message.taskTitle?.trim() || message.taskId?.trim() || '成员');
+  const isProjectGroup = isProjectGroupChannelId(message.channelId);
+  const isMainGroup = message.channelId === MAIN_GROUP_CHANNEL_ID;
+  const isDm = !isMainGroup && !isProjectGroup;
+
+  if (message.senderType === 'system') {
+    const scopeLabel =
+      message.taskTitle?.trim()
+      || (!isMainGroup ? cleanChannelTitle : null)
+      || message.taskId?.trim()
+      || cleanChannelTitle
+      || senderLabel;
+    return {
+      title: scopeLabel,
+      body: '发生异常，需要你处理',
+    };
+  }
+
+  if (isDm) {
+    return {
+      title: senderLabel,
+      body: message.needsUserAttention ? '发来私聊 · 等待你确认' : '发来一条私聊',
+    };
+  }
+
+  const mentionsHuman = messageMentionsUser(message);
+  const groupBody = mentionsHuman ? `${senderLabel} @了你` : `${senderLabel} 需要你确认`;
+
+  if (isProjectGroup) {
+    const projectTitle =
+      cleanChannelTitle
+      || message.taskTitle?.trim()
+      || message.taskId?.trim()
+      || '项目群';
+    return {
+      title: projectTitle,
+      body: groupBody,
+    };
+  }
+
+  return {
+    title: '总工作群',
+    body: groupBody,
+  };
 }

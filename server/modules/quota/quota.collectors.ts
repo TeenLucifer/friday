@@ -3,21 +3,30 @@ import crypto from 'node:crypto';
 import fsPromises from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 
-import type {
-  ProviderQuotaSnapshot,
-  QuotaBalance,
-  QuotaGroup,
-  QuotaWindow,
+import {
+  isQuotaPoolProvider,
+  resolveProviderQuotaEnabled,
+  type ProviderQuotaSnapshot,
+  type QuotaBalance,
+  type QuotaGroup,
+  type QuotaWindow,
 } from '@/modules/quota/quota.types.js';
+import {
+  redactQuotaSecrets,
+  type QuotaActiveCollectorTarget,
+} from '@/modules/quota/quota.vault-port.js';
 import {
   buildAugmentedCliEnv,
   isCommandInPath,
   resolveClaudeConfigDir,
   resolveCodexHomeDir,
 } from '@/shared/cli-paths.js';
+import { isTestEnvironment } from '@/shared/data-dir.js';
 
 export type HttpJsonResponse = {
   statusCode: number;
@@ -25,10 +34,29 @@ export type HttpJsonResponse = {
   error?: string;
 };
 
+export type SystemProxySettings = {
+  httpProxy?: string | null;
+  httpsProxy?: string | null;
+  allProxy?: string | null;
+  noProxy?: readonly string[] | string | null;
+};
+
 export type HttpJsonRequestOptions = {
   headers?: Record<string, string>;
   timeoutMs?: number;
   insecureTls?: boolean;
+  /** Force direct connection without env or OS proxy (required for paired LAN nodes). */
+  bypassProxy?: boolean;
+  /** Optional env map override for proxy resolution (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** Optional platform override for OS proxy resolution (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Transient network disconnect retry count for idempotent GET (`statusCode === 0`). Defaults to 1. */
+  retries?: number;
+  /** Delay in milliseconds before retrying a transient disconnect. Defaults to 250ms. */
+  retryDelayMs?: number;
+  /** Optional system proxy reader override for deterministic tests without shelling out to host OS. */
+  readSystemProxy?: () => Promise<SystemProxySettings | null>;
 };
 
 export type ExecCommandResult = {
@@ -47,17 +75,30 @@ export type QuotaCollectorContext = {
   execCommand?: (
     command: string,
     args: string[],
-    options: { timeoutMs: number },
+    options: { timeoutMs: number; env?: NodeJS.ProcessEnv; cwd?: string },
   ) => Promise<ExecCommandResult>;
   fetchJson?: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
   readTextFile?: (filePath: string) => Promise<string>;
   findRecentCodexSessionFiles?: (sessionsDir: string, limit: number) => Promise<string[]>;
   isCommandInstalled?: (commands: readonly string[]) => boolean;
+  /** Optional system proxy reader override for deterministic tests without shelling out to host OS. */
+  readSystemProxy?: () => Promise<SystemProxySettings | null>;
+  /** Active account target resolved by local vault (ensures active-only refresh & official/API isolation). */
+  activeTarget?: QuotaActiveCollectorTarget | null;
+  /** When true, Codex session log fallback is forbidden unless the log explicitly matches the active account identity. */
+  disableCodexSessionFallback?: boolean;
+  /** When true, collectors MUST ONLY use in-memory `activeTarget` credentials and NEVER read live CLI files on disk. */
+  standbyTargetOnly?: boolean;
 };
 
-const DEFAULT_COLLECTOR_TIMEOUT_MS = 8_000;
+export const DEFAULT_COLLECTOR_TIMEOUT_MS = 15_000;
+export const DEFAULT_AGY_COLLECTOR_TIMEOUT_MS = 25_000;
 const ONEAPI_BILLING_TIMEOUT_MS = 5_000;
 const ARKCLI_PLAN_TIMEOUT_MS = 5_000;
+const SYSTEM_PROXY_CACHE_TTL_MS = 30_000;
+const SYSTEM_PROXY_COMMAND_TIMEOUT_MS = 1_500;
+const DEFAULT_FETCH_TRANSIENT_RETRIES = 1;
+const DEFAULT_FETCH_RETRY_DELAY_MS = 250;
 const MAX_HTTP_RESPONSE_BYTES = 256 * 1024;
 const MAX_CONFIG_FILE_BYTES = 512 * 1024;
 const MAX_CODEX_SESSION_TAIL_BYTES = 1024 * 1024;
@@ -197,10 +238,12 @@ function resolveWindowLabel(windowSeconds?: number, fallbackId?: string): string
 export function defaultExecCommand(
   command: string,
   args: string[],
-  options: { timeoutMs: number },
+  options: { timeoutMs: number; env?: NodeJS.ProcessEnv; cwd?: string },
 ): Promise<ExecCommandResult> {
   return new Promise((resolve, reject) => {
-    const env = buildAugmentedCliEnv();
+    const env = options.env
+      ? buildAugmentedCliEnv({ env: options.env })
+      : buildAugmentedCliEnv();
     const run = (cmd: string, useShell: boolean) => {
       const child = execFile(
         cmd,
@@ -211,6 +254,7 @@ export function defaultExecCommand(
           windowsHide: true,
           shell: useShell,
           env,
+          ...(options.cwd ? { cwd: options.cwd } : {}),
         },
         (error, stdout, stderr) => {
           if (error) {
@@ -241,97 +285,849 @@ export function defaultExecCommand(
   });
 }
 
-export function defaultFetchJson(
-  rawUrl: string,
-  options: HttpJsonRequestOptions = {},
-): Promise<HttpJsonResponse> {
-  return new Promise((resolve) => {
-    let parsedUrl: URL;
+type SystemProxyCacheEntry = {
+  platform: NodeJS.Platform;
+  fetchedAtMs: number;
+  settings: SystemProxySettings | null;
+};
+
+let systemProxyCache: SystemProxyCacheEntry | null = null;
+
+/** Clears cached host OS proxy settings (for deterministic unit tests). */
+export function clearSystemProxyCacheForTests(): void {
+  systemProxyCache = null;
+}
+
+function stripIpv6Brackets(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+}
+
+function parseIpv4ToUint32(host: string): number | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const num = Number(part);
+    if (!Number.isInteger(num) || num < 0 || num > 255) return null;
+    value = (value * 256) + num;
+  }
+  return value >>> 0;
+}
+
+function parseIpv4PrefixToUint32(prefixHost: string): number | null {
+  const parts = prefixHost.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const padded = [...parts];
+  while (padded.length < 4) padded.push('0');
+  return parseIpv4ToUint32(padded.join('.'));
+}
+
+export function isLoopbackHost(rawHost: string): boolean {
+  const host = stripIpv6Brackets(rawHost);
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  const ipv4 = parseIpv4ToUint32(host);
+  if (ipv4 !== null) {
+    return (ipv4 >>> 24) === 127;
+  }
+  const v4Mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+  if (v4Mapped) {
+    const mapped = parseIpv4ToUint32(v4Mapped[1]!);
+    return mapped !== null && (mapped >>> 24) === 127;
+  }
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+function formatHostPortUrl(scheme: 'http' | 'https', host: string, port?: number | string | null): string | null {
+  const cleanHost = host.trim();
+  if (!cleanHost) return null;
+  if (/^https?:\/\//i.test(cleanHost)) {
+    return normalizeProxyUrl(cleanHost)?.href ?? null;
+  }
+  const hostPart = cleanHost.includes(':') && !cleanHost.startsWith('[')
+    ? `[${cleanHost}]`
+    : cleanHost;
+  const portNum = port !== undefined && port !== null && String(port).trim() !== ''
+    ? Number(port)
+    : null;
+  if (portNum !== null && (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535)) {
+    return null;
+  }
+  const raw = portNum ? `${scheme}://${hostPart}:${portNum}` : `${scheme}://${hostPart}`;
+  return normalizeProxyUrl(raw)?.href ?? null;
+}
+
+export function normalizeProxyUrl(raw: string | null | undefined): URL | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const candidate = hasScheme ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeNoProxyRules(raw: readonly string[] | string | null | undefined): string[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(/[,;\s]+/);
+  return items
+    .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+    .filter(Boolean);
+}
+
+function escapeRegExpChars(text: string): string {
+  return text.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function splitRuleHostAndPort(rule: string): { host: string; port: string | null } {
+  if (rule.startsWith('[')) {
+    const endIdx = rule.indexOf(']');
+    if (endIdx > 0) {
+      const host = rule.slice(1, endIdx).toLowerCase();
+      const rest = rule.slice(endIdx + 1);
+      if (rest.startsWith(':') && /^\d+$/.test(rest.slice(1))) {
+        return { host, port: rest.slice(1) };
+      }
+      return { host, port: null };
+    }
+  }
+  const colonIdx = rule.lastIndexOf(':');
+  if (colonIdx > 0 && rule.indexOf(':') === colonIdx && /^\d+$/.test(rule.slice(colonIdx + 1))) {
+    return {
+      host: rule.slice(0, colonIdx).toLowerCase(),
+      port: rule.slice(colonIdx + 1),
+    };
+  }
+  return { host: rule.toLowerCase(), port: null };
+}
+
+/** Matches a target URL against `NO_PROXY`, macOS `ExceptionsList`, or Windows `ProxyOverride` rules. */
+export function matchesNoProxy(targetUrl: URL, rawRules: readonly string[] | string | null | undefined): boolean {
+  const rules = normalizeNoProxyRules(rawRules);
+  if (rules.length === 0) return false;
+  const targetHost = stripIpv6Brackets(targetUrl.hostname);
+  const targetPort = targetUrl.port || (targetUrl.protocol === 'https:' ? '443' : '80');
+  const targetIpv4 = parseIpv4ToUint32(targetHost);
+
+  for (const rawRule of rules) {
+    const rule = rawRule.trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === '*') return true;
+    if (rule === '<local>') {
+      if (!targetHost.includes('.') || isLoopbackHost(targetHost)) return true;
+      continue;
+    }
+
+    // IPv4 CIDR (including macOS shorthand like `169.254/16` or `10/8`)
+    const slashIdx = rule.indexOf('/');
+    if (slashIdx > 0 && !rule.includes('*')) {
+      const prefixHost = rule.slice(0, slashIdx);
+      const prefixBits = Number(rule.slice(slashIdx + 1));
+      if (targetIpv4 !== null && Number.isInteger(prefixBits) && prefixBits >= 0 && prefixBits <= 32) {
+        const netAddr = parseIpv4PrefixToUint32(prefixHost);
+        if (netAddr !== null) {
+          const mask = prefixBits === 0 ? 0 : (~0 << (32 - prefixBits)) >>> 0;
+          if (((targetIpv4 & mask) >>> 0) === ((netAddr & mask) >>> 0)) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+
+    const { host: ruleHost, port: rulePort } = splitRuleHostAndPort(rule);
+    if (rulePort && rulePort !== targetPort) continue;
+
+    if (ruleHost.includes('*')) {
+      // Leading `*.domain` matches subdomains only (not `evil-domain`), while general globs like `127.*` use anchored match.
+      if (ruleHost.startsWith('*.') && !ruleHost.slice(2).includes('*')) {
+        const suffix = ruleHost.slice(1); // `.domain`
+        if (targetHost.endsWith(suffix) && targetHost.length > suffix.length) {
+          return true;
+        }
+        continue;
+      }
+      const pattern = new RegExp(`^${ruleHost.split('*').map(escapeRegExpChars).join('.*')}$`);
+      if (pattern.test(targetHost)) return true;
+      continue;
+    }
+
+    const normalizedDomain = ruleHost.startsWith('.') ? ruleHost.slice(1) : ruleHost;
+    if (!normalizedDomain) continue;
+    if (targetHost === normalizedDomain || targetHost.endsWith(`.${normalizedDomain}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Pure parser for macOS `scutil --proxy` output (supports HTTPEnable/HTTPSEnable & ExceptionsList). */
+export function parseMacScutilProxyOutput(stdout: string): SystemProxySettings {
+  const scalars = new Map<string, string>();
+  const exceptions: string[] = [];
+  let inExceptions = false;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (inExceptions) {
+      if (line === '}') {
+        inExceptions = false;
+        continue;
+      }
+      const itemMatch = /^\d+\s*:\s*(.+)$/.exec(line);
+      if (itemMatch?.[1]) {
+        const val = itemMatch[1].trim();
+        if (val) exceptions.push(val);
+      }
+      continue;
+    }
+    if (/^ExceptionsList\s*:\s*<array>\s*\{/.test(line)) {
+      inExceptions = true;
+      continue;
+    }
+    const kv = /^([A-Za-z0-9_]+)\s*:\s*(.+)$/.exec(line);
+    if (kv?.[1] && kv[2]) {
+      scalars.set(kv[1], kv[2].trim());
+    }
+  }
+
+  const httpEnabled = scalars.get('HTTPEnable') === '1';
+  const httpsEnabled = scalars.get('HTTPSEnable') === '1';
+  const httpProxy = httpEnabled
+    ? formatHostPortUrl('http', scalars.get('HTTPProxy') ?? '', scalars.get('HTTPPort'))
+    : null;
+  const httpsProxy = httpsEnabled
+    ? formatHostPortUrl('http', scalars.get('HTTPSProxy') ?? '', scalars.get('HTTPSPort'))
+    : null;
+
+  return {
+    ...(httpProxy ? { httpProxy } : {}),
+    ...(httpsProxy ? { httpsProxy } : {}),
+    ...(exceptions.length > 0 ? { noProxy: exceptions } : {}),
+  };
+}
+
+/** Pure parser for Windows `reg query "HKCU\...\Internet Settings"` output. */
+export function parseWindowsInternetSettingsOutput(stdout: string): SystemProxySettings {
+  let proxyEnable = false;
+  let proxyServer = '';
+  let proxyOverride = '';
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s*([A-Za-z0-9_]+)\s+REG_[A-Z0-9_]+\s+(.*)$/.exec(rawLine);
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    const val = match[2]!.trim();
+    if (key === 'proxyenable') {
+      proxyEnable = val === '0x1' || val === '1' || Number.parseInt(val, 0) === 1;
+    } else if (key === 'proxyserver') {
+      proxyServer = val;
+    } else if (key === 'proxyoverride') {
+      proxyOverride = val;
+    }
+  }
+
+  if (!proxyEnable || !proxyServer) {
+    return {};
+  }
+
+  let httpProxy: string | null = null;
+  let httpsProxy: string | null = null;
+  if (proxyServer.includes('=')) {
+    for (const part of proxyServer.split(';')) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const scheme = part.slice(0, eqIdx).trim().toLowerCase();
+      const addr = part.slice(eqIdx + 1).trim();
+      const parsed = normalizeProxyUrl(addr);
+      if (!parsed) continue;
+      if (scheme === 'http') httpProxy = parsed.href;
+      else if (scheme === 'https') httpsProxy = parsed.href;
+    }
+  } else {
+    const parsed = normalizeProxyUrl(proxyServer);
+    if (parsed) {
+      httpProxy = parsed.href;
+      httpsProxy = parsed.href;
+    }
+  }
+
+  const noProxy = proxyOverride
+    ? proxyOverride.split(/[;,]+/).map((s) => s.trim()).filter(Boolean)
+    : [];
+
+  return {
+    ...(httpProxy ? { httpProxy } : {}),
+    ...(httpsProxy ? { httpsProxy } : {}),
+    ...(noProxy.length > 0 ? { noProxy } : {}),
+  };
+}
+
+function execShortCommand(command: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      command,
+      args,
+      { timeout: timeoutMs, maxBuffer: 64 * 1024, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''));
+      },
+    );
+    child.stdin?.end();
+  });
+}
+
+async function readHostSystemProxy(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): Promise<SystemProxySettings | null> {
+  const nowMs = Date.now();
+  if (
+    systemProxyCache
+    && systemProxyCache.platform === platform
+    && nowMs - systemProxyCache.fetchedAtMs < SYSTEM_PROXY_CACHE_TTL_MS
+  ) {
+    return systemProxyCache.settings;
+  }
+
+  let settings: SystemProxySettings | null = null;
+  try {
+    if (platform === 'darwin') {
+      const out = await execShortCommand('/usr/sbin/scutil', ['--proxy'], SYSTEM_PROXY_COMMAND_TIMEOUT_MS);
+      settings = parseMacScutilProxyOutput(out);
+    } else if (platform === 'win32') {
+      const systemRoot = env.SystemRoot?.trim() || process.env.SystemRoot?.trim() || '';
+      const regCmd = systemRoot && path.isAbsolute(systemRoot)
+        ? path.join(systemRoot, 'System32', 'reg.exe')
+        : 'reg';
+      const out = await execShortCommand(
+        regCmd,
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        SYSTEM_PROXY_COMMAND_TIMEOUT_MS,
+      );
+      settings = parseWindowsInternetSettingsOutput(out);
+    }
+  } catch {
+    settings = null;
+  }
+
+  systemProxyCache = {
+    platform,
+    fetchedAtMs: nowMs,
+    settings,
+  };
+  return settings;
+}
+
+/**
+ * Resolves the effective HTTP(S) proxy URL for a target URL:
+ * 1. `bypassProxy: true` or loopback target -> always direct (`null`).
+ * 2. Env `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` + `NO_PROXY` take priority.
+ * 3. When no env proxy is set, falls back to OS system proxy (macOS `scutil` / Windows `Internet Settings`),
+ *    never shelling out to host OS in test environments unless `readSystemProxy` is injected.
+ */
+export async function resolveProxyUrlForTarget(
+  targetUrl: URL,
+  options: Pick<HttpJsonRequestOptions, 'bypassProxy' | 'env' | 'platform' | 'readSystemProxy'> = {},
+): Promise<URL | null> {
+  if (options.bypassProxy) return null;
+  if (isLoopbackHost(targetUrl.hostname)) return null;
+
+  const env = options.env ?? process.env;
+  const envNoProxy = env.NO_PROXY ?? env.no_proxy;
+  if (envNoProxy && matchesNoProxy(targetUrl, envNoProxy)) {
+    return null;
+  }
+
+  const httpsProxyRaw = env.HTTPS_PROXY?.trim() || env.https_proxy?.trim() || '';
+  const httpProxyRaw = env.HTTP_PROXY?.trim() || env.http_proxy?.trim() || '';
+  const allProxyRaw = env.ALL_PROXY?.trim() || env.all_proxy?.trim() || '';
+
+  const envProxy = targetUrl.protocol === 'https:'
+    ? (normalizeProxyUrl(httpsProxyRaw) ?? normalizeProxyUrl(allProxyRaw))
+    : (normalizeProxyUrl(httpProxyRaw) ?? normalizeProxyUrl(allProxyRaw));
+  if (envProxy) {
+    return envProxy;
+  }
+
+  let sysProxy: SystemProxySettings | null = null;
+  if (options.readSystemProxy) {
     try {
-      parsedUrl = new URL(rawUrl);
+      sysProxy = await options.readSystemProxy();
     } catch {
-      resolve({ statusCode: 0, body: null, error: '无效的请求地址' });
-      return;
+      sysProxy = null;
     }
+  } else if (!isTestEnvironment()) {
+    const platform = options.platform ?? process.platform;
+    sysProxy = await readHostSystemProxy(platform, env);
+  }
 
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      resolve({ statusCode: 0, body: null, error: '不支持的请求协议' });
-      return;
+  if (!sysProxy) return null;
+  if (sysProxy.noProxy && matchesNoProxy(targetUrl, sysProxy.noProxy)) {
+    return null;
+  }
+  if (targetUrl.protocol === 'https:') {
+    return normalizeProxyUrl(sysProxy.httpsProxy) ?? normalizeProxyUrl(sysProxy.allProxy);
+  }
+  return normalizeProxyUrl(sysProxy.httpProxy) ?? normalizeProxyUrl(sysProxy.allProxy);
+}
+
+function collectProxySecrets(proxyUrl: URL | null, proxyAuth?: string): string[] {
+  if (!proxyUrl) return [];
+  const raw: string[] = [];
+  if (proxyAuth) raw.push(proxyAuth);
+  for (const piece of [proxyUrl.username, proxyUrl.password]) {
+    if (!piece) continue;
+    raw.push(piece);
+    try {
+      const decoded = decodeURIComponent(piece);
+      if (decoded && decoded !== piece) raw.push(decoded);
+    } catch { /* ignore malformed percent-encoding */ }
+  }
+  return raw;
+}
+
+function redactProxyErrorText(raw: string, proxySecrets: readonly string[]): string {
+  let text = raw
+    .replace(/(https?:\/\/)([^/@\s]+)@/gi, '$1[REDACTED]@')
+    .replace(/\bBasic\s+[A-Za-z0-9+/=]+/gi, 'Basic [REDACTED]');
+  for (const secret of proxySecrets) {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 3) {
+      text = text.split(trimmed).join('[REDACTED]');
     }
+  }
+  return redactQuotaSecrets(text, proxySecrets);
+}
 
+function isTlsCertError(error: NodeJS.ErrnoException): boolean {
+  const code = String(error.code ?? '').toUpperCase();
+  if (
+    code.startsWith('CERT_')
+    || code.startsWith('UNABLE_TO_VERIFY')
+    || code.startsWith('DEPTH_ZERO')
+    || code === 'SELF_SIGNED_CERT_IN_CHAIN'
+    || code === 'ERR_TLS_CERT_ALTNAME_INVALID'
+  ) {
+    return true;
+  }
+  return /(?:self[- ]signed|unable to verify|certificate|altname|untrusted)/i.test(error.message ?? '');
+}
+
+function isTransientNetworkError(error: NodeJS.ErrnoException, targetIsLoopback: boolean): boolean {
+  if (isTlsCertError(error)) return false;
+  const code = String(error.code ?? '').toUpperCase();
+  if (
+    code === 'ECONNRESET'
+    || code === 'ETIMEDOUT'
+    || code === 'EPIPE'
+    || code === 'ECONNABORTED'
+    || code === 'EAI_AGAIN'
+    || code === 'ENETRESET'
+    || code === 'ERR_SOCKET_CLOSED'
+    || code === 'ERR_SOCKET_CONNECTION_TIMEOUT'
+  ) {
+    return true;
+  }
+  if (code === 'ECONNREFUSED' && targetIsLoopback) {
+    return false;
+  }
+  return /(?:socket hang up|disconnected before secure tls|connection reset|premature close|econnreset|etimedout)/i.test(
+    error.message ?? '',
+  );
+}
+
+function formatNetworkError(
+  error: NodeJS.ErrnoException,
+  viaProxy: boolean,
+  proxySecrets: readonly string[],
+): string {
+  const code = String(error.code ?? '').toUpperCase();
+  const msg = redactProxyErrorText(error.message || '', proxySecrets);
+  if (isTlsCertError(error)) {
+    return code ? `TLS 证书校验失败 (${code})` : 'TLS 证书校验失败';
+  }
+  if (code === 'ETIMEDOUT' || code === 'ERR_SOCKET_CONNECTION_TIMEOUT') {
+    return viaProxy ? '经代理连接超时 (ETIMEDOUT)' : '网络连接超时 (ETIMEDOUT)';
+  }
+  if (
+    code === 'ECONNRESET'
+    || code === 'EPIPE'
+    || code === 'ECONNABORTED'
+    || /socket hang up|disconnected before secure tls|connection reset/i.test(msg)
+  ) {
+    const tag = code || 'ECONNRESET';
+    return viaProxy ? `经代理转发连接中断 (${tag})` : `网络连接中断 (${tag})`;
+  }
+  if (code === 'ECONNREFUSED') {
+    return viaProxy ? '无法连接代理服务器 (ECONNREFUSED)' : '目标拒绝连接 (ECONNREFUSED)';
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return viaProxy ? `无法解析代理地址 (${code})` : `无法解析目标域名 (${code})`;
+  }
+  return msg || (viaProxy ? '经代理网络请求失败' : '网络请求失败');
+}
+
+type FetchAttemptResult = HttpJsonResponse & {
+  retryable: boolean;
+};
+
+function fetchJsonOnce(
+  parsedUrl: URL,
+  proxyUrl: URL | null,
+  options: HttpJsonRequestOptions,
+): Promise<FetchAttemptResult> {
+  return new Promise((resolve) => {
     let settled = false;
-    const finish = (result: HttpJsonResponse) => {
+    const cleanupHandles: Array<() => void> = [];
+    const timeoutMs = options.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
+    const isHttps = parsedUrl.protocol === 'https:';
+    const targetIsLoopback = isLoopbackHost(parsedUrl.hostname);
+    const proxyAuth = proxyUrl && (proxyUrl.username || proxyUrl.password)
+      ? `Basic ${Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')}`
+      : undefined;
+    const proxySecrets = collectProxySecrets(proxyUrl, proxyAuth);
+
+    const destroyAll = () => {
+      for (const fn of cleanupHandles) {
+        try { fn(); } catch { /* ignore cleanup error */ }
+      }
+    };
+
+    let masterTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (result: FetchAttemptResult) => {
       if (settled) return;
       settled = true;
+      if (masterTimer) {
+        clearTimeout(masterTimer);
+        masterTimer = null;
+      }
       resolve(result);
     };
 
-    const timeoutMs = options.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
-    const isHttps = parsedUrl.protocol === 'https:';
-    const transport = isHttps ? https : http;
-
-    const req = transport.request(
-      parsedUrl,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          ...(options.headers ?? {}),
-        },
-        timeout: timeoutMs,
-        ...(isHttps && options.insecureTls ? { rejectUnauthorized: false } : {}),
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        res.on('data', (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
-            res.destroy();
-            finish({
-              statusCode: 0,
-              body: null,
-              error: `响应体积超过上限 (${MAX_HTTP_RESPONSE_BYTES} bytes)`,
-            });
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('error', (error) => {
-          finish({
-            statusCode: 0,
-            body: null,
-            error: error.message || '读取响应失败',
-          });
-        });
-        res.on('end', () => {
-          const statusCode = res.statusCode ?? 0;
-          let body: unknown = null;
-          try {
-            const text = Buffer.concat(chunks).toString('utf8');
-            body = text.trim() ? JSON.parse(text) : null;
-          } catch {
-            body = null;
-          }
-          finish({ statusCode, body });
-        });
-      },
-    );
-
-    req.on('timeout', () => {
-      req.destroy(new Error(`请求超时 (${timeoutMs}ms)`));
-    });
-
-    req.on('error', (error) => {
+    masterTimer = setTimeout(() => {
       finish({
         statusCode: 0,
         body: null,
-        error: error.message || '网络请求失败',
+        error: `请求超时 (${timeoutMs}ms)`,
+        retryable: false,
+      });
+      destroyAll();
+    }, timeoutMs);
+    masterTimer.unref?.();
+
+    const attachResponse = (res: http.IncomingMessage, onDoneCleanup?: () => void) => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let ended = false;
+      cleanupHandles.push(() => res.destroy());
+
+      res.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+          res.destroy();
+          onDoneCleanup?.();
+          finish({
+            statusCode: 0,
+            body: null,
+            error: `响应体积超过上限 (${MAX_HTTP_RESPONSE_BYTES} bytes)`,
+            retryable: false,
+          });
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('error', (error: NodeJS.ErrnoException) => {
+        onDoneCleanup?.();
+        finish({
+          statusCode: 0,
+          body: null,
+          error: formatNetworkError(error, Boolean(proxyUrl), proxySecrets),
+          retryable: isTransientNetworkError(error, targetIsLoopback),
+        });
+      });
+      res.on('close', () => {
+        if (!ended && !settled) {
+          onDoneCleanup?.();
+          finish({
+            statusCode: 0,
+            body: null,
+            error: proxyUrl ? '经代理读取响应中断 (ECONNRESET)' : '读取响应中断 (ECONNRESET)',
+            retryable: true,
+          });
+        }
+      });
+      res.on('end', () => {
+        ended = true;
+        const statusCode = res.statusCode ?? 0;
+        let body: unknown = null;
+        try {
+          const text = Buffer.concat(chunks).toString('utf8');
+          body = text.trim() ? JSON.parse(text) : null;
+        } catch {
+          body = null;
+        }
+        onDoneCleanup?.();
+        finish({ statusCode, body, retryable: false });
+      });
+    };
+
+    // Mode 1: Direct request (no proxy)
+    if (!proxyUrl) {
+      const transport = isHttps ? https : http;
+      const req = transport.request(
+        parsedUrl,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(options.headers ?? {}),
+          },
+          ...(isHttps && options.insecureTls ? { rejectUnauthorized: false } : {}),
+        },
+        (res) => attachResponse(res),
+      );
+      cleanupHandles.push(() => req.destroy());
+      req.on('error', (error: NodeJS.ErrnoException) => {
+        finish({
+          statusCode: 0,
+          body: null,
+          error: formatNetworkError(error, false, proxySecrets),
+          retryable: isTransientNetworkError(error, targetIsLoopback),
+        });
+      });
+      req.end();
+      return;
+    }
+
+    const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+    const proxyHost = stripIpv6Brackets(proxyUrl.hostname);
+    const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
+
+    // Mode 2: Plain HTTP target over HTTP(S) proxy
+    if (!isHttps) {
+      const req = proxyTransport.request(
+        {
+          host: proxyHost,
+          port: proxyPort,
+          method: 'GET',
+          path: parsedUrl.href,
+          agent: false,
+          headers: {
+            Host: parsedUrl.host,
+            Accept: 'application/json',
+            Connection: 'close',
+            ...(proxyAuth ? { 'Proxy-Authorization': proxyAuth } : {}),
+            ...(options.headers ?? {}),
+          },
+        },
+        (res) => attachResponse(res),
+      );
+      cleanupHandles.push(() => req.destroy());
+      req.on('error', (error: NodeJS.ErrnoException) => {
+        finish({
+          statusCode: 0,
+          body: null,
+          error: formatNetworkError(error, true, proxySecrets),
+          retryable: isTransientNetworkError(error, false),
+        });
+      });
+      req.end();
+      return;
+    }
+
+    // Mode 3: HTTPS target via pure Node HTTP CONNECT tunnel
+    const targetPort = Number(parsedUrl.port) || 443;
+    const targetAuthority = `${parsedUrl.hostname}:${targetPort}`;
+    const connectReq = proxyTransport.request({
+      host: proxyHost,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: targetAuthority,
+      agent: false,
+      headers: {
+        Host: targetAuthority,
+        ...(proxyAuth ? { 'Proxy-Authorization': proxyAuth } : {}),
+      },
+    });
+    cleanupHandles.push(() => connectReq.destroy());
+
+    connectReq.on('connect', (proxyRes, tunnelSocket, head) => {
+      cleanupHandles.push(() => tunnelSocket.destroy());
+      if (settled) {
+        tunnelSocket.destroy();
+        return;
+      }
+      const connectStatus = proxyRes.statusCode ?? 0;
+      if (connectStatus !== 200) {
+        tunnelSocket.destroy();
+        finish({
+          statusCode: 0,
+          body: null,
+          error: `代理隧道建立失败 (HTTP ${connectStatus})`,
+          retryable: connectStatus >= 500 && connectStatus < 600,
+        });
+        return;
+      }
+
+      if (head.length > 0) {
+        tunnelSocket.unshift(head);
+      }
+
+      const rawHost = stripIpv6Brackets(parsedUrl.hostname);
+      const tlsSocket = tls.connect({
+        socket: tunnelSocket,
+        ...(net.isIP(rawHost) === 0 ? { servername: rawHost } : {}),
+        ...(options.insecureTls ? { rejectUnauthorized: false } : {}),
+      });
+      cleanupHandles.push(() => tlsSocket.destroy());
+
+      const closeTunnel = () => {
+        try { tlsSocket.destroy(); } catch { /* ignore */ }
+        try { tunnelSocket.destroy(); } catch { /* ignore */ }
+      };
+
+      tunnelSocket.on('error', (error: NodeJS.ErrnoException) => {
+        closeTunnel();
+        finish({
+          statusCode: 0,
+          body: null,
+          error: formatNetworkError(error, true, proxySecrets),
+          retryable: isTransientNetworkError(error, false),
+        });
+      });
+
+      tlsSocket.on('error', (error: NodeJS.ErrnoException) => {
+        closeTunnel();
+        finish({
+          statusCode: 0,
+          body: null,
+          error: formatNetworkError(error, true, proxySecrets),
+          retryable: isTransientNetworkError(error, false),
+        });
+      });
+
+      const req = http.request(
+        {
+          host: rawHost,
+          port: targetPort,
+          path: `${parsedUrl.pathname}${parsedUrl.search}`,
+          method: 'GET',
+          createConnection: () => tlsSocket,
+          headers: {
+            Host: parsedUrl.host,
+            Accept: 'application/json',
+            Connection: 'close',
+            ...(options.headers ?? {}),
+          },
+        },
+        (res) => attachResponse(res, closeTunnel),
+      );
+      cleanupHandles.push(() => req.destroy());
+      req.on('error', (error: NodeJS.ErrnoException) => {
+        closeTunnel();
+        finish({
+          statusCode: 0,
+          body: null,
+          error: formatNetworkError(error, true, proxySecrets),
+          retryable: isTransientNetworkError(error, false),
+        });
+      });
+      req.end();
+    });
+
+    connectReq.on('error', (error: NodeJS.ErrnoException) => {
+      finish({
+        statusCode: 0,
+        body: null,
+        error: formatNetworkError(error, true, proxySecrets),
+        retryable: isTransientNetworkError(error, false),
       });
     });
 
-    req.end();
+    connectReq.end();
   });
+}
+
+export async function defaultFetchJson(
+  rawUrl: string,
+  options: HttpJsonRequestOptions = {},
+): Promise<HttpJsonResponse> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return { statusCode: 0, body: null, error: '无效的请求地址' };
+  }
+
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return { statusCode: 0, body: null, error: '不支持的请求协议' };
+  }
+
+  const proxyUrl = await resolveProxyUrlForTarget(parsedUrl, options);
+  const maxRetries = Math.max(0, options.retries ?? DEFAULT_FETCH_TRANSIENT_RETRIES);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_FETCH_RETRY_DELAY_MS);
+
+  let last: FetchAttemptResult | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    last = await fetchJsonOnce(parsedUrl, proxyUrl, options);
+    if (last.statusCode > 0 || !last.retryable || attempt >= maxRetries) {
+      break;
+    }
+    if (retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+
+  const finalRes = last ?? { statusCode: 0, body: null, error: '网络请求失败', retryable: false };
+  return {
+    statusCode: finalRes.statusCode,
+    body: finalRes.body,
+    ...(finalRes.error ? { error: finalRes.error } : {}),
+  };
+}
+
+function formatHttpFailureMessage(
+  serviceLabel: string,
+  res: HttpJsonResponse,
+  extraSecrets?: readonly (string | null | undefined)[],
+): string {
+  if (res.statusCode > 0) {
+    return `${serviceLabel} 接口返回 HTTP ${res.statusCode}`;
+  }
+  const detail = res.error ? redactQuotaSecrets(res.error.trim(), extraSecrets) : '';
+  if (!detail) {
+    return `无法连接 ${serviceLabel} 接口`;
+  }
+  if (/超时|ETIMEDOUT/i.test(detail)) {
+    return `${serviceLabel} ${detail}`;
+  }
+  if (/连接中断|连接被重置|ECONNRESET|EPIPE|socket hang up/i.test(detail)) {
+    return `${serviceLabel} ${detail}`;
+  }
+  if (/代理|TLS|证书/i.test(detail)) {
+    return `${serviceLabel} ${detail}`;
+  }
+  return `无法连接 ${serviceLabel} 接口（${detail}）`;
 }
 
 export async function defaultReadTextFile(filePath: string): Promise<string> {
@@ -398,7 +1194,118 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-type BaseSnapshot = Omit<ProviderQuotaSnapshot, 'status' | 'groups' | 'balances' | 'lowestRemainingPercent'>;
+type BaseSnapshot = Omit<
+  ProviderQuotaSnapshot,
+  'status' | 'groups' | 'balances' | 'lowestRemainingPercent'
+>;
+
+function finalizeCollectorSnapshot(
+  snapshot: ProviderQuotaSnapshot,
+  extraSecrets?: readonly (string | null | undefined)[],
+): ProviderQuotaSnapshot {
+  const enabled = resolveProviderQuotaEnabled({
+    installed: snapshot.installed,
+    status: snapshot.status,
+    accountPool: snapshot.accountPool,
+  });
+  const errorMessage = typeof snapshot.errorMessage === 'string'
+    ? redactQuotaSecrets(snapshot.errorMessage, extraSecrets)
+    : snapshot.errorMessage;
+  return {
+    ...snapshot,
+    supportsAccountPool: isQuotaPoolProvider(snapshot.provider),
+    enabled,
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+  };
+}
+
+function buildCollectorSubprocessEnv(
+  ctx: QuotaCollectorContext,
+  target?: QuotaActiveCollectorTarget | null,
+): NodeJS.ProcessEnv | undefined {
+  if (!ctx.env && !target?.env && !target?.unsetEnv?.length) {
+    return undefined;
+  }
+  const merged: NodeJS.ProcessEnv = { ...(ctx.env ?? process.env) };
+  if (target?.unsetEnv) {
+    for (const key of target.unsetEnv) {
+      delete merged[key];
+    }
+  }
+  if (target?.env) {
+    for (const [key, value] of Object.entries(target.env)) {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+async function collectActiveApiTargetQuota(
+  base: BaseSnapshot,
+  ctx: QuotaCollectorContext,
+  target: QuotaActiveCollectorTarget,
+): Promise<ProviderQuotaSnapshot> {
+  const timeoutMs = ctx.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
+  const fetchJson = ctx.fetchJson ?? defaultFetchJson;
+  const now = ctx.now ? ctx.now() : new Date();
+  const rawBaseUrl = target.baseUrl?.trim() ?? '';
+  const apiKey = target.apiKey?.trim() ?? '';
+  const modelName = target.model?.trim() || undefined;
+  const parsedBaseUrl = rawBaseUrl ? parseHttpUrl(rawBaseUrl) : null;
+  const secrets = apiKey ? [apiKey] : undefined;
+
+  const withActiveMeta = (snap: ProviderQuotaSnapshot): ProviderQuotaSnapshot =>
+    finalizeCollectorSnapshot(
+      {
+        ...snap,
+        ...(target.identityKey ? { accountFingerprint: target.identityKey } : {}),
+        activeAccountId: target.accountId ?? null,
+        activeAccountLabel: target.label ?? null,
+        activeAccountKind: 'api',
+      },
+      secrets,
+    );
+
+  if (!parsedBaseUrl) {
+    return withActiveMeta({
+      ...base,
+      status: 'unconfigured',
+      source: `${base.provider}-api`,
+      ...(modelName ? { planLabel: modelName } : {}),
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      errorMessage: '未配置有效的 API 接口地址',
+    });
+  }
+
+  const upstream = await collectUpstreamChannelQuota(base, ctx, {
+    parsedBaseUrl,
+    rawBaseUrl,
+    authToken: apiKey,
+    modelName,
+    now,
+    timeoutMs,
+    fetchJson,
+    customSource: `${base.provider}-api-gateway`,
+  });
+  if (upstream) {
+    return withActiveMeta(upstream);
+  }
+
+  const hostname = parsedBaseUrl.hostname.toLowerCase();
+  return withActiveMeta({
+    ...base,
+    status: 'unsupported',
+    source: `${base.provider}-api-gateway`,
+    endpoint: hostname,
+    ...(modelName ? { planLabel: modelName } : {}),
+    groups: [],
+    balances: [],
+    lowestRemainingPercent: null,
+    errorMessage: '当前 API 通道暂不支持余额直查',
+  });
+}
 
 export function defaultIsCommandInstalled(
   commands: readonly string[],
@@ -437,6 +1344,8 @@ function makeBaseSnapshot(
     nodeName: ctx.nodeName,
     platform: ctx.platform,
     installed,
+    enabled: false,
+    supportsAccountPool: isQuotaPoolProvider(provider),
     source,
     fetchedAt: (ctx.now ? ctx.now() : new Date()).toISOString(),
   };
@@ -447,8 +1356,106 @@ function makeBaseSnapshot(
  * Never touches session locks or writes to disk.
  */
 export async function collectAgyQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
+  const result = await collectAgyQuotaInternal(ctx);
+  return finalizeCollectorSnapshot(result, ctx.activeTarget ? [ctx.activeTarget.apiKey, ctx.activeTarget.accessToken] : undefined);
+}
+
+function resolveCollectorNodePlatform(platform: string | undefined): NodeJS.Platform | undefined {
+  return platform === 'darwin' || platform === 'win32' || platform === 'linux'
+    ? platform
+    : undefined;
+}
+
+function buildCollectorFetchContextOptions(
+  ctx: Pick<QuotaCollectorContext, 'env' | 'readSystemProxy' | 'platform'>,
+): Pick<HttpJsonRequestOptions, 'env' | 'readSystemProxy' | 'platform'> {
+  const platform = resolveCollectorNodePlatform(ctx.platform);
+  return {
+    ...(ctx.env ? { env: ctx.env } : {}),
+    ...(ctx.readSystemProxy ? { readSystemProxy: ctx.readSystemProxy } : {}),
+    ...(platform ? { platform } : {}),
+  };
+}
+
+function formatProxyEnvValue(url: URL): string {
+  return url.pathname === '/' && !url.search && !url.hash
+    ? url.href.replace(/\/$/, '')
+    : url.href;
+}
+
+/**
+ * Injects host OS HTTP(S)/NO_PROXY settings into a subprocess env map without overriding
+ * any valid proxy URLs already configured by the caller.
+ */
+export async function applySystemProxyToEnv(
+  merged: NodeJS.ProcessEnv,
+  options: {
+    platform?: string;
+    readSystemProxy?: () => Promise<SystemProxySettings | null>;
+  } = {},
+): Promise<NodeJS.ProcessEnv> {
+  const validAllProxy = normalizeProxyUrl(merged.ALL_PROXY) ?? normalizeProxyUrl(merged.all_proxy);
+  const hasValidHttpsProxy = Boolean(
+    normalizeProxyUrl(merged.HTTPS_PROXY)
+    || normalizeProxyUrl(merged.https_proxy)
+    || validAllProxy,
+  );
+  const hasValidHttpProxy = Boolean(
+    normalizeProxyUrl(merged.HTTP_PROXY)
+    || normalizeProxyUrl(merged.http_proxy)
+    || validAllProxy,
+  );
+
+  if (!hasValidHttpsProxy || !hasValidHttpProxy) {
+    let sysProxy: SystemProxySettings | null = null;
+    if (options.readSystemProxy) {
+      try {
+        sysProxy = await options.readSystemProxy();
+      } catch {
+        sysProxy = null;
+      }
+    } else if (!isTestEnvironment()) {
+      const platform = resolveCollectorNodePlatform(options.platform) ?? process.platform;
+      sysProxy = await readHostSystemProxy(platform, merged);
+    }
+
+    if (sysProxy) {
+      const httpsProxy = normalizeProxyUrl(sysProxy.httpsProxy) ?? normalizeProxyUrl(sysProxy.allProxy);
+      const httpProxy = normalizeProxyUrl(sysProxy.httpProxy) ?? normalizeProxyUrl(sysProxy.allProxy);
+      if (!hasValidHttpsProxy && httpsProxy && !merged.HTTPS_PROXY?.trim() && !merged.https_proxy?.trim()) {
+        merged.HTTPS_PROXY = formatProxyEnvValue(httpsProxy);
+      }
+      if (!hasValidHttpProxy && httpProxy && !merged.HTTP_PROXY?.trim() && !merged.http_proxy?.trim()) {
+        merged.HTTP_PROXY = formatProxyEnvValue(httpProxy);
+      }
+      const noProxyRules = normalizeNoProxyRules(sysProxy.noProxy);
+      if (noProxyRules.length > 0 && !merged.NO_PROXY?.trim() && !merged.no_proxy?.trim()) {
+        merged.NO_PROXY = noProxyRules.join(',');
+      }
+    }
+  }
+
+  return merged;
+}
+
+async function buildAgySubprocessEnv(
+  ctx: QuotaCollectorContext,
+  target?: QuotaActiveCollectorTarget | null,
+): Promise<NodeJS.ProcessEnv> {
+  const merged: NodeJS.ProcessEnv = {
+    ...(buildCollectorSubprocessEnv(ctx, target) ?? (ctx.env ? { ...ctx.env } : { ...process.env })),
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+  };
+
+  return applySystemProxyToEnv(merged, {
+    platform: ctx.platform,
+    readSystemProxy: ctx.readSystemProxy,
+  });
+}
+
+async function collectAgyQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const execCommand = ctx.execCommand ?? defaultExecCommand;
-  const timeoutMs = ctx.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
+  const timeoutMs = ctx.timeoutMs ?? DEFAULT_AGY_COLLECTOR_TIMEOUT_MS;
   const probeInstalled = ctx.isCommandInstalled
     ? ctx.isCommandInstalled(['agy'])
     : (ctx.execCommand ? true : defaultIsCommandInstalled(['agy'], ctx));
@@ -465,10 +1472,44 @@ export async function collectAgyQuota(ctx: QuotaCollectorContext): Promise<Provi
   }
 
   const base = makeBaseSnapshot(ctx, 'agy', 'AGY', 'agy-cli', true);
+  const activeTarget = ctx.activeTarget?.provider === 'agy' ? ctx.activeTarget : null;
+
+  if (activeTarget?.mode === 'api') {
+    return collectActiveApiTargetQuota(base, ctx, activeTarget);
+  }
+  if (activeTarget?.mode === 'unconfigured') {
+    return {
+      ...base,
+      status: 'unconfigured',
+      source: 'agy-cli',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      errorMessage: '未配置 AGY 登录态',
+    };
+  }
+
+  const subprocessEnv = await buildAgySubprocessEnv(ctx, activeTarget);
+  const neutralCwd = os.tmpdir();
+  const attachOfficialMeta = (snap: ProviderQuotaSnapshot): ProviderQuotaSnapshot => {
+    if (!activeTarget) return snap;
+    return {
+      ...snap,
+      ...(activeTarget.identityKey ? { accountFingerprint: activeTarget.identityKey } : {}),
+      ...(activeTarget.planLabel && !snap.planLabel ? { planLabel: activeTarget.planLabel } : {}),
+      activeAccountId: activeTarget.accountId ?? null,
+      activeAccountLabel: activeTarget.label ?? null,
+      activeAccountKind: 'official',
+    };
+  };
 
   let stdout = '';
   try {
-    const result = await execCommand('agy', ['usage', '--json'], { timeoutMs });
+    const result = await execCommand(
+      'agy',
+      ['usage', '--json'],
+      { timeoutMs, env: subprocessEnv, cwd: neutralCwd },
+    );
     stdout = result.stdout;
   } catch (error) {
     const err = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string; killed?: boolean };
@@ -485,23 +1526,24 @@ export async function collectAgyQuota(ctx: QuotaCollectorContext): Promise<Provi
     }
     const combined = `${err.message || ''} ${err.stderr || ''} ${err.stdout || ''}`;
     if (AGY_AUTH_ERROR_PATTERN.test(combined)) {
-      return {
+      return attachOfficialMeta({
         ...base,
         status: 'auth_expired',
         groups: [],
         balances: [],
         lowestRemainingPercent: null,
         errorMessage: 'AGY 登录态已过期',
-      };
+      });
     }
-    return {
+    const isTimeout = Boolean(err.killed || err.code === 'ETIMEDOUT');
+    return attachOfficialMeta({
       ...base,
       status: 'error',
       groups: [],
       balances: [],
       lowestRemainingPercent: null,
-      errorMessage: err.killed ? '查询 AGY 额度超时' : '查询 AGY 额度失败',
-    };
+      errorMessage: isTimeout ? `查询 AGY 额度超时 (${Math.max(1, Math.round(timeoutMs / 1000))}s)` : '查询 AGY 额度失败',
+    });
   }
 
   let parsed: Record<string, unknown> | null = null;
@@ -577,23 +1619,23 @@ export async function collectAgyQuota(ctx: QuotaCollectorContext): Promise<Provi
   }
 
   if (groups.length === 0) {
-    return {
+    return attachOfficialMeta({
       ...base,
       status: 'error',
       groups: [],
       balances: [],
       lowestRemainingPercent: null,
       errorMessage: 'AGY 未返回有效额度分组',
-    };
+    });
   }
 
-  return {
+  return attachOfficialMeta({
     ...base,
     status: 'ok',
     groups,
     balances: [],
     lowestRemainingPercent: computeLowestRemainingPercent(groups),
-  };
+  });
 }
 
 function parseCodexWindow(raw: unknown, fallbackId: string): QuotaWindow | null {
@@ -614,7 +1656,8 @@ function parseCodexWindow(raw: unknown, fallbackId: string): QuotaWindow | null 
     typeof windowSecondsRaw === 'number' && windowSecondsRaw > 0
       ? Math.round(windowSecondsRaw)
       : undefined;
-  const resetAt = toIsoResetAt(obj.reset_at ?? obj.resets_at);
+  // Upstream Codex WHAM may emit a placeholder `reset_at` when `used_percent === 0`; omit to avoid fake countdowns.
+  const resetAt = usedRaw === 0 ? null : toIsoResetAt(obj.reset_at ?? obj.resets_at);
 
   return {
     id: fallbackId,
@@ -683,7 +1726,16 @@ async function readCodexFallbackFromSessions(
   codexHomeDir: string,
   readTextFile: (filePath: string) => Promise<string>,
   findFiles: (sessionsDir: string, limit: number) => Promise<string[]>,
+  options?: {
+    expectedAccountId?: string;
+    requireAccountMatch?: boolean;
+  },
 ): Promise<{ planLabel?: string; groups: QuotaGroup[]; balances: QuotaBalance[] } | null> {
+  const requireMatch = Boolean(options?.requireAccountMatch);
+  const expectedAccountId = options?.expectedAccountId?.trim() || '';
+  if (requireMatch && !expectedAccountId) {
+    return null;
+  }
   const sessionsDir = path.join(codexHomeDir, 'sessions');
   const files = await findFiles(sessionsDir, MAX_CODEX_SESSION_FILES_TO_SCAN);
 
@@ -695,6 +1747,33 @@ async function readCodexFallbackFromSessions(
       continue;
     }
     const lines = text.split(/\r?\n/);
+    let fileAccountId = '';
+    if (requireMatch) {
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || (!trimmed.includes('account_id') && !trimmed.includes('accountId'))) continue;
+        try {
+          const parsedLine = asRecord(JSON.parse(trimmed));
+          const payloadObj = asRecord(parsedLine?.payload);
+          const candidate =
+            (typeof parsedLine?.account_id === 'string' && parsedLine.account_id.trim())
+            || (typeof parsedLine?.accountId === 'string' && parsedLine.accountId.trim())
+            || (typeof payloadObj?.account_id === 'string' && payloadObj.account_id.trim())
+            || (typeof payloadObj?.accountId === 'string' && payloadObj.accountId.trim())
+            || '';
+          if (candidate) {
+            fileAccountId = candidate;
+            break;
+          }
+        } catch {
+          // Ignore malformed JSONL lines.
+        }
+      }
+      if (!fileAccountId || fileAccountId !== expectedAccountId) {
+        continue;
+      }
+    }
+
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i]?.trim();
       if (!line || !line.includes('rate_limits')) continue;
@@ -703,6 +1782,15 @@ async function readCodexFallbackFromSessions(
         const payload = asRecord(entry?.payload);
         const rateLimits = asRecord(payload?.rate_limits);
         if (!rateLimits) continue;
+        if (requireMatch) {
+          const entryAccountId =
+            (typeof payload?.account_id === 'string' && payload.account_id.trim())
+            || (typeof rateLimits.account_id === 'string' && rateLimits.account_id.trim())
+            || fileAccountId;
+          if (!entryAccountId || entryAccountId !== expectedAccountId) {
+            continue;
+          }
+        }
         const parsed = parseCodexUsagePayload(rateLimits);
         if (parsed) return parsed;
       } catch {
@@ -714,10 +1802,15 @@ async function readCodexFallbackFromSessions(
 }
 
 /**
- * Collects Codex quota via official ChatGPT WHAM usage endpoint (using `~/.codex/auth.json`),
- * gracefully falling back to the latest `rate_limits` entry in `~/.codex/sessions/*.jsonl`.
+ * Collects Codex quota via official ChatGPT WHAM usage endpoint (using `~/.codex/auth.json` or active vault target),
+ * strictly blocking cross-identity fallback to `~/.codex/sessions/*.jsonl`.
  */
 export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
+  const result = await collectCodexQuotaInternal(ctx);
+  return finalizeCollectorSnapshot(result, ctx.activeTarget ? [ctx.activeTarget.apiKey, ctx.activeTarget.accessToken] : undefined);
+}
+
+async function collectCodexQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
   const codexHomeDir = resolveCodexHomeDir({ homeDir, env: ctx.env });
   const usageUrl = readConfiguredEnv(ctx.env, 'FRIDAY_CODEX_USAGE_URL', DEFAULT_CODEX_USAGE_URL);
@@ -728,80 +1821,12 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
   const findFiles = ctx.findRecentCodexSessionFiles ?? defaultFindRecentCodexSessionFiles;
   const installed = checkCliInstalled(['codex'], ctx);
   const base = makeBaseSnapshot(ctx, 'codex', 'Codex', 'codex-wham-api', installed);
+  const activeTarget = ctx.activeTarget?.provider === 'codex' ? ctx.activeTarget : null;
 
-  let authObj: Record<string, unknown> | null = null;
-  let authMissing = false;
-  try {
-    const rawAuth = await readTextFile(path.join(codexHomeDir, 'auth.json'));
-    authObj = asRecord(JSON.parse(rawAuth));
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') {
-      authMissing = true;
-    }
+  if (activeTarget?.mode === 'api') {
+    return collectActiveApiTargetQuota(base, ctx, activeTarget);
   }
-
-  const tokensObj = asRecord(authObj?.tokens);
-  const accessToken = typeof tokensObj?.access_token === 'string' ? tokensObj.access_token.trim() : '';
-  const accountId = typeof tokensObj?.account_id === 'string' ? tokensObj.account_id.trim() : '';
-  const accountFingerprint = accountId ? sha256Short(accountId) : undefined;
-
-  let primaryAuthExpired = false;
-  let primaryError: string | undefined;
-
-  if (accessToken) {
-    const res = await fetchJson(usageUrl, {
-      timeoutMs,
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'User-Agent': 'codex-cli',
-        ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
-      },
-    });
-
-    if (res.statusCode >= 200 && res.statusCode < 300) {
-      const bodyObj = asRecord(res.body);
-      const parsed = bodyObj ? parseCodexUsagePayload(bodyObj) : null;
-      if (parsed) {
-        return {
-          ...base,
-          status: 'ok',
-          source: 'codex-wham-api',
-          endpoint: endpointHost,
-          ...(parsed.planLabel ? { planLabel: parsed.planLabel } : {}),
-          ...(accountFingerprint ? { accountFingerprint } : {}),
-          groups: parsed.groups,
-          balances: parsed.balances,
-          lowestRemainingPercent: computeLowestRemainingPercent(parsed.groups),
-        };
-      }
-      primaryError = 'Codex 额度响应格式异常';
-    } else if (res.statusCode === 401 || res.statusCode === 403) {
-      primaryAuthExpired = true;
-      primaryError = 'Codex 登录态已过期';
-    } else {
-      primaryError = res.statusCode > 0 ? `Codex 接口返回 HTTP ${res.statusCode}` : '无法连接 Codex 额度接口';
-    }
-  }
-
-  // Fallback: read latest `rate_limits` snapshot from local Codex session logs.
-  const fallback = await readCodexFallbackFromSessions(codexHomeDir, readTextFile, findFiles);
-  if (fallback) {
-    return {
-      ...base,
-      status: 'ok',
-      source: 'codex-session-log',
-      endpoint: endpointHost,
-      ...(fallback.planLabel ? { planLabel: fallback.planLabel } : {}),
-      ...(accountFingerprint ? { accountFingerprint } : {}),
-      groups: fallback.groups,
-      balances: fallback.balances,
-      lowestRemainingPercent: computeLowestRemainingPercent(fallback.groups),
-      stale: true,
-    };
-  }
-
-  if (authMissing || !accessToken) {
+  if (activeTarget?.mode === 'unconfigured') {
     return {
       ...base,
       status: 'unconfigured',
@@ -813,7 +1838,113 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
     };
   }
 
-  return {
+  let authObj: Record<string, unknown> | null = null;
+  let authMissing = false;
+  let accessToken = activeTarget?.accessToken?.trim() ?? '';
+  let accountId = activeTarget?.workspaceId?.trim() ?? '';
+  if (!accessToken && !ctx.standbyTargetOnly) {
+    try {
+      const rawAuth = await readTextFile(path.join(codexHomeDir, 'auth.json'));
+      authObj = asRecord(JSON.parse(rawAuth));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        authMissing = true;
+      }
+    }
+    const tokensObj = asRecord(authObj?.tokens);
+    accessToken = typeof tokensObj?.access_token === 'string' ? tokensObj.access_token.trim() : '';
+    if (!accountId) {
+      accountId = typeof tokensObj?.account_id === 'string' ? tokensObj.account_id.trim() : '';
+    }
+  }
+  const accountFingerprint = activeTarget?.identityKey || (accountId ? sha256Short(accountId) : undefined);
+
+  const attachOfficialMeta = (snap: ProviderQuotaSnapshot): ProviderQuotaSnapshot => {
+    if (!activeTarget) return snap;
+    return {
+      ...snap,
+      ...(accountFingerprint ? { accountFingerprint } : {}),
+      ...(activeTarget.planLabel && !snap.planLabel ? { planLabel: activeTarget.planLabel } : {}),
+      activeAccountId: activeTarget.accountId ?? null,
+      activeAccountLabel: activeTarget.label ?? null,
+      activeAccountKind: 'official',
+    };
+  };
+
+  let primaryAuthExpired = false;
+  let primaryError: string | undefined;
+
+  if (accessToken) {
+    const res = await fetchJson(usageUrl, {
+      timeoutMs,
+      ...buildCollectorFetchContextOptions(ctx),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'User-Agent': 'codex-cli',
+        ...(accountId ? { 'ChatGPT-Account-Id': accountId } : {}),
+      },
+    });
+
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      const bodyObj = asRecord(res.body);
+      const parsed = bodyObj ? parseCodexUsagePayload(bodyObj) : null;
+      if (parsed) {
+        return attachOfficialMeta({
+          ...base,
+          status: 'ok',
+          source: 'codex-wham-api',
+          endpoint: endpointHost,
+          ...(parsed.planLabel ? { planLabel: parsed.planLabel } : {}),
+          ...(accountFingerprint ? { accountFingerprint } : {}),
+          groups: parsed.groups,
+          balances: parsed.balances,
+          lowestRemainingPercent: computeLowestRemainingPercent(parsed.groups),
+        });
+      }
+      primaryError = 'Codex 额度响应格式异常';
+    } else if (res.statusCode === 401 || res.statusCode === 403) {
+      primaryAuthExpired = true;
+      primaryError = 'Codex 登录态已过期';
+    } else {
+      primaryError = formatHttpFailureMessage('Codex', res, [accessToken]);
+    }
+  }
+
+  // Fallback: strictly forbid cross-identity session log fallback when account-pool isolation is active.
+  const forbidBlindFallback = Boolean(ctx.disableCodexSessionFallback || activeTarget);
+  const fallback = await readCodexFallbackFromSessions(codexHomeDir, readTextFile, findFiles, {
+    expectedAccountId: accountId,
+    requireAccountMatch: forbidBlindFallback,
+  });
+  if (fallback) {
+    return attachOfficialMeta({
+      ...base,
+      status: 'ok',
+      source: 'codex-session-log',
+      endpoint: endpointHost,
+      ...(fallback.planLabel ? { planLabel: fallback.planLabel } : {}),
+      ...(accountFingerprint ? { accountFingerprint } : {}),
+      groups: fallback.groups,
+      balances: fallback.balances,
+      lowestRemainingPercent: computeLowestRemainingPercent(fallback.groups),
+      stale: true,
+    });
+  }
+
+  if (authMissing || !accessToken) {
+    return attachOfficialMeta({
+      ...base,
+      status: 'unconfigured',
+      source: 'codex-auth',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      errorMessage: '未配置 Codex 登录态',
+    });
+  }
+
+  return attachOfficialMeta({
     ...base,
     status: primaryAuthExpired ? 'auth_expired' : 'error',
     endpoint: endpointHost,
@@ -822,7 +1953,7 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
     balances: [],
     lowestRemainingPercent: null,
     errorMessage: primaryError || '查询 Codex 额度失败',
-  };
+  });
 }
 
 function parseAnthropicOAuthWindow(raw: unknown, id: string, windowSeconds: number): QuotaWindow | null {
@@ -898,10 +2029,11 @@ async function collectDeepSeekBalance(
     authToken: string;
     modelName?: string;
     timeoutMs: number;
+    fetchCtxOpts?: Pick<HttpJsonRequestOptions, 'env' | 'readSystemProxy' | 'platform'>;
     fetchJson: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
   },
 ): Promise<ProviderQuotaSnapshot> {
-  const { origin, hostname, authToken, modelName, timeoutMs, fetchJson } = params;
+  const { origin, hostname, authToken, modelName, timeoutMs, fetchCtxOpts, fetchJson } = params;
   const fingerprint = authToken ? sha256Short(`deepseek:${authToken}`) : undefined;
   if (!authToken) {
     return {
@@ -919,6 +2051,7 @@ async function collectDeepSeekBalance(
 
   const res = await fetchJson(`${origin}/user/balance`, {
     timeoutMs,
+    ...fetchCtxOpts,
     headers: {
       Authorization: `Bearer ${authToken}`,
     },
@@ -996,7 +2129,7 @@ async function collectDeepSeekBalance(
     groups: [],
     balances: [],
     lowestRemainingPercent: null,
-    errorMessage: res.statusCode > 0 ? `DeepSeek 接口返回 HTTP ${res.statusCode}` : '无法连接 DeepSeek 余额接口',
+    errorMessage: formatHttpFailureMessage('DeepSeek', res, [authToken]),
   };
 }
 
@@ -1008,10 +2141,11 @@ async function collectMoonshotBalance(
     authToken: string;
     modelName?: string;
     timeoutMs: number;
+    fetchCtxOpts?: Pick<HttpJsonRequestOptions, 'env' | 'readSystemProxy' | 'platform'>;
     fetchJson: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
   },
 ): Promise<ProviderQuotaSnapshot> {
-  const { origin, hostname, authToken, modelName, timeoutMs, fetchJson } = params;
+  const { origin, hostname, authToken, modelName, timeoutMs, fetchCtxOpts, fetchJson } = params;
   const isKimiHost = hostname === 'kimi.com' || hostname.endsWith('.kimi.com');
   const planLabel = isKimiHost ? 'Kimi' : 'Moonshot / Kimi';
   const fingerprint = authToken ? sha256Short(`moonshot:${hostname}:${authToken}`) : undefined;
@@ -1032,6 +2166,7 @@ async function collectMoonshotBalance(
 
   const res = await fetchJson(`${origin}/v1/users/me/balance`, {
     timeoutMs,
+    ...fetchCtxOpts,
     headers: {
       Authorization: `Bearer ${authToken}`,
     },
@@ -1128,7 +2263,7 @@ async function collectMoonshotBalance(
     groups: [],
     balances: [],
     lowestRemainingPercent: null,
-    errorMessage: res.statusCode > 0 ? `Moonshot 接口返回 HTTP ${res.statusCode}` : '无法连接 Moonshot 余额接口',
+    errorMessage: formatHttpFailureMessage('Moonshot', res, [authToken]),
   };
 }
 
@@ -1464,17 +2599,31 @@ async function collectOneApiOrCustomGatewayQuota(
     modelName?: string;
     now: Date;
     timeoutMs: number;
+    fetchCtxOpts?: Pick<HttpJsonRequestOptions, 'env' | 'readSystemProxy' | 'platform'>;
     fetchJson: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
     customSource: string;
   },
 ): Promise<ProviderQuotaSnapshot> {
-  const { origin, hostname, authToken, modelName, now, timeoutMs, fetchJson, customSource } = params;
+  const { origin, hostname, authToken, modelName, now, timeoutMs, fetchCtxOpts, fetchJson, customSource } = params;
   const fingerprint = authToken ? sha256Short(`gateway:${hostname}:${authToken}`) : undefined;
   const planLabel = modelName || hostname;
+
+  const unsupported: ProviderQuotaSnapshot = {
+    ...base,
+    status: 'unsupported',
+    source: customSource,
+    planLabel,
+    endpoint: hostname,
+    ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
+    groups: [],
+    balances: [],
+    lowestRemainingPercent: null,
+  };
 
   if (authToken) {
     const subRes = await fetchJson(`${origin}/v1/dashboard/billing/subscription`, {
       timeoutMs: Math.min(timeoutMs, ONEAPI_BILLING_TIMEOUT_MS),
+      ...fetchCtxOpts,
       headers: { Authorization: `Bearer ${authToken}` },
     });
 
@@ -1487,13 +2636,16 @@ async function collectOneApiOrCustomGatewayQuota(
         const usageUrl = `${origin}/v1/dashboard/billing/usage?start_date=${formatDateYmd(startDate)}&end_date=${formatDateYmd(endDate)}`;
         const usageRes = await fetchJson(usageUrl, {
           timeoutMs: Math.min(timeoutMs, ONEAPI_BILLING_TIMEOUT_MS),
+          ...fetchCtxOpts,
           headers: { Authorization: `Bearer ${authToken}` },
         });
         const usageObj = usageRes.statusCode >= 200 && usageRes.statusCode < 300
           ? asRecord(usageRes.body)
           : null;
         const totalUsageCents = parseFiniteNumber(usageObj?.total_usage);
-        const usedUsd = totalUsageCents !== null ? totalUsageCents / 100 : 0;
+        // A subscription limit alone says nothing about the available balance.
+        if (totalUsageCents === null || totalUsageCents < 0) return unsupported;
+        const usedUsd = totalUsageCents / 100;
         const remainingUsd = Math.max(0, Math.round((hardLimit - usedUsd) * 100) / 100);
         const remainingPercent = roundPercent((remainingUsd / hardLimit) * 100);
         const usedPercent = roundPercent(100 - remainingPercent);
@@ -1535,18 +2687,7 @@ async function collectOneApiOrCustomGatewayQuota(
     }
   }
 
-  // Gateway does not expose OpenAI-style billing endpoints -> graceful `unsupported`.
-  return {
-    ...base,
-    status: 'unsupported',
-    source: customSource,
-    planLabel,
-    endpoint: hostname,
-    ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
-    groups: [],
-    balances: [],
-    lowestRemainingPercent: null,
-  };
+  return unsupported;
 }
 
 async function collectAnthropicOAuthQuota(
@@ -1557,13 +2698,15 @@ async function collectAnthropicOAuthQuota(
     betaHeader: string;
     endpointHost: string;
     timeoutMs: number;
+    fetchCtxOpts?: Pick<HttpJsonRequestOptions, 'env' | 'readSystemProxy' | 'platform'>;
     fetchJson: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
   },
 ): Promise<ProviderQuotaSnapshot> {
-  const { oauthToken, usageUrl, betaHeader, endpointHost, timeoutMs, fetchJson } = params;
+  const { oauthToken, usageUrl, betaHeader, endpointHost, timeoutMs, fetchCtxOpts, fetchJson } = params;
   const fingerprint = sha256Short(`anthropic-oauth:${oauthToken}`);
   const res = await fetchJson(usageUrl, {
     timeoutMs,
+    ...fetchCtxOpts,
     headers: {
       Authorization: `Bearer ${oauthToken}`,
       'anthropic-beta': betaHeader,
@@ -1632,7 +2775,7 @@ async function collectAnthropicOAuthQuota(
     groups: [],
     balances: [],
     lowestRemainingPercent: null,
-    errorMessage: res.statusCode > 0 ? `Claude 接口返回 HTTP ${res.statusCode}` : '无法连接 Claude 额度接口',
+    errorMessage: formatHttpFailureMessage('Claude', res, [oauthToken]),
   };
 }
 
@@ -1652,6 +2795,7 @@ async function collectUpstreamChannelQuota(
 ): Promise<ProviderQuotaSnapshot | null> {
   const { parsedBaseUrl, rawBaseUrl, authToken, modelName, now, timeoutMs, fetchJson, customSource } = params;
   const hostname = parsedBaseUrl.hostname.toLowerCase();
+  const fetchCtxOpts = buildCollectorFetchContextOptions(ctx);
 
   if (isDeepSeekHost(hostname)) {
     return collectDeepSeekBalance(base, {
@@ -1660,6 +2804,7 @@ async function collectUpstreamChannelQuota(
       authToken,
       modelName,
       timeoutMs,
+      fetchCtxOpts,
       fetchJson,
     });
   }
@@ -1680,6 +2825,7 @@ async function collectUpstreamChannelQuota(
       authToken,
       modelName,
       timeoutMs,
+      fetchCtxOpts,
       fetchJson,
     });
   }
@@ -1701,6 +2847,7 @@ async function collectUpstreamChannelQuota(
       modelName,
       now,
       timeoutMs,
+      fetchCtxOpts,
       fetchJson,
       customSource,
     });
@@ -1719,6 +2866,11 @@ async function collectUpstreamChannelQuota(
  * - Third-party / OneAPI gateway: probes `/v1/dashboard/billing/subscription` + `/usage`, degrading gracefully to `unsupported`.
  */
 export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
+  const result = await collectClaudeQuotaInternal(ctx);
+  return finalizeCollectorSnapshot(result, ctx.activeTarget ? [ctx.activeTarget.apiKey, ctx.activeTarget.accessToken] : undefined);
+}
+
+async function collectClaudeQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
   const claudeConfigDir = resolveClaudeConfigDir({ homeDir, env: ctx.env });
   const anthropicOAuthUsageUrl = readConfiguredEnv(
@@ -1738,6 +2890,70 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
   const now = ctx.now ? ctx.now() : new Date();
   const installed = checkCliInstalled(['claude'], ctx);
   const base = makeBaseSnapshot(ctx, 'claude', 'Claude', 'claude-settings', installed);
+  const activeTarget = ctx.activeTarget?.provider === 'claude' ? ctx.activeTarget : null;
+
+  if (activeTarget?.mode === 'api') {
+    return collectActiveApiTargetQuota(base, ctx, activeTarget);
+  }
+  if (activeTarget?.mode === 'unconfigured') {
+    return {
+      ...base,
+      status: 'unconfigured',
+      source: 'claude-settings',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      errorMessage: '未配置 Claude OAuth 或余额渠道',
+    };
+  }
+  if (activeTarget?.mode === 'official') {
+    let oauthToken = activeTarget.accessToken?.trim() ?? '';
+    if (!oauthToken && !ctx.standbyTargetOnly) {
+      try {
+        const rawCreds = await readTextFile(path.join(claudeConfigDir, '.credentials.json'));
+        const credsObj = asRecord(JSON.parse(rawCreds));
+        const claudeOAuth = asRecord(credsObj?.claudeAiOauth) ?? asRecord(credsObj?.oauth);
+        oauthToken = (
+          (typeof claudeOAuth?.accessToken === 'string' ? claudeOAuth.accessToken.trim() : '')
+          || (typeof claudeOAuth?.access_token === 'string' ? claudeOAuth.access_token.trim() : '')
+          || (typeof credsObj?.accessToken === 'string' ? credsObj.accessToken.trim() : '')
+          || (typeof credsObj?.access_token === 'string' ? credsObj.access_token.trim() : '')
+        );
+      } catch {
+        oauthToken = '';
+      }
+    }
+    const attachMeta = (snap: ProviderQuotaSnapshot): ProviderQuotaSnapshot => ({
+      ...snap,
+      ...(activeTarget.identityKey ? { accountFingerprint: activeTarget.identityKey } : {}),
+      ...(activeTarget.planLabel && !snap.planLabel ? { planLabel: activeTarget.planLabel } : {}),
+      activeAccountId: activeTarget.accountId ?? null,
+      activeAccountLabel: activeTarget.label ?? null,
+      activeAccountKind: 'official',
+    });
+    if (!oauthToken) {
+      return attachMeta({
+        ...base,
+        status: 'unconfigured',
+        source: 'claude-settings',
+        groups: [],
+        balances: [],
+        lowestRemainingPercent: null,
+        errorMessage: '未配置 Claude OAuth 登录态',
+      });
+    }
+    return attachMeta(
+      await collectAnthropicOAuthQuota(base, {
+        oauthToken,
+        usageUrl: anthropicOAuthUsageUrl,
+        betaHeader: anthropicOAuthBeta,
+        endpointHost: anthropicEndpointHost,
+        timeoutMs,
+        fetchCtxOpts: buildCollectorFetchContextOptions(ctx),
+        fetchJson,
+      }),
+    );
+  }
 
   let settingsEnv: Record<string, unknown> = {};
   try {
@@ -1816,6 +3032,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
     betaHeader: anthropicOAuthBeta,
     endpointHost: anthropicEndpointHost,
     timeoutMs,
+    fetchCtxOpts: buildCollectorFetchContextOptions(ctx),
     fetchJson,
   });
 }
@@ -1987,6 +3204,7 @@ async function collectFromLocalProviderCandidates(
       betaHeader: anthropicOAuthBeta,
       endpointHost: anthropicEndpointHost,
       timeoutMs,
+      fetchCtxOpts: buildCollectorFetchContextOptions(ctx),
       fetchJson,
     });
   }
@@ -2014,6 +3232,10 @@ async function collectFromLocalProviderCandidates(
  * by reading `~/.config/opencode/opencode.json` and `~/.local/share/opencode/auth.json`.
  */
 export async function collectOpenCodeQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
+  return finalizeCollectorSnapshot(await collectOpenCodeQuotaInternal(ctx));
+}
+
+async function collectOpenCodeQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
   const env = ctx.env ?? process.env;
   const readTextFile = ctx.readTextFile ?? defaultReadTextFile;
@@ -2115,6 +3337,10 @@ export async function collectOpenCodeQuota(ctx: QuotaCollectorContext): Promise<
  * by reading `~/.pi/agent/{settings,auth,models}.json`.
  */
 export async function collectPiQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
+  return finalizeCollectorSnapshot(await collectPiQuotaInternal(ctx));
+}
+
+async function collectPiQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
   const readTextFile = ctx.readTextFile ?? defaultReadTextFile;
   const installed = checkCliInstalled(['pi'], ctx);
@@ -2185,6 +3411,10 @@ export async function collectPiQuota(ctx: QuotaCollectorContext): Promise<Provid
  * Carefully ignores unrelated `~/.gemini/antigravity-cli` artifacts when Gemini CLI is not configured.
  */
 export async function collectGeminiQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
+  return finalizeCollectorSnapshot(await collectGeminiQuotaInternal(ctx));
+}
+
+async function collectGeminiQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
   const env = ctx.env ?? process.env;
   const readTextFile = ctx.readTextFile ?? defaultReadTextFile;

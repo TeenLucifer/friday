@@ -594,7 +594,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     });
 
     store.agentsRepository.createAgent({
-      id: 'friday-high',
+      id: 'friday-high', workspaceDir: path.resolve('agents', 'friday-high'),
       name: '阿尔宙斯',
       isCoordinator: true,
       provider: 'agy',
@@ -602,7 +602,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
       nodeId: peerId,
     });
     store.agentsRepository.createAgent({
-      id: 'eng-a',
+      id: 'eng-a', workspaceDir: path.resolve('agents', 'eng-a'),
       name: '工程 A',
       isCoordinator: false,
       provider: 'agy',
@@ -610,7 +610,7 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
       nodeId: peerId,
     });
     store.agentsRepository.createAgent({
-      id: 'eng-b',
+      id: 'eng-b', workspaceDir: path.resolve('agents', 'eng-b'),
       name: '工程 B',
       isCoordinator: false,
       provider: 'agy',
@@ -730,10 +730,10 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
     const storeA = createPeerStore(peerA);
     const storeB = createPeerStore(peerB);
 
-    storeA.agentsRepository.createAgent({ id: 'eng-a', name: '工程 A', isCoordinator: false, provider: 'agy', sessionId: 'sess-a', nodeId: peerA });
-    storeA.agentsRepository.createAgent({ id: 'coord-a', name: 'A总控', isCoordinator: true, provider: 'agy', sessionId: 'sess-ca', nodeId: peerA });
-    storeB.agentsRepository.createAgent({ id: 'eng-b', name: '工程 B', isCoordinator: false, provider: 'agy', sessionId: 'sess-b', nodeId: peerB });
-    storeB.agentsRepository.createAgent({ id: 'coord-b', name: 'B总控', isCoordinator: true, provider: 'agy', sessionId: 'sess-cb', nodeId: peerB });
+    storeA.agentsRepository.createAgent({ id: 'eng-a', workspaceDir: path.resolve('agents', 'eng-a'), name: '工程 A', isCoordinator: false, provider: 'agy', sessionId: 'sess-a', nodeId: peerA });
+    storeA.agentsRepository.createAgent({ id: 'coord-a', workspaceDir: path.resolve('agents', 'coord-a'), name: 'A总控', isCoordinator: true, provider: 'agy', sessionId: 'sess-ca', nodeId: peerA });
+    storeB.agentsRepository.createAgent({ id: 'eng-b', workspaceDir: path.resolve('agents', 'eng-b'), name: '工程 B', isCoordinator: false, provider: 'agy', sessionId: 'sess-b', nodeId: peerB });
+    storeB.agentsRepository.createAgent({ id: 'coord-b', workspaceDir: path.resolve('agents', 'coord-b'), name: 'B总控', isCoordinator: true, provider: 'agy', sessionId: 'sess-cb', nodeId: peerB });
 
     const nodesA = createTempNodesService(peerA);
     let syncMgrA: ReturnType<typeof createGroupChatSyncManager> | null = null;
@@ -1042,10 +1042,10 @@ describe('FRIDAY v3.1.0 Track 2 — DM routing policy, 2-hop reachability, 30-tu
       getNodeId: () => peerId,
     });
 
-    store.agentsRepository.createAgent({ id: 'friday-high', name: '阿尔宙斯', isCoordinator: true, provider: 'agy', sessionId: 'sess-coord', nodeId: peerId });
-    store.agentsRepository.createAgent({ id: 'eng-a', name: '工程 A', isCoordinator: false, provider: 'agy', sessionId: 'sess-a', nodeId: peerId });
-    store.agentsRepository.createAgent({ id: 'eng-b', name: '工程 B', isCoordinator: false, provider: 'agy', sessionId: 'sess-b', nodeId: peerId });
-    store.agentsRepository.createAgent({ id: 'eng-arch', name: '退役员工', isCoordinator: false, provider: 'agy', sessionId: 'sess-arch', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'friday-high', workspaceDir: path.resolve('agents', 'friday-high'), name: '阿尔宙斯', isCoordinator: true, provider: 'agy', sessionId: 'sess-coord', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'eng-a', workspaceDir: path.resolve('agents', 'eng-a'), name: '工程 A', isCoordinator: false, provider: 'agy', sessionId: 'sess-a', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'eng-b', workspaceDir: path.resolve('agents', 'eng-b'), name: '工程 B', isCoordinator: false, provider: 'agy', sessionId: 'sess-b', nodeId: peerId });
+    store.agentsRepository.createAgent({ id: 'eng-arch', workspaceDir: path.resolve('agents', 'eng-arch'), name: '退役员工', isCoordinator: false, provider: 'agy', sessionId: 'sess-arch', nodeId: peerId });
     store.agentsRepository.updateAgent('eng-arch', { status: 'archived' });
 
     const keyA = buildCanonicalAgentKey(peerId, 'eng-a');

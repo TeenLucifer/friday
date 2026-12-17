@@ -79,7 +79,7 @@ it('creates, switches and upgrades in the personal workspace, preserving custom 
   });
   const launchCwd = fixture(t);
   const id = 'alice';
-  await service.createAgent({ id, name: 'Alice', provider: 'codex', launchCwd, skipSessionBootstrap: true });
+  await service.createAgent({ id, name: 'Alice', provider: 'codex', skipSessionBootstrap: true });
   const dir = path.join(root, 'agents', id);
   const file = (engine: string) => path.join(dir, engine, 'skills/friday-dev/SKILL.md');
   const original = fs.readFileSync(file('.agents'), 'utf8');

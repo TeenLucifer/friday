@@ -445,7 +445,7 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
       hint: 'MacBook',
     };
 
-    const { rerender } = render(
+    render(
       <GroupChatMentionMenu
         candidates={[candidate]}
         highlightedIndex={0}

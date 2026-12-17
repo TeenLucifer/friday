@@ -12,6 +12,7 @@ import type {
   AgentProviderAdapter,
   HandoffDigestResult,
   ProviderBusyProbeResult,
+  ProviderDefaultsProbeResult,
   ProviderInstallProbe,
   ProviderLaunchContext,
   ProviderLaunchSpec,
@@ -35,6 +36,7 @@ import {
   syncManagedRulesMirror,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
+import { resolveClaudeProjectDirs } from '@/modules/providers/services/claude-project-dirs.js';
 import { resolveClaudeConfigDir } from '@/shared/cli-paths.js';
 
 export const CLAUDE_DISPATCH_PROFILE = {
@@ -134,6 +136,43 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     return models;
   }
 
+  async probeDefaults(options?: ProviderModelProbeOptions): Promise<ProviderDefaultsProbeResult> {
+    const env = options?.env ?? process.env;
+    const homeDir = options?.homeDir ?? os.homedir();
+    const configDir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDir, '.claude');
+    const settingsPath = path.join(configDir, 'settings.json');
+
+    let defaultModel: string | null = null;
+    let defaultReasoningEffort: string | null = null;
+
+    // Read ONLY whitelisted model/effort keys from ~/.claude/settings.json (never inspect auth tokens).
+    try {
+      const stat = fs.statSync(settingsPath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 2 * 1024 * 1024) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+        const settingsEnv =
+          parsed.env && typeof parsed.env === 'object' && !Array.isArray(parsed.env)
+            ? (parsed.env as Record<string, unknown>)
+            : null;
+        defaultModel =
+          sanitizeSafeModelId(parsed.model)
+          ?? sanitizeSafeModelId(settingsEnv?.ANTHROPIC_MODEL)
+          ?? null;
+        defaultReasoningEffort =
+          sanitizeSafeReasoningEffort(parsed.effortLevel)
+          ?? sanitizeSafeReasoningEffort(settingsEnv?.CLAUDE_CODE_EFFORT_LEVEL)
+          ?? null;
+      }
+    } catch {
+      // Missing or unreadable settings.json returns nulls.
+    }
+
+    return {
+      defaultModel,
+      defaultReasoningEffort,
+    };
+  }
+
   syncWorkspaceRulesFile(workspaceDir: string): void {
     syncManagedRulesMirror(workspaceDir, 'CLAUDE.md');
   }
@@ -188,10 +227,18 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
 
   resolveTranscriptPath(
     sessionId: string,
-    _cwd?: string | null,
+    cwd?: string | null,
     options?: { homeDir?: string; env?: NodeJS.ProcessEnv },
   ): Promise<string | null> {
-    return resolveTranscriptViaCollector(this.id, sessionId, options);
+    if (!cwd) return resolveTranscriptViaCollector(this.id, sessionId, options);
+    const id = validateSafeSessionId(sessionId);
+    if (!id) return Promise.resolve(null);
+    for (const dir of resolveClaudeProjectDirs(cwd, options)) {
+      const file = path.join(dir, `${id}.jsonl`);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.size > 0) return Promise.resolve(file);
+    }
+    return Promise.resolve(null);
   }
 
   collectNonCachedTokens(

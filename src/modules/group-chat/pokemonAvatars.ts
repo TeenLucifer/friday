@@ -1,6 +1,10 @@
+import { POKEMON_EASTER_EGG_TITLES } from '@shared/pokemonCatalog';
+import { getPokemonMegaFormById } from '@shared/pokemonMega';
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
 import { getPokemonEnglishName } from '@/modules/group-chat/pokemonEnglishNames';
 import { normalizePeerId } from '@/shared/nodeRouting';
+
+export { POKEMON_EASTER_EGG_TITLES };
 
 export type PokemonAvatarSpec = {
   id: number;
@@ -115,52 +119,26 @@ export const USER_RESERVED_POKEMON_ID = 25;
 export const FRIDAY_POKEMON_ID = 493;
 export const USER_AVATAR_SRC = '/avatars/user-pikachu.jpg';
 
-/**
- * Curated Pokédex Easter-egg titles (legendaries, mythicals, and beloved community memes)
- * rendered as subtle gold/amber badges beside avatars whose resolved Pokémon ID matches.
- */
-export const POKEMON_EASTER_EGG_TITLES: Readonly<Record<number, string>> = {
-  // 神兽 / 幻兽
-  493: '创世神',
-  483: '时间神',
-  484: '空间神',
-  487: '冥王龙',
-  384: '天空之龙',
-  383: '不会飞',
-  382: '胖头鱼',
-  150: '初代战神',
-  151: '万灵之祖',
-  249: '海神',
-  250: '虹色之翼',
-  491: '噩梦神',
-  888: '剑之王',
-  385: '许愿星',
-  386: '外星人',
-  // 人气 / 玩梗
-  25: '皮神',
-  6: '老喷',
-  54: '头痛大师',
-  79: '反射弧三秒',
-  94: '笑面影王',
-  129: '水溅跃大师',
-  132: '万能替身',
-  143: '躺平之王',
-  202: '反拳之神',
-  399: '秘传工具人',
-  445: '地龙',
-  448: '波导勇者',
-  658: '蛙神',
-  727: '宇宙第一虎',
-  778: '画皮小可爱',
-  987: '环境之神',
-};
+/** Returns true when `id` is a valid National Pokédex ID (#1-#1025) or a registered Mega / Primal form ID. */
+export function isValidPokemonOrMegaId(id?: number | null): id is number {
+  if (typeof id !== 'number' || !Number.isInteger(id)) {
+    return false;
+  }
+  if (id >= POKEDEX_MIN_ID && id <= POKEDEX_MAX_ID) {
+    return true;
+  }
+  return Boolean(getPokemonMegaFormById(id));
+}
 
-/** Returns the curated Easter-egg title for a Pokédex ID (#1-#1025), or null when none is configured. */
+/** Returns the curated Easter-egg title for a Pokédex ID (#1-#1025) or Mega/Primal form ID, or null when none is configured. */
 export function getPokemonEasterEggTitle(pokemonId?: number | null): string | null {
   if (typeof pokemonId !== 'number' || !Number.isInteger(pokemonId)) {
     return null;
   }
-  return POKEMON_EASTER_EGG_TITLES[pokemonId] ?? null;
+  const direct = POKEMON_EASTER_EGG_TITLES[pokemonId];
+  if (direct) return direct;
+  const mega = getPokemonMegaFormById(pokemonId);
+  return mega ? (POKEMON_EASTER_EGG_TITLES[mega.basePokemonId] ?? null) : null;
 }
 
 const RESERVED_POKEMON_IDS = new Set<number>([USER_RESERVED_POKEMON_ID, FRIDAY_POKEMON_ID]);
@@ -199,12 +177,38 @@ const POKEMON_SPEC_BY_ID = new Map<number, PokemonAvatarSpec>(
   }),
 );
 
-/** Returns the deterministic PokemonAvatarSpec for an explicit Pokédex ID (#1–#1025), or null if invalid. */
+const MEGA_SPEC_BY_ID = new Map<number, PokemonAvatarSpec>();
+
+/** Returns the deterministic PokemonAvatarSpec for an explicit Pokédex ID (#1–#1025) or Mega/Primal form ID, or null if invalid. */
 export function getPokemonAvatarById(id?: number | null): PokemonAvatarSpec | null {
-  if (typeof id !== 'number' || !Number.isInteger(id) || id < POKEDEX_MIN_ID || id > POKEDEX_MAX_ID) {
+  if (typeof id !== 'number' || !Number.isInteger(id)) {
     return null;
   }
-  return POKEMON_SPEC_BY_ID.get(id) ?? null;
+  if (id >= POKEDEX_MIN_ID && id <= POKEDEX_MAX_ID) {
+    return POKEMON_SPEC_BY_ID.get(id) ?? null;
+  }
+  const cachedMega = MEGA_SPEC_BY_ID.get(id);
+  if (cachedMega) {
+    return cachedMega;
+  }
+  const mega = getPokemonMegaFormById(id);
+  if (!mega) {
+    return null;
+  }
+  const baseSpec = POKEMON_SPEC_BY_ID.get(mega.basePokemonId);
+  const fallbackPalette =
+    POKEMON_BACKDROP_PALETTES[mega.basePokemonId % POKEMON_BACKDROP_PALETTES.length];
+  const megaSpec: PokemonAvatarSpec = {
+    id: mega.formId,
+    name: mega.chineseName,
+    englishName: mega.englishName,
+    src: `/avatars/pokemon/${mega.formId}.png`,
+    bgClass: baseSpec?.bgClass ?? fallbackPalette.bgClass,
+    ringClass: baseSpec?.ringClass ?? fallbackPalette.ringClass,
+    fallbackTextClass: baseSpec?.fallbackTextClass ?? fallbackPalette.fallbackTextClass,
+  };
+  MEGA_SPEC_BY_ID.set(id, megaSpec);
+  return megaSpec;
 }
 
 /** Full National Pokédex pool (#1–#1025 excluding boss Pikachu #25 and Friday Arceus #493) for deterministic agent avatars. */

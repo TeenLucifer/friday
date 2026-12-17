@@ -2,6 +2,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
 } from 'react';
@@ -12,6 +13,9 @@ import Paragraph from '@tiptap/extension-paragraph';
 import Text from '@tiptap/extension-text';
 import { Placeholder } from '@tiptap/extensions/placeholder';
 import { UndoRedo } from '@tiptap/extensions/undo-redo';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { Selection, TextSelection } from '@tiptap/pm/state';
+import type { EditorView } from '@tiptap/pm/view';
 import { EditorContent, useEditor } from '@tiptap/react';
 
 import type { ChannelComposerDraft } from '@/modules/group-chat/context/GroupChatContext';
@@ -25,6 +29,12 @@ import {
   type FridayMentionAttrs,
   type SerializedComposerDoc,
 } from '@/modules/group-chat/tiptap/composerDocCodec';
+import {
+  clearComposerDraftSelection,
+  computeComposerDocFingerprint,
+  getComposerDraftSelection,
+  saveComposerDraftSelection,
+} from '@/modules/group-chat/tiptap/composerDraftSelectionStore';
 import { FridayMentionNode } from '@/modules/group-chat/tiptap/FridayMentionNode';
 import {
   createMentionSuggestionConfig,
@@ -87,6 +97,114 @@ function resolveDraftDoc(draft: ChannelComposerDraft): JSONContent {
   return buildComposerDocFromDraft(draft.text, draft.mentions);
 }
 
+function resolveRestoredSelection(doc: ProseMirrorNode, channelId: string): Selection {
+  const docJson = doc.toJSON() as JSONContent;
+  if (!serializeComposerDoc(docJson).hasContent) {
+    clearComposerDraftSelection(channelId);
+    return Selection.atStart(doc);
+  }
+  const fingerprint = computeComposerDocFingerprint(docJson);
+  const saved = getComposerDraftSelection(channelId, fingerprint);
+  if (saved) {
+    const maxPos = doc.content.size;
+    const anchor = Math.max(0, Math.min(saved.anchor, maxPos));
+    const head = Math.max(0, Math.min(saved.head, maxPos));
+    try {
+      return TextSelection.create(doc, anchor, head);
+    } catch {
+      return Selection.near(doc.resolve(head));
+    }
+  }
+  return Selection.atEnd(doc);
+}
+
+/**
+ * Clears a stale browser DOM Selection left inside `.ProseMirror` when the editor's content
+ * is swapped while unfocused (e.g. clicking a channel button after selecting a range in another
+ * channel with an identical draft). Never touches selections outside the editor, and never runs
+ * while focused or during IME composition.
+ */
+function clearStaleUnfocusedEditorDomSelection(view: EditorView): void {
+  if (view.isDestroyed || view.composing || view.hasFocus()) return;
+  const domSel = view.dom.ownerDocument.defaultView?.getSelection();
+  if (!domSel || domSel.rangeCount === 0) return;
+  if (
+    domSel.anchorNode
+    && domSel.focusNode
+    && view.dom.contains(domSel.anchorNode)
+    && view.dom.contains(domSel.focusNode)
+  ) {
+    try {
+      domSel.removeAllRanges();
+    } catch {
+      // Ignore detached DOM / jsdom environments where removeAllRanges is unavailable.
+    }
+  }
+}
+
+/**
+ * Synchronizes the browser DOM Selection to ProseMirror's current `view.state.selection`
+ * when the editor has focus, guarding against prosemirror-view edge cases where:
+ * - clicking back into an unfocused editor at the exact same offset as `prev.selection`
+ *   skips `domSel.sync()` while a stale DOM selection (empty, outside the editor, or a
+ *   non-collapsed range left over from another channel) remains active;
+ * - keyboard/programmatic focus lands while `domSel.synced` is stale.
+ */
+function syncDomSelectionIfOutOfSync(
+  view: EditorView,
+  options?: { allowNonEmpty?: boolean },
+): void {
+  if (view.isDestroyed || view.composing || !view.hasFocus()) return;
+  const doc = view.dom.ownerDocument;
+  const domSel = doc.defaultView?.getSelection();
+  if (!domSel) return;
+
+  const { anchor, head, empty } = view.state.selection;
+  if (!empty && !options?.allowNonEmpty) {
+    return;
+  }
+
+  const selectionInsideEditor =
+    domSel.rangeCount > 0
+    && Boolean(domSel.anchorNode)
+    && Boolean(domSel.focusNode)
+    && view.dom.contains(domSel.anchorNode)
+    && view.dom.contains(domSel.focusNode);
+
+  if (selectionInsideEditor) {
+    try {
+      const domAnchorPos = view.posAtDOM(domSel.anchorNode!, domSel.anchorOffset);
+      const domHeadPos = view.posAtDOM(domSel.focusNode!, domSel.focusOffset);
+      if (domSel.isCollapsed === empty && domAnchorPos === anchor && domHeadPos === head) {
+        return;
+      }
+    } catch {
+      // Fall through and re-sync DOM selection to ProseMirror state.
+    }
+  }
+
+  try {
+    const anchorDom = view.domAtPos(anchor, anchor > 0 ? -1 : 1);
+    const headDom = head === anchor ? anchorDom : view.domAtPos(head, head > 0 ? -1 : 1);
+    if (typeof domSel.setBaseAndExtent === 'function') {
+      domSel.setBaseAndExtent(anchorDom.node, anchorDom.offset, headDom.node, headDom.offset);
+    } else {
+      const range = doc.createRange();
+      if (anchor <= head) {
+        range.setStart(anchorDom.node, anchorDom.offset);
+        range.setEnd(headDom.node, headDom.offset);
+      } else {
+        range.setStart(headDom.node, headDom.offset);
+        range.setEnd(anchorDom.node, anchorDom.offset);
+      }
+      domSel.removeAllRanges();
+      domSel.addRange(range);
+    }
+  } catch {
+    // Ignore detached DOM / jsdom environments where range/domAtPos is unavailable.
+  }
+}
+
 /**
  * Tiptap v3 rich inline-mention composer editor:
  * - Minimal schema (Document, Paragraph, Text, HardBreak, UndoRedo, Placeholder, FridayMentionNode)
@@ -124,8 +242,40 @@ export const GroupChatTiptapEditor = forwardRef<
   const onDropImagesRef = useRef(onDropImages);
   const onSendRef = useRef(onSend);
   const isComposingRef = useRef<boolean>(false);
+  const pointerDownFocusRef = useRef<boolean>(false);
   const suppressUpdateRef = useRef<boolean>(false);
+  const currentChannelIdRef = useRef<string>(channelId);
+  const initialSelectionRestoredRef = useRef<boolean>(false);
   const lastSyncKeyRef = useRef<string>(`${channelId}:${syncVersion}`);
+  const editorInstanceRef = useRef<Editor | null>(null);
+
+  const captureChannelSelection = (targetChannelId: string, targetEditor: Editor | null) => {
+    if (!targetEditor || targetEditor.isDestroyed || suppressUpdateRef.current || isComposingRef.current) {
+      return;
+    }
+    const docJson = targetEditor.state.doc.toJSON() as JSONContent;
+    if (!serializeComposerDoc(docJson).hasContent) {
+      clearComposerDraftSelection(targetChannelId);
+      return;
+    }
+    const fingerprint = computeComposerDocFingerprint(docJson);
+    const { anchor, head } = targetEditor.state.selection;
+    saveComposerDraftSelection(targetChannelId, {
+      docFingerprint: fingerprint,
+      anchor,
+      head,
+    });
+  };
+
+  const applyRestoredSelectionToEditor = (targetEditor: Editor, targetChannelId: string) => {
+    if (targetEditor.isDestroyed || !targetEditor.view) return;
+    const restored = resolveRestoredSelection(targetEditor.state.doc, targetChannelId);
+    if (!targetEditor.state.selection.eq(restored)) {
+      targetEditor.view.dispatch(
+        targetEditor.state.tr.setSelection(restored).setMeta('addToHistory', false),
+      );
+    }
+  };
 
   const suggestionBridgeRef = useRef<MentionSuggestionBridge>({
     selectCandidate: () => undefined,
@@ -213,6 +363,48 @@ export const GroupChatTiptapEditor = forwardRef<
         },
         compositionend: () => {
           isComposingRef.current = false;
+          queueMicrotask(() => {
+            if (!isComposingRef.current) {
+              captureChannelSelection(currentChannelIdRef.current, editorInstanceRef.current);
+            }
+          });
+          return false;
+        },
+        mousedown: (view, event) => {
+          // When clicking back into an unfocused editor, ensure the browser DOM selection
+          // actually moves to ProseMirror's clicked position even when the clicked offset
+          // equals the previously stored state.selection (e.g. clicking the end of the last char,
+          // trailing blank space, or right after a trailing @mention pill).
+          if (!view.hasFocus()) {
+            pointerDownFocusRef.current = true;
+            const shouldSyncCollapsedClick =
+              !disabledRef.current && !isComposingRef.current && event.button === 0;
+            queueMicrotask(() => {
+              pointerDownFocusRef.current = false;
+              if (shouldSyncCollapsedClick && !isComposingRef.current) {
+                syncDomSelectionIfOutOfSync(view);
+              }
+            });
+          }
+          return false;
+        },
+        focus: (view) => {
+          if (disabledRef.current || isComposingRef.current || pointerDownFocusRef.current) {
+            return false;
+          }
+          queueMicrotask(() => {
+            if (!isComposingRef.current && !pointerDownFocusRef.current) {
+              syncDomSelectionIfOutOfSync(view, { allowNonEmpty: true });
+            }
+          });
+          return false;
+        },
+        blur: (view) => {
+          const wasComposing = isComposingRef.current || view.composing;
+          isComposingRef.current = false;
+          if (!wasComposing) {
+            captureChannelSelection(currentChannelIdRef.current, editorInstanceRef.current);
+          }
           return false;
         },
         keydown: (view, event) => {
@@ -325,9 +517,50 @@ export const GroupChatTiptapEditor = forwardRef<
     onUpdate: ({ editor: currentEditor }) => {
       if (suppressUpdateRef.current) return;
       const doc = currentEditor.getJSON();
-      onDocChangeRef.current(doc, serializeComposerDoc(doc));
+      const serialized = serializeComposerDoc(doc);
+      if (!isComposingRef.current) {
+        if (serialized.hasContent) {
+          saveComposerDraftSelection(currentChannelIdRef.current, {
+            docFingerprint: computeComposerDocFingerprint(currentEditor.state.doc.toJSON() as JSONContent),
+            anchor: currentEditor.state.selection.anchor,
+            head: currentEditor.state.selection.head,
+          });
+        } else {
+          clearComposerDraftSelection(currentChannelIdRef.current);
+        }
+      }
+      onDocChangeRef.current(doc, serialized);
+    },
+    onSelectionUpdate: ({ editor: currentEditor }) => {
+      captureChannelSelection(currentChannelIdRef.current, currentEditor);
     },
   });
+
+  // Synchronously restore remembered caret/selection on initial mount/remount BEFORE paint,
+  // without stealing focus or clobbering an already-focused pointer interaction.
+  useLayoutEffect(() => {
+    editorInstanceRef.current = editor;
+    if (!editor || editor.isDestroyed || !editor.view) return undefined;
+    if (!initialSelectionRestoredRef.current) {
+      initialSelectionRestoredRef.current = true;
+      if (!editor.view.hasFocus()) {
+        suppressUpdateRef.current = true;
+        try {
+          applyRestoredSelectionToEditor(editor, currentChannelIdRef.current);
+          if (!isComposingRef.current) {
+            clearStaleUnfocusedEditorDomSelection(editor.view);
+          }
+        } finally {
+          suppressUpdateRef.current = false;
+        }
+      }
+    }
+    return () => {
+      if (editorInstanceRef.current === editor) {
+        editorInstanceRef.current = null;
+      }
+    };
+  }, [editor]);
 
   // Register ProseMirror DOM root in WeakMap for clean inspection/testing without DOM pollution.
   useEffect(() => {
@@ -361,17 +594,34 @@ export const GroupChatTiptapEditor = forwardRef<
   }, [editor, placeholder]);
 
   // Synchronize editor document when switching channels or applying an external draft reset/rollback.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const nextSyncKey = `${channelId}:${syncVersion}`;
     if (!editor || editor.isDestroyed) return;
-    if (lastSyncKeyRef.current === nextSyncKey) return;
+    if (lastSyncKeyRef.current === nextSyncKey) {
+      currentChannelIdRef.current = channelId;
+      return;
+    }
+
+    // Snapshot outgoing channel's selection before swapping content.
+    if (isComposingRef.current && !editor.view?.composing) {
+      isComposingRef.current = false;
+    }
+    captureChannelSelection(currentChannelIdRef.current, editor);
     lastSyncKeyRef.current = nextSyncKey;
+    currentChannelIdRef.current = channelId;
 
     suggestionBridgeRef.current.close();
     const targetDoc = resolveDraftDoc(draft);
     suppressUpdateRef.current = true;
     try {
+      if (!isComposingRef.current && editor.view) {
+        clearStaleUnfocusedEditorDomSelection(editor.view);
+      }
       editor.commands.setContent(targetDoc, { emitUpdate: false });
+      applyRestoredSelectionToEditor(editor, channelId);
+      if (!isComposingRef.current && editor.view) {
+        clearStaleUnfocusedEditorDomSelection(editor.view);
+      }
     } finally {
       suppressUpdateRef.current = false;
     }
@@ -435,13 +685,21 @@ export const GroupChatTiptapEditor = forwardRef<
         const targetDoc = resolveDraftDoc(nextDraft);
         suppressUpdateRef.current = true;
         try {
+          if (!isComposingRef.current && editor.view) {
+            clearStaleUnfocusedEditorDomSelection(editor.view);
+          }
           editor.commands.setContent(targetDoc, { emitUpdate: false });
+          applyRestoredSelectionToEditor(editor, currentChannelIdRef.current);
+          if (!isComposingRef.current && editor.view) {
+            clearStaleUnfocusedEditorDomSelection(editor.view);
+          }
         } finally {
           suppressUpdateRef.current = false;
         }
       },
       clear: () => {
         if (!editor || editor.isDestroyed) return;
+        clearComposerDraftSelection(currentChannelIdRef.current);
         suggestionBridgeRef.current.close();
         suppressUpdateRef.current = true;
         try {

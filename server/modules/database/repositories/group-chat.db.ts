@@ -9,6 +9,7 @@ import {
   USER_GLOBAL_ID,
 } from '@shared/sync-contract.js';
 import { getConnection } from '@/modules/database/connection.js';
+import { escapeSqlLikePattern } from '@/modules/database/sqlite-helpers.js';
 import type {
   CreateGroupMessageDbInput,
   GroupChannelKind,
@@ -96,7 +97,7 @@ function parseStringArrayJson(raw: string | null | undefined): string[] {
   }
 }
 
-function normalizeStringArray(values: string[] | undefined): string[] {
+function normalizeStringArray(values: string[] | undefined, kind: 'artifact' | 'mention'): string[] {
   if (!Array.isArray(values)) return [];
   const deduped: string[] = [];
   const seen = new Set<string>();
@@ -104,7 +105,7 @@ function normalizeStringArray(values: string[] | undefined): string[] {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
     if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
+    const key = kind === 'artifact' ? trimmed.toLowerCase() : trimmed;
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(trimmed);
@@ -440,10 +441,6 @@ export type SearchGroupMessagesDbResult = {
   hasMore: boolean;
   channelCounts: SearchGroupMessagesChannelCount[];
 };
-
-function escapeSqlLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
 
 function hasImageExtension(rawPath: string | null | undefined): boolean {
   if (!rawPath) return false;
@@ -881,9 +878,9 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     if (channelId === MAIN_GROUP_CHANNEL_ID) {
       ensureDefaultGroupChannel();
     }
-    const artifacts = normalizeStringArray(input.artifacts);
+    const artifacts = normalizeStringArray(input.artifacts, 'artifact');
     const attachments = normalizeAttachmentsInput(input.attachments);
-    const mentions = normalizeStringArray(input.mentions);
+    const mentions = normalizeStringArray(input.mentions, 'mention');
     const createdAt = input.createdAt?.trim() || nextLocalCreatedAtIso();
     const sortKey = input.sortKey?.trim() || buildLegacyMessageSortKey(createdAt, msgUid);
     const avatarPokemonId = normalizeStoredPokemonId(input.avatarPokemonId);

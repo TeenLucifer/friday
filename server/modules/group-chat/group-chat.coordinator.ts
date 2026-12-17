@@ -272,31 +272,10 @@ function resolveTaskLaunchCwd(
 
 type CoordinatorAgentRecord = NonNullable<ReturnType<WorkbenchAgentsRepository['getAgent']>>;
 
-function resolveAgentLaunchCwd(
-  agent: Pick<CoordinatorAgentRecord, 'launchCwd' | 'workspaceDir'> | null,
-  task: WorkbenchTaskRecord | null,
-  workbenchRoot: string,
-  options: { isNewSession: boolean },
-): string {
-  const candidates = [agent?.launchCwd?.trim(), agent?.workspaceDir?.trim()].filter(
-    (value): value is string => Boolean(value),
-  );
-  for (const dir of candidates) {
-    try {
-      if (fsSync.statSync(dir).isDirectory()) {
-        return dir;
-      }
-    } catch {
-      // Try creating the personal agent workspace directory below.
-    }
-    try {
-      fsSync.mkdirSync(dir, { recursive: true });
-      return dir;
-    } catch {
-      // Fall through to next candidate or task launch cwd.
-    }
-  }
-  return task ? resolveTaskLaunchCwd(task, workbenchRoot, options) : workbenchRoot;
+function resolveAgentLaunchCwd(agent: Pick<CoordinatorAgentRecord, 'workspaceDir'>): string {
+  const dir = agent.workspaceDir?.trim();
+  if (!dir || !path.isAbsolute(dir)) throw new Error('人员工作目录无效');
+  return path.resolve(dir);
 }
 
 /**
@@ -822,10 +801,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         ? rawPinnedSession
         : undefined;
     const resolveAgentRecordForWakeup = (): CoordinatorAgentRecord | null => {
-      if (cleanAgentId) {
-        const direct = safeGetAgent(cleanAgentId);
-        if (direct) return direct;
-      }
+      if (cleanAgentId) return safeGetAgent(cleanAgentId);
       const allLocalAgents = safeListAllLocalAgents();
       if (effectiveRawPinnedSession) {
         const pinnedLower = effectiveRawPinnedSession.toLowerCase();
@@ -850,7 +826,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     };
     const agentRecord = resolveAgentRecordForWakeup();
     // P1-4 double-lock: never wake or cold-launch an archived local agent.
-    if (agentRecord?.status === 'archived') {
+    if ((cleanAgentId && !agentRecord) || agentRecord?.status === 'archived') {
       const archivedWakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
       if (preferredChannelId) {
         clearChannelPending(archivedWakeKey, preferredChannelId);
@@ -1250,13 +1226,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const dbSessionProvider = !isUnboundAgentLaunch && cleanPinnedSession
         ? safeResolveSessionProvider(cleanPinnedSession)
         : null;
-      const targetProvider: DispatchProvider | null = idleLiveSnapshot && isDispatchProvider(idleLiveSnapshot.provider)
+      const targetProvider: DispatchProvider | null = agentDefaultProvider ?? (idleLiveSnapshot && isDispatchProvider(idleLiveSnapshot.provider)
         ? idleLiveSnapshot.provider
         : boundSession && isDispatchProvider(boundSession.provider)
           ? boundSession.provider
-          : agentDefaultProvider
-            ?? dbSessionProvider
-            ?? (isDmChannel || isProjectGroupChannel || isMainGroupMemberMention || isMainGroupPinnedOwner ? 'agy' : null);
+          : dbSessionProvider
+            ?? (isDmChannel || isProjectGroupChannel || isMainGroupMemberMention || isMainGroupPinnedOwner ? 'agy' : null));
       const targetSessionId = isUnboundAgentLaunch
         ? undefined
         : (cleanPinnedSession ?? idleLiveSnapshot?.sessionId ?? boundSession?.id ?? undefined);
@@ -1371,9 +1346,9 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const prompt = blobWait.allReady
         ? basePrompt
         : `${basePrompt}\n（注：图片仍在同步中，可稍后重调 read_group_messages 获取最新本地路径）`;
-      const cwd = cleanAgentId || !task
-        ? resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
-        : resolveTaskLaunchCwd(task, workbenchRoot, { isNewSession: !targetSessionId });
+      const cwd = agentRecord
+        ? resolveAgentLaunchCwd(agentRecord)
+        : task ? resolveTaskLaunchCwd(task, workbenchRoot, { isNewSession: !targetSessionId }) : workbenchRoot;
       const maxSortKey = unread[unread.length - 1].sortKey;
       const latestChannelSortKey = groupChatService.repository.getLatestSortKey(selectedChannelId);
       const baselineSortKey = latestChannelSortKey > maxSortKey ? latestChannelSortKey : maxSortKey;
@@ -1431,6 +1406,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const result = dispatchPty({
         taskId,
         ...(dispatchAgentId ? { agentId: dispatchAgentId } : {}),
+        activeChannelId: selectedChannelId,
         provider: targetProvider,
         sessionId: targetSessionId,
         cwd,
@@ -1516,6 +1492,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
       const effectiveDispatchedSessionId = result.sessionId || targetSessionId;
       activeDeliveryConfirmation = deliveryConfirmation.schedule({
+        agentId: dispatchAgentId,
         wakeKey,
         taskId,
         channelId: selectedChannelId,
@@ -1919,9 +1896,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           ? (input.repos ?? [])
           : (input.repos && input.repos.length > 0 ? input.repos : (task?.repos ?? [])),
       });
-      const cwd = task
-        ? resolveAgentLaunchCwd(latestAgentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
-        : (latestAgentRecord.launchCwd?.trim() || latestAgentRecord.workspaceDir?.trim() || path.resolve(workbenchRoot));
+      const cwd = resolveAgentLaunchCwd(latestAgentRecord);
 
       let lastPersistedSessionId: string | null = null;
       const persistBoundSession = (boundId: string, boundProvider: DispatchProvider): void => {
@@ -2306,7 +2281,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           repos: input.repos && input.repos.length > 0 ? input.repos : (isCrossNodeProject ? [] : (task?.repos ?? [])),
           isCrossNodeProject,
         });
-        const cwd = resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: false });
+        const cwd = resolveAgentLaunchCwd(agentRecord);
 
         let result: DispatchManagedPtyResult;
         try {

@@ -158,3 +158,9 @@
 .dark .friday-md-prose [data-sync-active='true'] {
   background-color: rgba(37, 99, 235, 0.16);
 }
+
+/* A wide desktop can still have a narrow split reader beside Neovim. */
+[data-split="columns"] > .friday-file-reader > .friday-md-layout {
+  padding: 1.25rem;
+  overflow-wrap: anywhere;
+}

@@ -4,10 +4,13 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import {
+  assertNoUnmigratedLegacyDataDir,
   isRealUserDatabasePath,
+  isRealUserDataDir,
   isTestEnvironment,
   resolveFridayDatabasePath,
   resolveIsolatedTestDatabasePath,
+  resolveIsolatedTestDataDir,
 } from './shared/data-dir.js';
 
 // This bootstrap cannot import shared/utils.ts: that module reads environment
@@ -37,11 +40,12 @@ try {
     if (trimmedLine && !trimmedLine.startsWith('#')) {
       const [key, ...valueParts] = trimmedLine.split('=');
       if (key && valueParts.length > 0 && !process.env[key]) {
-        // Never allow a local `.env` file to point test runs at a production database.
-        if (RUNNING_IN_TEST && key.trim() === 'DATABASE_PATH') {
+        const cleanKey = key.trim();
+        // Never allow a local `.env` file to point test runs at a production data directory or database.
+        if (RUNNING_IN_TEST && (cleanKey === 'DATABASE_PATH' || cleanKey === 'FRIDAY_DATA_DIR')) {
           return;
         }
-        process.env[key] = valueParts.join('=').trim();
+        process.env[cleanKey] = valueParts.join('=').trim();
       }
     }
   });
@@ -49,14 +53,18 @@ try {
   console.error('No .env file found or error reading it:', e.message);
 }
 
-// Keep the default database in a stable user-level location (~/.friday/auth.db with seamless
-// fallback to ~/.cloudcli/auth.db on legacy hosts) so rebuilding dist-server never changes
-// where the backend stores auth.db when DATABASE_PATH is not set explicitly.
-// During test runs, strictly enforce an isolated temporary database path under os.tmpdir().
+// Runtime data home is strictly `~/.friday` (or an explicit FRIDAY_DATA_DIR / DATABASE_PATH override).
+// During test runs, strictly enforce isolated temporary paths under os.tmpdir().
 if (RUNNING_IN_TEST) {
+  if (!process.env.FRIDAY_DATA_DIR?.trim() || isRealUserDataDir(process.env.FRIDAY_DATA_DIR)) {
+    process.env.FRIDAY_DATA_DIR = resolveIsolatedTestDataDir();
+  }
   if (!process.env.DATABASE_PATH?.trim() || isRealUserDatabasePath(process.env.DATABASE_PATH)) {
     process.env.DATABASE_PATH = resolveIsolatedTestDatabasePath();
   }
-} else if (!process.env.DATABASE_PATH) {
-  process.env.DATABASE_PATH = resolveFridayDatabasePath();
+} else {
+  assertNoUnmigratedLegacyDataDir();
+  if (!process.env.DATABASE_PATH?.trim()) {
+    process.env.DATABASE_PATH = resolveFridayDatabasePath();
+  }
 }

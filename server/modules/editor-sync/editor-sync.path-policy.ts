@@ -10,6 +10,11 @@ import {
   resolveFridayDataDir,
 } from '@/shared/data-dir.js';
 import {
+  expandHomePath,
+  hasParentTraversalSegment,
+  isPathInsideRoot,
+} from '@/shared/fs-utils.js';
+import {
   WORKSPACES_ROOT,
   validateWorkspacePath,
 } from '@/shared/utils.js';
@@ -56,30 +61,9 @@ export function buildEditorIpcAddress(
   return path.posix.join('/tmp', `friday-nvim-${syncSessionId}.sock`);
 }
 
-function hasParentTraversalSegment(rawPath: string): boolean {
-  return rawPath.split(/[\\/]+/).some((segment) => segment === '..');
-}
-
-function expandHomePath(rawPath: string, homeDir: string): string {
-  const trimmed = rawPath.trim();
-  if (trimmed === '~') return homeDir;
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(homeDir, trimmed.slice(2));
-  }
-  return trimmed;
-}
-
 function normalizeForComparison(candidate: string): string {
   const resolved = path.resolve(candidate);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
-  const root = normalizeForComparison(rootPath);
-  const candidate = normalizeForComparison(candidatePath);
-  if (candidate === root) return true;
-  const separator = root.endsWith(path.sep) ? '' : path.sep;
-  return candidate.startsWith(`${root}${separator}`);
 }
 
 async function resolveCanonicalPath(lexicalPath: string): Promise<string> {
@@ -131,7 +115,7 @@ function mapCanonicalPathToLogicalRoot(
   rootPairs: readonly AllowedRootPair[],
 ): string {
   for (const { logicalRoot, canonicalRoot } of rootPairs) {
-    if (!isPathInsideRoot(canonicalRoot, canonicalPath)) continue;
+    if (!isPathInsideRoot(canonicalPath, canonicalRoot)) continue;
     if (normalizeForComparison(logicalRoot) === normalizeForComparison(canonicalRoot)) {
       return canonicalPath;
     }
@@ -151,16 +135,16 @@ async function expandCanonicalRoots(rawRoots: readonly string[]): Promise<string
 }
 
 function isSensitivePath(candidate: string, safeAssetRoots: readonly string[], homeDir: string): boolean {
-  if (safeAssetRoots.some((root) => isPathInsideRoot(root, candidate))) {
+  if (safeAssetRoots.some((root) => isPathInsideRoot(candidate, root))) {
     return false;
   }
   for (const root of SENSITIVE_SYSTEM_ROOTS) {
-    if (isPathInsideRoot(root, candidate)) {
+    if (isPathInsideRoot(candidate, root)) {
       return true;
     }
   }
   for (const sub of SENSITIVE_HOME_SUBDIRS) {
-    if (isPathInsideRoot(path.join(homeDir, sub), candidate)) {
+    if (isPathInsideRoot(candidate, path.join(homeDir, sub))) {
       return true;
     }
   }
@@ -170,7 +154,7 @@ function isSensitivePath(candidate: string, safeAssetRoots: readonly string[], h
     path.join(homeDir, LEGACY_CLOUDCLI_DATA_DIR_NAME),
   ];
   for (const dataDir of fridayDataDirs) {
-    if (isPathInsideRoot(dataDir, candidate)) {
+    if (isPathInsideRoot(candidate, dataDir)) {
       return true;
     }
   }
@@ -234,7 +218,7 @@ export async function validateEditorSyncPath(
 
   const isInsideAllowedRoot = allowedRootPairs.some(
     ({ logicalRoot, canonicalRoot }) =>
-      isPathInsideRoot(canonicalRoot, canonicalPath) || isPathInsideRoot(logicalRoot, canonicalPath),
+      isPathInsideRoot(canonicalPath, canonicalRoot) || isPathInsideRoot(canonicalPath, logicalRoot),
   );
   if (isInsideAllowedRoot) {
     return {

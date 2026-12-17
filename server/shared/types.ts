@@ -1308,6 +1308,7 @@ export type GroupNotificationEvent = {
   msgUid: string;
   sortKey: string;
   channelId: string;
+  channelTitle?: string | null;
   title: string;
   body: string;
   reason: 'owner_mention' | 'needs_attention' | 'member_error';
@@ -1321,6 +1322,7 @@ export type GroupNotificationEvent = {
   nodeName: string;
   senderType: GroupMessageSenderType;
   senderName: string;
+  senderAvatarPokemonId?: number | null;
   createdAt: string;
 };
 
@@ -1356,6 +1358,7 @@ export type GroupMemberRecord = {
   mentionHandle: string;
   alive: boolean;
   busy: boolean;
+  activeChannelId?: string | null;
   state: GroupMemberPtyState;
   userTypingActive?: boolean;
   lastMessageAt: string | null;

@@ -8,6 +8,7 @@ import type {
   AgentProviderAdapter,
   HandoffDigestResult,
   ProviderBusyProbeResult,
+  ProviderDefaultsProbeResult,
   ProviderInstallProbe,
   ProviderLaunchContext,
   ProviderLaunchSpec,
@@ -198,6 +199,45 @@ export class PiProviderAdapter implements AgentProviderAdapter {
     return models;
   }
 
+  async probeDefaults(options?: ProviderModelProbeOptions): Promise<ProviderDefaultsProbeResult> {
+    const piAgentDir = resolvePiAgentDir({
+      homeDir: options?.homeDir,
+      env: options?.env,
+    });
+    const settingsPath = path.join(piAgentDir, 'settings.json');
+
+    let defaultModel: string | null = null;
+    let defaultReasoningEffort: string | null = null;
+
+    // Read ONLY whitelisted model/thinking keys from ~/.pi/agent/settings.json (never inspect auth.json).
+    try {
+      const stat = fs.statSync(settingsPath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 2 * 1024 * 1024) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+        const rawProvider = typeof parsed.defaultProvider === 'string' ? parsed.defaultProvider.trim() : '';
+        const rawModel = typeof parsed.defaultModel === 'string' ? parsed.defaultModel.trim() : '';
+        if (rawModel) {
+          const combined = rawModel.includes('/')
+            ? rawModel
+            : (rawProvider ? `${rawProvider}/${rawModel}` : rawModel);
+          defaultModel = sanitizeSafeModelId(combined);
+        }
+        defaultReasoningEffort =
+          sanitizeSafeReasoningEffort(parsed.defaultThinkingLevel)
+          ?? sanitizeSafeReasoningEffort(parsed.thinkingLevel)
+          ?? sanitizeSafeReasoningEffort(parsed.thinking)
+          ?? null;
+      }
+    } catch {
+      // Missing or unreadable settings.json returns nulls.
+    }
+
+    return {
+      defaultModel: defaultModel ?? null,
+      defaultReasoningEffort: defaultReasoningEffort ?? null,
+    };
+  }
+
   syncWorkspaceRulesFile(_workspaceDir: string): void {
     // Pi natively reads AGENTS.md.
   }
@@ -229,10 +269,11 @@ export class PiProviderAdapter implements AgentProviderAdapter {
       homeDir: ctx.homeDir,
       env: ctx.env,
     });
-    try {
+    if (ctx.sessionId) {
+      const stat = fs.lstatSync(sessionFilePath, { throwIfNoEntry: false });
+      if (!safeSessionId || !stat?.isFile() || !stat.size) throw new Error('Pi 原会话不存在');
+    } else {
       ensurePiSessionFileInitialized(sessionFilePath, effectiveSessionId, ctx.cwd);
-    } catch {
-      // Best-effort session file header initialization before Pi opens `--session`.
     }
 
     return {
@@ -261,9 +302,8 @@ export class PiProviderAdapter implements AgentProviderAdapter {
     if (!safeId) return Promise.resolve(null);
     if (cwd) {
       const direct = resolvePiSessionFilePath(safeId, cwd, options);
-      if (fs.existsSync(direct)) {
-        return Promise.resolve(direct);
-      }
+      const stat = fs.lstatSync(direct, { throwIfNoEntry: false });
+      return Promise.resolve(stat?.isFile() && stat.size > 0 ? direct : null);
     }
     return resolveTranscriptViaCollector(this.id, safeId, options);
   }

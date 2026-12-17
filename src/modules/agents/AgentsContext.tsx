@@ -333,7 +333,30 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         return rawAgentsRef.current;
       }
       const rawList = Array.isArray(payload.agents) ? payload.agents : [];
-      const list = mergePendingPatchesIntoRoster(rawList, seq);
+      const prevByKey = new Map<string, AgentRecord>();
+      for (const prevAgent of rawAgentsRef.current) {
+        prevByKey.set(`${normalizePeerId(prevAgent.nodeId, selfPeerIdRef.current)}:${prevAgent.id}`, prevAgent);
+      }
+      const preservedList = rawList.map((incoming) => {
+        if (incoming.model !== undefined && incoming.reasoningEffort !== undefined) {
+          return incoming;
+        }
+        const prev = prevByKey.get(`${normalizePeerId(incoming.nodeId, selfPeerIdRef.current)}:${incoming.id}`);
+        if (!prev || prev.provider !== incoming.provider) {
+          return incoming;
+        }
+        const keepModel = incoming.model === undefined && prev.model !== undefined;
+        const keepEffort = incoming.reasoningEffort === undefined && prev.reasoningEffort !== undefined;
+        if (!keepModel && !keepEffort) {
+          return incoming;
+        }
+        return {
+          ...incoming,
+          ...(keepModel ? { model: prev.model } : {}),
+          ...(keepEffort ? { reasoningEffort: prev.reasoningEffort } : {}),
+        };
+      });
+      const list = mergePendingPatchesIntoRoster(preservedList, seq);
       if (mountedRef.current && refreshSeqRef.current === seq) {
         rawAgentsRef.current = list;
         setRawAgents(list);
@@ -838,11 +861,29 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode,
       );
       if (mountedRef.current && updated?.id) {
-        recordPendingAgentPatch(targetNode, updated.id, { ...updated, nodeId: targetNode });
+        const resolvedModel = updated.model !== undefined ? updated.model : patch.model;
+        const resolvedEffort =
+          updated.reasoningEffort !== undefined ? updated.reasoningEffort : patch.reasoningEffort;
+        const normalizedUpdated: AgentRecord = {
+          ...updated,
+          nodeId: targetNode,
+          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+          ...(resolvedEffort !== undefined ? { reasoningEffort: resolvedEffort } : {}),
+        };
+        recordPendingAgentPatch(targetNode, updated.id, normalizedUpdated);
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
-              ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
+              ? {
+                  ...item,
+                  ...normalizedUpdated,
+                  ...(normalizedUpdated.model === undefined && item.model !== undefined ? { model: item.model } : {}),
+                  ...(normalizedUpdated.reasoningEffort === undefined && item.reasoningEffort !== undefined
+                    ? { reasoningEffort: item.reasoningEffort }
+                    : {}),
+                  nodeId: targetNode,
+                  nodeName: updated.nodeName || item.nodeName,
+                }
               : item,
           );
           rawAgentsRef.current = next;
@@ -998,7 +1039,16 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
-              ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
+              ? {
+                  ...item,
+                  ...updated,
+                  ...(updated.model === undefined && item.model !== undefined ? { model: item.model } : {}),
+                  ...(updated.reasoningEffort === undefined && item.reasoningEffort !== undefined
+                    ? { reasoningEffort: item.reasoningEffort }
+                    : {}),
+                  nodeId: targetNode,
+                  nodeName: updated.nodeName || item.nodeName,
+                }
               : item,
           );
           rawAgentsRef.current = next;

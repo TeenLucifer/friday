@@ -14,7 +14,8 @@ import {
   createAgentTokenCollector,
   resolveProviderTranscriptPath,
 } from '@/modules/providers/services/agent-token-collector.service.js';
-import { buildAugmentedCliEnv } from '@/shared/cli-paths.js';
+import { buildAugmentedCliEnv, isExecutableFile } from '@/shared/cli-paths.js';
+import { writeFileAtomicallySync } from '@/shared/fs-utils.js';
 
 export const SAFE_ADAPTER_SESSION_ID_PATTERN = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9_.\-:]{0,127}$/;
 export const SAFE_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+\-[\]]{0,159}$/;
@@ -87,12 +88,188 @@ export function sanitizeSafeReasoningEffort(raw: unknown): string | null {
   return trimmed;
 }
 
+export const AGY_EFFORT_ORDER: Readonly<Record<string, number>> = {
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+};
+
+export const AGY_EFFORT_SUFFIX_REGEX = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+
+export type AgyVariantFamilyCacheEntry = {
+  baseId: string;
+  defaultEffort: string;
+  variantsByEffort: ReadonlyMap<string, string>;
+};
+
+export type AgyVariantCatalogCache = {
+  hasProbed: boolean;
+  families: ReadonlyMap<string, AgyVariantFamilyCacheEntry>;
+  nonSuffixedModelIds: ReadonlySet<string>;
+  defaultModelId: string | null;
+};
+
+const COLD_START_AGY_SUFFIXED_FAMILY_DEFAULTS: Readonly<Record<string, string>> = {
+  'gemini-4-neon': 'high',
+  'gemini-4-carbon': 'medium',
+  'gemini-4-hydrogen': 'high',
+  'claude-opus-5-5': 'low',
+  'claude-sonnet-5-5': 'low',
+};
+
+const COLD_START_AGY_NON_SUFFIXED_PATTERN = /orchestrator|-(?:thinking|preview|latest|exp|flash)$/i;
+const COLD_START_AGY_SUFFIXED_PATTERNS: readonly RegExp[] = [
+  /^gemini-[3-9]\d*(?:\.\d+)?-(?:neon|carbon|hydrogen|argon|helium|lithium|pro)$/i,
+  /^claude-(?:opus|sonnet|haiku)-\d+(?:[.-]\d+)+$/i,
+];
+
+let sharedAgyVariantCatalogCache: AgyVariantCatalogCache = {
+  hasProbed: false,
+  families: new Map(),
+  nonSuffixedModelIds: new Set(),
+  defaultModelId: null,
+};
+
+/** Splits an AGY baked-effort model ID (e.g. `gemini-4-neon-high`) into `{ baseId, effort }`. */
+export function splitAgyEffortSuffix(modelId: string): { baseId: string; effort: string } | null {
+  const match = AGY_EFFORT_SUFFIX_REGEX.exec(modelId);
+  if (!match) return null;
+  const baseId = match[1]?.trim();
+  const effort = match[2]?.trim().toLowerCase();
+  if (!baseId || !effort) return null;
+  return { baseId, effort };
+}
+
+export function setAgyVariantCatalogCache(cache: AgyVariantCatalogCache): void {
+  sharedAgyVariantCatalogCache = cache;
+}
+
+export function clearAgyVariantCatalogCache(): void {
+  sharedAgyVariantCatalogCache = {
+    hasProbed: false,
+    families: new Map(),
+    nonSuffixedModelIds: new Set(),
+    defaultModelId: null,
+  };
+}
+
+function resolveColdStartAgySuffixedDefaultEffort(modelId: string): string | null {
+  const lower = modelId.toLowerCase();
+  if (lower in COLD_START_AGY_SUFFIXED_FAMILY_DEFAULTS) {
+    return COLD_START_AGY_SUFFIXED_FAMILY_DEFAULTS[lower]!;
+  }
+  if (COLD_START_AGY_NON_SUFFIXED_PATTERN.test(lower)) {
+    return null;
+  }
+  if (COLD_START_AGY_SUFFIXED_PATTERNS.some((pattern) => pattern.test(lower))) {
+    return lower.startsWith('claude-') ? 'medium' : 'high';
+  }
+  return null;
+}
+
+function resolveAgyFamilyVariantId(
+  family: AgyVariantFamilyCacheEntry,
+  requestedEffort: string | null,
+): string {
+  if (requestedEffort) {
+    const exact = family.variantsByEffort.get(requestedEffort);
+    if (exact) return exact;
+
+    const targetRank = AGY_EFFORT_ORDER[requestedEffort];
+    if (typeof targetRank === 'number') {
+      let bestId: string | null = null;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      let bestRank = -1;
+      for (const [effortKey, rawId] of family.variantsByEffort.entries()) {
+        const rank = AGY_EFFORT_ORDER[effortKey];
+        if (typeof rank !== 'number') continue;
+        const distance = Math.abs(rank - targetRank);
+        if (distance < bestDistance || (distance === bestDistance && rank > bestRank)) {
+          bestDistance = distance;
+          bestRank = rank;
+          bestId = rawId;
+        }
+      }
+      if (bestId) return bestId;
+    }
+  }
+
+  const defaultVariant = family.variantsByEffort.get(family.defaultEffort);
+  if (defaultVariant) return defaultVariant;
+  const firstVariant = family.variantsByEffort.values().next().value;
+  return firstVariant ?? `${family.baseId}-${family.defaultEffort}`;
+}
+
+/**
+ * Reconstructs AGY CLI model/effort flags across both warm-probed and cold-start states:
+ * - Suffixed variant families (e.g. `gemini-4-neon` + `xhigh`) emit ONLY `--model gemini-4-neon-xhigh`.
+ * - Legacy suffixed models (e.g. `gemini-4-neon-high`) replace their suffix when a new effort is supplied,
+ *   or pass through `--model gemini-4-neon-high` unchanged when no effort is supplied.
+ * - Non-suffixed models (e.g. `gemini-pro-orchestrator-neon`) keep `--model <id> --effort <effort>`.
+ */
+export function resolveAgyModelLaunchArgs(
+  options: { model?: string | null; reasoningEffort?: string | null },
+  catalogCache?: AgyVariantCatalogCache,
+): string[] {
+  const safeModel = sanitizeSafeModelId(options.model);
+  const safeEffort = sanitizeSafeReasoningEffort(options.reasoningEffort);
+  const cache = catalogCache ?? sharedAgyVariantCatalogCache;
+
+  if (!safeModel) {
+    return safeEffort ? ['--effort', safeEffort] : [];
+  }
+
+  // 1. Legacy or explicit suffixed model ID (e.g. `gemini-4-neon-high`)
+  const suffixed = splitAgyEffortSuffix(safeModel);
+  if (suffixed) {
+    if (!safeEffort) {
+      return ['--model', safeModel];
+    }
+    const family = cache.families.get(suffixed.baseId.toLowerCase());
+    const resolvedId = family
+      ? resolveAgyFamilyVariantId(family, safeEffort)
+      : `${suffixed.baseId}-${safeEffort}`;
+    return ['--model', resolvedId];
+  }
+
+  const lowerModel = safeModel.toLowerCase();
+
+  // 2. Warm cache hit on an aggregated suffixed variant family (e.g. `gemini-4-neon`)
+  const warmFamily = cache.families.get(lowerModel);
+  if (warmFamily) {
+    return ['--model', resolveAgyFamilyVariantId(warmFamily, safeEffort)];
+  }
+
+  // 3. Warm cache hit on a confirmed non-suffixed model (e.g. `gemini-pro-orchestrator-neon`)
+  if (cache.hasProbed && cache.nonSuffixedModelIds.has(lowerModel)) {
+    const args = ['--model', safeModel];
+    if (safeEffort) args.push('--effort', safeEffort);
+    return args;
+  }
+
+  // 4. Cold-start deterministic fallback for known/patterned AGY suffixed families
+  const coldDefaultEffort = resolveColdStartAgySuffixedDefaultEffort(safeModel);
+  if (coldDefaultEffort) {
+    const effectiveEffort = safeEffort ?? coldDefaultEffort;
+    return ['--model', `${safeModel}-${effectiveEffort}`];
+  }
+
+  // 5. Non-suffixed model (e.g. `gemini-pro-orchestrator`, `claude-opus-4-6-thinking`)
+  const args = ['--model', safeModel];
+  if (safeEffort) args.push('--effort', safeEffort);
+  return args;
+}
+
 /**
  * Single source of truth for verified per-provider CLI model & reasoning-effort launch flags.
  * Only emits flags verified against each CLI's real `--help` contract — never guesses unsupported flags.
  * - `codex`: `-m <model>` & `-c model_reasoning_effort=<effort>`
  * - `claude`: `--model <model>` & `--effort <effort>`
- * - `agy`: `--model <model>` & `--effort <effort>`
+ * - `agy`: `--model <base>-<effort>` for suffixed variant families, or `--model <model> --effort <effort>` for non-suffixed models
  * - `opencode`: `--model <model>` (interactive TUI has no verified effort flag)
  * - `pi`: `--model <model>` & `--thinking <effort>`
  * - `gemini`: `--model <model>` (Gemini CLI has no effort flag)
@@ -111,10 +288,11 @@ export function buildProviderModelLaunchArgs(
       if (safeEffort) args.push('-c', `model_reasoning_effort=${safeEffort}`);
       break;
     case 'claude':
-    case 'agy':
       if (safeModel) args.push('--model', safeModel);
       if (safeEffort) args.push('--effort', safeEffort);
       break;
+    case 'agy':
+      return resolveAgyModelLaunchArgs(options);
     case 'pi':
       if (safeModel) args.push('--model', safeModel);
       if (safeEffort) args.push('--thinking', safeEffort);
@@ -240,23 +418,6 @@ export function writePrivateFileAtomically(filePath: string, content: string): v
   }
 }
 
-export function writeFileAtomically(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tempPath, content, 'utf8');
-    fs.renameSync(tempPath, filePath);
-  } catch {
-    try {
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch {
-      // Ignore cleanup errors.
-    }
-    fs.writeFileSync(filePath, content, 'utf8');
-  }
-}
-
 /**
  * Cross-platform, zero-symlink rules mirror (`CR-6`):
  * Mirrors `AGENTS.md` into `CLAUDE.md` or `GEMINI.md` with the managed header
@@ -295,21 +456,9 @@ export function syncManagedRulesMirror(
         fs.renameSync(targetPath, backupPath);
       }
     }
-    writeFileAtomically(targetPath, desiredContent);
+    writeFileAtomicallySync(targetPath, desiredContent);
   } catch {
     // Best-effort sync must not crash callers.
-  }
-}
-
-function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return false;
-    if (platform === 'win32') return true;
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -492,7 +641,7 @@ function isPidAliveSync(pid: number): boolean {
 
 /**
  * Reads a PID/session status JSON file (`{ pid, sessionId, status: 'busy'|'idle', statusUpdatedAt }`)
- * from a runtime status directory (`~/.claude/sessions/` or `~/.cloudcli/runtime-status/`).
+ * from a runtime status directory (`~/.claude/sessions/` or `~/.friday/runtime-status/`).
  */
 export function readRuntimeStatusBusySync(options: {
   dirPath: string;

@@ -14,6 +14,8 @@ export type ProviderInstallProbe = {
   version: string | null;
   supportsManagedAgent: boolean;
   diagnostics?: string;
+  defaultModel?: string | null;
+  defaultReasoningEffort?: string | null;
 };
 
 /** A single conversation inside a project, as returned by the sessions API and rendered in the sidebar and chat. */
@@ -60,6 +62,8 @@ export type Project = {
   displayName: string;
   fullPath: string;
   path?: string;
+  /** Marks a fallback placeholder Project synthesized when no explicit Agent workspaceDir/cwd is known. */
+  isFallbackProject?: boolean;
   isStarred?: boolean;
   sessions?: ProjectSession[];
   sessionMeta?: ProjectSessionMeta;
@@ -350,6 +354,13 @@ export type PendingSidebarDeletion =
   | { kind: 'sessions'; sessionIds: string[] };
 
 import type {
+  ProviderQuotaSnapshot as QuotaSnapshot,
+  QuotaCreateApiAccountRequest,
+  QuotaPoolProviderId,
+  QuotaResponse as NodeQuotaResponse,
+  QuotaUpdateAccountRequest,
+} from '@shared/quota-contract';
+import type {
   GroupMessageSortCursor,
   SyncBlobRecord,
   SyncBlobStatus,
@@ -360,6 +371,22 @@ import type {
   SyncOpType,
   SyncWatermarkEntry,
 } from '@shared/sync-contract';
+
+export type {
+  QuotaErrorCode,
+  QuotaOfficialLoginCancelResponse,
+  QuotaOfficialLoginFlowSnapshot,
+  QuotaOfficialLoginMode,
+  QuotaOfficialLoginPasteRequest,
+  QuotaOfficialLoginStartRequest,
+  QuotaOfficialLoginState,
+  QuotaPoolProviderId,
+  QuotaProviderId,
+  QuotaRefreshAccountRequest,
+  QuotaRefreshAccountResponse,
+  QuotaStatus, QuotaWindow as QuotaWindowSnapshot,
+  QuotaGroup as QuotaGroupSnapshot, QuotaBalance as QuotaBalanceSnapshot,
+} from '@shared/quota-contract';
 
 export type {
   GroupMessageSortCursor,
@@ -663,6 +690,8 @@ export type GroupMemberRecord = {
   mentionHandle: string;
   alive: boolean;
   busy: boolean;
+  /** Authoritative channel ID currently being executed by this live busy PTY (null when idle or non-channel CLI work). */
+  activeChannelId?: string | null;
   state: GroupMemberPtyState;
   userTypingActive?: boolean;
   lastMessageAt: string | null;
@@ -786,6 +815,7 @@ export type GroupNotification = {
   msgUid: string;
   sortKey: string;
   channelId: string;
+  channelTitle?: string | null;
   title: string;
   body: string;
   reason: 'owner_mention' | 'needs_attention' | 'member_error';
@@ -799,6 +829,7 @@ export type GroupNotification = {
   nodeName: string;
   senderType: GroupMessageSenderType;
   senderName: string;
+  senderAvatarPokemonId?: number | null;
   createdAt: string;
 };
 
@@ -932,65 +963,28 @@ export type AgentRecord = AgentProgressionFields & {
   ptyState?: GroupMemberPtyState;
 };
 
-/** Supported Coding Agent quota provider identifiers. */
-export type QuotaProviderId = 'agy' | 'codex' | 'claude' | 'opencode' | 'pi' | 'gemini';
+/** Paired older machines have no pool controls or activation flag. */
+type LegacyOptional = 'enabled' | 'platform' | 'source' | 'supportsAccountPool';
+export type ProviderQuotaSnapshot = Omit<QuotaSnapshot, LegacyOptional> & Partial<Pick<QuotaSnapshot, LegacyOptional>>;
 
-/** Availability / health status of a single provider quota snapshot. */
-export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_expired' | 'unsupported' | 'error';
-
-/** Single rate-limit / quota window (e.g. 5h rolling or weekly window). */
-export type QuotaWindowSnapshot = {
-  id: string;
-  label: string;
-  remainingPercent: number;
-  usedPercent: number;
-  resetAt: string | null;
-  windowSeconds?: number;
-};
-
-/** Logical model/quota group containing one or more rolling windows. */
-export type QuotaGroupSnapshot = {
-  name: string;
-  description?: string;
-  windows: QuotaWindowSnapshot[];
-};
-
-/** Monetary or credit balance entry (e.g. CNY balance or Codex Credits). */
-export type QuotaBalanceSnapshot = {
-  currency: string;
-  amount: number;
-  display: string;
-  note?: string;
-};
-
-/** Sanitized quota snapshot for one Coding Agent provider on one workbench node. */
-export type ProviderQuotaSnapshot = {
-  provider: QuotaProviderId;
-  displayName: string;
-  nodeId: string;
-  nodeName: string;
-  platform?: string;
-  /** Whether the corresponding Coding Agent CLI is detected on this node (`false` hides empty unconfigured cards). */
-  installed: boolean;
-  status: QuotaStatus;
-  source?: string;
-  planLabel?: string | null;
-  endpoint?: string | null;
-  accountFingerprint?: string | null;
-  groups: QuotaGroupSnapshot[];
-  balances: QuotaBalanceSnapshot[];
-  lowestRemainingPercent: number | null;
-  fetchedAt: string;
-  stale?: boolean;
-  errorMessage?: string | null;
-};
+/* Every change targets a reviewed revision of one node's local account pool. */
+export type QuotaChange = {
+  provider: QuotaPoolProviderId;
+  expectedRevision: number;
+} & (
+  | { action: 'capture'; label: string }
+  | ({ action: 'add' } & QuotaCreateApiAccountRequest)
+  | ({ action: 'edit'; id: string } & QuotaUpdateAccountRequest)
+  | { action: 'remove'; id: string }
+  | { action: 'activate'; id: string; idempotencyKey: string }
+  | { action: 'reopen'; ptyKeys: string[] }
+);
 
 /** Response payload returned by `GET /api/quota`. */
-export type QuotaResponse = {
+export type QuotaResponse = Pick<NodeQuotaResponse, 'lowestRemainingPercent' | 'queriedAt' | 'cached'> & {
+  nodeId?: string;
+  stale?: boolean;
   items: ProviderQuotaSnapshot[];
-  lowestRemainingPercent: number | null;
-  queriedAt: string;
-  cached: boolean;
 };
 
 // --- Mobile IM PWA (FRIDAY v3.4.0) ---

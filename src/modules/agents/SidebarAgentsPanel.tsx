@@ -25,7 +25,17 @@ import {
   type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
 import type { AgentDocumentFilename } from '@/modules/agents/utils/agentTemplatesApi';
-import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
+import {
+  getMegaVariantKey,
+  resolveActiveAgentMegaForm,
+  useMegaVariantMap,
+} from '@/modules/agents/utils/megaVariantStore';
+import {
+  fetchAndCacheNodeProviderProbes,
+  getNodeProviderProbes,
+  useProviderProbesVersion,
+} from '@/modules/agents/utils/providerProbesCache';
+import { getPokemonAvatarById, PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
@@ -38,6 +48,11 @@ import {
   normalizePeerId,
 } from '@/shared/nodeRouting';
 import { AppContextMenu, PixelDinoMark, PixelPlusIcon, useContextMenu } from '@/shared/ui';
+import {
+  inferRepoNameFromCwd,
+  readPersistedBooleanMap,
+  writePersistedBooleanMap,
+} from '@/shared/utils';
 
 export type SidebarAgentsPanelProps = {
   searchFilter?: string;
@@ -47,43 +62,7 @@ export type SidebarAgentsPanelProps = {
   embedded?: boolean;
 };
 
-function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): string | undefined {
-  const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!normalized) return undefined;
-  const leaf = normalized.split('/').pop() || '';
-  if (availableRepoNames.has(leaf)) return leaf;
-  return undefined;
-}
-
 export const SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.sidebar.agentNodeExpanded';
-
-function readPersistedNodeExpandedMap(): Record<string, boolean> {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return {};
-    const raw = window.localStorage.getItem(SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const result: Record<string, boolean> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'boolean') {
-        result[key] = value;
-      }
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-function writePersistedNodeExpandedMap(next: Record<string, boolean>): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota, private-mode, or test environment errors.
-  }
-}
 
 type DepartmentGroup = {
   nodeId: string;
@@ -124,7 +103,7 @@ function SidebarAgentsPanel({
     evolutions: PokemonEvolutionEdge[];
   } | null>(null);
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
-    readPersistedNodeExpandedMap,
+    () => readPersistedBooleanMap(SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY),
   );
   const [archivedExpandedByNode, setArchivedExpandedByNode] = useState<Record<string, boolean>>({});
   const [restoringAgentId, setRestoringAgentId] = useState<string | null>(null);
@@ -132,6 +111,21 @@ function SidebarAgentsPanel({
   const contextMenu = useContextMenu<AgentRecord>();
 
   const prevCreateNonceRef = useRef(createAgentRequestNonce);
+  const providerProbesVersion = useProviderProbesVersion();
+  const megaVariantMap = useMegaVariantMap();
+
+  useEffect(() => {
+    const seen = new Set<string>();
+    for (const agent of agentsCtx?.agents ?? []) {
+      if (agent.status === 'archived') continue;
+      const nid = normalizePeerId(agent.nodeId, selfPeerId);
+      if (seen.has(nid) || isNodeOffline(nid)) continue;
+      seen.add(nid);
+      if (getNodeProviderProbes(nid).length === 0) {
+        void fetchAndCacheNodeProviderProbes(nid, selfPeerId);
+      }
+    }
+  }, [agentsCtx?.agents, isNodeOffline, providerProbesVersion, selfPeerId]);
 
   useEffect(() => {
     if (createAgentRequestNonce > prevCreateNonceRef.current) {
@@ -265,7 +259,7 @@ function SidebarAgentsPanel({
         ...prev,
         [nodeId]: !currentExpanded,
       };
-      writePersistedNodeExpandedMap(next);
+      writePersistedBooleanMap(SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY, next);
       return next;
     });
   };
@@ -275,7 +269,7 @@ function SidebarAgentsPanel({
     if (isNodeOffline(normalizedNode)) return;
     const activeProject = (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
-    const targetCwd = agent.launchCwd || agent.workspaceDir;
+    const targetCwd = agent.workspaceDir;
     const nodeRepos = getNodeSnapshot?.(normalizedNode)?.availableRepos
       ?? (normalizedNode === normalizePeerId(activeNodeId, selfPeerId) ? availableRepos : []);
     const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
@@ -304,7 +298,7 @@ function SidebarAgentsPanel({
       provider,
       nodeId: normalizedNode,
       agentId: agent.id,
-      cwd: agent.workspaceDir || agent.launchCwd,
+      cwd: agent.workspaceDir,
       label: agent.name,
     });
   };
@@ -335,7 +329,7 @@ function SidebarAgentsPanel({
   const handleOpenAgentFile = (agent: AgentRecord, filename: AgentDocumentFilename) => {
     const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
     if (isNodeOffline(normalizedNode)) return;
-    const baseDir = agent.workspaceDir || agent.launchCwd;
+    const baseDir = agent.workspaceDir;
     if (!baseDir) return;
     const filePath = joinAgentPath(baseDir, filename);
     workspaceActions.openTaskFile(filePath, normalizedNode);
@@ -349,7 +343,7 @@ function SidebarAgentsPanel({
   const handleOpenAgentWorkspace = (agent: AgentRecord) => {
     const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
     if (isNodeOffline(normalizedNode)) return;
-    const dirPath = agent.workspaceDir || agent.launchCwd;
+    const dirPath = agent.workspaceDir;
     if (!dirPath) return;
     openRepoDrawer({
       name: `${agent.name} 工作空间`,
@@ -511,7 +505,18 @@ function SidebarAgentsPanel({
                       ) : (
                           <div className="space-y-0.5">
                             {dept.agents.map((agent) => {
-                              const spec = resolveAgentPokemonSpec(agent);
+                              const baseSpec = resolveAgentPokemonSpec(agent);
+                              const normalizedNodeId = normalizePeerId(agent.nodeId, selfPeerId);
+                              const preferredMegaVariant =
+                                megaVariantMap[getMegaVariantKey(normalizedNodeId, agent.id, selfPeerId)];
+                              const activeMegaForm = resolveActiveAgentMegaForm(
+                                agent,
+                                getNodeProviderProbes(normalizedNodeId),
+                                preferredMegaVariant,
+                              );
+                              const spec = activeMegaForm
+                                ? (getPokemonAvatarById(activeMegaForm.formId) ?? baseSpec)
+                                : baseSpec;
                               const liveStatus = dept.isOffline
                                 ? 'offline'
                                 : resolveAgentLiveStatus(agent, busySessionIds);
@@ -524,16 +529,17 @@ function SidebarAgentsPanel({
                               const activeProjectsSummary = activeProjects.length > 0
                                 ? ` · 项目：${activeProjects.map((proj) => `${proj.projectTitle}${proj.memberRole === 'pm' ? ' (PM)' : ''}`).join('、')}`
                                 : '';
-                              const agentPath = (agent.launchCwd || agent.workspaceDir || '').trim();
+                              const agentPath = (agent.workspaceDir || '').trim();
                               const isRowSelected = detailAgentKey === getAgentKey(agent);
 
                               return (
                                 <div
-                                  key={`${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`}
+                                  key={`${normalizedNodeId}:${agent.id}`}
                                   data-testid={`agent-row-${agent.id}`}
                                   data-agent-status={liveStatus}
                                   data-node-offline={dept.isOffline ? 'true' : 'false'}
                                   data-selected={isRowSelected ? 'true' : 'false'}
+                                  data-mega-active={activeMegaForm ? 'true' : 'false'}
                                   onContextMenu={(event) => contextMenu.open(event, agent)}
                                   className={`group relative flex items-center gap-2 rounded-[10px] px-2.5 py-2 transition-colors ${
                                     isRowSelected
@@ -577,6 +583,19 @@ function SidebarAgentsPanel({
                                           {agent.name}
                                         </span>
                                         {isCoordinator && <span className="shrink-0 text-[10px] text-primary">总控</span>}
+                                        {activeMegaForm && (
+                                          <span
+                                            data-testid={`sidebar-agent-mega-${agent.id}`}
+                                            title={activeMegaForm.chineseName}
+                                            className={`font-pixel shrink-0 rounded-[2px] px-1 py-0.5 text-[9px] leading-none ${
+                                              activeMegaForm.kind === 'primal'
+                                                ? 'bg-orange-500/15 text-orange-600 dark:text-orange-300'
+                                                : 'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-300'
+                                            }`}
+                                          >
+                                            {activeMegaForm.kind === 'primal' ? '原始' : 'MEGA'}
+                                          </span>
+                                        )}
                                         <span
                                           data-testid={`sidebar-agent-level-${agent.id}`}
                                           data-max-level={progression.isMaxLevel ? 'true' : 'false'}

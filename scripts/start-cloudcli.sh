@@ -7,7 +7,7 @@
 #   WORKBENCH_ROOT   Task workbench root for tasks/_friday (default: "$WORKSPACES_ROOT")
 #   SERVER_PORT      HTTP backend port                     (default: "3001")
 #   HOST             Bind address                          (default: "127.0.0.1")
-#   FRIDAY_DATA_DIR  Data/config directory override        (optional; defaults to ~/.friday with ~/.cloudcli fallback)
+#   FRIDAY_DATA_DIR  Data/config directory override        (optional; defaults to ~/.friday)
 #   DATABASE_PATH    SQLite auth/session DB path override  (optional; resolved automatically by server when unset)
 #   AUTO_BUILD       Set to "0" to skip auto `npm run build` when dist/ is missing (default: "1")
 #
@@ -17,7 +17,7 @@
 #
 # macOS launchd (background daemon on login):
 #   Save the plist below to ~/Library/LaunchAgents/com.cloudcli.workbench.plist
-#   (replace /path/to/claudecodeui and /Users/<you>), then run:
+#   Replace /path/to/friday and /Users/YOU with your repository root and home directory.
 #     launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cloudcli.workbench.plist
 #     launchctl kickstart -k "gui/$(id -u)/com.cloudcli.workbench"
 #
@@ -29,7 +29,7 @@
 #     <key>ProgramArguments</key>
 #     <array>
 #       <string>/bin/bash</string>
-#       <string>/path/to/claudecodeui/scripts/start-cloudcli.sh</string>
+#       <string>/path/to/friday/scripts/start-cloudcli.sh</string>
 #     </array>
 #     <key>EnvironmentVariables</key>
 #     <dict>
@@ -40,8 +40,8 @@
 #     </dict>
 #     <key>RunAtLoad</key><true/>
 #     <key>KeepAlive</key><true/>
-#     <key>StandardOutPath</key><string>/Users/YOU/.cloudcli/logs/server.out.log</string>
-#     <key>StandardErrorPath</key><string>/Users/YOU/.cloudcli/logs/server.err.log</string>
+#     <key>StandardOutPath</key><string>/Users/YOU/.friday/logs/server.out.log</string>
+#     <key>StandardErrorPath</key><string>/Users/YOU/.friday/logs/server.err.log</string>
 #   </dict>
 #   </plist>
 

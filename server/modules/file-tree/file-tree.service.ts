@@ -10,6 +10,7 @@ import {
   resolveAgyDataDir,
   resolveFridayDataDir,
 } from '@/shared/data-dir.js';
+import { expandHomePath, hasParentTraversalSegment } from '@/shared/fs-utils.js';
 import type {
   FileTreeDirectoryEntry,
   FileTreeNode,
@@ -169,17 +170,6 @@ function expandWorkspacePath(workspaceRoot: string, inputPath: string): string {
   return inputPath;
 }
 
-function expandHomePath(inputPath: string): string {
-  const trimmed = inputPath.trim();
-  if (trimmed === '~') {
-    return os.homedir();
-  }
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2));
-  }
-  return trimmed;
-}
-
 const SENSITIVE_SYSTEM_READ_ROOTS = [
   '/etc',
   '/private/etc',
@@ -218,10 +208,6 @@ const SENSITIVE_KEY_BASENAMES = new Set([
   'id_ecdsa',
   'id_dsa',
 ]);
-
-function hasParentTraversalSegment(inputPath: string): boolean {
-  return inputPath.split(/[\\/]+/).some((segment) => segment === '..');
-}
 
 function isSensitiveDataDirFilename(fileName: string): boolean {
   const lower = fileName.toLowerCase();

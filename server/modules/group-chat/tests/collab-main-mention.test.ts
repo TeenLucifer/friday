@@ -23,8 +23,11 @@ import {
   createGroupChatService,
   MAIN_GROUP_CHANNEL_ID,
   OWNER_TASK_ID,
+  messageMentionsLocalOwner,
   resolveMainGroupOwnerMentionTargets,
   resolveMainGroupUserMentionTargets,
+  resolveProjectGroupWakeTargets,
+  validateAndNormalizeMentions,
 } from '@/modules/group-chat/index.js';
 import { createSyncBlobStore, createSyncRepository, createSyncService } from '@/modules/sync/index.js';
 import type { DispatchManagedPtyInput } from '@/modules/websocket/index.js';
@@ -537,4 +540,89 @@ describe('collab-main-mention: main group explicit structured mentions for all n
       env.cleanup();
     }
   });
+});
+
+describe('structured mentions preserve case-sensitive identities', () => {
+  it('canonicalizes syntax and reserved tokens without folding identifiers', () => {
+    assert.deepEqual(validateAndNormalizeMentions([
+      '@AGENT:node-A:qa-A', 'agent:node-A:qa-A', 'agent:node-A:qa-a', 'agent:node-a:qa-A',
+      'ALL', 'all', 'User:Global', 'user:global', 'node-A:t:s', 'session:node-A:t:s',
+    ]), {
+      valid: ['agent:node-A:qa-A', 'agent:node-A:qa-a', 'agent:node-a:qa-A', 'all', 'user:global', 'session:node-A:t:s'],
+      invalid: [],
+    });
+  });
+
+  it('matches the local coordinator by exact peer and agent ID', () => {
+    const options = { selfPeerId: 'node-A', localCoordinatorAgentIds: ['qa-A'] };
+    assert.equal(messageMentionsLocalOwner({ mentions: ['agent:node-A:qa-A'] }, options), true);
+    assert.equal(messageMentionsLocalOwner({ mentions: ['agent:node-A:qa-a', 'agent:node-a:qa-A'] }, options), false);
+  });
+
+  it('preserves the existing artifact deduplication rule on direct insert', () => {
+    const env = createMainMentionEnv();
+    try {
+      const message = makeMainMsg({
+        artifacts: ['file.md', 'File.md'],
+        mentions: ['agent:node-A:qa-A', 'agent:node-A:qa-a', 'agent:node-A:qa-A'],
+      });
+      env.groupRepo.insertMessage(message);
+      const saved = env.groupRepo.getMessageByUid(message.msgUid);
+      assert.deepEqual(saved?.artifacts, ['file.md']);
+      assert.deepEqual(saved?.mentions, message.mentions.slice(0, 2));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  for (const useSync of [true, false]) {
+    it(`keeps both orders and wakes each target once in main and project groups (sync=${useSync})`, async (t) => {
+      const env = createMainMentionEnv('node-A');
+      t.after(env.cleanup);
+      const service = createGroupChatService({
+        repository: env.groupRepo,
+        agentsRepository: env.agentsRepo,
+        syncService: useSync ? env.syncService : undefined,
+        getNodeId: () => env.peerId,
+        getNodeName: () => env.nodeName,
+        isPeerOnline: () => true,
+        assetsDir: env.assetsDir,
+      });
+      const members = [
+        { agentNodeId: 'node-A', agentId: 'qa-A', sessionId: 'sid-1' },
+        { agentNodeId: 'node-A', agentId: 'qa-a', sessionId: 'sid-2' },
+        { agentNodeId: 'node-a', agentId: 'qa-A', sessionId: 'sid-3' },
+      ];
+      const { channel } = service.ensureProjectGroupChannel({
+        projectId: 'case', projectTitle: 'Case', members, announceOnCreate: false,
+      });
+      const delivered: GroupMessageRecord[] = [];
+      t.after(service.onMessageCreated((message) => delivered.push(message)));
+      for (const channelId of [MAIN_GROUP_CHANNEL_ID, channel.id]) {
+        for (const order of [members, [...members].reverse()]) {
+          const expected = order.map((m) => buildCanonicalAgentKey(m.agentNodeId, m.agentId));
+          const { message } = await service.sendMessage({
+            channelId, senderType: 'user', senderName: 'Tester', content: '请各自确认',
+            mentions: [...expected, ...expected],
+          });
+          assert.deepEqual(message.mentions, expected);
+          assert.deepEqual(env.groupRepo.getMessageByUid(message.msgUid)?.mentions, expected);
+          assert.equal(delivered.length, 1);
+          const wake = delivered.shift()!;
+          assert.deepEqual(wake.mentions, expected);
+          for (const selfPeerId of ['node-A', 'node-a']) {
+            const local = order.filter((m) => m.agentNodeId === selfPeerId);
+            const localAgents = local.map((m) => ({
+              id: m.agentId, name: m.agentId, isCoordinator: false, sessionId: m.sessionId,
+            }));
+            const options = { selfPeerId, localAgents };
+            const targets = channelId === MAIN_GROUP_CHANNEL_ID
+              ? resolveMainGroupUserMentionTargets(wake, options)
+              : resolveProjectGroupWakeTargets(wake, channel, options);
+            assert.deepEqual(targets.map((target) => target.agentId), local.map((m) => m.agentId));
+          }
+        }
+      }
+    });
+  }
 });

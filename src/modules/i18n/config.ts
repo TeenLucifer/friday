@@ -14,14 +14,12 @@ import enAuth from '@/modules/i18n/locales/en/auth.json';
 import enSidebar from '@/modules/i18n/locales/en/sidebar.json';
 import enChat from '@/modules/i18n/locales/en/chat.json';
 import enCodeEditor from '@/modules/i18n/locales/en/codeEditor.json';
-
 import zhCommon from '@/modules/i18n/locales/zh-CN/common.json';
 import zhSettings from '@/modules/i18n/locales/zh-CN/settings.json';
 import zhAuth from '@/modules/i18n/locales/zh-CN/auth.json';
 import zhSidebar from '@/modules/i18n/locales/zh-CN/sidebar.json';
 import zhChat from '@/modules/i18n/locales/zh-CN/chat.json';
 import zhCodeEditor from '@/modules/i18n/locales/zh-CN/codeEditor.json';
-
 // Import supported languages configuration
 import { languages } from '@/modules/i18n/languages';
 import {

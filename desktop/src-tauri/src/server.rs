@@ -11,8 +11,8 @@ use chrono::Local;
 use serde::Deserialize;
 
 use crate::config::{
-    append_app_log, config_dir, database_path, dispatch_token_path, logs_dir, server_log_path,
-    DesktopConfig,
+    append_app_log, check_unmigrated_legacy_data_dir, config_dir, database_path,
+    dispatch_token_path, logs_dir, server_log_path, DesktopConfig,
 };
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
@@ -204,7 +204,6 @@ pub struct ServiceSnapshot {
     pub state: ServiceRunState,
     pub port: u16,
     pub active_sessions: usize,
-    pub any_busy: bool,
     pub last_error: Option<String>,
 }
 
@@ -350,6 +349,11 @@ impl ServerManager {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "尚未设置工作目录".to_string())?;
 
+        if let Err(msg) = check_unmigrated_legacy_data_dir() {
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+
         let (node_bin, app_root, entry_script) = self.resolve_runtime(cfg)?;
 
         let log_dir = logs_dir();
@@ -394,7 +398,6 @@ impl ServerManager {
             .env("HOST", &cfg.host)
             .env("DATABASE_PATH", db_path.to_string_lossy().to_string())
             .env("FRIDAY_DATA_DIR", &active_data_dir)
-            .env("CLOUDCLI_CONFIG_DIR", &active_data_dir)
             .env("PATH", build_augmented_path(node_bin.parent()))
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
@@ -561,17 +564,16 @@ impl ServerManager {
             ServiceRunState::Stopped
         };
 
-        let (active_sessions, any_busy) = if healthy {
+        let active_sessions = if healthy {
             probe_active_sessions(cfg)
         } else {
-            (0, false)
+            0
         };
 
         ServiceSnapshot {
             state,
             port: cfg.port,
             active_sessions,
-            any_busy,
             last_error: self.last_error.clone(),
         }
     }
@@ -621,9 +623,8 @@ struct GroupMemberItem {
     state: Option<String>,
 }
 
-fn summarize_active_members(members: &[GroupMemberItem]) -> (usize, bool) {
+fn summarize_active_members(members: &[GroupMemberItem]) -> usize {
     let mut active_keys: HashSet<String> = HashSet::new();
-    let mut any_busy = false;
 
     for item in members {
         let is_running_state = item
@@ -660,17 +661,14 @@ fn summarize_active_members(members: &[GroupMemberItem]) -> (usize, bool) {
                 });
             active_keys.insert(key);
         }
-        if item.busy || is_running_state {
-            any_busy = true;
-        }
     }
 
-    (active_keys.len(), any_busy)
+    active_keys.len()
 }
 
-fn probe_active_sessions_at(port: u16, token: &str) -> (usize, bool) {
+fn probe_active_sessions_at(port: u16, token: &str) -> usize {
     if token.trim().is_empty() {
-        return (0, false);
+        return 0;
     }
 
     let agent = ureq::AgentBuilder::new()
@@ -681,25 +679,25 @@ fn probe_active_sessions_at(port: u16, token: &str) -> (usize, bool) {
 
     let url = format!("http://127.0.0.1:{port}/api/group/members?scope=local");
     let Ok(resp) = agent.get(&url).set("X-Dispatch-Token", token).call() else {
-        return (0, false);
+        return 0;
     };
     if resp.status() != 200 {
-        return (0, false);
+        return 0;
     }
     let Ok(payload) = resp.into_json::<GroupMembersResponse>() else {
-        return (0, false);
+        return 0;
     };
 
     summarize_active_members(&payload.members)
 }
 
-/// Probes active and busy managed PTY sessions using a single request to
+/// Probes active managed PTY sessions using a single request to
 /// `GET /api/group/members?scope=local` authenticated with `X-Dispatch-Token`.
-/// Safely degrades to `(0, false)` on any error without affecting server health reporting.
-pub fn probe_active_sessions(cfg: &DesktopConfig) -> (usize, bool) {
+/// Safely degrades to `0` on any error without affecting server health reporting.
+pub fn probe_active_sessions(cfg: &DesktopConfig) -> usize {
     let token = match fs::read_to_string(dispatch_token_path()) {
         Ok(raw) => raw.trim().to_string(),
-        Err(_) => return (0, false),
+        Err(_) => return 0,
     };
     probe_active_sessions_at(cfg.port, &token)
 }
@@ -808,7 +806,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(summarize_active_members(&members), (2, true));
+        assert_eq!(summarize_active_members(&members), 2);
 
         let idle_only = vec![GroupMemberItem {
             member_id: Some("local:task-a:sess-1".to_string()),
@@ -819,7 +817,7 @@ mod tests {
             busy: false,
             state: Some("idle".to_string()),
         }];
-        assert_eq!(summarize_active_members(&idle_only), (1, false));
+        assert_eq!(summarize_active_members(&idle_only), 1);
     }
 
     #[test]
@@ -866,12 +864,12 @@ mod tests {
             "unexpected request line: {request_line}"
         );
         assert_eq!(dispatch_header.as_deref(), Some("test-dispatch-secret"));
-        assert_eq!(result, (2, true));
+        assert_eq!(result, 2);
     }
 
     #[test]
     fn probe_active_sessions_at_returns_zero_on_unauthorized_or_empty_token() {
-        assert_eq!(probe_active_sessions_at(3001, "   "), (0, false));
+        assert_eq!(probe_active_sessions_at(3001, "   "), 0);
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test listener");
         let port = listener.local_addr().expect("local addr").port();
@@ -882,7 +880,7 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
 
-        assert_eq!(probe_active_sessions_at(port, "bad-token"), (0, false));
+        assert_eq!(probe_active_sessions_at(port, "bad-token"), 0);
         let _ = server_thread.join();
     }
 }

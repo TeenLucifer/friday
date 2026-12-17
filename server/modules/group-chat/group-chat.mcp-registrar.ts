@@ -4,11 +4,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  ensurePerAgentClaudeMcpConfigFile as ensurePerAgentClaudeMcpConfigFileCore,
   FRIDAY_ACTOR_TOKEN_ENV,
   getOrCreateLocalDispatchToken,
 } from '@/modules/auth/index.js';
 import { isCommandInPath } from '@/shared/cli-paths.js';
+import { writeFileAtomicallySync as writeFileAtomically } from '@/shared/fs-utils.js';
 
 /** Default MCP server identifier for FRIDAY group chat across local coding-agent CLIs. */
 export const GROUP_MCP_SERVER_NAME = 'friday-group';
@@ -55,22 +55,6 @@ function escapeTomlBasicString(value: string): string {
 
 function formatTomlTableKeySegment(key: string): string {
   return /^[A-Za-z0-9_-]+$/.test(key) ? key : `"${escapeTomlBasicString(key)}"`;
-}
-
-function writeFileAtomically(filePath: string, content: string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tempPath, content, 'utf8');
-    fs.renameSync(tempPath, filePath);
-  } catch {
-    try {
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch {
-      // Ignore cleanup failures.
-    }
-    fs.writeFileSync(filePath, content, 'utf8');
-  }
 }
 
 function deepEqualJsonValue(a: unknown, b: unknown): boolean {
@@ -301,26 +285,6 @@ export function resolveMcpStdioBridgeScriptPath(): string {
   const tsPath = path.join(currentDir, 'mcp-stdio-bridge.ts');
   if (fs.existsSync(tsPath)) return tsPath;
   return jsPath;
-}
-
-/**
- * Writes a per-agent Claude Code `--mcp-config` file (`0600`) injecting `X-Friday-Actor-Token`
- * alongside `X-Dispatch-Token` for all 3 FRIDAY MCP endpoints (`friday-group`, `friday-tasks`, `friday-agents`).
- */
-export function ensurePerAgentClaudeMcpConfigFile(options: {
-  agentId: string;
-  actorToken: string;
-  serverPort?: number;
-  dispatchToken?: string;
-  dataDir?: string;
-}): string {
-  return ensurePerAgentClaudeMcpConfigFileCore({
-    agentId: options.agentId,
-    actorToken: options.actorToken,
-    dispatchToken: options.dispatchToken ?? getOrCreateLocalDispatchToken(),
-    serverPort: options.serverPort,
-    dataDir: options.dataDir,
-  });
 }
 
 function registerAgyMcp(options: {

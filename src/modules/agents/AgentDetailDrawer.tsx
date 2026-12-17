@@ -9,9 +9,10 @@ import {
 } from 'lucide-react';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
+import { hasDualMegaForms } from '@shared/pokemonMega';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
-import AgentSwitchProviderModal from '@/modules/agents/AgentSwitchProviderModal';
 import { AgentHeroCard, MAX_HERO_CARD_HEIGHT } from '@/modules/agents/components/AgentHeroCard';
+import { AgentRuntimeControlCard } from '@/modules/agents/components/AgentRuntimeControlCard';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
   formatCompactTokens,
@@ -25,6 +26,17 @@ import {
   type PokemonEvolutionEdge,
   type ProjectMemberRole,
 } from '@/modules/agents/types';
+import {
+  getMegaVariantKey,
+  resolveActiveAgentMegaForm,
+  setPreferredMegaVariant,
+  useMegaVariantMap,
+} from '@/modules/agents/utils/megaVariantStore';
+import {
+  fetchAndCacheNodeProviderProbes,
+  getNodeProviderProbes,
+  useProviderProbesVersion,
+} from '@/modules/agents/utils/providerProbesCache';
 import {
   asFullAgentProfile,
   fetchAgentProfile,
@@ -249,8 +261,8 @@ function AgentDetailDrawerContent({
   const [archivedOpen, setArchivedOpen] = useState(true);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [resettingSession, setResettingSession] = useState(false);
+  const [updatingRuntime, setUpdatingRuntime] = useState(false);
   const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
-  const [switchProviderOpen, setSwitchProviderOpen] = useState(false);
   const [sessionHistory, setSessionHistory] = useState<AgentSessionHistoryEntry[]>([]);
   const [loadingSessionHistory, setLoadingSessionHistory] = useState(false);
   const [sessionHistoryError, setSessionHistoryError] = useState<string | null>(null);
@@ -274,8 +286,12 @@ function AgentDetailDrawerContent({
       const viewportH = el.clientHeight;
       if (viewportH <= 0) return;
       const compact = viewportH < 640;
-      const verticalPad = compact ? 24 : 72; // py-3 (12+12) on short windows like 1280×600; py-9 (36+36) on standard desktop
-      const nextCap = Math.min(MAX_HERO_CARD_HEIGHT, Math.max(490, Math.floor(viewportH - verticalPad)));
+      const verticalPad = compact ? 24 : 56; // py-3 on short windows; py-7 on standard desktop
+      const runtimeCardReserve = 92; // two-row AgentRuntimeControlCard (~82px) + 10px vertical gap
+      const nextCap = Math.min(
+        MAX_HERO_CARD_HEIGHT,
+        Math.max(490, Math.floor(viewportH - verticalPad - runtimeCardReserve)),
+      );
       setIsCompactScrollViewport((prev) => (prev === compact ? prev : compact));
       setHeroMaxCardHeight((prev) => (prev === nextCap ? prev : nextCap));
     };
@@ -293,6 +309,18 @@ function AgentDetailDrawerContent({
 
   const nodeId = normalizePeerId(agent.nodeId, selfPeerId);
   const agentNodeOffline = isNodeOffline(nodeId);
+  const providerProbesVersion = useProviderProbesVersion();
+  const megaVariantMap = useMegaVariantMap();
+  const nodeProviderProbes = useMemo(
+    () => (agentNodeOffline ? [] : getNodeProviderProbes(nodeId)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [agentNodeOffline, nodeId, providerProbesVersion],
+  );
+
+  useEffect(() => {
+    if (hidden || agentNodeOffline || nodeProviderProbes.length > 0) return;
+    void fetchAndCacheNodeProviderProbes(nodeId, selfPeerId);
+  }, [agentNodeOffline, hidden, nodeId, nodeProviderProbes.length, selfPeerId]);
   const liveAgentFromContext = useMemo(() => {
     if (!agentsCtx?.agents || agentsCtx.agents.length === 0) return null;
     return (
@@ -357,7 +385,7 @@ function AgentDetailDrawerContent({
   useEffect(() => {
     if (hidden) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Tab' && !event.defaultPrevented && !evolutionModal && !pokemonPickerOpen && !switchProviderOpen) {
+      if (event.key === 'Tab' && !event.defaultPrevented && !evolutionModal && !pokemonPickerOpen) {
         const drawerEl = drawerRef.current;
         const active = document.activeElement as HTMLElement | null;
         if (drawerEl && active && drawerEl.contains(active)) {
@@ -391,13 +419,13 @@ function AgentDetailDrawerContent({
         setMoreMenuOpen(false);
         return;
       }
-      if (!evolutionModal && !pokemonPickerOpen && !switchProviderOpen) {
+      if (!evolutionModal && !pokemonPickerOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [evolutionModal, hidden, moreMenuOpen, onClose, pokemonPickerOpen, switchProviderOpen]);
+  }, [evolutionModal, hidden, moreMenuOpen, onClose, pokemonPickerOpen]);
 
   useEffect(() => {
     if (!moreMenuOpen) return undefined;
@@ -545,8 +573,10 @@ function AgentDetailDrawerContent({
             name: liveAgentFromContext.name,
             isCoordinator: liveAgentFromContext.isCoordinator,
             provider: liveAgentFromContext.provider,
-            model: liveAgentFromContext.model,
-            reasoningEffort: liveAgentFromContext.reasoningEffort,
+            ...(liveAgentFromContext.model !== undefined ? { model: liveAgentFromContext.model } : {}),
+            ...(liveAgentFromContext.reasoningEffort !== undefined
+              ? { reasoningEffort: liveAgentFromContext.reasoningEffort }
+              : {}),
             status: liveAgentFromContext.status,
             avatarPokemonId: liveAgentFromContext.avatarPokemonId,
             sessionId: liveAgentFromContext.sessionId,
@@ -613,6 +643,16 @@ function AgentDetailDrawerContent({
   const currentPokemonId = displayAgent.avatarPokemonId ?? pokemonSpec.id;
   const partnerName = getPokemonChineseName(currentPokemonId) || pokemonSpec.name;
   const partnerDexMeta = displayAgent.avatarPokemonId != null ? getPokemonDexMeta(currentPokemonId) : null;
+  const megaVariantKey = getMegaVariantKey(nodeId, displayAgent.id, selfPeerId);
+  const preferredMegaVariant = megaVariantMap[megaVariantKey];
+  const activeMegaForm = useMemo(
+    () =>
+      displayAgent.status === 'archived'
+        ? null
+        : resolveActiveAgentMegaForm(displayAgent, nodeProviderProbes, preferredMegaVariant),
+    [displayAgent, nodeProviderProbes, preferredMegaVariant],
+  );
+  const hasDualMega = displayAgent.avatarPokemonId != null && hasDualMegaForms(displayAgent.avatarPokemonId);
   const liveStatus: ParticipantLiveStatus = agentNodeOffline
     ? 'offline'
     : resolveAgentLiveStatus(displayAgent, busySessionIds);
@@ -640,6 +680,45 @@ function AgentDetailDrawerContent({
       setResettingSession(false);
     }
   };
+
+  const handleUpdateRuntime = useCallback(
+    async (patch: { model?: string | null; reasoningEffort?: string | null }) => {
+      if (!agentsCtx || agentNodeOffline || displayAgent.status === 'archived') return;
+      if (liveStatus === 'busy') {
+        setActionError('正在处理任务，完成后可切换');
+        return;
+      }
+      setUpdatingRuntime(true);
+      setActionError(null);
+      try {
+        const updated = await agentsCtx.updateAgent(displayAgent.id, patch, nodeId);
+        setFetchedProfile((prev) => ({
+          ...(prev ?? asFullAgentProfile(displayAgent)),
+          ...updated,
+          model:
+            updated.model !== undefined
+              ? updated.model
+              : (patch.model !== undefined ? patch.model : (prev?.model ?? displayAgent.model ?? null)),
+          reasoningEffort:
+            updated.reasoningEffort !== undefined
+              ? updated.reasoningEffort
+              : (patch.reasoningEffort !== undefined
+                  ? patch.reasoningEffort
+                  : (prev?.reasoningEffort ?? displayAgent.reasoningEffort ?? null)),
+        }));
+      } catch (err: unknown) {
+        const maybeApiErr = err as { status?: number; code?: string; message?: string } | null;
+        if (maybeApiErr?.status === 409 || maybeApiErr?.code === 'AGENT_BUSY') {
+          setActionError(maybeApiErr.message || '该员工正在处理任务，完成后可切换');
+        } else {
+          setActionError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
+        }
+      } finally {
+        setUpdatingRuntime(false);
+      }
+    },
+    [agentNodeOffline, agentsCtx, displayAgent, liveStatus, nodeId],
+  );
 
   const handleSelectInitialPokemon = async (pokemonId: number) => {
     if (!agentsCtx) return;
@@ -712,7 +791,7 @@ function AgentDetailDrawerContent({
             </span>
           </div>
 
-          {!agentNodeOffline && (onEditAgent || displayAgent.status !== 'archived') && (
+          {!agentNodeOffline && (onEditAgent || (displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx)) && (
             <div ref={moreMenuRef} className="relative shrink-0">
               <button
                 type="button"
@@ -741,20 +820,6 @@ function AgentDetailDrawerContent({
                       className="flex min-h-[38px] w-full items-center rounded-sm px-3 text-left text-[14px] text-foreground transition-colors hover:bg-[var(--surface-hover)]"
                     >
                       编辑人员
-                    </button>
-                  )}
-                  {displayAgent.status !== 'archived' && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        setActionError(null);
-                        setSwitchProviderOpen(true);
-                      }}
-                      className="flex min-h-[38px] w-full items-center rounded-sm px-3 text-left text-[14px] text-foreground transition-colors hover:bg-[var(--surface-hover)]"
-                    >
-                      切换引擎
                     </button>
                   )}
                   {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && (
@@ -796,46 +861,75 @@ function AgentDetailDrawerContent({
           </div>
         )}
 
-        {/* Full-Page 2-Column GBA Summary Body (`043`): 1240px centered, 468px viewport-adaptive left hero card + 56px gap + right 3-tab panel */}
+        {/* Full-Page 2-Column GBA Summary Body (`043`): 1240px centered, 468px left column (Hero Card + two-row Runtime Control Card) + 56px gap + right 3-tab panel */}
         <div
           ref={scrollViewportRef}
-          className={`min-h-0 flex-1 overflow-y-auto px-6 ${isCompactScrollViewport ? 'py-3' : 'py-9'}`}
+          className={`min-h-0 flex-1 overflow-y-auto px-6 ${isCompactScrollViewport ? 'py-3' : 'py-7'}`}
         >
           <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[56px] lg:grid-cols-[468px_minmax(0,1fr)]">
-            <AgentHeroCard
-              agent={displayAgent}
-              pokemonSpec={pokemonSpec}
-              partnerName={partnerName}
-              partnerDexMeta={partnerDexMeta}
-              progression={progression}
-              liveStatus={liveStatus}
-              isNodeOffline={agentNodeOffline}
-              maxCardHeight={heroMaxCardHeight}
-              testIdPrefix="agent-drawer"
-              canPickInitialPokemon={canPickInitialPokemon && Boolean(agentsCtx)}
-              onPickInitialPokemon={() => setPokemonPickerOpen(true)}
-              onEvolve={() =>
-                setEvolutionModal({
-                  evolutions: progression.availableEvolutions,
-                  previewOnly: false,
-                })
-              }
-              onSwitchProvider={
-                displayAgent.status !== 'archived'
-                  ? () => {
-                      setActionError(null);
-                      setSwitchProviderOpen(true);
-                    }
-                  : undefined
-              }
-              onOpenDm={onOpenDm ? () => onOpenDm(displayAgent) : undefined}
-              onOpenTerminal={() => onOpenTerminal(displayAgent)}
-              onOpenWorkspace={() => {
-                onOpenWorkspace(displayAgent);
-                onClose();
-              }}
-              onEditAgent={onEditAgent ? () => onEditAgent(displayAgent) : undefined}
-            />
+            <div className="flex w-full flex-col gap-2.5 self-start">
+              <AgentHeroCard
+                agent={displayAgent}
+                pokemonSpec={pokemonSpec}
+                partnerName={partnerName}
+                partnerDexMeta={partnerDexMeta}
+                progression={progression}
+                liveStatus={liveStatus}
+                isNodeOffline={agentNodeOffline}
+                availableProviders={nodeProviderProbes}
+                megaForm={activeMegaForm}
+                hasDualMega={hasDualMega}
+                onToggleMegaVariant={(variant) =>
+                  setPreferredMegaVariant(nodeId, displayAgent.id, variant, selfPeerId)
+                }
+                maxCardHeight={heroMaxCardHeight}
+                testIdPrefix="agent-drawer"
+                canPickInitialPokemon={canPickInitialPokemon && Boolean(agentsCtx)}
+                onPickInitialPokemon={() => setPokemonPickerOpen(true)}
+                onEvolve={() =>
+                  setEvolutionModal({
+                    evolutions: progression.availableEvolutions,
+                    previewOnly: false,
+                  })
+                }
+                onOpenDm={onOpenDm ? () => onOpenDm(displayAgent) : undefined}
+                onOpenTerminal={() => onOpenTerminal(displayAgent)}
+                onOpenWorkspace={() => {
+                  onOpenWorkspace(displayAgent);
+                  onClose();
+                }}
+                onEditAgent={onEditAgent ? () => onEditAgent(displayAgent) : undefined}
+              />
+
+              <AgentRuntimeControlCard
+                agent={displayAgent}
+                availableProviders={nodeProviderProbes}
+                liveStatus={liveStatus}
+                isNodeOffline={agentNodeOffline}
+                megaForm={activeMegaForm}
+                testIdPrefix="agent-drawer"
+                onUpdateRuntime={
+                  displayAgent.status !== 'archived' && Boolean(agentsCtx)
+                    ? handleUpdateRuntime
+                    : undefined
+                }
+                isUpdatingRuntime={updatingRuntime}
+                onSwitched={(result) => {
+                  setFetchedProfile((prev) => ({
+                    ...(prev ?? asFullAgentProfile(displayAgent)),
+                    ...result.agent,
+                    provider: result.agent.provider,
+                    model: result.agent.model ?? null,
+                    reasoningEffort: result.agent.reasoningEffort ?? null,
+                    sessionId: result.agent.sessionId ?? null,
+                    alive: result.agent.alive ?? false,
+                    busy: result.agent.busy ?? false,
+                  }));
+                  setSessionHistoryVersion((v) => v + 1);
+                  setActionError(null);
+                }}
+              />
+            </div>
 
             {/* Right 3-Tab Summary Content: 档案 | 项目 | 记录 */}
             <div className="flex min-w-0 flex-col">
@@ -1188,29 +1282,6 @@ function AgentDetailDrawerContent({
           </div>
         </div>
       </div>
-
-      {switchProviderOpen && (
-        <AgentSwitchProviderModal
-          open
-          agent={displayAgent}
-          isOnlineOrBusy={liveStatus === 'busy' || liveStatus === 'idle'}
-          onSwitched={(result) => {
-            setFetchedProfile((prev) => ({
-              ...(prev ?? asFullAgentProfile(displayAgent)),
-              ...result.agent,
-              provider: result.agent.provider,
-              model: result.agent.model ?? null,
-              reasoningEffort: result.agent.reasoningEffort ?? null,
-              sessionId: result.agent.sessionId ?? null,
-              alive: result.agent.alive ?? false,
-              busy: result.agent.busy ?? false,
-            }));
-            setSessionHistoryVersion((v) => v + 1);
-            setActionError(null);
-          }}
-          onClose={() => setSwitchProviderOpen(false)}
-        />
-      )}
 
       {pokemonPickerOpen && (
         <PokemonAvatarPickerModal

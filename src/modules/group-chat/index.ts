@@ -1,4 +1,5 @@
 export {
+  formatQuotedReplyPrefix,
   usePublishedAgentsSnapshot,
   useTasksSafe,
 } from '@/modules/group-chat/chatContextMenuHelpers';
@@ -14,6 +15,7 @@ export {
   type AgentAvatarIndex,
   type AgentAvatarSourceRecord,
   type AuthoritativeAgentMeta,
+  type BuildAgentAvatarIndexOptions,
 } from '@/modules/group-chat/agentAvatarIndex';
 export {
   clearAssetImageUrlCache,

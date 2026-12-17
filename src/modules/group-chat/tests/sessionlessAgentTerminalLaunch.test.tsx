@@ -215,11 +215,10 @@ test('GroupChatPanel launches a new terminal via launchTaskTerminal (instead of 
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
   assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
     taskId: 'task-management',
-    repoName: 'friday',
     provider: 'codex',
     nodeId: 'local',
     agentId: 'agent-2037e8',
-    cwd: '/workbench/friday',
+    cwd: '/workbench/agents/agent-2037e8',
     label: '帕路奇亚',
   });
   assert.equal(mockOpenTaskSession.mock.calls.length, 0);
@@ -258,17 +257,16 @@ test('GroupChatPanel launches a new terminal via launchTaskTerminal (instead of 
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 2);
   assert.deepEqual(mockLaunchTaskTerminal.mock.calls[1]?.[0], {
     taskId: 'task-management',
-    repoName: 'friday',
     provider: 'codex',
     nodeId: 'local',
     agentId: 'agent-2037e8',
-    cwd: '/workbench/friday',
+    cwd: '/workbench/agents/agent-2037e8',
     label: '帕路奇亚',
   });
   assert.equal(mockSetFocusedTask.mock.calls.length, 0);
 });
 
-test('named agent with active sessionId and personal launchCwd/workspaceDir opens terminal in personal cwd instead of project repo', () => {
+test('named agent with active sessionId and a stale launchCwd opens terminal in personal cwd instead of project repo', () => {
   const deoxysAgent = {
     id: 'agent-e3b3ca',
     nodeId: 'local',
@@ -279,7 +277,7 @@ test('named agent with active sessionId and personal launchCwd/workspaceDir open
     provider: 'codex' as const,
     sessionId: '01a26b19-5a89-7850-85cf-9487b203d60e',
     workspaceDir: '/workbench/agents/agent-e3b3ca',
-    launchCwd: '/workbench/agents/agent-e3b3ca',
+    launchCwd: '/workbench/legacy',
     primaryProjectId: 'task-management',
     status: 'active' as const,
     projects: [
@@ -293,7 +291,7 @@ test('named agent with active sessionId and personal launchCwd/workspaceDir open
   publishAgentsSnapshot([deoxysAgent as never]);
   mockAgentAvatarIndex = buildAgentAvatarIndex([deoxysAgent as never]);
 
-  // 1. Opening terminal from project group right members sidebar passes personal launchCwd, NOT project repo `friday`.
+  // 1. Opening terminal from project group right members sidebar passes personal workspaceDir, NOT project repo `friday`.
   mockActiveChannel = {
     id: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
     kind: 'group',
@@ -338,7 +336,7 @@ test('named agent with active sessionId and personal launchCwd/workspaceDir open
     'local',
   ]);
 
-  // 2. Opening terminal from DM right sidebar `详情` tab also passes personal launchCwd, NOT project repo `friday`.
+  // 2. Opening terminal from DM right sidebar `详情` tab also passes personal workspaceDir, NOT project repo `friday`.
   mockActiveChannel = {
     id: 'dm:agent:local:agent-e3b3ca__user:global',
     kind: 'dm',

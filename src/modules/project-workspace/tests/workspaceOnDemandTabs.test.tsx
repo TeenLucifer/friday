@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { FRIDAY_OPEN_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
+import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { SidebarActivityRail } from '@/modules/sidebar';
 
 type MockDockPanel = {
@@ -113,9 +115,6 @@ vi.mock('@/modules/group-chat', () => ({
 vi.mock('@/modules/sidebar/SidebarNodeSwitcherMenu', () => ({
   default: () => <div data-testid="mock-rail-brand" />,
 }));
-
-import { FRIDAY_OPEN_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
-import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 
 describe('v3.4.1 on-demand Dockview tab bar & Rail terminal count badge', () => {
   beforeEach(() => {

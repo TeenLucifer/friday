@@ -228,6 +228,10 @@ function sanitizeRemoteMembers(raw: unknown, fallbackPeerId: string, fallbackNod
       mentionHandle: typeof obj.mentionHandle === 'string' ? obj.mentionHandle : `@${taskId}`,
       alive: Boolean(obj.alive),
       busy: Boolean(obj.busy),
+      activeChannelId:
+        Boolean(obj.busy) && typeof obj.activeChannelId === 'string' && obj.activeChannelId.trim()
+          ? obj.activeChannelId.trim()
+          : null,
       state,
       ...(obj.userTypingActive === true ? { userTypingActive: true } : {}),
       lastMessageAt: typeof obj.lastMessageAt === 'string' ? obj.lastMessageAt : null,

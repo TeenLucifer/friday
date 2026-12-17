@@ -13,6 +13,7 @@ export {
 export {
   buildAugmentedCliEnv,
   getPathEnvKey,
+  isExecutableFile,
   resolveAgyDataDir,
   resolveClaudeConfigDir,
   resolveCodexHomeDir,
@@ -21,19 +22,27 @@ export {
   type ResolveCliPathOptions,
 } from './cli-paths.js';
 export {
+  assertNoUnmigratedLegacyDataDir,
   FRIDAY_DATA_DIR_NAME,
+  isRealUserDatabasePath,
+  isRealUserDataDir,
   LEGACY_CLOUDCLI_DATA_DIR_NAME,
   listFridayAssetDirectories,
   resolveFridayDataDir,
   resolveFridayDataPath,
   resolveFridayDatabasePath,
+  resolveIsolatedTestDataDir,
+  resolveIsolatedTestDatabasePath,
   type ResolveFridayDataDirOptions,
 } from './data-dir.js';
 export {
   expandHomePath,
   generateProjectDisplayName,
+  hasParentTraversalSegment,
+  isNonEmptyFile,
   isPathInsideRoot,
   writeFileAtomically,
+  writeFileAtomicallySync,
   type WriteFileAtomicallyOptions,
 } from './fs-utils.js';
 export {
@@ -69,7 +78,17 @@ export type {
   SessionPinRecord,
   WorkflowAgentActivity,
 } from './types.js';
-export { AppError, asyncHandler, createApiSuccessResponse, normalizeProjectPath } from './utils.js';
+export {
+  AppError,
+  asyncHandler,
+  createApiSuccessResponse,
+  getErrorMessage,
+  hashFnv1a32,
+  isNewerVersion,
+  normalizeProjectPath,
+  readBody,
+  readOptionalString,
+} from './utils.js';
 
 // Agents progression and evolution calculations use the offline Pokédex evolution catalog.
 export {

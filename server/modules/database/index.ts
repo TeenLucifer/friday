@@ -1,5 +1,20 @@
 export { initializeDatabase } from '@/modules/database/init-db.js';
 export {
+  MIGRATION_MANIFEST_FILENAME,
+  MigrateDataHomeError,
+  migrateFridayDataHome,
+  rewriteLegacyDataPath,
+  rollbackFridayDataHomeMigration,
+  runMigrateDataHomeCli,
+  type MigrateDataHomeErrorCode,
+  type MigrateDataHomeOptions,
+  type MigrateDataHomeReport,
+  type MigratedPathRewrites,
+  type MigratedTableCounts,
+  type RollbackDataHomeOptions,
+  type RollbackDataHomeReport,
+} from '@/modules/database/migrate-data-home.js';
+export {
   migrateV210ToV300,
   type MigrateV210ToV300Options,
   type MigrateV210ToV300Report,

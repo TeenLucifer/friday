@@ -488,10 +488,8 @@ async function verifyBundledNativeAddons() {
     const row = db.prepare('SELECT x FROM t').get();
     db.close();
     const pty = require('node-pty');
-    const matter = require('gray-matter');
-    const parsed = matter('---\\ntitle: ok\\n---\\nhello');
-    if (row.x !== 42 || typeof pty.spawn !== 'function' || parsed.data.title !== 'ok') process.exit(1);
-    console.log('OK better-sqlite3 + node-pty + gray-matter verified on', process.version);
+    if (row.x !== 42 || typeof pty.spawn !== 'function') process.exit(1);
+    console.log('OK better-sqlite3 + node-pty verified on', process.version);
   `;
   const res = spawnSync(nodeBin, ['--input-type=module', '-e', checkScript], {
     cwd: appOutDir,

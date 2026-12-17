@@ -16,7 +16,7 @@ function createHarness() {
   let serverStarts = 0;
   const service = createCliService({
     applicationRoot: '/application',
-    defaultDatabasePath: '/home/user/.cloudcli/auth.db',
+    defaultDatabasePath: '/home/user/.friday/auth.db',
     homeDirectory: '/home/user',
     packageMetadata: {
       name: 'friday-workbench',

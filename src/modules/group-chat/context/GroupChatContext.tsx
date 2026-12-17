@@ -27,6 +27,7 @@ import {
   unhideChannel,
   useHiddenChannels,
 } from '@/modules/group-chat/hiddenChannelsStore';
+import { clearComposerDraftSelection } from '@/modules/group-chat/tiptap/composerDraftSelectionStore';
 import {
   isAgentToAgentDmChannel,
   isArchivedProjectChannel,
@@ -39,6 +40,12 @@ import {
   mergeChatNodeStatuses,
   resolveStructuredMentionBadge,
 } from '@/modules/group-chat/structuredMentions';
+import { subscribeMegaVariantMap } from '@/shared/megaVariantStore';
+import {
+  fetchAndCacheNodeProviderProbes,
+  getNodeProviderProbes,
+  subscribeProviderProbes,
+} from '@/shared/providerProbesStore';
 import { useAuth } from '@/modules/auth';
 import { useNodes } from '@/modules/nodes';
 import {
@@ -584,6 +591,9 @@ function GroupChatDraftsProvider({
       },
     ) => {
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      if (payload.text === '' && payload.mentions.length === 0) {
+        clearComposerDraftSelection(normalizedId);
+      }
       setDraftsByChannel((prev) => {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const isEmptyText = payload.text === '';
@@ -725,6 +735,7 @@ function GroupChatDraftsProvider({
   const clearChannelDraft = useCallback(
     (channelId: string, options?: { revokeObjectUrls?: boolean }) => {
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      clearComposerDraftSelection(normalizedId);
       const shouldRevoke = options?.revokeObjectUrls ?? false;
       setDraftsByChannel((prev) => {
         const existing = prev[normalizedId];
@@ -819,12 +830,10 @@ function sortChannels(list: GroupChannelSummary[]): GroupChannelSummary[] {
     byId.set(item.id, item);
   }
   if (!byId.has(GROUP_MAIN_CHANNEL_ID)) {
-    byId.set(GROUP_MAIN_CHANNEL_ID, createDefaultGroupChannel());
+    // Older servers omit hidden channels. A search result can explicitly restore it via PATCH.
+    byId.set(GROUP_MAIN_CHANNEL_ID, { ...createDefaultGroupChannel(), hidden: true });
   }
   return Array.from(byId.values()).sort((a, b) => {
-    if (a.id === GROUP_MAIN_CHANNEL_ID) return -1;
-    if (b.id === GROUP_MAIN_CHANNEL_ID) return 1;
-    if (a.kind !== b.kind) return a.kind === 'group' ? -1 : 1;
     // Align with sidebar ordering (`lastMessageAt -> createdAt -> id`) so non-message `updatedAt`
     // bumps (e.g. background metadata sync) never reorder channels or defeat `areShallowJsonEqual`.
     const aLastMsg = Date.parse(a.lastMessageAt || '') || 0;
@@ -943,8 +952,8 @@ function computeVisibleTotalUnreadCount(params: {
     if (unread === 0) continue;
     if (isArchivedProjectChannel(ch)) continue;
     if (isAgentToAgentDmChannel(ch)) continue;
+    if (isChannelHidden(ch, hiddenMap)) continue;
     if (ch.id !== GROUP_MAIN_CHANNEL_ID) {
-      if (isChannelHidden(ch, hiddenMap)) continue;
       if (!isProjectGroupChannel(ch)) {
         const hasArchivedPeer = ch.participants.some((participant) => {
           if (participant.kind === 'user') return false;
@@ -1016,7 +1025,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
   // Tracks whether the chat Dockview tab is currently open and visible.
   const [isOpen, setIsOpen] = useState<boolean>(initialShouldOpen);
-  // Ordered channel list: pinned main group followed by transparent DMs sorted by recency.
+  // Group and DM summaries ordered by recency. Pinning is a presentation preference.
   const [channels, setChannels] = useState<GroupChannelSummary[]>(() => [createDefaultGroupChannel()]);
   // Tracks whether the authoritative channel list has loaded so global unread badge filters offline/hidden channels accurately.
   const [hasLoadedChannels, setHasLoadedChannels] = useState<boolean>(false);
@@ -1082,7 +1091,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const messagesByChannelRef = useRef<Record<string, GroupMessage[]>>(messagesByChannel);
   const channelsRef = useRef<GroupChannelSummary[]>(channels);
   const activeChannelIdRef = useRef<string>(activeChannelId);
-  const pendingRestoredChannelIdRef = useRef<string | null>(initialPersistedChannelId);
+  const pendingRestoredChannelIdRef = useRef<string | null>(initialDeepLink.channelId ? null : activeChannelId);
   const hasMoreByChannelRef = useRef<Record<string, boolean>>(hasMoreByChannel);
   const messagesRequestSeqByChannelRef = useRef(new Map<string, number>());
   const loadingOlderChannelsRef = useRef(new Set<string>());
@@ -1093,6 +1102,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const lastReportedVisibilityRef = useRef<'visible' | 'hidden' | null>(null);
   const unmountedRef = useRef(false);
   const openPanelHandlerRef = useRef<(() => void) | null>(null);
+  const reconcileSelectionRef = useRef<(snapshot: GroupChannelSummary[]) => void>(() => {});
   const openGroupChatRef = useRef<(channelId?: string) => void>(() => {});
   const pendingAutoOpenRef = useRef<boolean>(initialShouldOpen);
 
@@ -1122,9 +1132,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     const targetChannelId = consumed.channelId || initialDeepLink.channelId;
     const shouldOpen = consumed.openGroup || initialDeepLink.openGroup || Boolean(targetChannelId);
     if (targetChannelId) {
-      if (targetChannelId !== GROUP_MAIN_CHANNEL_ID) {
-        unhideChannel(targetChannelId);
-      }
+      unhideChannel(targetChannelId);
       activeChannelIdRef.current = targetChannelId;
     }
     if (shouldOpen) {
@@ -1250,16 +1258,55 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
   const avatarRefreshSeqRef = useRef(0);
   const membersRefreshSeqRef = useRef(0);
+  const lastAvatarAgentsRef = useRef<AgentAvatarSourceRecord[]>([]);
+
+  const isNodeOfflineRef = useRef(nodesContext?.isNodeOffline);
+  isNodeOfflineRef.current = nodesContext?.isNodeOffline;
+  const applyAvatarAgentsSnapshot = useCallback(
+    (rawAgents: readonly AgentAvatarSourceRecord[]) => {
+      lastAvatarAgentsRef.current = [...rawAgents];
+      setAgentAvatarIndex(
+        buildAgentAvatarIndex(rawAgents, { resolveMega: true, selfPeerId }),
+      );
+      const seenNodes = new Set<string>();
+      for (const item of rawAgents) {
+        if (item.status === 'archived') continue;
+        const normNode = normalizePeerId(item.nodeId, selfPeerId);
+        if (seenNodes.has(normNode)) continue;
+        seenNodes.add(normNode);
+        if (isNodeOfflineRef.current?.(normNode)) continue;
+        if (getNodeProviderProbes(normNode).length === 0) {
+          void fetchAndCacheNodeProviderProbes(normNode, selfPeerId);
+        }
+      }
+    },
+    [selfPeerId],
+  );
+
+  useEffect(() => {
+    const rebuildFromLast = () => {
+      if (lastAvatarAgentsRef.current.length === 0) return;
+      setAgentAvatarIndex(
+        buildAgentAvatarIndex(lastAvatarAgentsRef.current, { resolveMega: true, selfPeerId }),
+      );
+    };
+    const unsubProbes = subscribeProviderProbes(rebuildFromLast);
+    const unsubVariants = subscribeMegaVariantMap(rebuildFromLast);
+    return () => {
+      unsubProbes();
+      unsubVariants();
+    };
+  }, [selfPeerId]);
 
   useEffect(() => {
     if (typeof subscribeAgentsSnapshot !== 'function') return undefined;
     return subscribeAgentsSnapshot((agents) => {
       if (Array.isArray(agents)) {
         avatarRefreshSeqRef.current += 1;
-        setAgentAvatarIndex(buildAgentAvatarIndex(agents as unknown as AgentAvatarSourceRecord[]));
+        applyAvatarAgentsSnapshot(agents as unknown as AgentAvatarSourceRecord[]);
       }
     });
-  }, []);
+  }, [applyAvatarAgentsSnapshot]);
 
   const refreshAgentAvatars = useCallback(async (options?: { force?: boolean }) => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
@@ -1267,7 +1314,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const freshSnapshot = typeof getFreshAgentsSnapshot === 'function' ? getFreshAgentsSnapshot() : null;
       if (freshSnapshot) {
         avatarRefreshSeqRef.current += 1;
-        setAgentAvatarIndex(buildAgentAvatarIndex(freshSnapshot as unknown as AgentAvatarSourceRecord[]));
+        applyAvatarAgentsSnapshot(freshSnapshot as unknown as AgentAvatarSourceRecord[]);
         return;
       }
     }
@@ -1282,12 +1329,12 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const data = await readApiJson<{ agents?: AgentAvatarSourceRecord[] }>(response);
       if (avatarRefreshSeqRef.current !== seq || unmountedRef.current) return;
       if (Array.isArray(data?.agents)) {
-        setAgentAvatarIndex(buildAgentAvatarIndex(data.agents));
+        applyAvatarAgentsSnapshot(data.agents);
       }
     } catch {
       // Non-fatal: keep last known avatar index when /api/agents is unavailable.
     }
-  }, [hasAuthenticatedUser, isAuthLoading]);
+  }, [applyAvatarAgentsSnapshot, hasAuthenticatedUser, isAuthLoading]);
 
   const refreshChannels = useCallback(async (options?: { silent?: boolean }) => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
@@ -1301,22 +1348,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const data = await readApiJson<GroupChannelsPayload>(response);
       if (Array.isArray(data.channels)) {
         const sorted = sortChannels(data.channels);
+        reconcileSelectionRef.current(sorted);
         setChannels((prev) => (areShallowJsonEqual(prev, sorted) ? prev : sorted));
         setHasLoadedChannels(true);
-        const pendingRestored = pendingRestoredChannelIdRef.current;
-        if (pendingRestored) {
-          pendingRestoredChannelIdRef.current = null;
-          if (
-            pendingRestored !== GROUP_MAIN_CHANNEL_ID
-            && activeChannelIdRef.current === pendingRestored
-            && sorted.length > 0
-            && !sorted.some((ch) => ch.id === pendingRestored)
-          ) {
-            activeChannelIdRef.current = GROUP_MAIN_CHANNEL_ID;
-            setActiveChannelId(GROUP_MAIN_CHANNEL_ID);
-            writePersistedActiveChannelId(GROUP_MAIN_CHANNEL_ID);
-          }
-        }
       }
       if (typeof data.totalUnreadCount === 'number') {
         setServerTotalUnreadCount(data.totalUnreadCount);
@@ -1458,7 +1492,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const refreshMessages = useCallback(
     async (targetChannelId?: string) => {
       if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
-      const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      const channelId = targetChannelId?.trim() || activeChannelIdRef.current;
+      if (!channelId) return;
       const requestSeq = (messagesRequestSeqByChannelRef.current.get(channelId) ?? 0) + 1;
       messagesRequestSeqByChannelRef.current.set(channelId, requestSeq);
       if (activeChannelIdRef.current === channelId) {
@@ -1593,10 +1628,12 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     }));
   }, []);
 
+  const pendingVisibility = useRef(new Map<string, boolean>());
   const setChannelHidden = useCallback(
     async (channelId: string, hidden: boolean) => {
       const normalized = channelId.trim();
-      if (!normalized || normalized === GROUP_MAIN_CHANNEL_ID) return;
+      if (!normalized) return;
+      if (pendingVisibility.current.get(normalized) === hidden) return;
       const targetChannel = channelsRef.current.find((ch) => ch.id === normalized);
       if (hidden) {
         hideChannel(normalized, targetChannel?.lastMessageSortKey ?? null);
@@ -1607,16 +1644,23 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         prev.map((ch) => (ch.id === normalized ? { ...ch, hidden } : ch)),
       );
       if (typeof api.groupChat.setChannelHidden === 'function') {
+        pendingVisibility.current.set(normalized, hidden);
         try {
           const response = await api.groupChat.setChannelHidden(normalized, hidden);
           if (response?.ok) {
             const data = await readApiJson<{ channel?: GroupChannelSummary }>(response);
-            if (data?.channel) {
-              setChannels((prev) => upsertChannel(prev, data.channel!));
+            // A newer message may already have made this channel visible again.
+            if (data?.channel?.id === normalized && pendingVisibility.current.get(normalized) === hidden) {
+              const confirmed = data.channel;
+              setChannels((prev) => prev.map((ch) =>
+                ch.id === normalized && ch.lastMessageSortKey === targetChannel?.lastMessageSortKey
+                  ? { ...ch, hidden: confirmed.hidden ?? hidden } : ch));
             }
           }
         } catch {
           // Local hidden state stays applied; next sync will reconcile.
+        } finally {
+          if (pendingVisibility.current.get(normalized) === hidden) pendingVisibility.current.delete(normalized);
         }
       }
     },
@@ -1629,10 +1673,10 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const historyBrowseSeqRef = useRef(0);
 
   const selectChannel = useCallback(
-    (channelId: string) => {
+    (channelId: string, fromSnapshot = false) => {
       const prevChannelId = activeChannelIdRef.current;
-      const normalized = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      if (normalized !== GROUP_MAIN_CHANNEL_ID) {
+      const normalized = channelId.trim();
+      if (normalized && !fromSnapshot) {
         const target = channelsRef.current.find((ch) => ch.id === normalized);
         if (target?.hidden) {
           void setChannelHidden(normalized, false);
@@ -1653,15 +1697,31 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       writePersistedActiveChannelId(normalized);
       setError(null);
       setSendNotice((prev) => (prev && prev.channelId !== normalized ? null : prev));
-      if (!loadedChannelsRef.current.has(normalized)) {
+      if (normalized && !loadedChannelsRef.current.has(normalized)) {
         void refreshMessages(normalized);
       }
-      if (normalized.startsWith('project:')) {
+      if (!fromSnapshot && normalized.startsWith('project:')) {
         void refreshChannels();
       }
     },
     [clearChannelNotifications, refreshChannels, refreshMessages, setChannelHidden, trimOversizedChannelCache],
   );
+
+  // Reconcile only when a snapshot arrives. Automatically selecting a project
+  // must not fetch the same list again or unhide a row from the previous list.
+  useEffect(() => {
+    reconcileSelectionRef.current = (snapshot) => {
+      const activeId = activeChannelIdRef.current;
+      const pending = pendingRestoredChannelIdRef.current;
+      pendingRestoredChannelIdRef.current = null;
+      if (!activeId) return;
+      const current = snapshot.find((ch) => ch.id === activeId);
+      if (current ? !isChannelHidden(current, hiddenMap) : pending !== activeId) return;
+      const next = snapshot.find((ch) => !isChannelHidden(ch, hiddenMap)
+        && !isArchivedProjectChannel(ch) && !isAgentToAgentDmChannel(ch));
+      selectChannel(next?.id ?? '', true);
+    };
+  }, [hiddenMap, selectChannel]);
 
   const registerOpenGroupChatPanel = useCallback((handler: () => void) => {
     openPanelHandlerRef.current = handler;
@@ -1686,7 +1746,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
   const openGroupChat = useCallback(
     (channelId?: string) => {
-      if (channelId?.trim()) {
+      if (channelId !== undefined) {
         selectChannel(channelId);
       } else {
         clearChannelNotifications(activeChannelIdRef.current);
@@ -2312,7 +2372,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             clearDraftRef.current?.(removedId, { revokeObjectUrls: true });
           }
           if (removedIds.has(activeChannelIdRef.current)) {
-            selectChannel(GROUP_MAIN_CHANNEL_ID);
+            const next = channelsRef.current.find((ch) => !removedIds.has(ch.id) && !ch.hidden
+              && !isArchivedProjectChannel(ch) && !isAgentToAgentDmChannel(ch));
+            selectChannel(next?.id ?? '');
           }
         }
       }
@@ -2598,6 +2660,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             }
             if (Array.isArray(frame.channels)) {
               const sortedConnected = sortChannels(frame.channels);
+              reconcileSelectionRef.current(sortedConnected);
               setChannels((prev) => (areShallowJsonEqual(prev, sortedConnected) ? prev : sortedConnected));
               setHasLoadedChannels(true);
             }
@@ -2664,6 +2727,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
           if (frame.type === 'group_chat.channel') {
             if (frame.channel) {
+              if (frame.channel.hidden && frame.channel.id === activeChannelIdRef.current) {
+                reconcileSelectionRef.current(upsertChannel(channelsRef.current, frame.channel));
+              }
               setChannels((prev) => upsertChannel(prev, frame.channel!));
             } else {
               scheduleSilentSyncRefresh({ channels: true });
@@ -2785,6 +2851,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
                     ch.id === targetChannelId
                       ? {
                           ...ch,
+                          hidden: ch.hidden && ch.lastMessageSortKey
+                            ? compareHlc(resolveMessageSortKey(incomingMsg), ch.lastMessageSortKey) <= 0
+                            : false,
                           lastMessageSortKey: resolveMessageSortKey(incomingMsg),
                           lastMessageAt: incomingMsg.createdAt,
                           lastSenderName: incomingMsg.senderName,

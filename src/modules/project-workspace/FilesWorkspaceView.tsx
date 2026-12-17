@@ -50,46 +50,88 @@ type FilesWorkspaceViewProps = {
 
 /* The Files dock keeps this viewer mounted across panel switches and owns tree navigation. */
 function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspaceViewProps) {
-  const { nodes, activeNodeId, selfPeerId, getNodeLabel } = useNodes();
-  // StrictMode-safe initialization: only pure `peek` during render; consume after commit by requestId in useEffect.
-  const [activeRequest, setActiveRequest] = useState<OpenWorkspaceFileRequest | null>(
-    () => peekPendingWorkspaceFileRequest(),
-  );
-  const [returnTarget, setReturnTarget] = useState<WorkspaceFileReturnTarget | null>(
-    () => peekPendingWorkspaceFileRequest()?.returnTo ?? null,
-  );
-  const [reloadToken, setReloadToken] = useState(0);
+  const { activeNodeId, selfPeerId, nodes, setActiveNodeId, getNodeLabel } = useNodes();
+  const selected = normalizePeerId(activeNodeId, selfPeerId);
+  // Keep each node's last explicit open mounted, including when the next node has no file.
+  const [requests, setRequests] = useState(() => new Map<string, OpenWorkspaceFileRequest>());
 
-  // Confirm consumption of the initial pending request after mount commit (never drops on StrictMode double-init).
   useEffect(() => {
-    const pending = peekPendingWorkspaceFileRequest();
-    if (!pending) return;
-    if (!activeRequest || pending.requestId !== activeRequest.requestId) {
-      setActiveRequest(pending);
-      if (pending.returnTo) {
-        setReturnTarget(pending.returnTo);
-      }
-    }
-    consumePendingWorkspaceFileRequest(pending.requestId);
-  }, [activeRequest]);
-
-  // Listen for all cross-module file opens routed into the single Files workspace view.
-  useEffect(() => {
+    if (!selfPeerId) return;
+    const open = (request: OpenWorkspaceFileRequest) => {
+      const node = normalizePeerId(request.nodeId || selected, selfPeerId);
+      consumePendingWorkspaceFileRequest(request.requestId);
+      if (request.nodeId && !request.fromEditorSync) setActiveNodeId(node);
+      if (isRemoteNode(node, selfPeerId) && !nodes.some((candidate) => candidate.id === node && candidate.status === 'online')) return;
+      setRequests((prev) => {
+        const previous = prev.get(node);
+        return new Map(prev).set(node, {
+          ...request, nodeId: node, returnTo: request.returnTo ?? previous?.returnTo,
+        });
+      });
+    };
     const handleOpenFile = (event: Event) => {
-      const detail = (event as CustomEvent<OpenWorkspaceFileRequest | undefined>).detail;
-      if (!detail?.filePath) return;
-      consumePendingWorkspaceFileRequest(detail.requestId);
-      setActiveRequest(detail);
-      if (detail.returnTo) {
-        setReturnTarget(detail.returnTo);
-      }
+      const request = (event as CustomEvent<OpenWorkspaceFileRequest>).detail;
+      if (request?.filePath) open(request);
     };
     window.addEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleOpenFile);
+    const pending = peekPendingWorkspaceFileRequest();
+    if (pending) open(pending);
     return () => window.removeEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleOpenFile);
-  }, []);
+  }, [nodes, selected, selfPeerId, setActiveNodeId]);
 
-  const activeFilePath = activeRequest?.filePath ?? null;
-  const resolvedNodeId = normalizePeerId(activeRequest?.nodeId ?? activeNodeId, selfPeerId);
+  const update = useCallback((nodeId: string, change: (previous: OpenWorkspaceFileRequest) => OpenWorkspaceFileRequest) => {
+    setRequests((prev) => {
+      const current = prev.get(nodeId);
+      return current ? new Map(prev).set(nodeId, change(current)) : prev;
+    });
+  }, []);
+  const offline = isRemoteNode(selected, selfPeerId) && !nodes.some((node) => node.id === selected && node.status === 'online');
+  const filePath = !offline ? requests.get(selected)?.filePath : undefined;
+  useEffect(() => {
+    publishActiveWorkspaceFile(filePath ? { filePath, nodeId: selected } : null);
+  }, [filePath, selected]);
+
+  return (
+    <>
+      {!filePath && (
+        <div data-testid="files-workspace-empty" className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-muted-foreground">
+          <FolderOpen className="h-9 w-9 opacity-45" aria-hidden />
+          {offline ? <p>{getNodeLabel(selected)} 已离线</p> : (
+            <>
+              <p className="text-sm font-medium">选择一个文件开始阅读</p>
+              <p className="text-xs">从左侧文件树浏览当前节点工作台目录，或通过 ⌘K 搜索任意文件</p>
+            </>
+          )}
+        </div>
+      )}
+      {Array.from(requests, ([node, request]) => (
+        <NodeFileView
+          key={node}
+          resolvedNodeId={node}
+          activeRequest={request}
+          selected={node === selected && !offline}
+          isActive={isActive}
+          update={update}
+          onReturnToSource={onReturnToSource}
+        />
+      ))}
+    </>
+  );
+}
+
+function NodeFileView({
+  resolvedNodeId, activeRequest, isActive, selected, update, onReturnToSource,
+}: FilesWorkspaceViewProps & {
+  resolvedNodeId: string;
+  activeRequest: OpenWorkspaceFileRequest;
+  selected: boolean;
+  update: (node: string, change: (previous: OpenWorkspaceFileRequest) => OpenWorkspaceFileRequest) => void;
+}) {
+  const { nodes, selfPeerId, getNodeLabel } = useNodes();
+  const activeFilePath = activeRequest.filePath;
+  const returnTarget = activeRequest.returnTo;
+  // Scope branch changes and disk notifications to this node's reader.
+  const [reloadToken, setReloadToken] = useState(0);
   const isRemote = isRemoteNode(resolvedNodeId, selfPeerId);
   const nodeRecord = useMemo(
     () => nodes.find((n) => normalizePeerId(n.id, selfPeerId) === resolvedNodeId) ?? null,
@@ -101,21 +143,9 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
     || getNodeLabel(resolvedNodeId)
     || resolvedNodeId;
 
-  // Broadcast active file to left sidebar tree so it auto-switches node, expands ancestors, and highlights the file.
-  useEffect(() => {
-    if (!activeFilePath) {
-      publishActiveWorkspaceFile(null);
-      return;
-    }
-    publishActiveWorkspaceFile({
-      filePath: activeFilePath,
-      nodeId: resolvedNodeId,
-    });
-  }, [activeFilePath, resolvedNodeId]);
-
   // Reload preview on Git branch switch & remap open file path on rename inside the tree.
   useEffect(() => {
-    if (!activeFilePath) return undefined;
+    if (!activeFilePath || !selected) return undefined;
     const normalizedFilePath = activeFilePath.replace(/\\/g, '/').toLowerCase();
     const handleBranchChanged = (event: Event) => {
       const detail = (event as CustomEvent<{ rootPath?: string } | undefined>).detail;
@@ -143,11 +173,9 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
         detail.type === 'directory' ? 'directory' : 'file',
       );
       if (!nextPath || nextPath === activeFilePath) return;
-      setActiveRequest((prev) =>
-        prev
-          ? { ...prev, filePath: nextPath, fileName: extractFileName(nextPath), line: undefined }
-          : prev,
-      );
+      update(resolvedNodeId, (prev) => ({
+        ...prev, filePath: nextPath, fileName: extractFileName(nextPath), line: undefined,
+      }));
     };
     window.addEventListener('workbench:git-branch-changed', handleBranchChanged);
     window.addEventListener('workbench:file-renamed', handleFileRenamed);
@@ -155,7 +183,7 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
       window.removeEventListener('workbench:git-branch-changed', handleBranchChanged);
       window.removeEventListener('workbench:file-renamed', handleFileRenamed);
     };
-  }, [activeFilePath, resolvedNodeId, selfPeerId]);
+  }, [activeFilePath, resolvedNodeId, selected, selfPeerId, update]);
 
   const handleFileWatchChanged = useCallback(() => {
     setReloadToken((prev) => prev + 1);
@@ -163,7 +191,9 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
 
   const handleEditorFileChanged = useCallback(
     (nextFilePath: string, nextNodeId: string, nextLine?: number) => {
-      setActiveRequest((prev) => ({
+      if (nextNodeId !== resolvedNodeId) return;
+      update(nextNodeId, (prev) => ({
+        returnTo: prev.returnTo,
         filePath: nextFilePath,
         fileName: extractFileName(nextFilePath),
         projectId: prev?.projectId,
@@ -174,7 +204,7 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
         fromEditorSync: true,
       }));
     },
-    [],
+    [resolvedNodeId, update],
   );
 
   // Independent single-file watcher: stays active even when the left sidebar file tree is collapsed (`paths: []`).
@@ -193,9 +223,9 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
   const handleBack = useCallback(() => {
     if (!returnTarget) return;
     const target = returnTarget;
-    setReturnTarget(null);
+    update(resolvedNodeId, (prev) => ({ ...prev, returnTo: null }));
     onReturnToSource?.(target);
-  }, [onReturnToSource, returnTarget]);
+  }, [onReturnToSource, resolvedNodeId, returnTarget, update]);
 
   const viewerFile = useMemo(() => {
     if (!activeRequest?.filePath) return null;
@@ -217,26 +247,12 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
     [isRemote, resolvedNodeId, resolvedNodeName],
   );
 
-  if (!viewerFile) {
-    return (
-      <div
-        data-testid="files-workspace-empty"
-        className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[var(--surface-chat)] px-6 text-center text-muted-foreground"
-      >
-        <FolderOpen className="h-9 w-9 text-muted-foreground/45" aria-hidden />
-        <div className="space-y-1">
-          <p className="text-sm font-medium text-foreground">选择一个文件开始阅读</p>
-          <p className="text-xs text-muted-foreground">
-            从左侧文件树浏览当前节点工作台目录，或通过 ⌘K 搜索任意文件
-          </p>
-        </div>
-      </div>
-    );
-  }
+  if (!viewerFile) return null;
 
   return (
     <div
-      data-testid="files-workspace-view"
+      hidden={!selected}
+      data-testid={selected ? 'files-workspace-view' : undefined}
       data-file-path={viewerFile.path}
       data-node-id={resolvedNodeId}
       className="h-full w-full overflow-hidden bg-[var(--surface-chat)]"
@@ -250,7 +266,7 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
         onBack={returnTarget ? handleBack : undefined}
         reloadToken={reloadToken}
         primaryEditor
-        isActive={isActive}
+        isActive={selected && isActive}
         requestId={activeRequest?.requestId}
         targetLine={activeRequest?.fromEditorSync ? undefined : activeRequest?.line}
         onEditorFileChanged={handleEditorFileChanged}

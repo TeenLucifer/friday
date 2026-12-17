@@ -5,7 +5,7 @@ import express, { type Request, type Response } from 'express';
 
 import { getGitFileGutter } from '@/modules/git/git-file-gutter.service.js';
 import { resolveGitStatusPath } from '@/modules/git/git-status-path.service.js';
-import { AppError, getGitErrorDetails } from '@/shared/utils.js';
+import { AppError, getErrorMessage, getGitErrorDetails, readBody as readBodyRecord } from '@/shared/utils.js';
 
 import { parseGitLogWithStats, parseGitStatusOutput } from './git-parsing.service.js';
 
@@ -38,14 +38,6 @@ function readQueryString(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
   return undefined;
-}
-
-function readBodyRecord(req: Request): Record<string, unknown> {
-  return req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-}
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function getErrorStderr(error: unknown): string {

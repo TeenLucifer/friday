@@ -3,7 +3,6 @@ import path from 'node:path';
 
 import mime from 'mime-types';
 
-import { listFridayAssetDirectories } from '@/shared/data-dir.js';
 import { getGlobalImageAssetsDir, toPosixPath } from '@/shared/image-attachments.js';
 
 /**
@@ -43,7 +42,7 @@ export function isAllowedImageMimeType(mimeType: string): boolean {
   return ALLOWED_IMAGE_MIME_TYPES.has(mimeType);
 }
 
-/** Creates the global `~/.cloudcli/assets` folder if needed and returns it. */
+/** Creates the global `~/.friday/assets` folder if needed and returns it. */
 export async function ensureImageAssetsDir(): Promise<string> {
   const assetsDir = getGlobalImageAssetsDir();
   await fs.mkdir(assetsDir, { recursive: true });
@@ -75,10 +74,10 @@ export function buildStoredAttachmentRecords(files: UploadedAttachmentFile[]): S
 }
 
 /**
- * Resolves one asset filename to its absolute path inside the global assets
- * folder, or null when the name is empty, contains path separators/traversal,
- * or would escape the folder. This is the only lookup the serving route uses,
- * so nothing outside `~/.cloudcli/assets` can ever be read through it.
+ * Resolves one asset filename to its absolute path inside the active global assets
+ * folder (`<FRIDAY_DATA_DIR>/assets`, defaulting to `~/.friday/assets`), or null when
+ * the name is empty, contains path separators/traversal, or would escape the folder.
+ * Strictly zero fallback to legacy `~/.cloudcli/assets`.
  */
 export function resolveImageAssetFile(filename: string): string | null {
   const trimmed = typeof filename === 'string' ? filename.trim() : '';
@@ -91,21 +90,6 @@ export function resolveImageAssetFile(filename: string): string | null {
   if (!primaryResolved.startsWith(primaryDir + path.sep)) {
     return null;
   }
-  if (fsSync.existsSync(primaryResolved)) {
-    return primaryResolved;
-  }
-
-  // Fallback to secondary asset directory (e.g. ~/.cloudcli/assets after migrating to ~/.friday)
-  // while maintaining the exact same direct-child containment boundary.
-  for (const candidateDir of listFridayAssetDirectories()) {
-    const resolvedDir = path.resolve(candidateDir);
-    if (resolvedDir === primaryDir) continue;
-    const candidatePath = path.resolve(resolvedDir, trimmed);
-    if (candidatePath.startsWith(resolvedDir + path.sep) && fsSync.existsSync(candidatePath)) {
-      return candidatePath;
-    }
-  }
-
   return primaryResolved;
 }
 

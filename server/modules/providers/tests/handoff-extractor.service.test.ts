@@ -21,7 +21,7 @@ import {
   resolveProviderTranscriptPath,
   stripFridayWakeTemplateHeader,
   writeHandoffDigestFile,
-} from '@/modules/providers/services/handoff-extractor.service.js';
+} from '@/modules/agents/index.js';
 
 describe('handoff-extractor.service (CR-5 deterministic digest & security)', () => {
   it('parses transcripts for all 6 providers (agy, claude, codex, opencode, pi, gemini) and strips thinking/raw tool dumps', () => {

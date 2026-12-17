@@ -192,7 +192,7 @@ function resolveDataDir(): string {
 function resolveDispatchToken(): string {
   const fromEnv = process.env.FRIDAY_DISPATCH_TOKEN?.trim();
   if (fromEnv) return fromEnv;
-  const customPath = process.env.FRIDAY_DISPATCH_TOKEN_PATH?.trim() || process.env.CLOUDCLI_DISPATCH_TOKEN_PATH?.trim();
+  const customPath = process.env.FRIDAY_DISPATCH_TOKEN_PATH?.trim();
   const tokenPath = customPath || path.join(resolveDataDir(), 'local-dispatch-token');
   try {
     if (fs.existsSync(tokenPath)) {

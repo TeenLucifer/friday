@@ -7,8 +7,7 @@ import { parseIncomingJsonObject } from '@/shared/utils.js';
 
 /**
  * Handles an authenticated `/editor-sync` WebSocket connection (local or proxied from a peer node).
- * Supports `attach`, `jump`, `refresh`, and `detach` client frames and streams `status`, `cursor`, `modified`,
- * `saved`, and `error` server frames.
+ * Streams editor state to attached clients and Markdown snapshots only to the requesting socket.
  */
 export function handleEditorSyncWebSocketConnection(
   ws: WebSocket,
@@ -64,6 +63,20 @@ export function handleEditorSyncWebSocketConnection(
       return;
     }
 
+    if (data.type === 'preview-subscribe' || data.type === 'preview-unsubscribe') {
+      const subscriptionId = typeof data.subscriptionId === 'string' ? data.subscriptionId : '';
+      const filePath = typeof data.filePath === 'string' ? data.filePath : '';
+      if (!activeSessionId || !subscriptionId.trim() || subscriptionId.length > 128) {
+        send({
+          type: 'preview-error', subscriptionId, filePath,
+          code: 'PREVIEW_UNAVAILABLE', message: '实时预览订阅无效或编辑器尚未连接。',
+        });
+        return;
+      }
+      bridge.setPreview(activeSessionId, send, subscriptionId, data.type === 'preview-subscribe' ? filePath : undefined);
+      return;
+    }
+
     if (data.type === 'refresh') {
       if (activeSessionId && typeof data.filePath === 'string') {
         // Best effort only. A watch race must not disconnect a usable terminal.
@@ -82,12 +95,13 @@ export function handleEditorSyncWebSocketConnection(
       const rev = typeof data.rev === 'string' || typeof data.rev === 'number' ? data.rev : undefined;
       const id = activeSessionId;
       const attachment = detachCurrent;
+      const receivedAt = Date.now();
       jumps = jumps.then(async () => {
         if (!attachment || attachment !== detachCurrent) return;
-        const result = await bridge.jump(id, { filePath, line, origin: 'preview', rev });
+        const result = await bridge.jump(id, { filePath, line, origin: 'preview', rev, receivedAt });
         if (attachment !== detachCurrent) return;
         if (!result.ok) {
-          send({ type: 'error', code: result.code, message: result.message, rev });
+          send({ type: 'error', code: result.code, message: result.message, rev, ...result.current });
         } else if (rev !== undefined) {
           send({ type: 'jumped', filePath: result.filePath, line: result.line, rev });
         }

@@ -85,6 +85,7 @@ pub fn run() {
     install_signal_handlers();
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let listener_shutdown = Arc::clone(&shutdown_flag);
+    let monitor_shutdown = Arc::clone(&shutdown_flag);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -120,7 +121,7 @@ pub fn run() {
             notifications::init_native_notifications(app.handle());
 
             let controls = build_tray(app.handle(), &cfg)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
             {
                 let state = app.state::<AppState>();
                 *state.tray.lock().unwrap() = Some(controls);
@@ -144,7 +145,7 @@ pub fn run() {
                     std::thread::sleep(Duration::from_millis(350));
                     if prompt_and_set_workspace(&startup_handle, true).is_none() {
                         append_app_log("User cancelled initial workspace selection; staying stopped in tray");
-                        sync_snapshot_and_tray(&startup_handle, false);
+                        sync_snapshot_and_tray(&startup_handle);
                         return;
                     }
                 }
@@ -152,27 +153,14 @@ pub fn run() {
                 start_managed_service(&startup_handle, true);
             });
 
-            // Background status, active-session, dark/light theme & running-dino animation monitor.
+            // Background status, active-session & dark/light theme monitor (static tray icon, no animation ticks).
             let monitor_handle = app.handle().clone();
-            std::thread::spawn(move || {
-                let mut tick: u64 = 0;
-                loop {
-                    std::thread::sleep(Duration::from_millis(700));
-                    tick = tick.wrapping_add(1);
-                    let anim_phase = tick % 2 == 0;
-
-                    // Full HTTP health + active-session probe every ~2.8s (4 ticks), lightweight animation refresh every tick when busy.
-                    let should_probe = tick % 4 == 0;
-                    if should_probe {
-                        sync_snapshot_and_tray(&monitor_handle, anim_phase);
-                    } else {
-                        let state = monitor_handle.state::<AppState>();
-                        let last = state.last_snapshot.lock().unwrap().clone();
-                        if last.any_busy || last.state == crate::server::ServiceRunState::Starting {
-                            crate::tray::refresh_tray_ui(&monitor_handle, &last, anim_phase);
-                        }
-                    }
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(2800));
+                if monitor_shutdown.load(Ordering::SeqCst) {
+                    break;
                 }
+                sync_snapshot_and_tray(&monitor_handle);
             });
 
             // Background SSE subscriber for native OS notifications (auto-reconnects with backoff).

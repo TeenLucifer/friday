@@ -9,13 +9,7 @@ import type {
   UpdateAgentInput,
 } from '@/modules/agents/agents.service.js';
 import type { AgentStatus } from '@/shared/types.js';
-import { AppError, asyncHandler } from '@/shared/utils.js';
-
-function readBody(request: Request): Record<string, unknown> {
-  return typeof request.body === 'object' && request.body !== null
-    ? (request.body as Record<string, unknown>)
-    : {};
-}
+import { AppError, asyncHandler, readBody } from '@/shared/utils.js';
 
 function readInitialProjects(raw: unknown): InitialProjectAssignment[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -73,6 +67,9 @@ export function createAgentsRouter(service: AgentsService): express.Router {
 
   router.post('/', asyncHandler(async (request, response) => {
     const body = readBody(request);
+    if ('launchCwd' in body) {
+      throw new AppError('人员启动目录由所属节点管理', { code: 'AGENT_CWD_READ_ONLY', statusCode: 400 });
+    }
     const input: CreateAgentInput = {
       id: typeof body.id === 'string' ? body.id : undefined,
       name: typeof body.name === 'string' ? body.name : '',
@@ -90,7 +87,6 @@ export function createAgentsRouter(service: AgentsService): express.Router {
       agentsMdOverride: typeof body.agentsMdOverride === 'string' ? body.agentsMdOverride : undefined,
       customAgentsMd: typeof body.customAgentsMd === 'string' ? body.customAgentsMd : undefined,
       extraInstructions: typeof body.extraInstructions === 'string' ? body.extraInstructions : undefined,
-      launchCwd: typeof body.launchCwd === 'string' ? body.launchCwd : undefined,
     };
     const agent = await service.createAgent(input);
     const syncOps = service.getLastEmittedSyncOps(agent.id);
@@ -118,6 +114,9 @@ export function createAgentsRouter(service: AgentsService): express.Router {
 
   router.patch('/:agentId', asyncHandler(async (request, response) => {
     const body = readBody(request);
+    if ('launchCwd' in body) {
+      throw new AppError('人员启动目录由所属节点管理', { code: 'AGENT_CWD_READ_ONLY', statusCode: 400 });
+    }
     const patch: UpdateAgentInput = {
       name: typeof body.name === 'string' ? body.name : undefined,
       provider: typeof body.provider === 'string' ? body.provider : undefined,
@@ -131,7 +130,6 @@ export function createAgentsRouter(service: AgentsService): express.Router {
         ? null
         : (typeof body.avatarPokemonId === 'number' ? body.avatarPokemonId : undefined),
       everstone: typeof body.everstone === 'boolean' ? body.everstone : undefined,
-      launchCwd: typeof body.launchCwd === 'string' ? body.launchCwd : undefined,
       status: body.status as AgentStatus | undefined,
     };
     const agent = await service.updateAgent(String(request.params.agentId), patch);

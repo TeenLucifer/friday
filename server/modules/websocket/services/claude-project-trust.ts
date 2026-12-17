@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveClaudeConfigDir } from '@/shared/cli-paths.js';
+import { resolveClaudeProjectDirs } from '@/modules/providers/index.js';
+
+export { encodeClaudeProjectDirName, resolveClaudeProjectDirs } from '@/modules/providers/index.js';
 
 const MAX_CLAUDE_GLOBAL_CONFIG_BYTES = 64 * 1024 * 1024;
 const CLAUDE_CONFIG_FILE_MODE = 0o600;
@@ -63,15 +65,6 @@ function resolveEffectiveHomeDir(options: ClaudeConfigPathOptions = {}): string 
     return path.resolve(envHome);
   }
   return path.resolve(os.homedir());
-}
-
-function resolveEffectiveClaudeConfigDir(options: ClaudeConfigPathOptions = {}): string {
-  if (options.claudeConfigDir?.trim()) {
-    return path.resolve(options.claudeConfigDir.trim());
-  }
-  const env = options.env ?? process.env;
-  const homeDir = resolveEffectiveHomeDir(options);
-  return resolveClaudeConfigDir({ env, homeDir });
 }
 
 /**
@@ -223,39 +216,6 @@ export function ensureClaudeProjectTrusted(
   }
 }
 
-/**
- * Encodes a working directory path into Claude Code's `~/.claude/projects/<encoded-cwd>`
- * directory name (matching Claude CLI's non-alphanumeric -> `-` replacement).
- */
-export function encodeClaudeProjectDirName(cwd: string): string {
-  return path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
-}
-
-/**
- * Returns candidate `~/.claude/projects/<encoded-cwd>` directories for `cwd`
- * (covering symlinked paths such as macOS `/var` -> `/private/var`).
- */
-export function resolveClaudeProjectDirs(
-  cwd: string,
-  options: ClaudeConfigPathOptions = {},
-): string[] {
-  if (typeof cwd !== 'string' || !cwd.trim()) {
-    return [];
-  }
-  const projectsRoot = path.join(resolveEffectiveClaudeConfigDir(options), 'projects');
-  const resolved = path.resolve(cwd);
-  const candidates = new Set<string>([path.join(projectsRoot, encodeClaudeProjectDirName(resolved))]);
-  try {
-    const real = fs.realpathSync(resolved);
-    if (real !== resolved) {
-      candidates.add(path.join(projectsRoot, encodeClaudeProjectDirName(real)));
-    }
-  } catch {
-    // Ignore realpath failures for non-existent directories.
-  }
-  return [...candidates];
-}
-
 function isSafeTranscriptSessionId(sessionId: string): boolean {
   const clean = sessionId.trim();
   if (!clean) return false;
@@ -278,7 +238,8 @@ export function hasClaudeSessionTranscript(
   for (const projectDir of resolveClaudeProjectDirs(cwd, options)) {
     const transcriptPath = path.join(projectDir, `${cleanId}.jsonl`);
     try {
-      if (fs.statSync(transcriptPath).isFile()) {
+      const stat = fs.lstatSync(transcriptPath);
+      if (stat.isFile() && stat.size > 0) {
         return true;
       }
     } catch {

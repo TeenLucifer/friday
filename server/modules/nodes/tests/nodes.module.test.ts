@@ -54,8 +54,8 @@ function closeServer(server: http.Server): Promise<void> {
 test('X-Node-Token authenticates HTTP and WebSocket upgrades with constant-time verification', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-node-auth-'));
   const tokenFile = path.join(tmpDir, 'node-token');
-  const prevEnv = process.env.CLOUDCLI_NODE_TOKEN_PATH;
-  process.env.CLOUDCLI_NODE_TOKEN_PATH = tokenFile;
+  const prevEnv = process.env.FRIDAY_NODE_TOKEN_PATH;
+  process.env.FRIDAY_NODE_TOKEN_PATH = tokenFile;
 
   const app = express();
   app.get('/api/protected', authenticateToken, (req, res) => {
@@ -120,8 +120,8 @@ test('X-Node-Token authenticates HTTP and WebSocket upgrades with constant-time 
     );
   } finally {
     await closeServer(server);
-    if (prevEnv === undefined) delete process.env.CLOUDCLI_NODE_TOKEN_PATH;
-    else process.env.CLOUDCLI_NODE_TOKEN_PATH = prevEnv;
+    if (prevEnv === undefined) delete process.env.FRIDAY_NODE_TOKEN_PATH;
+    else process.env.FRIDAY_NODE_TOKEN_PATH = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

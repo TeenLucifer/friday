@@ -203,13 +203,16 @@ function doesMainGroupInvolveMemberRecently(
 }
 
 /**
- * Attributes each globally busy (`alive && busy`) member to at most ONE recently active (<30m)
- * channel across `group`, `project`, and `dm` so that working in a group/project chat, an active
- * 2-agent DM, or directly in the CLI never lights up false spinners on stale 1v1 DMs:
- * 1. Priority: among recently active (<30m) channels involving this member whose latest sender is
- *    NOT this member (awaiting reply), pick the most recent activity timestamp.
- * 2. Secondary: if the member just sent an interim update within the last 30m and kept working,
- *    pick their most recently active (<30m) channel (`group`, `project`, or `dm`).
+ * Attributes each globally busy (`alive && busy`) member to at most ONE channel across `group`,
+ * `project`, and `dm` so that working in a group/project chat, an active 2-agent DM, or directly
+ * in the CLI never lights up false spinners on stale 1v1 DMs or gets stolen by a newer `@` in
+ * another channel:
+ * 0. Authoritative backend execution channel: if `member.activeChannelId` is non-empty and matches
+ *    a non-archived, non-deleted channel in `channels`, attribute directly to `member.activeChannelId`.
+ * 1. Fallback priority: among recently active (<30m) channels involving this member whose latest
+ *    sender is NOT this member (awaiting reply), pick the most recent activity timestamp.
+ * 2. Fallback secondary: if the member just sent an interim update within the last 30m and kept
+ *    working, pick their most recently active (<30m) channel (`group`, `project`, or `dm`).
  * 3. No stale fallback: if no channel had activity involving this member in the last 30m, return
  *    no channel attribution so old 1v1 DMs stay calmly `idle`.
  */
@@ -222,10 +225,22 @@ export function resolveBusyChannelByMember(
   const result = new Map<string, string>();
   if (channels.length === 0 || members.length === 0) return result;
 
+  const activeChannelById = new Map<string, GroupChannelSummary>();
+  for (const channel of channels) {
+    if (channel.deletedAt || isArchivedProjectChannel(channel)) continue;
+    activeChannelById.set(channel.id, channel);
+  }
+
   for (const member of members) {
     if (!member.alive || !member.busy) continue;
     const memberKey = getMemberBusyKey(member);
     if (result.has(memberKey)) continue;
+
+    const explicitActiveChannelId = member.activeChannelId?.trim() || '';
+    if (explicitActiveChannelId && activeChannelById.has(explicitActiveChannelId)) {
+      result.set(memberKey, explicitActiveChannelId);
+      continue;
+    }
 
     let bestAwaitingChannel: GroupChannelSummary | null = null;
     let bestAwaitingTs = Number.NEGATIVE_INFINITY;

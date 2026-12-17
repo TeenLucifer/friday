@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { FitAddon } from '@xterm/addon-fit';
 import type { Terminal } from '@xterm/xterm';
 
-import { useShellConnection } from '@/modules/shell/hooks/useShellConnection';
+import {
+  resolveShellInitProjectPath,
+  useShellConnection,
+} from '@/modules/shell/hooks/useShellConnection';
 import {
   createDec2026SyncCoalescer,
   DEC_SYNC_END,
@@ -269,5 +272,138 @@ describe('frontend DEC 2026 sync coalescing and session.provider init handling',
     // 5. Anonymous terminal (missing or blank agentId) omits agentId key.
     const anonFrame = openInitFrame({ agentId: '   ', provider: 'codex' });
     expect('agentId' in anonFrame).toBe(false);
+  });
+
+  test('useShellConnection sends empty projectPath for unbound remote agent with fallback/placeholder project while preserving explicit cwd and plain shell paths', () => {
+    const makeTerminal = () =>
+      ({
+        cols: 120,
+        rows: 32,
+        options: { disableStdin: false },
+        write: vi.fn(),
+        resize: vi.fn(),
+        refresh: vi.fn(),
+        scrollToBottom: vi.fn(),
+        reset: vi.fn(),
+      }) as unknown as Terminal;
+    const fitAddon = { fit: vi.fn() } as unknown as FitAddon;
+
+    const openInitFrameWithProject = (opts: {
+      project: Project;
+      agentId?: string;
+      isPlainShell?: boolean;
+      nodeId?: string;
+      provider?: 'codex' | 'claude' | 'agy';
+    }) => {
+      const before = MockWebSocket.instances.length;
+      const hook = renderHook(() => useShellConnection({
+        wsRef: { current: null },
+        terminalRef: { current: makeTerminal() },
+        fitAddonRef: { current: fitAddon },
+        selectedProjectRef: { current: opts.project },
+        selectedSessionRef: { current: null },
+        initialCommandRef: { current: null },
+        nodeIdRef: { current: opts.nodeId },
+        agentIdRef: { current: opts.agentId },
+        providerRef: { current: opts.provider ?? 'codex' },
+        isPlainShellRef: { current: Boolean(opts.isPlainShell) },
+        bypassPermissionsRef: { current: false },
+        isDarkModeRef: { current: false },
+        onProcessCompleteRef: { current: null },
+        isInitialized: true,
+        autoConnect: true,
+        isActive: true,
+        closeSocket: vi.fn(),
+        clearTerminalScreen: vi.fn(),
+      }));
+      const socket = MockWebSocket.instances[before];
+      act(() => {
+        socket.emitOpen();
+      });
+      const frame = JSON.parse(socket.sent[0]) as Record<string, unknown>;
+      hook.unmount();
+      return frame;
+    };
+
+    const winFallbackProject: Project = {
+      projectId: 'win-wb',
+      displayName: 'workbench',
+      path: 'D:\\workbench',
+      fullPath: 'D:\\workbench',
+      nodeId: 'node-win',
+      isFallbackProject: true,
+    };
+    const dotPlaceholderProject: Project = {
+      projectId: 'workbench:node-win',
+      displayName: '裂空座',
+      path: '.',
+      fullPath: '.',
+      nodeId: 'node-win',
+      isFallbackProject: true,
+    };
+    const explicitRemoteAgentProject: Project = {
+      projectId: 'companion:node-win:D:\\workbench\\agents\\agent-e70247',
+      displayName: '裂空座',
+      path: 'D:\\workbench\\agents\\agent-e70247',
+      fullPath: 'D:\\workbench\\agents\\agent-e70247',
+      nodeId: 'node-win',
+    };
+    const explicitLocalAgentProject: Project = {
+      projectId: 'companion:local:/Users/dev/workbench/agents/eng-2',
+      displayName: '工程 2 号',
+      path: '/Users/dev/workbench/agents/eng-2',
+      fullPath: '/Users/dev/workbench/agents/eng-2',
+      nodeId: 'local',
+    };
+
+    // 1. Remote unbound agent with fallback workbenchRoot -> MUST send projectPath: '' (no cwd_mismatch)
+    const remoteFallbackFrame = openInitFrameWithProject({
+      project: winFallbackProject,
+      nodeId: 'node-win',
+      agentId: 'agent-e70247',
+      provider: 'codex',
+    });
+    expect(remoteFallbackFrame.agentId).toBe('agent-e70247');
+    expect(remoteFallbackFrame.projectPath).toBe('');
+    expect(remoteFallbackFrame.sessionId).toBeNull();
+
+    // 2. Remote unbound agent with '.' placeholder -> MUST send projectPath: ''
+    const remoteDotFrame = openInitFrameWithProject({
+      project: dotPlaceholderProject,
+      nodeId: 'node-win',
+      agentId: 'agent-e70247',
+      provider: 'codex',
+    });
+    expect(remoteDotFrame.agentId).toBe('agent-e70247');
+    expect(remoteDotFrame.projectPath).toBe('');
+
+    // 3. Explicit real agent workspaceDir (remote & local) -> MUST preserve exact projectPath
+    const explicitRemoteFrame = openInitFrameWithProject({
+      project: explicitRemoteAgentProject,
+      nodeId: 'node-win',
+      agentId: 'agent-e70247',
+      provider: 'codex',
+    });
+    expect(explicitRemoteFrame.projectPath).toBe('D:\\workbench\\agents\\agent-e70247');
+
+    const explicitLocalFrame = openInitFrameWithProject({
+      project: explicitLocalAgentProject,
+      nodeId: 'local',
+      agentId: 'eng-2',
+      provider: 'agy',
+    });
+    expect(explicitLocalFrame.projectPath).toBe('/Users/dev/workbench/agents/eng-2');
+
+    // 4. Plain Shell & anonymous terminal with fallback workbenchRoot -> STILL send D:\workbench
+    const plainShellFrame = openInitFrameWithProject({
+      project: winFallbackProject,
+      nodeId: 'node-win',
+      isPlainShell: true,
+    });
+    expect(plainShellFrame.projectPath).toBe('D:\\workbench');
+    expect('agentId' in plainShellFrame).toBe(false);
+
+    expect(resolveShellInitProjectPath(winFallbackProject, undefined)).toBe('D:\\workbench');
+    expect(resolveShellInitProjectPath({ ...dotPlaceholderProject, isFallbackProject: false }, 'agent-e70247')).toBe('');
   });
 });

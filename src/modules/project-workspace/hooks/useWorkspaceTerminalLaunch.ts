@@ -99,10 +99,24 @@ export function useWorkspaceTerminalLaunch({
     }) => {
       const normalizedNode = normalizePeerId(options?.nodeId ?? activeNodeIdRef.current, selfPeerIdRef.current);
       const isPlainShell = Boolean(options?.isPlainShell);
-      const project = options?.project
-        ?? resolveWorkbenchProject(normalizedNode)
-        ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null);
-      const explicitCwd = options?.cwd?.trim() || project?.fullPath || project?.path || undefined;
+      const explicitOptionCwd = options?.cwd?.trim() || undefined;
+      const fallbackProject = options?.project
+        ? null
+        : (
+            resolveWorkbenchProject(normalizedNode)
+            ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null)
+          );
+      const project: Project | null = options?.project
+        ?? (fallbackProject ? { ...fallbackProject, isFallbackProject: true } : null);
+      const isAgentFallbackLaunch = Boolean(
+        !isPlainShell
+        && options?.agentId?.trim()
+        && !explicitOptionCwd
+        && (!project || project.isFallbackProject),
+      );
+      const explicitCwd = isAgentFallbackLaunch
+        ? undefined
+        : (explicitOptionCwd || project?.fullPath || project?.path || undefined);
       const customLabel = options?.label?.trim() || undefined;
 
       const detail: OpenCompanionTerminalDetail = {
@@ -342,13 +356,15 @@ export function useWorkspaceTerminalLaunch({
           path: explicitCwd,
           fullPath: explicitCwd,
           displayName: options.label?.trim() || leafName,
+          isFallbackProject: false,
         };
       } else {
-        targetProject = options.repoName
+        const resolvedFallback = options.repoName
           ? resolveProjectForRepo(options.repoName, normalizedNode)
           : options.taskId === COORDINATOR_TASK_ID
             ? resolveFridayProject(normalizedNode)
             : (resolveTaskDirProject(options.taskId, normalizedNode) ?? resolveProjectForRepo(undefined, normalizedNode));
+        targetProject = resolvedFallback ? { ...resolvedFallback, isFallbackProject: true } : null;
       }
 
       if (!targetProject) {
@@ -365,6 +381,7 @@ export function useWorkspaceTerminalLaunch({
                 path: fridayPath,
                 fullPath: fridayPath,
                 displayName: '星期五',
+                isFallbackProject: true,
               },
               initialProvider: options.provider,
               isPlainShell: options.isPlainShell,

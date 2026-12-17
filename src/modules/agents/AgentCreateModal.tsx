@@ -7,6 +7,9 @@ import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
   formatReasoningEffortLabel,
   normalizeProviderProbeList,
+  resolveDefaultEffortForModel,
+  resolveDefaultModelForProvider,
+  resolveProviderSelectableModels,
   type AgentProviderProbeWithModels,
   type AgentRecord,
   type AgentTemplateRecord,
@@ -249,11 +252,19 @@ export default function AgentCreateModal({
           ?? probes.find((entry) => entry.installed && entry.supportsManagedAgent)?.provider
           ?? defaultProvider;
 
-        if (preferredFallback && !isSelectable(providerRef.current)) {
-          setProvider(preferredFallback);
-          setModel('');
-          setReasoningEffort('');
+        const nextProvider =
+          preferredFallback && !isSelectable(providerRef.current)
+            ? preferredFallback
+            : providerRef.current;
+
+        if (nextProvider !== providerRef.current) {
+          setProvider(nextProvider);
         }
+        const activeProbe = nextMap[nextProvider];
+        const nextDefaultModel = resolveDefaultModelForProvider(activeProbe);
+        const nextDefaultEffort = resolveDefaultEffortForModel(activeProbe, nextDefaultModel);
+        setModel(nextDefaultModel);
+        setReasoningEffort(nextDefaultEffort);
       } catch {
         // Offline or unreachable nodes may fail /api/providers/available: degrade gracefully.
       }
@@ -357,9 +368,11 @@ export default function AgentCreateModal({
     });
   }, [providerProbeMap]);
 
+  const currentProviderProbe = providerProbeMap?.[provider] ?? null;
+
   const currentProviderModels = useMemo(
-    () => providerProbeMap?.[provider]?.models ?? [],
-    [provider, providerProbeMap],
+    () => resolveProviderSelectableModels(currentProviderProbe),
+    [currentProviderProbe],
   );
 
   const selectedModelOption = useMemo(
@@ -372,35 +385,34 @@ export default function AgentCreateModal({
     [selectedModelOption],
   );
 
-  const modelSelectOptions = useMemo<readonly FridaySelectOption[]>(
-    () => [
-      { value: '', label: '默认（跟随引擎）' },
-      ...currentProviderModels.map((entry) => ({
-        value: entry.id,
-        label: entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id,
-      })),
-    ],
-    [currentProviderModels],
-  );
+  const modelSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    if (currentProviderModels.length === 0) {
+      return [{ value: '', label: '无可选模型' }];
+    }
+    return currentProviderModels.map((entry) => ({
+      value: entry.id,
+      label: entry.label && entry.label !== entry.id ? `${entry.label} (${entry.id})` : entry.id,
+    }));
+  }, [currentProviderModels]);
 
   const reasoningEffortSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
-    const defaultLabel = selectedModelOption?.defaultReasoningEffort
-      ? `默认（${formatReasoningEffortLabel(selectedModelOption.defaultReasoningEffort)}）`
-      : '默认（跟随模型）';
-    return [
-      { value: '', label: defaultLabel },
-      ...currentSupportedEfforts.map((effort) => ({
-        value: effort,
-        label: formatReasoningEffortLabel(effort),
-      })),
-    ];
-  }, [currentSupportedEfforts, selectedModelOption]);
+    if (currentSupportedEfforts.length === 0) {
+      return [{ value: '', label: '不支持' }];
+    }
+    return currentSupportedEfforts.map((effort) => ({
+      value: effort,
+      label: formatReasoningEffortLabel(effort),
+    }));
+  }, [currentSupportedEfforts]);
 
   const handleSelectProvider = (nextProvider: SupportedAgentProvider) => {
     if (nextProvider === provider) return;
     setProvider(nextProvider);
-    setModel('');
-    setReasoningEffort('');
+    const nextProbe = providerProbeMap?.[nextProvider] ?? null;
+    const nextDefaultModel = resolveDefaultModelForProvider(nextProbe);
+    const nextDefaultEffort = resolveDefaultEffortForModel(nextProbe, nextDefaultModel);
+    setModel(nextDefaultModel);
+    setReasoningEffort(nextDefaultEffort);
   };
 
   const handleSelectModel = (nextModel: string) => {
@@ -409,11 +421,7 @@ export default function AgentCreateModal({
       setReasoningEffort('');
       return;
     }
-    const nextOption = currentProviderModels.find((entry) => entry.id === nextModel);
-    const nextEfforts = nextOption?.supportedReasoningEfforts ?? [];
-    if (!nextEfforts.includes(reasoningEffort)) {
-      setReasoningEffort('');
-    }
+    setReasoningEffort(resolveDefaultEffortForModel(currentProviderProbe, nextModel));
   };
 
   if (!open) return null;
@@ -694,7 +702,7 @@ export default function AgentCreateModal({
                 </p>
               )}
 
-              {!isHostNodeOffline && currentProviderModels.length > 0 && (
+              {!isHostNodeOffline && providerProbeMap !== null && !hasNoAvailableProviders && (
                 <div
                   data-testid="agent-create-model-section"
                   className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2"
@@ -705,26 +713,26 @@ export default function AgentCreateModal({
                       ariaLabel="选择模型"
                       data-testid="agent-create-model-select"
                       size="md"
+                      disabled={submitting || currentProviderModels.length === 0}
                       value={selectedModelOption ? model : ''}
                       options={modelSelectOptions}
                       onChange={handleSelectModel}
                       className="w-full"
                     />
                   </div>
-                  {selectedModelOption && currentSupportedEfforts.length > 0 && (
-                    <div className="space-y-1">
-                      <span className="block text-xs font-medium text-foreground">推理强度</span>
-                      <FridaySelect
-                        ariaLabel="选择推理强度"
-                        data-testid="agent-create-reasoning-select"
-                        size="md"
-                        value={currentSupportedEfforts.includes(reasoningEffort) ? reasoningEffort : ''}
-                        options={reasoningEffortSelectOptions}
-                        onChange={setReasoningEffort}
-                        className="w-full"
-                      />
-                    </div>
-                  )}
+                  <div className="space-y-1">
+                    <span className="block text-xs font-medium text-foreground">推理强度</span>
+                    <FridaySelect
+                      ariaLabel="选择推理强度"
+                      data-testid="agent-create-reasoning-select"
+                      size="md"
+                      disabled={submitting || currentSupportedEfforts.length === 0}
+                      value={currentSupportedEfforts.includes(reasoningEffort) ? reasoningEffort : ''}
+                      options={reasoningEffortSelectOptions}
+                      onChange={setReasoningEffort}
+                      className="w-full"
+                    />
+                  </div>
                 </div>
               )}
             </div>

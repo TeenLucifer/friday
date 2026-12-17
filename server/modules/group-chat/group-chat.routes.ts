@@ -31,13 +31,14 @@ import {
 } from '@/modules/group-chat/group-chat.service.js';
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
 import type { SyncService } from '@/modules/sync/index.js';
+import { expandHomePath, isPathInsideRoot } from '@/shared/fs-utils.js';
 import { listFridayAssetDirectories } from '@/shared/index.js';
 import type {
   GroupArtifactInput,
   GroupChannelRecord,
   GroupMessageSenderType,
 } from '@/shared/types.js';
-import { AppError, asyncHandler } from '@/shared/utils.js';
+import { AppError, asyncHandler, readBody, readOptionalString } from '@/shared/utils.js';
 
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000;
 const REMOTE_ARTIFACT_TIMEOUT_MS = 15_000;
@@ -76,12 +77,6 @@ function isAgentToAgentDmTarget(
   if (!cleanId.startsWith('dm:')) return false;
   const parsed = parseCanonicalDmChannelId(cleanId);
   return Boolean(parsed && !parsed.includes(USER_GLOBAL_ID));
-}
-
-function readBody(request: Request): Record<string, unknown> {
-  return typeof request.body === 'object' && request.body !== null
-    ? (request.body as Record<string, unknown>)
-    : {};
 }
 
 function readOptionalInt(raw: unknown): number | undefined {
@@ -124,32 +119,6 @@ function readArtifactInputs(raw: unknown): GroupArtifactInput[] | undefined {
     }
   }
   return results;
-}
-
-function readOptionalString(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  return trimmed || undefined;
-}
-
-function normalizeComparePath(rawPath: string): string {
-  const resolved = path.resolve(rawPath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
-  const normCandidate = normalizeComparePath(candidatePath);
-  const normRoot = normalizeComparePath(rootPath);
-  const rel = path.relative(normRoot, normCandidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function expandHomePath(rawPath: string, homeDir: string): string {
-  if (rawPath === '~') return homeDir;
-  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
-    return path.join(homeDir, rawPath.slice(2));
-  }
-  return rawPath;
 }
 
 async function resolveCanonicalAllowedRoots(workbenchRoot: string, homeDir: string): Promise<{
@@ -424,8 +393,8 @@ export function createGroupChatRouter(
     });
   }));
 
-  router.get('/channels', asyncHandler(async (_request, response) => {
-    const payload = service.listChannels();
+  router.get('/channels', asyncHandler(async (request, response) => {
+    const payload = service.listChannels({ includeHidden: request.query.includeHidden === '1' });
     response.json(payload);
   }));
 

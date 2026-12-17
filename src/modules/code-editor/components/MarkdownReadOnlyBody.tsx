@@ -539,10 +539,21 @@ export function MarkdownReadOnlyBody({
     [filePath, isDarkMode, projectId, remoteNodeId],
   );
 
+  // Cursor and focus updates need no Markdown parse while the subscribed text is unchanged.
+  const rendered = useMemo(() => (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm, remarkMath]}
+      rehypePlugins={[rehypeKatex]}
+      components={markdownComponents}
+    >
+      {content}
+    </ReactMarkdown>
+  ), [content, markdownComponents]);
+
   return (
     <div
       data-testid="file-viewer-markdown-layout"
-      className="mx-auto flex min-h-full w-full max-w-[1160px] items-start gap-10 px-4 py-4 sm:px-8 sm:py-8 lg:px-12"
+      className="friday-md-layout mx-auto flex min-h-full w-full max-w-[1160px] items-start gap-10 px-4 py-4 sm:px-8 sm:py-8 lg:px-12"
     >
       <article
         ref={articleRef}
@@ -550,13 +561,7 @@ export function MarkdownReadOnlyBody({
         onDoubleClick={handleArticleDoubleClick}
         className="friday-md-prose min-w-0 max-w-[780px] flex-1 select-text"
       >
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[rehypeKatex]}
-          components={markdownComponents}
-        >
-          {content}
-        </ReactMarkdown>
+        {rendered}
       </article>
 
       {showOutline && outlineItems.length > 0 && (

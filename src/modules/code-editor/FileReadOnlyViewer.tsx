@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ChevronRight,
   Code2,
+  Columns2,
   Copy,
   Download,
   Ellipsis,
@@ -11,12 +12,14 @@ import {
   GitCompare,
   ListTree,
   RefreshCw,
+  Rows2,
   Terminal,
 } from 'lucide-react';
 
 import { useEditorTerminalSync } from '@/modules/code-editor/hooks/useEditorTerminalSync';
 import { CodeReadOnlyBody } from '@/modules/code-editor/components/CodeReadOnlyBody';
 import { DiffReadOnlyBody } from '@/modules/code-editor/components/DiffReadOnlyBody';
+import { MarkdownSplitDivider } from '@/modules/code-editor/components/MarkdownSplitDivider';
 import { MarkdownReadOnlyBody } from '@/modules/code-editor/components/MarkdownReadOnlyBody';
 import type {
   FileReadOnlyViewerProps,
@@ -159,8 +162,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   const [showOutline, setShowOutline] = useState(true);
   const [markdownSourceView, setMarkdownSourceView] = useState(false);
-  // Formatted Markdown is an explicit disk preview and never replaces the live buffer.
-  const [formatted, setFormatted] = useState(false);
+  // A layout choice never changes the terminal's key, jump target or disk snapshot.
+  const [layout, setLayout] = useState<'edit' | 'preview' | 'columns' | 'rows'>('edit');
+  const formatted = layout === 'preview';
   const [showGitDiff, setShowGitDiff] = useState(false);
   const [gitGutter, setGitGutter] = useState<GitGutterSnapshot>({
     path: '',
@@ -182,7 +186,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   }, [onLoaded]);
 
   useEffect(() => {
-    setFormatted(false);
+    setLayout('edit');
     setMarkdownSourceView(false);
     setShowGitDiff(false);
     setImageLightboxOpen(false);
@@ -459,10 +463,6 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     if (state.mediaUrl) URL.revokeObjectURL(state.mediaUrl);
   }, [state.mediaUrl]);
 
-  const breadcrumbSegments = useMemo(
-    () => buildBreadcrumbSegments(activePath, activeName),
-    [activeName, activePath],
-  );
   const isStaleDocument =
     state.loadedPath !== activePath || state.loadedNodeId !== effectiveNodeId;
   const showLoading = state.loading || isStaleDocument;
@@ -481,11 +481,6 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   );
   const canToggleGitDiff = Boolean(hasGitChanges && typeof activeGitGutter?.headContent === 'string');
   const isShowingGitDiff = Boolean(showGitDiff && canToggleGitDiff);
-  const hasHeadings = useMemo(
-    () => !isStaleDocument && state.kind === 'markdown' && extractMarkdownOutline(state.content).length > 0,
-    [isStaleDocument, state.content, state.kind],
-  );
-
   // Only a successful text read may launch a command. Unknown extensions and empty files
   // pass the same binary check. Disk refreshes never replay a navigation request.
   const editable = primaryEditor && !showLoading && !state.error && state.kind === initialKind
@@ -493,19 +488,52 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const target = useMemo(() => editable
     ? { path: activePath, nodeId: effectiveNodeId, line: targetLine, requestId }
     : null, [editable, activePath, effectiveNodeId, targetLine, requestId]);
-  const editor = useEditorTerminalSync(target, onEditorFileChanged, () => {
-    if (isStandalone) setManualReloadNonce((prev) => prev + 1);
-  }, reloadToken + manualReloadNonce);
-  const showEditor = editable && !editor.view?.hint && !formatted && !isShowingGitDiff;
+  const canSplit = editable && state.kind === 'markdown' && /\.md$/i.test(activePath);
+  const previewEnabled = canSplit && isActive && layout !== 'edit' && !isShowingGitDiff && !markdownSourceView;
+  const editor = useEditorTerminalSync(
+    target,
+    onEditorFileChanged,
+    () => {
+      if (isStandalone) setManualReloadNonce((prev) => prev + 1);
+    },
+    reloadToken + manualReloadNonce,
+    primaryEditor && !file.diffInfo ? { nodeId: effectiveNodeId, path: activePath } : undefined,
+    previewEnabled,
+  );
+  const showEditor = (editable || Boolean(editor.view?.blockedPath)) && !editor.view?.hint && !formatted && !isShowingGitDiff;
+  const blockedPath = showEditor ? editor.view?.blockedPath : undefined;
+  const displayPath = blockedPath || activePath;
+  const restoringPath = displayPath !== activePath;
+  const split = canSplit && showEditor && editor.view?.id && !restoringPath
+    && (layout === 'columns' || layout === 'rows') ? layout : null;
+  // Never merge live text into state.content. Downloads, Git and read-only source use saved bytes.
+  const preview = previewEnabled && !restoringPath && editor.preview?.nodeId === effectiveNodeId
+    && editor.preview.filePath === activePath ? editor.preview : null;
+  const live = preview && 'content' in preview ? preview : null;
+  const markdown = live?.content ?? state.content;
+  const previewError = preview && 'code' in preview ? preview.code : null;
+  const fallbackNotice = previewError === 'PREVIEW_TOO_LARGE'
+    ? '正文超过 1 MiB，当前显示已保存版本。请保存后刷新。'
+    : previewError || editor.view?.hint
+      ? '实时预览不可用，当前显示已保存版本。请保存后刷新。'
+      : '正在连接实时预览，当前显示已保存版本。';
+  const hasHeadings = useMemo(
+    () => !isStaleDocument && !showEditor && state.kind === 'markdown' && extractMarkdownOutline(markdown).length > 0,
+    [isStaleDocument, showEditor, markdown, state.kind],
+  );
+  const breadcrumbSegments = useMemo(
+    () => buildBreadcrumbSegments(displayPath, activeName),
+    [displayPath, activeName],
+  );
   const onOpenInTerminal: FileReadOnlyViewerProps['onOpenInTerminal'] = editable
     ? ({ line }) => {
         setShowGitDiff(false);
-        setFormatted(false);
+        setLayout('edit');
         editor.retry(line);
       }
     : openFromPreview;
   const syncMatchesFile = Boolean(syncState && (!syncState.activeFilePath || pathsMatch(syncState.activeFilePath, activePath)));
-  const isModifiedWaiting = Boolean(editor.view?.modified || (syncMatchesFile && syncState?.modified));
+  const isModifiedWaiting = Boolean(editor.view?.modified || live?.modified || (syncMatchesFile && syncState?.modified));
   const syncedActiveLine = isModifiedWaiting ? null
     : editor.view?.line ?? (syncMatchesFile ? syncState?.activeLine : targetLine) ?? null;
   const followEnabled = primaryEditor || Boolean(syncState?.followEnabled);
@@ -575,7 +603,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     <div
       data-testid="file-readonly-viewer"
       data-file-kind={state.kind}
-      data-file-path={activePath}
+      data-file-path={displayPath}
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--surface-chat)] text-foreground"
     >
       {/* Minimal single-row header matching DESIGN.md (r2-read.png / r2-nvim.png) */}
@@ -603,7 +631,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           <nav
             aria-label="文件路径"
             data-testid="file-viewer-breadcrumb"
-            title={activePath}
+            title={displayPath}
             className="flex min-w-0 items-center gap-1 overflow-hidden text-[12.5px]"
           >
             {breadcrumbSegments.map((segment, index) => {
@@ -640,9 +668,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           )}
         </div>
 
-        {/* Disk previews, connection status and file actions */}
+        {/* Layout, connection status and file actions */}
         <div className="flex shrink-0 items-center gap-2">
-          {hasGitChanges && activeGitGutter && (
+          {!restoringPath && hasGitChanges && activeGitGutter && (
             <button
               type="button"
               data-testid="file-viewer-git-diff-toggle"
@@ -692,16 +720,42 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             </button>
           )}
 
-          {editable && editor.view?.id && state.kind === 'markdown' && !isShowingGitDiff && (
+          {!restoringPath && canSplit && editor.view?.id && !isShowingGitDiff && (
+            <div role="group" aria-label="Markdown 分屏" className="flex items-center gap-0.5">
+              {(['columns', 'rows'] as const).map((direction) => {
+                const Icon = direction === 'columns' ? Columns2 : Rows2;
+                const label = direction === 'columns' ? '左右分屏' : '上下分屏';
+                return (
+                  <button
+                    key={direction}
+                    type="button"
+                    data-testid={`file-viewer-split-${direction}`}
+                    title={split === direction ? '关闭分屏，返回编辑' : label}
+                    aria-label={label}
+                    aria-pressed={split === direction}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      setMarkdownSourceView(false);
+                      setLayout(split === direction ? 'edit' : direction);
+                    }}
+                    className="inline-flex h-7 w-7 items-center justify-center text-muted-foreground hover:bg-[var(--surface-hover)] aria-pressed:bg-primary/15 aria-pressed:text-primary"
+                  >
+                    <Icon className="h-4 w-4" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {!restoringPath && editable && editor.view?.id && state.kind === 'markdown' && !isShowingGitDiff && (
             <button
               type="button"
               data-testid="file-viewer-format-toggle"
               aria-pressed={formatted}
-              title={formatted ? '返回 Neovim' : '查看已保存的 Markdown 排版'}
+              title={formatted ? '返回 Neovim' : '全屏预览 Markdown 排版'}
               className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2 text-xs"
               onClick={() => {
                 setMarkdownSourceView(false);
-                setFormatted((prev) => !prev);
+                setLayout(formatted ? 'edit' : 'preview');
               }}
             >
               {formatted ? <Terminal className="h-3.5 w-3.5" /> : <FileText className="h-3.5 w-3.5" />}
@@ -733,7 +787,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               data-testid="file-viewer-editor-retry"
               title={editor.view.hint}
               onClick={() => {
-                setFormatted(false);
+                setLayout('edit');
                 setShowGitDiff(false);
                 editor.retry(targetLine);
               }}
@@ -745,7 +799,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             <span
               data-testid="file-viewer-sync-status"
               data-sync-state="modified"
-              title="Neovim 有未保存修改，排版和 Git 对比显示磁盘版本"
+              title="Neovim 有未保存修改，下载和 Git 对比使用已保存的版本"
               className="inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2 text-[11.5px] font-medium text-[var(--gba-gold-text)]"
             >
               {primaryEditor ? '未保存' : '等待保存'}
@@ -791,7 +845,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           )}
 
           {/* Overflow actions menu (`⋯`) */}
-          <div ref={moreMenuRef} className="relative">
+          <div ref={moreMenuRef} hidden={restoringPath} className="relative">
             <button
               type="button"
               data-testid="file-viewer-more-btn"
@@ -893,7 +947,15 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       </header>
       )}
 
+      {blockedPath && (
+        <div role="status" data-testid="file-viewer-jump-blocked"
+          className="shrink-0 bg-[var(--gba-warm)] px-4 py-1 text-xs text-[var(--gba-gold-text)]">
+          Neovim 正在等待输入或暂时忙。请按 Esc 后重新选择文件。
+        </div>
+      )}
+
       {/* Keep each PTY mounted across node switches, Markdown, Git and media previews. */}
+      <div data-split={split} className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${split === 'columns' ? 'flex-row' : 'flex-col'}`}>
       {editor.panes.map((pane) => {
         const visible = showEditor && editor.view?.id === pane.id;
         return (
@@ -902,7 +964,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             data-testid="file-viewer-neovim"
             data-node-id={pane.nodeId}
             hidden={!visible}
-            className="min-h-0 flex-1 overflow-hidden"
+            data-shell-resize={split && visible ? 'continuous' : undefined}
+            style={split && visible ? { flex: '0 0 var(--editor-size, 50%)' } : undefined}
+            className="min-h-0 min-w-0 flex-1 overflow-hidden"
           >
             <Suspense fallback={<PixelBusyMatrix />}>
               <EditorShell
@@ -920,9 +984,15 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           </div>
         );
       })}
-      {!(showEditor && editor.view?.id) && (
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {showLoading || showEditor ? (
+      {split && <MarkdownSplitDivider key={split} columns={split === 'columns'} />}
+      {(split || !(showEditor && editor.view?.id)) && (
+      <div className="friday-file-reader min-h-0 min-w-0 flex-1 overflow-auto" data-testid="file-viewer-reader">
+        {previewEnabled && !restoringPath && !live && !showLoading && (
+          <div role="status" className="sticky top-0 z-10 bg-[var(--gba-warm)] px-4 py-1 text-xs text-[var(--gba-gold-text)]">
+            {fallbackNotice}
+          </div>
+        )}
+        {showLoading || (showEditor && !split) ? (
           <div
             role="status"
             data-testid="file-viewer-loading"
@@ -977,10 +1047,10 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             filePath={state.loadedPath}
             projectId={state.projectId}
             remoteNodeId={isRemote ? effectiveNodeId : undefined}
-            content={state.content}
-            showOutline={showOutline}
-            activeLine={syncedActiveLine}
-            followEnabled={followEnabled}
+            content={markdown}
+            showOutline={!split && showOutline}
+            activeLine={split ? null : syncedActiveLine}
+            followEnabled={!split && followEnabled}
             modified={isModifiedWaiting}
             onOpenInTerminal={onOpenInTerminal}
           />
@@ -1101,6 +1171,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
         )}
       </div>
       )}
+      </div>
     </div>
   );
 });

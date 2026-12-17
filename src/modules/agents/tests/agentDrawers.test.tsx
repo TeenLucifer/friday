@@ -6,6 +6,10 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { computeHeroSpriteLayout } from '@/modules/agents/components/AgentHeroCard';
 import type { AgentRecord, AgentTemplateRecord } from '@/modules/agents/types';
+import {
+  clearAvailableProvidersCache,
+  setNodeProviderProbes,
+} from '@/modules/agents/utils/providerProbesCache';
 import type { AgentFullProfileRecord } from '@/modules/agents/utils/agentTemplatesApi';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
@@ -310,11 +314,14 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
       .querySelector('[data-pixel-exp-bar="true"]'),
   );
 
-  // Quick action buttons trigger locked callbacks (单聊 / 换引擎 / 目录 / 编辑; no legacy 终端 button in hero card).
+  // Quick action buttons trigger locked callbacks (3 buttons: 单聊 / 目录 / 编辑; no legacy 终端 or 换引擎 buttons).
+  // Busy agents lock the two-row AgentRuntimeControlCard below the hero card until the task completes.
   assert.equal(screen.queryByTestId('agent-drawer-action-terminal'), null);
-  const switchProviderBtn = screen.getByTestId('agent-drawer-switch-provider-btn') as HTMLButtonElement;
-  assert.equal(switchProviderBtn.disabled, false);
-  assert.ok(switchProviderBtn.textContent?.includes('换引擎'));
+  assert.equal(screen.queryByTestId('agent-drawer-switch-provider-btn'), null);
+  const runtimeControlCard = screen.getByTestId('agent-drawer-runtime-control-card');
+  assert.equal(runtimeControlCard.getAttribute('data-runtime-locked'), 'true');
+  assert.equal((screen.getByTestId('agent-drawer-runtime-engine') as HTMLButtonElement).disabled, true);
+  assert.equal((screen.getByTestId('agent-drawer-runtime-engine') as HTMLButtonElement).title, '正在处理任务，完成后可切换');
   fireEvent.click(screen.getByTestId('agent-drawer-action-dm'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-workspace'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-edit'));
@@ -755,7 +762,8 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
   assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'WIN');
 
   assert.equal(screen.queryByTestId('agent-drawer-action-terminal'), null);
-  assert.equal((screen.getByTestId('agent-drawer-switch-provider-btn') as HTMLButtonElement).disabled, false);
+  assert.equal(screen.queryByTestId('agent-drawer-switch-provider-btn'), null);
+  assert.equal((screen.getByTestId('agent-drawer-runtime-engine') as HTMLButtonElement).disabled, false);
   fireEvent.click(screen.getByTestId('agent-drawer-action-dm'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-workspace'));
   fireEvent.click(screen.getByTestId('agent-drawer-action-edit'));
@@ -1050,7 +1058,7 @@ test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to s
   assert.equal(wartortle600.imgWidth, wartortle600.imgHeight);
   assert.ok(wartortle600.heightRatio >= 0.60, `Expected >= 60% at 1280x600, got ${(wartortle600.heightRatio * 100).toFixed(1)}%`);
 
-  // #0151 Mew (52x52 canvas, 50x42 opaque): compresses empty stage whitespace instead of clipping tail or stretching.
+  // #0151 Mew (52x52 canvas, 50x42 opaque): keeps unified 678px card & 490px stage (never shrinks/jumps) while lifting centered-low inside stage.
   const mew = computeHeroSpriteLayout({
     width: 52,
     height: 52,
@@ -1061,12 +1069,14 @@ test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to s
     opaqueWidth: 50,
     opaqueHeight: 42,
   });
-  assert.equal(mew.cardHeight, 622);
+  assert.equal(mew.cardHeight, 678);
+  assert.equal(mew.stageHeight, 490);
   assert.equal(mew.imgWidth, mew.imgHeight);
   assert.ok(mew.visibleWidth <= 452, 'Mew must never clip horizontally in 464px stage');
-  assert.ok(mew.heightRatio >= 0.60, `Expected Mew visible ratio >= 60%, got ${(mew.heightRatio * 100).toFixed(1)}%`);
+  assert.ok(mew.visibleHeight >= 375 && mew.visibleHeight <= 385);
+  assert.ok(mew.imgBottom > -30, 'Short/wide sprite should sit centered-low above platform');
 
-  // #0001 Bulbasaur (37x37 canvas, 35x33 opaque) & #0094 Gengar (60x60 canvas, 58x56 opaque) both reach >= 60%.
+  // #0001 Bulbasaur (37x37 canvas, 35x33 opaque) & #0094 Gengar (60x60 canvas, 58x56 opaque) share identical 678px card height.
   const bulbasaur = computeHeroSpriteLayout({
     width: 37,
     height: 37,
@@ -1087,6 +1097,10 @@ test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to s
     opaqueWidth: 58,
     opaqueHeight: 56,
   });
+  assert.equal(bulbasaur.cardHeight, 678);
+  assert.equal(bulbasaur.stageHeight, 490);
+  assert.equal(gengar.cardHeight, 678);
+  assert.equal(gengar.stageHeight, 490);
   assert.equal(bulbasaur.imgWidth, bulbasaur.imgHeight);
   assert.equal(gengar.imgWidth, gengar.imgHeight);
   assert.ok(bulbasaur.heightRatio >= 0.60);
@@ -1094,7 +1108,7 @@ test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to s
   assert.ok(bulbasaur.visibleWidth <= 452);
   assert.ok(gengar.visibleWidth <= 452);
 
-  // Extreme wide sprite (#0074 Geodude 58x58 canvas, 56x24 opaque): preserves aspect ratio and full outline without stretching.
+  // Extreme wide sprite (#0074 Geodude 58x58 canvas, 56x24 opaque): locks unified 678px card height, preserves aspect ratio, and lifts centered-low.
   const geodude = computeHeroSpriteLayout({
     width: 58,
     height: 58,
@@ -1105,8 +1119,16 @@ test('v3.4.5 #4 computeHeroSpriteLayout: unifies 678px Giratina cap, adapts to s
     opaqueWidth: 56,
     opaqueHeight: 24,
   });
+  assert.equal(geodude.cardHeight, 678);
+  assert.equal(geodude.stageHeight, 490);
   assert.equal(geodude.imgWidth, geodude.imgHeight);
   assert.ok(geodude.visibleWidth <= 452);
+  const geodudeVisibleBottom = geodude.imgBottom + (58 - 1 - 40) * (geodude.imgHeight / 58);
+  const deoxysVisibleBottom = deoxys.imgBottom + (79 - 1 - 77) * (deoxys.imgHeight / 79);
+  assert.ok(
+    geodudeVisibleBottom > deoxysVisibleBottom + 50,
+    `Wide flat sprite visible bottom (${geodudeVisibleBottom.toFixed(1)}px) should lift above tall sprite (${deoxysVisibleBottom.toFixed(1)}px)`,
+  );
 
   // Narrow mobile stage width (357px): fits cleanly inside stage width with zero clipping.
   const mobileMew = computeHeroSpriteLayout(
@@ -1283,4 +1305,267 @@ test('AgentDetailDrawer restores focus to opened doc button on return, marks obs
     (document.activeElement as HTMLElement | null)?.getAttribute('data-testid'),
     'rail-mode-tasks',
   );
+});
+
+test('AgentDetailDrawer bottom inline effort dropdown patches runtime (0ms Mega transform) and surfaces 409 AGENT_BUSY cleanly', async () => {
+  try {
+    setNodeProviderProbes('local', [
+      {
+        provider: 'codex',
+        installed: true,
+        binaryPath: '/usr/local/bin/codex',
+        version: '0.118.0',
+        supportsManagedAgent: true,
+        defaultModel: 'gpt-6.3-astra',
+        defaultReasoningEffort: 'high',
+        models: [
+          {
+            id: 'gpt-6.3-astra',
+            label: 'GPT-6.3 Astra',
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+          },
+          {
+            id: 'gpt-5.4',
+            label: 'GPT-5.4',
+            defaultReasoningEffort: 'medium',
+            supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+          },
+        ],
+      },
+    ]);
+
+    const charizardAgent = makeAgent({
+      id: 'agent-charizard',
+      name: '工程 2 号',
+      sessionId: 'sess-charizard-idle',
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      avatarPokemonId: 6,
+      busy: false,
+    });
+    mockAgentsList = [charizardAgent];
+    mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/agents/agent-charizard') {
+        return jsonResponse({ agent: charizardAgent });
+      }
+      return jsonResponse({ content: '' });
+    });
+
+    mockUpdateAgent.mockImplementationOnce(async (_id: string, patch: Record<string, unknown>) => {
+      const updated: AgentRecord = {
+        ...charizardAgent,
+        model: (patch.model as string) ?? charizardAgent.model,
+        reasoningEffort: (patch.reasoningEffort as string) ?? charizardAgent.reasoningEffort,
+      };
+      mockAgentsList = [updated];
+      return updated;
+    });
+
+    render(
+      <AgentDetailDrawer
+        open
+        agent={charizardAgent}
+        onClose={vi.fn()}
+        onOpenTerminal={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+      />,
+    );
+
+    assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'false');
+
+    // Select xhigh in inline effort dropdown -> calls updateAgent and flips immediately to Mega Charizard X.
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-effort'));
+    fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-effort-menu')).getByText('xhigh'));
+
+    await waitFor(() => {
+      assert.equal(mockUpdateAgent.mock.calls.length, 1);
+    });
+    assert.deepEqual(mockUpdateAgent.mock.calls[0], [
+      'agent-charizard',
+      { model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' },
+      'local',
+    ]);
+    await waitFor(() => {
+      assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'true');
+    });
+    const stageImg = screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement;
+    assert.equal(stageImg.getAttribute('src'), '/avatars/pokemon/10034.png');
+
+    // Simulate backend 409 AGENT_BUSY race during model switch -> surfaces gentle alert without crashing.
+    const busyErr = Object.assign(new Error('该员工正在处理任务，完成后再切换模型或档位'), {
+      status: 409,
+      code: 'AGENT_BUSY',
+    });
+    mockUpdateAgent.mockRejectedValueOnce(busyErr);
+
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
+    fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('GPT-5.4'));
+
+    const alertEl = await screen.findByTestId('agent-drawer-action-error');
+    assert.ok(alertEl.textContent?.includes('正在处理任务'));
+  } finally {
+    clearAvailableProvidersCache();
+  }
+});
+
+test('AgentDetailDrawer preserves remote Primal Groudon model/reasoningEffort when live context sync omits those fields (undefined), and honors newer defined context updates', async () => {
+  try {
+    mockNodesList = [
+      { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+      { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+    ];
+    setNodeProviderProbes('node-win', [
+      {
+        provider: 'agy',
+        installed: true,
+        binaryPath: 'C:\\bin\\agy.exe',
+        version: '1.5.32',
+        supportsManagedAgent: true,
+        defaultModel: 'gemini-4-neon',
+        defaultReasoningEffort: 'high',
+        models: [
+          {
+            id: 'gemini-4-neon',
+            label: 'Gemini 4 Neon',
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+          },
+          {
+            id: 'gemini-4-carbon',
+            label: 'Gemini 4 Carbon',
+            defaultReasoningEffort: 'medium',
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+          },
+        ],
+      },
+    ]);
+
+    // Legacy remote roster entry from replicated_agents: model & reasoningEffort are undefined!
+    const remoteGroudonMissingFields = makeAgent({
+      id: 'agent-groudon',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: '固拉多',
+      sessionId: 'sess-win-groudon',
+      provider: 'agy',
+      model: undefined,
+      reasoningEffort: undefined,
+      avatarPokemonId: 383,
+      busy: false,
+    });
+    const remoteGroudonDirectProfile: AgentFullProfileRecord = {
+      ...remoteGroudonMissingFields,
+      model: 'gemini-4-neon',
+      reasoningEffort: 'high',
+    };
+    mockAgentsList = [remoteGroudonMissingFields];
+    mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/nodes/node-win/proxy/api/agents/agent-groudon') {
+        return jsonResponse({ agent: remoteGroudonDirectProfile });
+      }
+      return jsonResponse({ content: '' });
+    });
+
+    // Remote PATCH updates model -> gemini-4-carbon + high (max tier for Carbon -> Primal Groudon!).
+    mockUpdateAgent.mockImplementationOnce(async (_id: string, patch: Record<string, unknown>) => ({
+      ...remoteGroudonDirectProfile,
+      model: (patch.model as string) ?? remoteGroudonDirectProfile.model,
+      reasoningEffort: (patch.reasoningEffort as string) ?? remoteGroudonDirectProfile.reasoningEffort,
+    }));
+
+    const { rerender } = render(
+      <AgentDetailDrawer
+        open
+        agent={remoteGroudonMissingFields}
+        onClose={vi.fn()}
+        onOpenTerminal={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+      />,
+    );
+
+    // Wait for direct proxied profile fetch to populate `gemini-4-neon + high` (not max tier for Neon).
+    await waitFor(() => {
+      assert.equal(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value'), 'gemini-4-neon');
+    });
+    assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'false');
+
+    // Switch model inline to `Gemini 4 Carbon` (keeps `high`, which IS the max tier for Carbon -> Primal Groudon!).
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
+    fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('Gemini 4 Carbon'));
+
+    await waitFor(() => {
+      assert.equal(mockUpdateAgent.mock.calls.length, 1);
+    });
+    assert.deepEqual(mockUpdateAgent.mock.calls[0], [
+      'agent-groudon',
+      { model: 'gemini-4-carbon', reasoningEffort: 'high' },
+      'node-win',
+    ]);
+    await waitFor(() => {
+      assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'true');
+    });
+    assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme'), 'primal-groudon');
+    assert.equal(screen.getByTestId('agent-drawer-mega-badge').textContent, 'PRIMAL');
+    assert.equal(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+      '/avatars/pokemon/10078.png',
+    );
+
+    // Simulate a subsequent sync list refresh where the remote list record STILL omits model/reasoningEffort (`undefined`).
+    mockAgentsList = [
+      {
+        ...remoteGroudonMissingFields,
+        updatedAt: '2026-12-16T10:35:00.000Z',
+        model: undefined,
+        reasoningEffort: undefined,
+      },
+    ];
+    rerender(
+      <AgentDetailDrawer
+        open
+        agent={mockAgentsList[0]!}
+        onClose={vi.fn()}
+        onOpenTerminal={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+      />,
+    );
+
+    // Must NOT snap back: bottom bar and Primal Groudon remain rock-solid!
+    assert.equal(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value'), 'gemini-4-carbon');
+    assert.equal(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value'), 'high');
+    assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'true');
+    assert.equal(screen.getByTestId('agent-drawer-mega-badge').textContent, 'PRIMAL');
+
+    // When live AgentsContext DOES receive an explicit newer value (`low`), the newer list value takes precedence.
+    mockAgentsList = [
+      {
+        ...remoteGroudonMissingFields,
+        updatedAt: '2026-12-16T10:36:00.000Z',
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'low',
+      },
+    ];
+    rerender(
+      <AgentDetailDrawer
+        open
+        agent={mockAgentsList[0]!}
+        onClose={vi.fn()}
+        onOpenTerminal={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+      />,
+    );
+
+    assert.equal(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value'), 'gemini-4-carbon');
+    assert.equal(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value'), 'low');
+    assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'false');
+    assert.equal(screen.queryByTestId('agent-drawer-mega-badge'), null);
+    assert.equal(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+      '/avatars/pokemon/383.png',
+    );
+  } finally {
+    clearAvailableProvidersCache();
+  }
 });

@@ -36,19 +36,13 @@ const MENU_QUIT: &str = "quit";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconVisual {
     Running,
-    BusyFrame1,
-    BusyFrame2,
     Stopped,
 }
 
 pub struct TrayIconSet {
     dark_running: Image<'static>,
-    dark_busy_1: Image<'static>,
-    dark_busy_2: Image<'static>,
     dark_stopped: Image<'static>,
     light_running: Image<'static>,
-    light_busy_1: Image<'static>,
-    light_busy_2: Image<'static>,
     light_stopped: Image<'static>,
 }
 
@@ -61,12 +55,8 @@ impl TrayIconSet {
         };
         Ok(Self {
             dark_running: load_png(include_bytes!("../icons/tray/tray-dark-running@2x.png"))?,
-            dark_busy_1: load_png(include_bytes!("../icons/tray/tray-dark-busy-1@2x.png"))?,
-            dark_busy_2: load_png(include_bytes!("../icons/tray/tray-dark-busy-2@2x.png"))?,
             dark_stopped: load_png(include_bytes!("../icons/tray/tray-dark-stopped@2x.png"))?,
             light_running: load_png(include_bytes!("../icons/tray/tray-light-running@2x.png"))?,
-            light_busy_1: load_png(include_bytes!("../icons/tray/tray-light-busy-1@2x.png"))?,
-            light_busy_2: load_png(include_bytes!("../icons/tray/tray-light-busy-2@2x.png"))?,
             light_stopped: load_png(include_bytes!("../icons/tray/tray-light-stopped@2x.png"))?,
         })
     }
@@ -74,14 +64,55 @@ impl TrayIconSet {
     pub fn get(&self, theme: SystemTheme, visual: TrayIconVisual) -> Image<'static> {
         match (theme, visual) {
             (SystemTheme::Dark, TrayIconVisual::Running) => self.dark_running.clone(),
-            (SystemTheme::Dark, TrayIconVisual::BusyFrame1) => self.dark_busy_1.clone(),
-            (SystemTheme::Dark, TrayIconVisual::BusyFrame2) => self.dark_busy_2.clone(),
             (SystemTheme::Dark, TrayIconVisual::Stopped) => self.dark_stopped.clone(),
             (SystemTheme::Light, TrayIconVisual::Running) => self.light_running.clone(),
-            (SystemTheme::Light, TrayIconVisual::BusyFrame1) => self.light_busy_1.clone(),
-            (SystemTheme::Light, TrayIconVisual::BusyFrame2) => self.light_busy_2.clone(),
             (SystemTheme::Light, TrayIconVisual::Stopped) => self.light_stopped.clone(),
         }
+    }
+}
+
+pub fn resolve_tray_visual(snapshot: &ServiceSnapshot) -> TrayIconVisual {
+    if snapshot.is_running() {
+        TrayIconVisual::Running
+    } else {
+        TrayIconVisual::Stopped
+    }
+}
+
+pub fn format_tray_status_text(snapshot: &ServiceSnapshot) -> String {
+    match snapshot.state {
+        ServiceRunState::Stopped => "○ 已停止".to_string(),
+        ServiceRunState::Starting => format!("◐ 启动中 · :{}…", snapshot.port),
+        ServiceRunState::RunningManaged => {
+            if snapshot.active_sessions > 0 {
+                format!(
+                    "● 运行中 · :{}（{} 个活跃会话）",
+                    snapshot.port, snapshot.active_sessions
+                )
+            } else {
+                format!("● 运行中 · :{}", snapshot.port)
+            }
+        }
+        ServiceRunState::RunningExternal => {
+            if snapshot.active_sessions > 0 {
+                format!(
+                    "● 运行中 · :{}（{} 个活跃会话 · 外部托管）",
+                    snapshot.port, snapshot.active_sessions
+                )
+            } else {
+                format!("● 运行中 · :{}（外部托管）", snapshot.port)
+            }
+        }
+    }
+}
+
+pub fn format_tray_tooltip(snapshot: &ServiceSnapshot, status_text: &str, url: &str) -> String {
+    match (&snapshot.state, &snapshot.last_error) {
+        (ServiceRunState::Stopped, Some(err)) => format!("FRIDAY · {status_text}（{err}）"),
+        (ServiceRunState::RunningManaged | ServiceRunState::RunningExternal, _) => {
+            format!("FRIDAY · {status_text} · {url}")
+        }
+        _ => format!("FRIDAY · {status_text}"),
     }
 }
 
@@ -99,6 +130,7 @@ pub struct TrayControls {
 
 pub struct AppState {
     pub config: Mutex<DesktopConfig>,
+    pub resource_dir: PathBuf,
     pub server: Mutex<ServerManager>,
     pub last_snapshot: Mutex<ServiceSnapshot>,
     pub last_notification_url: Mutex<Option<String>>,
@@ -110,12 +142,12 @@ impl AppState {
         let port = config.port;
         Self {
             config: Mutex::new(config),
+            resource_dir: resource_dir.clone(),
             server: Mutex::new(ServerManager::new(resource_dir)),
             last_snapshot: Mutex::new(ServiceSnapshot {
                 state: ServiceRunState::Stopped,
                 port,
                 active_sessions: 0,
-                any_busy: false,
                 last_error: None,
             }),
             last_notification_url: Mutex::new(None),
@@ -260,7 +292,7 @@ pub fn build_tray(app: &AppHandle<Wry>, cfg: &DesktopConfig) -> Result<Arc<TrayC
     }))
 }
 
-pub fn refresh_tray_ui(app: &AppHandle<Wry>, snapshot: &ServiceSnapshot, anim_phase: bool) {
+pub fn refresh_tray_ui(app: &AppHandle<Wry>, snapshot: &ServiceSnapshot) {
     let state = app.state::<AppState>();
     let tray_opt = state.tray.lock().ok().and_then(|g| g.clone());
     let Some(controls) = tray_opt else {
@@ -268,65 +300,16 @@ pub fn refresh_tray_ui(app: &AppHandle<Wry>, snapshot: &ServiceSnapshot, anim_ph
     };
 
     let theme = detect_system_theme();
-    let visual = match snapshot.state {
-        ServiceRunState::Stopped => TrayIconVisual::Stopped,
-        ServiceRunState::Starting => {
-            if anim_phase {
-                TrayIconVisual::BusyFrame1
-            } else {
-                TrayIconVisual::BusyFrame2
-            }
-        }
-        ServiceRunState::RunningManaged | ServiceRunState::RunningExternal => {
-            if snapshot.any_busy {
-                if anim_phase {
-                    TrayIconVisual::BusyFrame1
-                } else {
-                    TrayIconVisual::BusyFrame2
-                }
-            } else {
-                TrayIconVisual::Running
-            }
-        }
-    };
+    let visual = resolve_tray_visual(snapshot);
 
-    let status_text = match snapshot.state {
-        ServiceRunState::Stopped => "○ 已停止".to_string(),
-        ServiceRunState::Starting => format!("◐ 启动中 · :{}…", snapshot.port),
-        ServiceRunState::RunningManaged => {
-            if snapshot.active_sessions > 0 {
-                format!(
-                    "● 运行中 · :{}（{} 个活跃会话）",
-                    snapshot.port, snapshot.active_sessions
-                )
-            } else {
-                format!("● 运行中 · :{}", snapshot.port)
-            }
-        }
-        ServiceRunState::RunningExternal => {
-            if snapshot.active_sessions > 0 {
-                format!(
-                    "● 运行中 · :{}（{} 个活跃会话 · 外部托管）",
-                    snapshot.port, snapshot.active_sessions
-                )
-            } else {
-                format!("● 运行中 · :{}（外部托管）", snapshot.port)
-            }
-        }
-    };
+    let status_text = format_tray_status_text(snapshot);
 
     let _ = controls.status_item.set_text(&status_text);
     let url = {
         let cfg = state.config.lock().unwrap();
         workbench_url(&cfg)
     };
-    let tooltip = match (&snapshot.state, &snapshot.last_error) {
-        (ServiceRunState::Stopped, Some(err)) => format!("FRIDAY · {status_text}（{err}）"),
-        (ServiceRunState::RunningManaged | ServiceRunState::RunningExternal, _) => {
-            format!("FRIDAY · {status_text} · {url}")
-        }
-        _ => format!("FRIDAY · {status_text}"),
-    };
+    let tooltip = format_tray_tooltip(snapshot, &status_text, &url);
     let _ = controls.tray.set_tooltip(Some(&tooltip));
 
     match snapshot.state {
@@ -361,7 +344,7 @@ pub fn refresh_tray_ui(app: &AppHandle<Wry>, snapshot: &ServiceSnapshot, anim_ph
     }
 }
 
-pub fn sync_snapshot_and_tray(app: &AppHandle<Wry>, anim_phase: bool) -> ServiceSnapshot {
+pub fn sync_snapshot_and_tray(app: &AppHandle<Wry>) -> ServiceSnapshot {
     let state = app.state::<AppState>();
     let cfg = state.config.lock().unwrap().clone();
     let snapshot = {
@@ -369,7 +352,7 @@ pub fn sync_snapshot_and_tray(app: &AppHandle<Wry>, anim_phase: bool) -> Service
         server.probe_snapshot(&cfg)
     };
     *state.last_snapshot.lock().unwrap() = snapshot.clone();
-    refresh_tray_ui(app, &snapshot, anim_phase);
+    refresh_tray_ui(app, &snapshot);
     snapshot
 }
 
@@ -465,10 +448,10 @@ pub fn start_managed_service(app: &AppHandle<Wry>, open_browser_on_ready: bool) 
     let state = app.state::<AppState>();
     let cfg = state.config.lock().unwrap().clone();
 
-    if cfg.workspace_dir.as_deref().unwrap_or("").trim().is_empty() {
-        if prompt_and_set_workspace(app, true).is_none() {
-            return;
-        }
+    if cfg.workspace_dir.as_deref().unwrap_or("").trim().is_empty()
+        && prompt_and_set_workspace(app, true).is_none()
+    {
+        return;
     }
 
     let cfg = state.config.lock().unwrap().clone();
@@ -483,12 +466,12 @@ pub fn start_managed_service(app: &AppHandle<Wry>, open_browser_on_ready: bool) 
 
     match start_result {
         Ok(ServiceRunState::Starting) => {
-            sync_snapshot_and_tray(app, true);
+            sync_snapshot_and_tray(app);
             let wait_res = {
                 let mut server = state.server.lock().unwrap();
                 server.wait_until_ready(cfg.port, Duration::from_secs(20))
             };
-            sync_snapshot_and_tray(app, false);
+            sync_snapshot_and_tray(app);
             match wait_res {
                 Ok(()) => {
                     append_app_log(&format!("Server ready at {}", workbench_url(&cfg)));
@@ -503,23 +486,23 @@ pub fn start_managed_service(app: &AppHandle<Wry>, open_browser_on_ready: bool) 
             }
         }
         Ok(ServiceRunState::RunningManaged) | Ok(ServiceRunState::RunningExternal) => {
-            sync_snapshot_and_tray(app, false);
+            sync_snapshot_and_tray(app);
             if open_browser_on_ready && !crate::config::should_skip_browser_open() {
                 open_workbench_in_browser(app);
             }
         }
         Ok(ServiceRunState::Stopped) => {
-            sync_snapshot_and_tray(app, false);
+            sync_snapshot_and_tray(app);
         }
         Err(err) => {
-            sync_snapshot_and_tray(app, false);
+            sync_snapshot_and_tray(app);
             show_error_dialog(app, "无法启动服务", &err);
         }
     }
 }
 
 fn confirm_if_active_sessions(app: &AppHandle<Wry>, action_label: &str) -> bool {
-    let snapshot = sync_snapshot_and_tray(app, false);
+    let snapshot = sync_snapshot_and_tray(app);
     if snapshot.active_sessions == 0 {
         return true;
     }
@@ -540,7 +523,7 @@ fn confirm_if_active_sessions(app: &AppHandle<Wry>, action_label: &str) -> bool 
 fn handle_menu_action(app: &AppHandle<Wry>, id: &str) {
     match id {
         MENU_OPEN_WORKBENCH => {
-            let snapshot = sync_snapshot_and_tray(app, false);
+            let snapshot = sync_snapshot_and_tray(app);
             if !snapshot.is_running() && snapshot.state != ServiceRunState::Starting {
                 start_managed_service(app, true);
             } else {
@@ -555,7 +538,7 @@ fn handle_menu_action(app: &AppHandle<Wry>, id: &str) {
                     return;
                 }
                 state.server.lock().unwrap().stop();
-                sync_snapshot_and_tray(app, false);
+                sync_snapshot_and_tray(app);
             } else {
                 start_managed_service(app, false);
             }
@@ -566,7 +549,7 @@ fn handle_menu_action(app: &AppHandle<Wry>, id: &str) {
             }
             let state = app.state::<AppState>();
             state.server.lock().unwrap().stop();
-            sync_snapshot_and_tray(app, false);
+            sync_snapshot_and_tray(app);
             start_managed_service(app, false);
         }
         MENU_SWITCH_WORKSPACE => {
@@ -858,7 +841,7 @@ fn show_error_dialog(app: &AppHandle<Wry>, title: &str, message: &str) {
     }
     app.dialog()
         .message(message)
-        .title(&format!("FRIDAY · {title}"))
+        .title(format!("FRIDAY · {title}"))
         .kind(MessageDialogKind::Error)
         .buttons(MessageDialogButtons::Ok)
         .blocking_show();
@@ -953,5 +936,102 @@ mod tests {
             }
             other => panic!("expected Commit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tray_visual_is_strictly_static_for_running_busy_starting_and_stopped() {
+        let make_snapshot = |state: ServiceRunState, active_sessions: usize| ServiceSnapshot {
+            state,
+            port: 3001,
+            active_sessions,
+            last_error: None,
+        };
+
+        assert_eq!(
+            resolve_tray_visual(&make_snapshot(ServiceRunState::Stopped, 0)),
+            TrayIconVisual::Stopped
+        );
+        assert_eq!(
+            resolve_tray_visual(&make_snapshot(ServiceRunState::Starting, 0)),
+            TrayIconVisual::Stopped
+        );
+        assert_eq!(
+            resolve_tray_visual(&make_snapshot(ServiceRunState::RunningManaged, 0)),
+            TrayIconVisual::Running
+        );
+        assert_eq!(
+            resolve_tray_visual(&make_snapshot(ServiceRunState::RunningManaged, 3)),
+            TrayIconVisual::Running
+        );
+        assert_eq!(
+            resolve_tray_visual(&make_snapshot(ServiceRunState::RunningExternal, 2)),
+            TrayIconVisual::Running
+        );
+    }
+
+    #[test]
+    fn tray_icon_set_loads_all_static_light_and_dark_icons() {
+        let icons = TrayIconSet::load().expect("static tray icons should decode");
+        for theme in [SystemTheme::Dark, SystemTheme::Light] {
+            for visual in [TrayIconVisual::Running, TrayIconVisual::Stopped] {
+                let img = icons.get(theme, visual);
+                assert!(img.width() > 0 && img.height() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn tray_status_text_and_tooltip_preserve_running_stopped_and_session_info() {
+        let stopped_err = ServiceSnapshot {
+            state: ServiceRunState::Stopped,
+            port: 3001,
+            active_sessions: 0,
+            last_error: Some("port busy".to_string()),
+        };
+        let stopped_text = format_tray_status_text(&stopped_err);
+        assert_eq!(stopped_text, "○ 已停止");
+        assert_eq!(
+            format_tray_tooltip(&stopped_err, &stopped_text, "http://127.0.0.1:3001"),
+            "FRIDAY · ○ 已停止（port busy）"
+        );
+
+        let starting = ServiceSnapshot {
+            state: ServiceRunState::Starting,
+            port: 3001,
+            active_sessions: 0,
+            last_error: None,
+        };
+        let starting_text = format_tray_status_text(&starting);
+        assert_eq!(starting_text, "◐ 启动中 · :3001…");
+        assert_eq!(
+            format_tray_tooltip(&starting, &starting_text, "http://127.0.0.1:3001"),
+            "FRIDAY · ◐ 启动中 · :3001…"
+        );
+
+        let running_managed = ServiceSnapshot {
+            state: ServiceRunState::RunningManaged,
+            port: 3001,
+            active_sessions: 4,
+            last_error: None,
+        };
+        let managed_text = format_tray_status_text(&running_managed);
+        assert_eq!(managed_text, "● 运行中 · :3001（4 个活跃会话）");
+        assert_eq!(
+            format_tray_tooltip(&running_managed, &managed_text, "http://127.0.0.1:3001"),
+            "FRIDAY · ● 运行中 · :3001（4 个活跃会话） · http://127.0.0.1:3001"
+        );
+
+        let running_external = ServiceSnapshot {
+            state: ServiceRunState::RunningExternal,
+            port: 3001,
+            active_sessions: 2,
+            last_error: None,
+        };
+        let external_text = format_tray_status_text(&running_external);
+        assert_eq!(external_text, "● 运行中 · :3001（2 个活跃会话 · 外部托管）");
+        assert_eq!(
+            format_tray_tooltip(&running_external, &external_text, "http://127.0.0.1:3001"),
+            "FRIDAY · ● 运行中 · :3001（2 个活跃会话 · 外部托管） · http://127.0.0.1:3001"
+        );
     }
 }

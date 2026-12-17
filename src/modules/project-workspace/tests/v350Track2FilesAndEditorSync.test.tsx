@@ -37,6 +37,8 @@ type FakeWsInstance = {
 
 const mocks = vi.hoisted(() => ({
   sockets: [] as FakeWsInstance[],
+  selected: 'local',
+  online: true,
   fetchMock: vi.fn(),
   viewerProps: null as null | Record<string, unknown>,
 }));
@@ -52,14 +54,15 @@ vi.mock('@/shared/api', () => ({
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
     selfPeerId: 'local',
-    activeNodeId: 'local',
+    activeNodeId: mocks.selected,
+    setActiveNodeId: (id: string) => { mocks.selected = id; },
     nodes: [
       { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
-      { id: 'node-linux', name: '小新 Linux', displayName: '小新 Linux', status: 'online', isLocal: false },
+      { id: 'node-linux', name: '小新 Linux', displayName: '小新 Linux', status: mocks.online ? 'online' : 'offline', isLocal: false },
     ],
     onlineNodes: [
       { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
-      { id: 'node-linux', name: '小新 Linux', displayName: '小新 Linux', status: 'online', isLocal: false },
+      { id: 'node-linux', name: '小新 Linux', displayName: '小新 Linux', status: mocks.online ? 'online' : 'offline', isLocal: false },
     ],
     getNodeLabel: (nid?: string | null) => (nid === 'node-linux' ? '小新 Linux' : 'MacBook'),
   }),
@@ -133,6 +136,8 @@ describe('FRIDAY v3.5.0 Track 2 (Files rail, remote single-file watch, Files nav
     setCurrentSelfPeerId('local');
     __resetFilesWorkspaceNavForTests();
     __resetNodeFileTreeWatchPoolsForTests();
+    mocks.selected = 'local';
+    mocks.online = true;
     mocks.sockets.length = 0;
     mocks.fetchMock.mockReset();
     mocks.viewerProps = null;
@@ -253,6 +258,36 @@ describe('FRIDAY v3.5.0 Track 2 (Files rail, remote single-file watch, Files nav
     } finally {
       window.removeEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, onActiveChanged);
     }
+  });
+
+  test('global machine changes keep isolated windows and late editor events cannot navigate or fall back locally', () => {
+    const view = render(<FilesWorkspaceView />);
+    const select = (node: string) => {
+      mocks.selected = node;
+      view.rerender(<FilesWorkspaceView onReturnToSource={vi.fn()} />);
+    };
+    const open = (nodeId: string) => act(() => requestOpenWorkspaceFile({ nodeId, filePath: '/same.md' }));
+    open('local');
+    const original = screen.getByTestId('files-workspace-view');
+    const late = mocks.viewerProps?.onEditorFileChanged as (file: string, id: string) => void;
+    select('node-linux');
+    expect(screen.queryByTestId('files-workspace-view')).toBeNull();
+    mocks.online = false;
+    select('node-linux');
+    open('node-linux');
+    expect(screen.getByText('小新 Linux 已离线')).toBeTruthy();
+    expect(screen.getAllByTestId('mock-readonly-viewer')).toHaveLength(1);
+    mocks.online = true;
+    select('node-linux');
+    open('node-linux');
+    act(() => late('/local-only.md', 'local'));
+    expect(mocks.selected).toBe('node-linux');
+    expect(screen.getByTestId('files-workspace-view').dataset.filePath).toBe('/same.md');
+    select('local');
+    expect(screen.getByTestId('files-workspace-view')).toBe(original);
+    expect(original.dataset.filePath).toBe('/local-only.md');
+    act(() => { open('node-linux'); open('local'); });
+    expect(mocks.selected).toBe('local');
   });
 
   test('SidebarActivityRail mode helpers resolve files mode cleanly when expanded or collapsed', () => {

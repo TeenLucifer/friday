@@ -15,11 +15,10 @@ function redactSecrets(text: string): string {
 function readFallbackDispatchToken(env: NodeJS.ProcessEnv): string {
   const fromEnv = env.FRIDAY_DISPATCH_TOKEN?.trim();
   if (fromEnv) return fromEnv;
-  const customPath = env.FRIDAY_DISPATCH_TOKEN_PATH?.trim() || env.CLOUDCLI_DISPATCH_TOKEN_PATH?.trim();
+  const customPath = env.FRIDAY_DISPATCH_TOKEN_PATH?.trim();
   const dataDir =
     env.FRIDAY_DATA_DIR?.trim()
-    || env.CLOUDCLI_DATA_DIR?.trim()
-    || path.join(os.homedir(), '.cloudcli');
+    || path.join(os.homedir(), '.friday');
   const tokenPath = customPath || path.join(dataDir, 'local-dispatch-token');
   try {
     if (fs.existsSync(tokenPath)) {

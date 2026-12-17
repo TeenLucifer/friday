@@ -576,6 +576,29 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST v3.0.0 multi-channel 
       assert.equal(hideRes.status, 200);
       assert.equal(env.groupRepo.getChannelById(dmOffline.channel.id)?.hidden, true);
 
+      // The default list excludes hidden rows, but browser snapshots retain them for search.
+      const setMainHidden = (hidden: boolean) => fetch(server.baseUrl + '/api/group/channels/group/hidden', {
+        method: 'PATCH', headers, body: JSON.stringify({ hidden }),
+      });
+      const readChannels = async (suffix = '') => {
+        const response = await fetch(server.baseUrl + '/api/group/channels' + suffix, { headers });
+        assert.equal(response.status, 200);
+        return await response.json() as { channels: { id: string; hidden?: boolean }[]; totalUnreadCount: number };
+      };
+      assert.equal((await setMainHidden(true)).status, 200);
+      const visibleOnly = await readChannels();
+      assert.ok(!visibleOnly.channels.some(ch => ch.id === MAIN_GROUP_CHANNEL_ID));
+      const browserList = await readChannels('?includeHidden=1');
+      assert.equal(browserList.channels.find(ch => ch.id === MAIN_GROUP_CHANNEL_ID)?.hidden, true);
+      assert.equal(browserList.totalUnreadCount, visibleOnly.totalUnreadCount);
+      const otherClient = createFakeWs();
+      groupService.handleWebSocketConnection(otherClient);
+      const initial = otherClient.sent[0].channels as typeof browserList.channels;
+      assert.equal(initial.find(ch => ch.id === MAIN_GROUP_CHANNEL_ID)?.hidden, true);
+      assert.equal((await setMainHidden(false)).status, 200);
+      assert.equal((await readChannels()).channels.find(ch => ch.id === MAIN_GROUP_CHANNEL_ID)?.hidden, false);
+      otherClient.close();
+
       // 7. PATCH /api/group/channels/group/avatar updates & resets main group custom avatar
       const avatarRes = await fetch(`${server.baseUrl}/api/group/channels/group/avatar`, {
         method: 'PATCH',

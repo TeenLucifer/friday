@@ -11,7 +11,7 @@ import type {
   UpdateTaskInput,
 } from '@/modules/tasks/tasks.service.js';
 import type { GroupChannelSummary, LLMProvider, TaskCloseMode } from '@/shared/types.js';
-import { AppError, asyncHandler } from '@/shared/utils.js';
+import { AppError, asyncHandler, readBody } from '@/shared/utils.js';
 
 export type ProjectGroupChannelMemberPayload = {
   agentId: string;
@@ -62,12 +62,6 @@ function readMemberBindings(raw: unknown): TaskMemberBindingInput[] | undefined 
     }
   }
   return results;
-}
-
-function readBody(request: Request): Record<string, unknown> {
-  return typeof request.body === 'object' && request.body !== null
-    ? (request.body as Record<string, unknown>)
-    : {};
 }
 
 function parsePositiveIntParam(raw: unknown, code: string, label: string): number {

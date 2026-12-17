@@ -1346,7 +1346,6 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-shell-bound-cwd-'));
     const agentDir = path.join(tmpRoot, 'agents', 'mew-qa-a');
     const workbenchRoot = path.join(tmpRoot, 'workbench');
-    const deletedDir = path.join(tmpRoot, 'moved-away-repo');
     fs.mkdirSync(agentDir, { recursive: true });
     fs.mkdirSync(workbenchRoot, { recursive: true });
 
@@ -1360,16 +1359,20 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       provider: 'codex',
       sessionId: boundSid,
       workspaceDir: agentDir,
-      launchCwd: agentDir,
+      launchCwd: workbenchRoot,
       isCoordinator: false,
     };
 
+    const commands: string[] = [];
     const deps: ShellWebSocketDependencies = {
-      resolveProviderSessionId: (sid) => sid,
+      resolveProviderSessionId: () => 'wrong-indexed-session',
+      resolveAgentForShell: ({ sessionIds }) => sessionIds.includes(boundSid) ? agent : null,
       resolveCodexCommandLine: () => ['codex'],
       getLocalNodeId: () => 'node-local-qa',
       getAgentById: (id) => (id === agent.id ? agent : null),
-      spawnPty: (() => {
+      spawnPty: ((_shell, args, options) => {
+        assert.equal(options?.cwd, agentDir);
+        commands.push(Array.isArray(args) ? args.join(' ') : String(args));
         const proc = createFakePty();
         spawned.push(proc);
         return proc as never;
@@ -1384,13 +1387,21 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
           agentId: 'mew-qa-a',
           provider: 'codex',
           sessionId: boundSid,
-          cwd: agentDir,
+          cwd: workbenchRoot,
           prompt: 'hello bound',
           skipPendingHandoff: true,
         },
         deps,
       );
       assert.equal(liveDispatch.status, 'created');
+      assert.equal(liveDispatch.cwd, agentDir);
+      assert.ok(commands[0].includes(`resume "${boundSid}" -C '${agentDir}'`));
+      const staleDispatch = { taskId: 'proj-mew', agentId: agent.id, provider: 'codex' as const,
+        sessionId: 'stale-id', prompt: 'stale', cwd: workbenchRoot };
+      assert.throws(() => dispatchManagedPtySession(staleDispatch, deps), /会话已变更/);
+      assert.throws(() => dispatchManagedPtySession(staleDispatch, {
+        ...deps, getLocalNodeId: () => 'other-node',
+      }), /本机人员/);
       assert.equal(spawned.length, 1);
       spawned[0].emitData('LIVE_BOUND_MARKER\r\n');
 
@@ -1412,7 +1423,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
       const replayHome = wsHome.parsedFrames().find((f) => f.type === 'replay');
       assert.ok(replayHome && String(replayHome.data).includes('LIVE_BOUND_MARKER'));
 
-      // 2. After live PTY exits, opening with moved/deleted projectPath + matching authoritative sessionId falls back to verifiedAgent.launchCwd/workspaceDir
+      // 2. After live PTY exits, opening with stale but valid projectPath + matching authoritative sessionId uses the session owner even without an explicit agent ID
       spawned[0].emitExit(0);
       const wsMoved = createFakeSocket();
       handleShellConnection(wsMoved as unknown as WebSocket, deps);
@@ -1420,14 +1431,14 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
         'message',
         JSON.stringify({
           type: 'init',
-          agentId: 'mew-qa-a',
           provider: 'codex',
-          projectPath: deletedDir,
+          projectPath: workbenchRoot,
           sessionId: boundSid,
           hasSession: true,
         }),
       );
-      assert.equal(spawned.length, 2, 'Cold resume with stale projectPath + verified sessionId must fall back to agent launchCwd/workspaceDir');
+      assert.equal(spawned.length, 2, 'Cold resume with stale projectPath + verified sessionId must use the personal workspace');
+      assert.ok(commands[1].includes(`resume "${boundSid}" -C '${agentDir}'`));
       assert.ok(!wsMoved.parsedFrames().some((f) => f.type === 'error'));
 
       // 3. Unbound cold start with wrong projectPath is STILL rejected with cwd_mismatch
@@ -1468,6 +1479,8 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
         }),
       );
       assert.equal(spawned.length, 3);
+      assert.ok(commands[2].includes(" -C '" + agentDir + "'"));
+      assert.ok(!commands[2].includes(' resume '));
       const bootingPty = spawned[2];
       const reuseBoot = dispatchManagedPtySession(
         {

@@ -501,7 +501,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
 
     const scoreChannel = (ch: GroupChannelSummary, canonicalKey: string): number => {
-      let score = 0;
+      let score = ch.hidden ? -2_000 : 0;
       if (ch.id === canonicalKey) score += 1_000;
       if (ch.lastMessageSortKey) score += 100;
       return score;
@@ -1009,16 +1009,72 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return total;
   };
 
+  const OWNER_DEFAULT_AVATAR_POKEMON_ID = 493;
+
+  const resolveNotificationSenderAvatarPokemonId = (
+    message: GroupMessageRecord,
+    channel: GroupChannelRecord | null,
+  ): number | null => {
+    if (message.senderType === 'user' || message.senderType === 'system') {
+      return null;
+    }
+    const lookup = buildAgentMetaIndex();
+    const isOwnerSender =
+      message.senderType === 'owner'
+      || message.taskId === OWNER_TASK_ID
+      || isCoordinatorAgentId(message.agentId);
+    const directMeta = resolveAgentMeta(
+      lookup,
+      message.nodeId,
+      message.agentId ?? (isOwnerSender ? OWNER_TASK_ID : message.taskId),
+      message.sessionId,
+    );
+    const ownerFallbackMeta =
+      !directMeta && isOwnerSender
+        ? resolveAgentMeta(lookup, message.nodeId, OWNER_TASK_ID, message.sessionId)
+        : null;
+    const authoritative = directMeta?.avatarPokemonId ?? ownerFallbackMeta?.avatarPokemonId ?? null;
+    if (authoritative !== null) {
+      return authoritative;
+    }
+    const msgAvatar = normalizeValidPokemonId(message.avatarPokemonId);
+    if (msgAvatar !== null) {
+      return msgAvatar;
+    }
+    if (channel?.participants?.length) {
+      const cleanAgent = message.agentId?.trim() || null;
+      const cleanTask = message.taskId?.trim() || null;
+      const cleanSession = message.sessionId?.trim().toLowerCase() || null;
+      const matchedParticipant = channel.participants.find((p) => {
+        if (p.kind === 'user') return false;
+        if (p.nodeId && message.nodeId && p.nodeId !== message.nodeId) return false;
+        if (cleanAgent && p.agentId?.trim() === cleanAgent) return true;
+        if (cleanSession && p.sessionId?.trim().toLowerCase() === cleanSession) return true;
+        if (cleanTask && p.taskId?.trim() === cleanTask) return true;
+        return false;
+      });
+      const participantAvatar = normalizeValidPokemonId(matchedParticipant?.avatarPokemonId);
+      if (participantAvatar !== null) {
+        return participantAvatar;
+      }
+    }
+    return isOwnerSender ? OWNER_DEFAULT_AVATAR_POKEMON_ID : null;
+  };
+
   const dispatchNotificationIfNeeded = (message: GroupMessageRecord): GroupNotificationEvent | null => {
     const reason = evaluateUserNotificationReason(message);
     if (!reason) return null;
-    const { title, body } = buildNotificationCopy(message);
+    const channel = repository.getChannelById(message.channelId);
+    const channelTitle = channel?.title?.trim() || null;
+    const senderAvatarPokemonId = resolveNotificationSenderAvatarPokemonId(message, channel);
+    const { title, body } = buildNotificationCopy(message, { channelTitle });
     const target: 'browser' | 'desktop' = hasVisibleWebSocketClient() ? 'browser' : 'desktop';
     const event: GroupNotificationEvent = {
       id: `notif-${message.msgUid}`,
       msgUid: message.msgUid,
       sortKey: message.sortKey,
       channelId: message.channelId,
+      channelTitle,
       title,
       body,
       reason,
@@ -1032,6 +1088,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       nodeName: message.nodeName,
       senderType: message.senderType,
       senderName: message.senderName,
+      senderAvatarPokemonId,
       createdAt: message.createdAt,
     };
 
@@ -1666,12 +1723,12 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return { channel: summary, totalUnreadCount };
   };
 
-  const listChannels = (): { channels: GroupChannelSummary[]; totalUnreadCount: number } => {
+  const listChannels = (options?: { includeHidden?: boolean }): { channels: GroupChannelSummary[]; totalUnreadCount: number } => {
     const lookup = buildAgentMetaIndex();
     const allowedPeerIds = getAllowedPeerIds();
     const rawSummaries = repository.listChannelsWithSummaries(USER_GLOBAL_ID, {
       allowedPeerIds,
-      includeHidden: false,
+      includeHidden: options?.includeHidden === true,
     });
     const hydrated = rawSummaries
       .filter((ch) => isChannelAllowedForPeerSet(ch, allowedPeerIds))
@@ -2747,7 +2804,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const socket = ws as GroupWebSocketLike;
     wsClients.set(socket, { visibility: 'visible' });
 
-    const listed = listChannels();
+    // The browser needs hidden rows for search after reconnect. Unread counts still exclude them.
+    const listed = listChannels({ includeHidden: true });
     try {
       socket.send(
         JSON.stringify({

@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
@@ -16,10 +17,14 @@ use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::config::{append_app_log, dispatch_token_path, workbench_url, DesktopConfig};
+use crate::config::{append_app_log, config_dir, dispatch_token_path, workbench_url, DesktopConfig};
 use crate::tray::AppState;
 
 const FOCUS_CLIENT_TIMEOUT: Duration = Duration::from_millis(800);
+const AVATAR_FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const TEST_NOTIFICATION_POKEMON_ID: u32 = 493;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationClickTarget {
@@ -386,6 +391,224 @@ pub fn handle_notification_click(app: &AppHandle<Wry>, url: &str) {
     }
 }
 
+/// Returns the local cache directory for downloaded notification Pokémon avatars
+/// (`~/.friday/cache/notif-avatars`, respecting `FRIDAY_DATA_DIR` / `HOME`).
+pub fn notif_avatar_cache_dir() -> PathBuf {
+    config_dir().join("cache").join("notif-avatars")
+}
+
+fn is_valid_png_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 24 && bytes.starts_with(&PNG_MAGIC)
+}
+
+fn is_valid_png_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 24 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && header == PNG_MAGIC
+}
+
+/// Builds candidate local filesystem paths for a Pokémon avatar sprite across dev mode,
+/// bundled `.app` resources (`runtime/app/dist/...`, `runtime/public/...`), and workspace checkouts.
+pub fn build_local_pokemon_avatar_candidates(
+    pokemon_id: u32,
+    resource_dir: &Path,
+    cfg: &DesktopConfig,
+) -> Vec<PathBuf> {
+    let filename = format!("{pokemon_id}.png");
+    let mut candidates = Vec::new();
+
+    if let Some(dev_dir) = cfg
+        .dev_source_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let dev_root = PathBuf::from(dev_dir);
+        candidates.push(dev_root.join("public").join("avatars").join("pokemon").join(&filename));
+        candidates.push(dev_root.join("dist").join("avatars").join("pokemon").join(&filename));
+    }
+
+    candidates.push(
+        resource_dir
+            .join("runtime")
+            .join("app")
+            .join("dist")
+            .join("avatars")
+            .join("pokemon")
+            .join(&filename),
+    );
+    candidates.push(
+        resource_dir
+            .join("runtime")
+            .join("app")
+            .join("public")
+            .join("avatars")
+            .join("pokemon")
+            .join(&filename),
+    );
+    candidates.push(
+        resource_dir
+            .join("runtime")
+            .join("public")
+            .join("avatars")
+            .join("pokemon")
+            .join(&filename),
+    );
+    candidates.push(
+        resource_dir
+            .join("public")
+            .join("avatars")
+            .join("pokemon")
+            .join(&filename),
+    );
+
+    if let Some(ws_dir) = cfg
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(
+            PathBuf::from(ws_dir)
+                .join("friday")
+                .join("public")
+                .join("avatars")
+                .join("pokemon")
+                .join(&filename),
+        );
+    }
+
+    candidates
+}
+
+fn fetch_pokemon_avatar_to_cache(
+    pokemon_id: u32,
+    port: u16,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    if port == 0 {
+        return None;
+    }
+    let url = format!("http://127.0.0.1:{port}/avatars/pokemon/{pokemon_id}.png");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(AVATAR_FETCH_TIMEOUT)
+        .timeout_read(AVATAR_FETCH_TIMEOUT)
+        .timeout(AVATAR_FETCH_TIMEOUT)
+        .build();
+
+    let resp = match agent.get(&url).call() {
+        Ok(r) if r.status() == 200 => r,
+        Ok(r) => {
+            append_app_log(&format!(
+                "Notification avatar fetch returned HTTP {} for id={pokemon_id} ({url})",
+                r.status()
+            ));
+            return None;
+        }
+        Err(err) => {
+            append_app_log(&format!(
+                "Notification avatar fetch failed for id={pokemon_id} (degrading to no avatar): {err}"
+            ));
+            return None;
+        }
+    };
+
+    let mut bytes = Vec::new();
+    if let Err(err) = resp.into_reader().take(MAX_AVATAR_BYTES).read_to_end(&mut bytes) {
+        append_app_log(&format!(
+            "Notification avatar read failed for id={pokemon_id}: {err}"
+        ));
+        return None;
+    }
+
+    if !is_valid_png_bytes(&bytes) {
+        append_app_log(&format!(
+            "Notification avatar response for id={pokemon_id} is not a valid PNG ({} bytes)",
+            bytes.len()
+        ));
+        return None;
+    }
+
+    if let Err(err) = fs::create_dir_all(cache_dir) {
+        append_app_log(&format!(
+            "Failed to create notification avatar cache dir {}: {err}",
+            cache_dir.display()
+        ));
+        return None;
+    }
+
+    let final_path = cache_dir.join(format!("{pokemon_id}.png"));
+    let tmp_path = cache_dir.join(format!(
+        ".{pokemon_id}.{}.tmp",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    if let Err(err) = fs::write(&tmp_path, &bytes) {
+        append_app_log(&format!(
+            "Failed to write notification avatar cache temp file {}: {err}",
+            tmp_path.display()
+        ));
+        return None;
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        if is_valid_png_file(&final_path) {
+            return Some(final_path);
+        }
+        append_app_log(&format!(
+            "Failed to finalize notification avatar cache {}: {err}",
+            final_path.display()
+        ));
+        return None;
+    }
+
+    Some(final_path)
+}
+
+/// Resolves a local PNG path for `pokemon_id`:
+/// 1. Local dev/bundled `public/avatars/pokemon/{id}.png` & `runtime/.../avatars/pokemon/{id}.png`;
+/// 2. Existing cached file in `cache_dir/{id}.png`;
+/// 3. Short-timeout (1.5s) HTTP fallback from `http://127.0.0.1:{port}/avatars/pokemon/{id}.png`
+///    written atomically into `cache_dir/{id}.png`.
+pub fn resolve_pokemon_avatar_path_with_cache(
+    pokemon_id: u32,
+    resource_dir: &Path,
+    cfg: &DesktopConfig,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    if pokemon_id == 0 || pokemon_id > 100_000 {
+        return None;
+    }
+
+    for candidate in build_local_pokemon_avatar_candidates(pokemon_id, resource_dir, cfg) {
+        if is_valid_png_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    let cached_path = cache_dir.join(format!("{pokemon_id}.png"));
+    if is_valid_png_file(&cached_path) {
+        return Some(cached_path);
+    }
+
+    fetch_pokemon_avatar_to_cache(pokemon_id, cfg.port, cache_dir)
+}
+
+pub fn resolve_pokemon_avatar_path(
+    pokemon_id: u32,
+    resource_dir: &Path,
+    cfg: &DesktopConfig,
+) -> Option<PathBuf> {
+    resolve_pokemon_avatar_path_with_cache(pokemon_id, resource_dir, cfg, &notif_avatar_cache_dir())
+}
+
 #[cfg(target_os = "macos")]
 mod mac_native {
     use super::*;
@@ -400,6 +623,14 @@ mod mac_native {
             title: *const c_char,
             body: *const c_char,
             url: *const c_char,
+            avatar_path: *const c_char,
+            sender_name: *const c_char,
+            conversation_id: *const c_char,
+        ) -> c_int;
+        #[cfg(test)]
+        fn friday_mac_render_avatar_png(
+            src_path: *const c_char,
+            dst_path: *const c_char,
         ) -> c_int;
     }
 
@@ -438,13 +669,33 @@ mod mac_native {
         append_app_log(&format!("macOS native notification init returned code={rc}"));
     }
 
-    pub fn send(id: &str, title: &str, body: &str, target_url: &str) -> Result<(), String> {
+    pub fn send(
+        id: &str,
+        title: &str,
+        body: &str,
+        target_url: &str,
+        avatar_path: Option<&Path>,
+        sender_name: Option<&str>,
+        conversation_id: Option<&str>,
+    ) -> Result<(), String> {
         let c_id = CString::new(id).map_err(|e| format!("Invalid notification id: {e}"))?;
         let c_title =
             CString::new(title).map_err(|e| format!("Invalid notification title: {e}"))?;
         let c_body = CString::new(body).map_err(|e| format!("Invalid notification body: {e}"))?;
         let c_url =
             CString::new(target_url).map_err(|e| format!("Invalid notification url: {e}"))?;
+        let c_avatar = avatar_path
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CString::new(s).ok());
+        let c_sender = sender_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CString::new(s).ok());
+        let c_conv = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CString::new(s).ok());
 
         let rc = unsafe {
             friday_mac_notifications_send(
@@ -452,6 +703,9 @@ mod mac_native {
                 c_title.as_ptr(),
                 c_body.as_ptr(),
                 c_url.as_ptr(),
+                c_avatar.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_sender.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_conv.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             )
         };
         match rc {
@@ -464,6 +718,13 @@ mod mac_native {
     #[cfg(test)]
     pub fn raw_init_for_test() -> c_int {
         unsafe { friday_mac_notifications_init(on_objc_log, on_objc_click) }
+    }
+
+    #[cfg(test)]
+    pub fn render_avatar_png_for_test(src: &Path, dst: &Path) -> c_int {
+        let c_src = CString::new(src.to_str().unwrap_or("")).expect("valid src path");
+        let c_dst = CString::new(dst.to_str().unwrap_or("")).expect("valid dst path");
+        unsafe { friday_mac_render_avatar_png(c_src.as_ptr(), c_dst.as_ptr()) }
     }
 }
 
@@ -480,25 +741,39 @@ pub fn init_native_notifications(app: &AppHandle<Wry>) {
     }
 }
 
+pub struct NativeNotificationPayload<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub target_url: &'a str,
+    pub avatar_path: Option<&'a Path>,
+    pub sender_name: Option<&'a str>,
+    pub conversation_id: Option<&'a str>,
+}
+
 pub fn dispatch_native_notification(
     app: &AppHandle<Wry>,
-    id: &str,
-    title: &str,
-    body: &str,
-    target_url: &str,
+    payload: &NativeNotificationPayload<'_>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let _ = app;
-        mac_native::send(id, title, body, target_url)
+        mac_native::send(
+            payload.id,
+            payload.title,
+            payload.body,
+            payload.target_url,
+            payload.avatar_path,
+            payload.sender_name,
+            payload.conversation_id,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (id, target_url);
         app.notification()
             .builder()
-            .title(title)
-            .body(body)
+            .title(payload.title)
+            .body(payload.body)
             .show()
             .map_err(|e| e.to_string())
     }
@@ -509,17 +784,18 @@ pub fn build_test_notification_url(cfg: &DesktopConfig) -> String {
 }
 
 /// Sends an immediate test notification triggered from the tray menu so users can verify
-/// OS banner presentation and click-through navigation to the group chat.
+/// OS banner presentation (Plan C minimal copy + Pokémon avatar) and click-through navigation.
 pub fn send_test_notification(app: &AppHandle<Wry>) {
-    let cfg = {
+    let (cfg, resource_dir) = {
         let state = app.state::<AppState>();
         let guard = state.config.lock().unwrap();
-        guard.clone()
+        (guard.clone(), state.resource_dir.clone())
     };
     let id = format!("friday-test-{}", Utc::now().timestamp_millis());
-    let title = "FRIDAY · 测试通知";
-    let body = "这是一条来自 FRIDAY 的测试通知，点击横幅将直达工作群。";
+    let title = "阿尔宙斯";
+    let body = "发来一条测试提醒";
     let target_url = build_test_notification_url(&cfg);
+    let avatar_path = resolve_pokemon_avatar_path(TEST_NOTIFICATION_POKEMON_ID, &resource_dir, &cfg);
 
     {
         let state = app.state::<AppState>();
@@ -528,15 +804,28 @@ pub fn send_test_notification(app: &AppHandle<Wry>) {
 
     if cfg.mute_notifications {
         append_app_log(&format!(
-            "Sending manual test notification id={id} (note: muteNotifications=true, manual test bypasses mute) url={target_url}"
+            "Sending manual test notification id={id} (note: muteNotifications=true, manual test bypasses mute) pokemonId={TEST_NOTIFICATION_POKEMON_ID} avatar={:?} url={target_url}",
+            avatar_path
         ));
     } else {
         append_app_log(&format!(
-            "Sending manual test notification id={id} url={target_url}"
+            "Sending manual test notification id={id} pokemonId={TEST_NOTIFICATION_POKEMON_ID} avatar={:?} url={target_url}",
+            avatar_path
         ));
     }
 
-    match dispatch_native_notification(app, &id, title, body, &target_url) {
+    match dispatch_native_notification(
+        app,
+        &NativeNotificationPayload {
+            id: &id,
+            title,
+            body,
+            target_url: &target_url,
+            avatar_path: avatar_path.as_deref(),
+            sender_name: Some(title),
+            conversation_id: Some("test-notification"),
+        },
+    ) {
         Ok(()) => {
             append_app_log(&format!(
                 "Manual test notification submitted id={id} title=\"{title}\" url={target_url}"
@@ -655,6 +944,10 @@ pub struct GroupNotificationEvent {
     #[serde(default)]
     pub sender_name: Option<String>,
     #[serde(default)]
+    pub sender_avatar_pokemon_id: Option<u32>,
+    #[serde(default)]
+    pub channel_title: Option<String>,
+    #[serde(default)]
     pub created_at: Option<String>,
 }
 
@@ -668,18 +961,16 @@ pub fn parse_notification_frame(frame: &SseFrame) -> Option<GroupNotificationEve
 pub fn format_notification_title(event: &GroupNotificationEvent) -> String {
     let raw = event.title.trim();
     if raw.is_empty() {
-        return "FRIDAY · 工作群提醒".to_string();
+        "FRIDAY".to_string()
+    } else {
+        raw.to_string()
     }
-    if raw.to_ascii_uppercase().starts_with("FRIDAY") {
-        return raw.to_string();
-    }
-    format!("FRIDAY · {raw}")
 }
 
 pub fn format_notification_body(event: &GroupNotificationEvent) -> String {
     let raw = event.body.trim();
     if raw.is_empty() {
-        "工作群有需要您关注的新进展".to_string()
+        "有新消息".to_string()
     } else {
         raw.to_string()
     }
@@ -910,11 +1201,11 @@ fn handle_sse_frame(
         return;
     }
 
-    let (cfg, is_running) = {
+    let (cfg, is_running, resource_dir) = {
         let state = app.state::<AppState>();
         let cfg = state.config.lock().unwrap().clone();
         let running = state.last_snapshot.lock().unwrap().is_running();
-        (cfg, running)
+        (cfg, running, state.resource_dir.clone())
     };
 
     if !is_running {
@@ -937,16 +1228,40 @@ fn handle_sse_frame(
 
     let title = format_notification_title(&event);
     let body = format_notification_body(&event);
+    let avatar_path = event
+        .sender_avatar_pokemon_id
+        .and_then(|pokemon_id| resolve_pokemon_avatar_path(pokemon_id, &resource_dir, &cfg));
+    let sender_name = event
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let conversation_id = event
+        .channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if let Err(err) = dispatch_native_notification(app, &event.id, &title, &body, &target_url) {
+    if let Err(err) = dispatch_native_notification(
+        app,
+        &NativeNotificationPayload {
+            id: &event.id,
+            title: &title,
+            body: &body,
+            target_url: &target_url,
+            avatar_path: avatar_path.as_deref(),
+            sender_name,
+            conversation_id,
+        },
+    ) {
         append_app_log(&format!(
             "Failed to show native notification id={}: {err}",
             event.id
         ));
     } else {
         append_app_log(&format!(
-            "Submitted native notification id={} title=\"{}\" url={}",
-            event.id, title, target_url
+            "Submitted native notification id={} title=\"{}\" pokemonId={:?} avatar={:?} url={}",
+            event.id, title, event.sender_avatar_pokemon_id, avatar_path, target_url
         ));
     }
 }
@@ -997,6 +1312,27 @@ mod tests {
         assert_eq!(parsed.task_id.as_deref(), Some("friday-desktop"));
         assert_eq!(parsed.session_id.as_deref(), Some("sess-9"));
         assert_eq!(parsed.node_id.as_deref(), Some("local"));
+        assert_eq!(parsed.sender_avatar_pokemon_id, None);
+        assert_eq!(parsed.channel_title, None);
+
+        // Plan C payload with senderAvatarPokemonId & channelTitle
+        assert_eq!(parser.feed_line("event: notification\n"), None);
+        assert_eq!(
+            parser.feed_line(
+                "data: {\"id\":\"notif-c\",\"channelId\":\"project:uuid-1\",\"messageId\":99,\"title\":\"Agent 任务管理系统\",\"body\":\"代欧奇希斯 @了你\",\"senderName\":\"代欧奇希斯\",\"senderAvatarPokemonId\":386,\"channelTitle\":\"Agent 任务管理系统\"}\n"
+            ),
+            None
+        );
+        let plan_c_frame = parser.feed_line("\n").expect("plan c notification frame");
+        let parsed_c = parse_notification_frame(&plan_c_frame).expect("valid plan c JSON");
+        assert_eq!(parsed_c.title, "Agent 任务管理系统");
+        assert_eq!(parsed_c.body, "代欧奇希斯 @了你");
+        assert_eq!(parsed_c.sender_name.as_deref(), Some("代欧奇希斯"));
+        assert_eq!(parsed_c.sender_avatar_pokemon_id, Some(386));
+        assert_eq!(
+            parsed_c.channel_title.as_deref(),
+            Some("Agent 任务管理系统")
+        );
     }
 
     #[test]
@@ -1026,9 +1362,9 @@ mod tests {
             id: "1".to_string(),
             channel_id: None,
             message_id: 1,
-            title: "星期五 · 工作群提醒".to_string(),
-            body: "  请拍板方案 B  ".to_string(),
-            reason: "owner_mention".to_string(),
+            title: "  阿尔宙斯  ".to_string(),
+            body: "  发来一条私聊  ".to_string(),
+            reason: "dm".to_string(),
             target: "desktop".to_string(),
             task_id: None,
             task_title: None,
@@ -1036,29 +1372,29 @@ mod tests {
             provider: None,
             node_id: None,
             node_name: None,
-            sender_type: None,
-            sender_name: None,
+            sender_type: Some("owner".to_string()),
+            sender_name: Some("阿尔宙斯".to_string()),
+            sender_avatar_pokemon_id: Some(493),
+            channel_title: Some("阿尔宙斯".to_string()),
             created_at: None,
         };
-        assert_eq!(format_notification_title(&ev), "FRIDAY · 星期五 · 工作群提醒");
-        assert_eq!(format_notification_body(&ev), "请拍板方案 B");
+        // Plan C: never prepend "FRIDAY · "; pass trimmed title and body directly.
+        assert_eq!(format_notification_title(&ev), "阿尔宙斯");
+        assert_eq!(format_notification_body(&ev), "发来一条私聊");
 
-        let prefixed = GroupNotificationEvent {
-            title: "FRIDAY · 已有前缀".to_string(),
+        let group_ev = GroupNotificationEvent {
+            title: "Agent 任务管理系统".to_string(),
             body: "   ".to_string(),
             ..ev.clone()
         };
-        assert_eq!(format_notification_title(&prefixed), "FRIDAY · 已有前缀");
-        assert_eq!(
-            format_notification_body(&prefixed),
-            "工作群有需要您关注的新进展"
-        );
+        assert_eq!(format_notification_title(&group_ev), "Agent 任务管理系统");
+        assert_eq!(format_notification_body(&group_ev), "有新消息");
 
         let empty_title = GroupNotificationEvent {
             title: "  ".to_string(),
             ..ev
         };
-        assert_eq!(format_notification_title(&empty_title), "FRIDAY · 工作群提醒");
+        assert_eq!(format_notification_title(&empty_title), "FRIDAY");
     }
 
     #[test]
@@ -1085,6 +1421,8 @@ mod tests {
             node_name: None,
             sender_type: None,
             sender_name: None,
+            sender_avatar_pokemon_id: None,
+            channel_title: None,
             created_at: None,
         };
         assert_eq!(
@@ -1212,6 +1550,200 @@ mod tests {
         );
     }
 
+    /// Minimal valid 1x1 RGBA PNG (67 bytes) for isolated unit tests.
+    fn minimal_valid_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR length + type
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, // 8-bit RGBA + CRC
+            0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, // IDAT
+            0x78, 0x9C, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01,
+            0xE2, 0x26, 0x05, 0x9B, // IDAT CRC
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, // IEND
+            0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "friday-notif-test-{tag}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_pokemon_avatar_prefers_local_bundle_and_dev_paths() {
+        let root = make_temp_test_dir("local");
+        let dev_dir = root.join("dev");
+        let resource_dir = root.join("res");
+        let cache_dir = root.join("cache");
+
+        // 1) Bundled `runtime/app/dist/avatars/pokemon/493.png`
+        let bundled_dist = resource_dir.join("runtime/app/dist/avatars/pokemon/493.png");
+        fs::create_dir_all(bundled_dist.parent().unwrap()).unwrap();
+        fs::write(&bundled_dist, minimal_valid_png()).unwrap();
+
+        let cfg = DesktopConfig {
+            port: 0,
+            ..DesktopConfig::default()
+        };
+        assert_eq!(
+            resolve_pokemon_avatar_path_with_cache(493, &resource_dir, &cfg, &cache_dir),
+            Some(bundled_dist.clone())
+        );
+
+        // 2) Bundled `runtime/public/avatars/pokemon/386.png`
+        let bundled_pub = resource_dir.join("runtime/public/avatars/pokemon/386.png");
+        fs::create_dir_all(bundled_pub.parent().unwrap()).unwrap();
+        fs::write(&bundled_pub, minimal_valid_png()).unwrap();
+        assert_eq!(
+            resolve_pokemon_avatar_path_with_cache(386, &resource_dir, &cfg, &cache_dir),
+            Some(bundled_pub)
+        );
+
+        // 3) Dev `public/avatars/pokemon/493.png` takes priority when configured
+        let dev_png = dev_dir.join("public/avatars/pokemon/493.png");
+        fs::create_dir_all(dev_png.parent().unwrap()).unwrap();
+        fs::write(&dev_png, minimal_valid_png()).unwrap();
+        let dev_cfg = DesktopConfig {
+            port: 0,
+            dev_mode: true,
+            dev_source_dir: Some(dev_dir.to_string_lossy().into_owned()),
+            ..DesktopConfig::default()
+        };
+        assert_eq!(
+            resolve_pokemon_avatar_path_with_cache(493, &resource_dir, &dev_cfg, &cache_dir),
+            Some(dev_png)
+        );
+
+        // 4) Invalid pokemon IDs (0 or out of bounds) are rejected cleanly.
+        assert_eq!(
+            resolve_pokemon_avatar_path_with_cache(0, &resource_dir, &dev_cfg, &cache_dir),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_pokemon_avatar_falls_back_to_http_and_caches_locally() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let root = make_temp_test_dir("http");
+        let resource_dir = root.join("empty-res");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&resource_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let png_bytes = minimal_valid_png();
+        let png_for_server = png_bytes.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            // Serve 2 requests: 1 valid PNG (/avatars/pokemon/25.png) + 1 404 (/avatars/pokemon/999.png)
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                if req_text.starts_with("GET /avatars/pokemon/25.png ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_for_server.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&png_for_server);
+                } else {
+                    let body = b"not found";
+                    let header = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let cfg = DesktopConfig {
+            port,
+            ..DesktopConfig::default()
+        };
+
+        // First call fetches over HTTP and persists to cache_dir/25.png
+        let fetched = resolve_pokemon_avatar_path_with_cache(25, &resource_dir, &cfg, &cache_dir)
+            .expect("HTTP fallback should download and cache PNG");
+        assert_eq!(fetched, cache_dir.join("25.png"));
+        assert_eq!(fs::read(&fetched).unwrap(), png_bytes);
+
+        // 404 gracefully returns None and creates no broken cache file
+        assert_eq!(
+            resolve_pokemon_avatar_path_with_cache(999, &resource_dir, &cfg, &cache_dir),
+            None
+        );
+        assert!(!cache_dir.join("999.png").exists());
+
+        server_thread.join().unwrap();
+
+        // After HTTP server is gone, second call hits cache directly with zero network dependency
+        let cached = resolve_pokemon_avatar_path_with_cache(25, &resource_dir, &cfg, &cache_dir)
+            .expect("second call should reuse cached PNG");
+        assert_eq!(cached, cache_dir.join("25.png"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_coregraphics_renders_crisp_224x224_avatar_png() {
+        let root = make_temp_test_dir("cg");
+        let src = root.join("src.png");
+        let dst = root.join("out.png");
+        fs::write(&src, minimal_valid_png()).unwrap();
+
+        assert_eq!(mac_native::render_avatar_png_for_test(&src, &dst), 0);
+        let out_bytes = fs::read(&dst).expect("rendered output png");
+        assert!(is_valid_png_bytes(&out_bytes));
+        // PNG IHDR width is bytes 16..20, height is bytes 20..24 (big-endian u32)
+        let width = u32::from_be_bytes([out_bytes[16], out_bytes[17], out_bytes[18], out_bytes[19]]);
+        let height = u32::from_be_bytes([out_bytes[20], out_bytes[21], out_bytes[22], out_bytes[23]]);
+        assert_eq!(width, 224);
+        assert_eq!(height, 224);
+        // Source file must remain completely untouched (never moved/deleted).
+        assert!(src.is_file());
+
+        // Also verify against real 79x79 Deoxys sprite (`public/avatars/pokemon/386.png`) when present in repo.
+        let real_386 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/avatars/pokemon/386.png");
+        if real_386.is_file() {
+            let dst_386 = root.join("out-386.png");
+            assert_eq!(mac_native::render_avatar_png_for_test(&real_386, &dst_386), 0);
+            let bytes_386 = fs::read(&dst_386).expect("rendered 386 png");
+            assert!(is_valid_png_bytes(&bytes_386));
+            let w386 = u32::from_be_bytes([bytes_386[16], bytes_386[17], bytes_386[18], bytes_386[19]]);
+            let h386 = u32::from_be_bytes([bytes_386[20], bytes_386[21], bytes_386[22], bytes_386[23]]);
+            assert_eq!(w386, 224);
+            assert_eq!(h386, 224);
+            assert!(real_386.is_file());
+        }
+
+        // Corrupt/non-PNG input must fail safely without crashing or creating output.
+        let bad_src = root.join("bad.png");
+        let bad_dst = root.join("bad-out.png");
+        fs::write(&bad_src, b"not a png image at all").unwrap();
+        assert_eq!(mac_native::render_avatar_png_for_test(&bad_src, &bad_dst), -1);
+        assert!(!bad_dst.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_native_notifications_degrade_safely_outside_app_bundle() {
@@ -1219,9 +1751,12 @@ mod tests {
         assert_eq!(mac_native::raw_init_for_test(), 0);
         let err = mac_native::send(
             "test-id",
-            "FRIDAY · 测试通知",
-            "body",
+            "阿尔宙斯",
+            "发来一条测试提醒",
             "http://friday.localhost:3001/?openGroup=1",
+            None,
+            Some("阿尔宙斯"),
+            Some("test-notification"),
         )
         .expect_err("non-bundle process should return safe error instead of crashing");
         assert!(err.contains(".app bundle"));

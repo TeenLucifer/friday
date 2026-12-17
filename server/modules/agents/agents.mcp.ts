@@ -29,7 +29,7 @@ const AGENTS_MCP_INSTRUCTIONS = [
   '- Use `list_agents` to browse persistent Agents (`scope`: `"local"` | `"all"`, optional `status`, `query`, `includeArchived`).',
   '- Use `get_agent` to read a single Agent\'s complete profile including `projects`, `archivedProjects`, `assignedTasks`, `workspaceDir`, and live alive/busy status.',
   '- Use `create_agent` (coordinator-only) to create a persistent Agent deterministically from the shared employee template (auto-generating `workbench/agents/<id>/AGENTS.md` and `memory.md`). Requires `callerSessionId` belonging to an active `总控` agent (non-coordinator calls are rejected with `FORBIDDEN_COORDINATOR_ONLY`).',
-  '- Use `update_agent` to update an Agent\'s `name`, `status` (`active` | `archived`), `avatarPokemonId`, `provider`, `sessionId`, or `launchCwd`.',
+  '- Use `update_agent` to update an Agent\'s `name`, `status` (`active` | `archived`), `avatarPokemonId`, `provider`, `sessionId`.',
   '- Use `bind_project_member` / `unbind_project_member` to add or remove an Agent from a project (automatically syncing the corresponding project group chat membership).',
   '- Permission redline: Agent deletion is intentionally NOT exposed via MCP and remains restricted to manual human operation in the web UI.',
 ].join('\n');
@@ -291,10 +291,6 @@ export function createAgentsMcpServer(
         avatarPokemonId: POKEDEX_ID_SCHEMA
           .optional()
           .describe('Optional Pokédex avatar ID (1-1025; deterministic default when omitted).'),
-        launchCwd: z
-          .string()
-          .optional()
-          .describe('Optional launch working directory (defaults to personal `workbench/agents/<id>/`).'),
         extraInstructions: z
           .string()
           .optional()
@@ -324,7 +320,6 @@ export function createAgentsMcpServer(
           reasoningEffort: args.reasoningEffort,
           sessionId: args.sessionId,
           avatarPokemonId: args.avatarPokemonId,
-          launchCwd: args.launchCwd,
           extraInstructions: args.extraInstructions,
           initialProjects: args.initialProjects,
         });
@@ -416,10 +411,6 @@ export function createAgentsMcpServer(
           .nullable()
           .optional()
           .describe('Updated bound session ID (pass null to unbind; coordinator-only).'),
-        launchCwd: z
-          .string()
-          .optional()
-          .describe('Updated launch working directory (coordinator-only).'),
       },
     },
     async (args) => {
@@ -437,13 +428,12 @@ export function createAgentsMcpServer(
             args.status !== undefined
             || args.avatarPokemonId !== undefined
             || args.provider !== undefined
-            || args.sessionId !== undefined
-            || args.launchCwd !== undefined;
+            || args.sessionId !== undefined;
           if (!isSelf || touchesPrivilegedField) {
             throw new AppError(
               !isSelf
                 ? `Permission denied: actor "${callerActor.agentId}" cannot modify another agent "${args.agentId}".`
-                : `Permission denied: actor "${callerActor.agentId}" cannot modify privileged agent fields (status/avatarPokemonId/provider/sessionId/launchCwd).`,
+                : `Permission denied: actor "${callerActor.agentId}" cannot modify privileged agent fields (status/avatarPokemonId/provider/sessionId).`,
               {
                 code: 'FORBIDDEN_COORDINATOR_ONLY',
                 statusCode: 403,
@@ -459,7 +449,6 @@ export function createAgentsMcpServer(
           everstone: args.everstone,
           provider: args.provider,
           sessionId: args.sessionId,
-          launchCwd: args.launchCwd,
         });
 
         return {

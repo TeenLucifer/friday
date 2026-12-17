@@ -2210,7 +2210,6 @@ test('handleShellConnection reattaches a live managed PTY even when frontend pas
     handleShellConnection(socket as never, {
       resolveProviderSessionId: (id: string) => id,
       resolveCodexCommandLine: () => ['codex'],
-      resolveAgentFallbackDirectories: () => [],
       spawnPty: (() => {
         spawnCount += 1;
         return createFakePty() as never;
@@ -2246,147 +2245,89 @@ test('handleShellConnection reattaches a live managed PTY even when frontend pas
   }
 });
 
-test('handleShellConnection cold-start falls back from stale projectPath to persisted agent launchCwd/workspaceDir and rejects plain/unmatched invalid paths', () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-stale-cwd-fallback-'));
-  const deletedLegacyDir = path.join(tmpRoot, 'Projects', 'pet-collar');
-  const validLaunchDir = path.join(tmpRoot, 'workbench', 'pet-collar');
-  const validWorkspaceDir = path.join(tmpRoot, 'workbench', 'agents', 'pet-collar-pm');
-  fs.mkdirSync(validLaunchDir, { recursive: true });
-  fs.mkdirSync(validWorkspaceDir, { recursive: true });
-
-  const coldSessionId = `01a12e9d-cold-fallback-${Date.now()}`;
-  const workspaceFallbackSessionId = `01a12e9d-ws-fallback-${Date.now()}`;
-  const spawnedCwds: string[] = [];
-  const spawnedPtys: Array<ReturnType<typeof createFakePty>> = [];
-  const infoLogs: string[] = [];
-  const origLog = console.log;
-  console.log = (...args: unknown[]) => {
-    infoLogs.push(args.map(String).join(' '));
+test('handleShellConnection cold resume uses only a verified local owner workspace, even from a deleted panel directory', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-shell-owner-'));
+  const owner = {
+    id: 'shell-owner', nodeId: 'node-here', status: 'active', provider: 'codex',
+    workspaceDir: path.join(root, 'agents', 'shell-owner'), sessionId: 'cold-owner-sid',
   };
+  fs.mkdirSync(owner.workspaceDir, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  try {
-    // (1) Falls back to valid launchCwd when projectPath was moved/deleted.
-    const socket1 = createFakeSocket();
-    handleShellConnection(socket1 as never, {
-      resolveProviderSessionId: (id: string) => id,
+  for (const agentId of [owner.id, undefined]) {
+    const socket = createFakeSocket();
+    const proc = createFakePty();
+    const launches: Array<{ cwd?: string; command: string }> = [];
+    try {
+      handleShellConnection(socket as never, {
+        resolveProviderSessionId: id => id,
+        resolveCodexCommandLine: () => ['codex'],
+        resolveAgentForShell: ({ sessionIds }) => sessionIds.includes(owner.sessionId) ? owner : null,
+        getLocalNodeId: () => owner.nodeId,
+        getAgentById: id => id === owner.id ? owner : null,
+        spawnPty: (_shell, args, options) => {
+          launches.push({ cwd: options?.cwd, command: Array.isArray(args) ? args.join(' ') : String(args) });
+          return proc as never;
+        },
+      });
+      socket.emit('message', JSON.stringify({
+        type: 'init', provider: owner.provider, agentId, projectPath: path.join(root, 'deleted'),
+        hasSession: true, sessionId: owner.sessionId,
+      }));
+      assert.equal(socket.frames.some(frame => JSON.parse(frame).type === 'error'), false);
+      assert.equal(launches.length, 1);
+      assert.equal(launches[0].cwd, owner.workspaceDir);
+      assert.ok(launches[0].command.includes('resume "' + owner.sessionId + '" -C '));
+      assert.ok(launches[0].command.includes(owner.workspaceDir));
+    } finally {
+      proc.emitExit();
+    }
+  }
+});
+
+test('handleShellConnection rejects unverified identity and invalid cold paths without spawning a PTY', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-shell-invalid-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const missing = path.join(root, 'missing');
+  const file = path.join(root, 'file');
+  fs.writeFileSync(file, 'not a directory');
+  const sid = 'cold-unverified-sid';
+  let spawns = 0;
+  const open = (projectPath: string, agentId?: string, provider = 'codex') => {
+    const socket = createFakeSocket();
+    handleShellConnection(socket as never, {
+      resolveProviderSessionId: id => id,
       resolveCodexCommandLine: () => ['codex'],
-      resolveAgentFallbackDirectories: (provider, ids) => {
-        assert.equal(provider, 'codex');
-        assert.ok(ids.includes(coldSessionId));
-        return [validLaunchDir, validWorkspaceDir];
+      resolveAgentForShell: () => null,
+      getLocalNodeId: () => 'node-here',
+      getAgentById: id => id === 'unknown' ? null : {
+        id, provider: 'codex', sessionId: sid, status: 'active',
+        nodeId: id === 'remote' ? 'node-away' : 'node-here',
+        workspaceDir: id === 'missing-workspace' ? missing : root,
       },
-      spawnPty: ((_shell: string, _args: string[], options?: { cwd?: string }) => {
-        spawnedCwds.push(options?.cwd ?? '');
-        const ptyProc = createFakePty();
-        spawnedPtys.push(ptyProc);
-        return ptyProc as never;
-      }) as never,
+      spawnPty: () => {
+        spawns++;
+        throw new Error('unexpected PTY launch');
+      },
     });
-
-    socket1.emit(
-      'message',
-      JSON.stringify({
-        type: 'init',
-        projectPath: deletedLegacyDir,
-        sessionId: coldSessionId,
-        hasSession: true,
-        provider: 'codex',
-      }),
-    );
-
-    assert.equal(spawnedCwds.length, 1);
-    assert.equal(spawnedCwds[0], path.resolve(validLaunchDir));
-    const frames1 = socket1.frames.map((frame) => JSON.parse(frame) as Record<string, unknown>);
-    assert.equal(frames1.some((frame) => frame.type === 'error'), false);
-    assert.ok(
-      infoLogs.some((line) => line.includes('[INFO] Shell websocket fallback cwd') && line.includes(coldSessionId)),
-      'expected concise fallback info log',
-    );
-
-    // (2) Skips missing launchCwd and falls back to valid workspaceDir.
-    const socket2 = createFakeSocket();
-    handleShellConnection(socket2 as never, {
-      resolveProviderSessionId: (id: string) => id,
-      resolveCodexCommandLine: () => ['codex'],
-      resolveAgentFallbackDirectories: () => [path.join(tmpRoot, 'also-missing'), validWorkspaceDir],
-      spawnPty: ((_shell: string, _args: string[], options?: { cwd?: string }) => {
-        spawnedCwds.push(options?.cwd ?? '');
-        const ptyProc = createFakePty();
-        spawnedPtys.push(ptyProc);
-        return ptyProc as never;
-      }) as never,
-    });
-
-    socket2.emit(
-      'message',
-      JSON.stringify({
-        type: 'init',
-        projectPath: deletedLegacyDir,
-        sessionId: workspaceFallbackSessionId,
-        hasSession: true,
-        provider: 'codex',
-      }),
-    );
-
-    assert.equal(spawnedCwds.length, 2);
-    assert.equal(spawnedCwds[1], path.resolve(validWorkspaceDir));
-
-    // (3) Unmatched / invalid path without valid fallback still returns Invalid project path.
-    const socket3 = createFakeSocket();
-    handleShellConnection(socket3 as never, {
-      resolveProviderSessionId: (id: string) => id,
-      resolveCodexCommandLine: () => ['codex'],
-      resolveAgentFallbackDirectories: () => ['relative/not-allowed', path.join(tmpRoot, 'still-missing')],
-      spawnPty: (() => {
-        throw new Error('must not spawn when no valid fallback exists');
-      }) as never,
-    });
-
-    socket3.emit(
-      'message',
-      JSON.stringify({
-        type: 'init',
-        projectPath: deletedLegacyDir,
-        sessionId: `unmatched-${Date.now()}`,
-        hasSession: true,
-        provider: 'codex',
-      }),
-    );
-
-    assert.deepEqual(
-      socket3.frames.map((frame) => JSON.parse(frame) as Record<string, unknown>),
-      [{ type: 'error', message: 'Invalid project path' }],
-    );
-
-    // (4) Plain shell never falls back even if a sessionId is supplied.
-    const socket4 = createFakeSocket();
-    handleShellConnection(socket4 as never, {
-      resolveProviderSessionId: (id: string) => id,
-      resolveAgentFallbackDirectories: () => [validLaunchDir],
-      spawnPty: (() => {
-        throw new Error('plain-shell must never use agent cwd fallback');
-      }) as never,
-    });
-
-    socket4.emit(
-      'message',
-      JSON.stringify({
-        type: 'init',
-        projectPath: deletedLegacyDir,
-        sessionId: coldSessionId,
-        provider: 'plain-shell',
-        isPlainShell: true,
-      }),
-    );
-
-    assert.deepEqual(
-      socket4.frames.map((frame) => JSON.parse(frame) as Record<string, unknown>),
-      [{ type: 'error', message: 'Invalid project path' }],
-    );
-  } finally {
-    console.log = origLog;
-    for (const ptyProc of spawnedPtys) ptyProc.emitExit();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    socket.emit('message', JSON.stringify({
+      type: 'init', projectPath, provider, agentId, hasSession: true, sessionId: sid,
+    }));
+    assert.equal(spawns, 0);
+    assert.equal(socket.frames.length, 1);
+    return JSON.parse(socket.frames[0]);
+  };
+  for (const [id, reason] of [['unknown', 'not_found'], ['remote', 'node_mismatch']]) {
+    const error = open(root, id);
+    assert.equal(error.type, 'error');
+    assert.equal(error.code, 'AGENT_IDENTITY_MISMATCH');
+    assert.equal(error.reason, reason);
+  }
+  const invalid = { type: 'error', message: 'Invalid project path' };
+  assert.deepEqual(open(root, 'missing-workspace'), invalid);
+  for (const badPath of [missing, file]) {
+    assert.deepEqual(open(badPath), invalid);
+    assert.deepEqual(open(badPath, undefined, 'plain-shell'), invalid);
   }
 });
 

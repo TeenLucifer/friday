@@ -240,7 +240,7 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     expect(screen.getByText('打开设置')).toBeTruthy();
   });
 
-  test('QuotaBoardPanel localizes group descriptions, keeps offline paired nodes visible, stretches cards, and omits duplicate node badges', async () => {
+  test('QuotaBoardPanel localizes group descriptions, indicates offline global selection, sizes cards to content, and omits duplicate node badges', async () => {
     expect(formatQuotaGroupDescription('Models within this group: Gemini 3 Pro')).toBe(
       '该分组包含模型：Gemini 3 Pro',
     );
@@ -296,12 +296,11 @@ describe('v3.0.1 Track 3 UI/UX polish', () => {
     expect(grid.className).toContain('items-start');
     expect(screen.getByTestId('quota-provider-section-agy-local').className).not.toContain('h-full');
     expect(screen.queryByTestId('quota-platform-badge-agy-local')).toBeNull();
-    expect(screen.getByText('该分组包含模型：Gemini 4 Neon')).toBeTruthy();
+    expect(screen.queryByText('该分组包含模型：Gemini 4 Neon')).toBeNull();
+    expect(screen.getByTestId('quota-window-agy-5h').getAttribute('title')).toContain('该分组包含模型：Gemini 4 Neon');
 
-    // Offline paired node remains visible in node switcher and renders offline hint when selected.
-    const offlineTab = screen.getByTestId('quota-node-filter-win-offline');
-    expect(offlineTab.getAttribute('data-node-offline')).toBe('true');
-    fireEvent.click(offlineTab);
+    expect(screen.queryByTestId('quota-board-node-switcher')).toBeNull();
+    mockActiveNodeId = 'win-offline';
     rerender(<QuotaBoardPanel />);
 
     const emptyState = screen.getByTestId('quota-empty-state');

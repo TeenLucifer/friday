@@ -535,7 +535,7 @@ test('SidebarAgentsPanel groups employees by node and identifies the coordinator
   fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[0]?.id, 'sess-fe');
-  assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'claudecodeui');
+  assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], '/Users/dev/workbench/agents/agent-fe');
 
   fireEvent.click(screen.getByTestId('mock-drawer-dm-btn'));
   assert.equal(mockStartDmChannel.mock.calls.length, 1);
@@ -2614,26 +2614,30 @@ test('AgentCreateModal dynamically lists models and reasoning efforts per engine
   );
 
   await screen.findByTestId('agent-create-modal');
-  // AGY advertises models: [] -> model selector stays hidden.
+  // AGY advertises models: [] -> model & reasoning selects render truthfully disabled as 无可选模型 / 不支持 (zero 引擎默认).
   await waitFor(() => {
     assert.equal(mockProvidersAvailable.mock.calls.length >= 1, true);
   });
-  assert.equal(screen.queryByTestId('agent-create-model-select'), null);
+  const agyModelSelect = await screen.findByTestId('agent-create-model-select') as HTMLButtonElement;
+  const agyReasoningSelect = screen.getByTestId('agent-create-reasoning-select') as HTMLButtonElement;
+  assert.equal(agyModelSelect.disabled, true);
+  assert.equal(agyModelSelect.textContent?.trim(), '无可选模型');
+  assert.equal(agyReasoningSelect.disabled, true);
+  assert.equal(agyReasoningSelect.textContent?.trim(), '不支持');
 
-  // Switch to Codex -> pick gpt-5.4 + xhigh.
+  // Switch to Codex -> auto-preselects gpt-5.4 + medium, then pick xhigh.
   fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
-  const modelSelect = await screen.findByTestId('agent-create-model-select');
-  fireEvent.click(modelSelect);
-  fireEvent.click(screen.getByTestId('agent-create-model-select-option-gpt-5.4'));
+  assert.equal(screen.getByTestId('agent-create-model-select').getAttribute('data-value'), 'gpt-5.4');
+  assert.equal(screen.getByTestId('agent-create-reasoning-select').getAttribute('data-value'), 'medium');
   fireEvent.click(screen.getByTestId('agent-create-reasoning-select'));
   fireEvent.click(screen.getByTestId('agent-create-reasoning-select-option-xhigh'));
   assert.equal(screen.getByTestId('agent-create-model-select').getAttribute('data-value'), 'gpt-5.4');
   assert.equal(screen.getByTestId('agent-create-reasoning-select').getAttribute('data-value'), 'xhigh');
 
-  // Switch to Claude -> old model (gpt-5.4) and reasoningEffort (xhigh) MUST be cleared immediately.
+  // Switch to Claude -> old Codex selection (gpt-5.4 / xhigh) is immediately replaced by Claude's real default (claude-sonnet-4-6 / medium).
   fireEvent.click(screen.getByTestId('agent-create-provider-claude'));
-  assert.equal(screen.getByTestId('agent-create-model-select').getAttribute('data-value'), '');
-  assert.equal(screen.queryByTestId('agent-create-reasoning-select'), null);
+  assert.equal(screen.getByTestId('agent-create-model-select').getAttribute('data-value'), 'claude-sonnet-4-6');
+  assert.equal(screen.getByTestId('agent-create-reasoning-select').getAttribute('data-value'), 'medium');
 
   // Switch back to Codex, pick gpt-5.4 + xhigh, pick starter & name, and submit.
   fireEvent.click(screen.getByTestId('agent-create-provider-codex'));

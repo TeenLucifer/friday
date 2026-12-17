@@ -1,9 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeftRight, FolderOpen, MessageSquare, Pencil, Zap } from 'lucide-react';
+import { FolderOpen, MessageSquare, Pencil, Zap } from 'lucide-react';
+
 import type { PokemonDexMeta } from '@shared/pokemonDexData';
+import { hasDualMegaForms } from '@shared/pokemonMega';
+import {
+  HERO_MEGA_THEME_STYLES,
+  resolveHeroCardMegaTheme,
+} from '@/modules/agents/components/heroMegaTheme';
+import {
+  formatCompactTokens,
+  type AgentHeroMegaForm,
+  type AvailableProviderInfo,
+  type ResolvedAgentProgression,
+} from '@/modules/agents/types';
+import { resolveActiveAgentMegaForm } from '@/modules/agents/utils/megaVariantStore';
 import { getPokemonEasterEggTitle, type PokemonAvatarSpec } from '@/modules/group-chat';
 import { PixelBusyMatrix, PixelExpBar } from '@/shared/ui';
-import { formatCompactTokens, type ResolvedAgentProgression } from '@/modules/agents/types';
 
 export const HERO_CARD_CUT_CLIP =
   'polygon(0 8px,4px 8px,4px 4px,8px 4px,8px 0,calc(100% - 8px) 0,calc(100% - 8px) 4px,calc(100% - 4px) 4px,calc(100% - 4px) 8px,100% 8px,100% calc(100% - 8px),calc(100% - 4px) calc(100% - 8px),calc(100% - 4px) calc(100% - 4px),calc(100% - 8px) calc(100% - 4px),calc(100% - 8px) 100%,8px 100%,8px calc(100% - 4px),4px calc(100% - 4px),4px calc(100% - 8px),0 calc(100% - 8px))';
@@ -101,14 +113,17 @@ export function computeHeroSpriteLayout(
   const imgWidth = Math.round(bounds.width * scale);
   const imgHeight = Math.round(bounds.height * scale);
 
-  const stageHeight = Math.min(
-    maxStageHeight,
-    Math.max(240, Math.round(visibleHeight + topPad + bottomPad)),
-  );
-  const cardHeight = stageHeight + infoHeight + CARD_FRAME_PADDING;
+  // Lock stageHeight and cardHeight to the viewport cap so all Pokémon cards
+  // share identical dimensions (no height shrink/jump on wide or short sprites).
+  const stageHeight = maxStageHeight;
+  const cardHeight = safeCardCap;
 
+  // Lift short/wide sprites slightly inside the fixed stage so they rest centered-low
+  // on the ground ring without leaving an awkward empty band overhead.
+  const extraV = Math.max(0, maxVisibleHeight - visibleHeight);
+  const effectiveBottomPad = bottomPad + Math.round(extraV * 0.35);
   const transparentBottomPx = (bounds.height - 1 - bounds.maxY) * scale;
-  const imgBottom = Math.round(bottomPad - transparentBottomPx);
+  const imgBottom = Math.round(effectiveBottomPad - transparentBottomPx);
   const opaqueCenterX = (bounds.minX + bounds.maxX + 1) / 2;
   const imgOffsetX = Math.round((bounds.width / 2 - opaqueCenterX) * scale);
 
@@ -200,6 +215,14 @@ export type AgentHeroCardProps = {
   liveStatus: 'busy' | 'idle' | 'offline';
   isNodeOffline: boolean;
   isPm?: boolean;
+  /** Available CLI provider probes for the agent's host node, used to resolve legacy `null` model/effort into real defaults. */
+  availableProviders?: readonly AvailableProviderInfo[] | null;
+  /** Optional active Mega / Primal form descriptor (reserved for seamless Mega transformation wiring). */
+  megaForm?: AgentHeroMegaForm | null;
+  /** True when the base Pokémon supports dual Mega forms (e.g. Charizard X/Y, Mewtwo X/Y). */
+  hasDualMega?: boolean;
+  /** Callback invoked when toggling between Mega X and Mega Y variants. */
+  onToggleMegaVariant?: (variant: 'x' | 'y') => void;
   /** Available viewport height cap passed from AgentDetailDrawer scroll container (defaults to 678px). */
   maxCardHeight?: number;
   /** Prefix for data-testid attributes (`agent-drawer` in 043 detail, `team-hero` in 028 list). */
@@ -207,7 +230,6 @@ export type AgentHeroCardProps = {
   canPickInitialPokemon?: boolean;
   onPickInitialPokemon?: () => void;
   onEvolve?: () => void;
-  onSwitchProvider?: () => void;
   onOpenProfile?: () => void;
   onOpenDm?: () => void;
   onOpenTerminal?: () => void;
@@ -229,26 +251,63 @@ export function AgentHeroCard({
   liveStatus,
   isNodeOffline,
   isPm = false,
+  availableProviders,
+  megaForm: megaFormProp,
+  hasDualMega: hasDualMegaProp,
+  onToggleMegaVariant,
   maxCardHeight = MAX_HERO_CARD_HEIGHT,
   testIdPrefix,
   canPickInitialPokemon = false,
   onPickInitialPokemon,
   onEvolve,
-  onSwitchProvider,
   onOpenProfile,
   onOpenDm,
   onOpenWorkspace,
   onEditAgent,
 }: AgentHeroCardProps) {
+  const isArchived = agent.status === 'archived';
+  const megaForm =
+    megaFormProp !== undefined
+      ? megaFormProp
+      : isArchived
+        ? null
+        : resolveActiveAgentMegaForm(agent, availableProviders);
+  const hasDualMega =
+    hasDualMegaProp !== undefined
+      ? hasDualMegaProp
+      : agent.avatarPokemonId != null && hasDualMegaForms(agent.avatarPokemonId);
   const paddedDexNo =
     agent.avatarPokemonId != null
       ? String(Math.max(0, Math.floor(agent.avatarPokemonId))).padStart(4, '0')
       : '----';
   const easterEggTitle = getPokemonEasterEggTitle(agent.avatarPokemonId);
+  const effectivePartnerName = megaForm?.chineseName?.trim() || partnerName;
+  const effectiveSpriteSrc = megaForm
+    ? (('src' in megaForm && typeof megaForm.src === 'string' && megaForm.src.trim())
+        || `/avatars/pokemon/${megaForm.formId}.png`)
+    : pokemonSpec.src;
+  const effectiveTypes =
+    megaForm && megaForm.types.length > 0
+      ? megaForm.types
+      : (partnerDexMeta?.types ?? []);
+  const effectiveAbilities =
+    megaForm && megaForm.ability.trim()
+      ? [megaForm.ability.trim()]
+      : (partnerDexMeta?.abilities ?? []);
   const partnerDiffersFromName =
-    agent.avatarPokemonId != null && partnerName.trim() !== agent.name.trim();
-  const isArchived = agent.status === 'archived';
+    agent.avatarPokemonId != null && effectivePartnerName.trim() !== agent.name.trim();
   const isDimmedSprite = isNodeOffline || isArchived;
+  const megaTheme = resolveHeroCardMegaTheme(megaForm);
+  const themeStyles = HERO_MEGA_THEME_STYLES[megaTheme];
+  const megaPillLabel = megaForm
+    ? megaForm.kind === 'primal'
+      ? '原始回归'
+      : megaForm.variant === 'x'
+        ? 'MEGA X'
+        : megaForm.variant === 'y'
+          ? 'MEGA Y'
+          : 'MEGA'
+    : null;
 
   const expTooltipText = progression.isMaxLevel
     ? `LV.${progression.level} MAX · 累计 ${progression.exp.toLocaleString('en-US')} EXP (${formatCompactTokens(progression.expTokens)} Token)`
@@ -268,7 +327,7 @@ export function AgentHeroCard({
   const spriteImgRef = useRef<HTMLImageElement | null>(null);
   const [stageInnerWidth, setStageInnerWidth] = useState<number>(DEFAULT_STAGE_INNER_WIDTH);
   const [spriteBounds, setSpriteBounds] = useState<SpriteOpaqueBounds | null>(
-    () => spriteBoundsCache.get(pokemonSpec.src) ?? null,
+    () => spriteBoundsCache.get(effectiveSpriteSrc) ?? null,
   );
 
   useLayoutEffect(() => {
@@ -288,26 +347,25 @@ export function AgentHeroCard({
   }, []);
 
   useEffect(() => {
-    const cached = spriteBoundsCache.get(pokemonSpec.src) ?? null;
+    const cached = spriteBoundsCache.get(effectiveSpriteSrc) ?? null;
     setSpriteBounds(cached);
     if (!cached && spriteImgRef.current?.complete && spriteImgRef.current.naturalWidth > 0) {
-      const measured = measureSpriteOpaqueBounds(spriteImgRef.current, pokemonSpec.src);
+      const measured = measureSpriteOpaqueBounds(spriteImgRef.current, effectiveSpriteSrc);
       if (measured) setSpriteBounds(measured);
     }
-  }, [pokemonSpec.src]);
+  }, [effectiveSpriteSrc]);
 
   const heroLayout = computeHeroSpriteLayout(spriteBounds, stageInnerWidth, maxCardHeight);
   const isUltraCompact = heroLayout.cardHeight < 560;
-  const modelSummary = [agent.model, agent.reasoningEffort].filter(Boolean).join(' · ');
 
   const spriteImageEl = (
     <img
       ref={spriteImgRef}
-      src={pokemonSpec.src}
-      alt={partnerName}
+      src={effectiveSpriteSrc}
+      alt={effectivePartnerName}
       draggable={false}
       onLoad={(event) => {
-        const measured = measureSpriteOpaqueBounds(event.currentTarget, pokemonSpec.src);
+        const measured = measureSpriteOpaqueBounds(event.currentTarget, effectiveSpriteSrc);
         if (measured) setSpriteBounds(measured);
       }}
       style={{
@@ -326,24 +384,27 @@ export function AgentHeroCard({
   );
 
   return (
-    <aside
-      data-testid={testIdPrefix === 'agent-drawer' ? 'agent-drawer-progression' : 'team-hero-card'}
-      data-hero-compact={heroLayout.isCompact ? 'true' : 'false'}
-      className="h-[678px] w-full self-start bg-[var(--surface-hairline)] p-[2px] dark:bg-[#3c4553]"
-      style={{
-        clipPath: HERO_CARD_CUT_CLIP,
-        height: `${heroLayout.cardHeight}px`,
-      }}
-    >
+      <aside
+        data-testid={testIdPrefix === 'agent-drawer' ? 'agent-drawer-progression' : 'team-hero-card'}
+        data-hero-compact={heroLayout.isCompact ? 'true' : 'false'}
+        data-mega-active={megaForm ? 'true' : 'false'}
+        data-mega-theme={megaTheme}
+        className={`h-[678px] w-full p-[2px] transition-colors ${themeStyles.outerShell}`}
+        style={{
+          clipPath: HERO_CARD_CUT_CLIP,
+          height: `${heroLayout.cardHeight}px`,
+        }}
+      >
       <div
         className="flex h-full flex-col bg-[var(--surface-card)]"
         style={{ clipPath: HERO_CARD_CUT_CLIP }}
       >
-        {/* Upper GBA Scanline Sprite Stage (auto-fits opaque sprite bounds & viewport cap, >= 60% visible height) */}
+        {/* Upper GBA Scanline Sprite Stage (fixed viewport-adaptive height, zero card jump across Pokémon) */}
         <div
           ref={stageRef}
           data-testid={`${testIdPrefix}-sprite-stage`}
-          className="relative isolate h-[490px] flex-none overflow-hidden [--hero-s1:var(--gba-stage-base,#EAF4FF)] [--hero-s2:#C2E1FF] [--hero-scan:rgba(111,171,228,0.15)] dark:[--hero-s1:#172641] dark:[--hero-s2:#204479] dark:[--hero-scan:rgba(124,185,255,0.06)]"
+          data-mega-theme={megaTheme}
+          className={`relative isolate h-[490px] flex-none overflow-hidden ${themeStyles.stage}`}
           style={{
             height: `${heroLayout.stageHeight}px`,
             backgroundImage:
@@ -354,7 +415,7 @@ export function AgentHeroCard({
           <span
             aria-hidden="true"
             data-testid={`${testIdPrefix}-stage-platform`}
-            className="pointer-events-none absolute -bottom-[127px] left-1/2 h-[198px] w-[740px] -translate-x-1/2 rounded-[50%] border-4 border-white/60 bg-[#a9c7e7]/25 shadow-[inset_0_6px_#8ebdea,inset_0_12px_rgba(255,255,255,0.6)] dark:border-[#6faaff]/25 dark:bg-[#233955] dark:shadow-[inset_0_6px_#2b5589,inset_0_12px_rgba(111,170,255,0.23)]"
+            className={`pointer-events-none absolute -bottom-[127px] left-1/2 h-[198px] w-[740px] -translate-x-1/2 rounded-[50%] border-4 ${themeStyles.platform}`}
           />
           {/* Soft elliptical ground drop shadow */}
           <span
@@ -365,19 +426,29 @@ export function AgentHeroCard({
             }`}
           />
 
-          {/* Top-corner NO.xxxx & LV.N pixel readout */}
+          {/* Top-corner NO.xxxx (+ optional Mega badge) & LV.N pixel readout */}
           <div
             className={`pointer-events-none absolute left-[18px] right-[18px] z-[2] flex items-center justify-between gap-2 ${
               isUltraCompact ? 'top-[8px]' : 'top-[14px]'
             }`}
           >
-            <span
-              className={`font-pixel leading-none tracking-wide text-[#2055AC] dark:text-[#9CCFFF] ${
-                isUltraCompact ? 'text-[14px]' : 'text-[17px]'
-              }`}
-            >
-              {agent.avatarPokemonId == null ? 'NO.----' : `NO.${paddedDexNo}`}
-            </span>
+            <div className="flex items-center gap-2">
+              <span
+                className={`font-pixel leading-none tracking-wide ${themeStyles.stageHeader} ${
+                  isUltraCompact ? 'text-[14px]' : 'text-[17px]'
+                }`}
+              >
+                {agent.avatarPokemonId == null ? 'NO.----' : `NO.${paddedDexNo}`}
+              </span>
+              {megaPillLabel && (
+                <span
+                  data-testid={`${testIdPrefix}-stage-mega-pill`}
+                  className="font-pixel inline-flex items-center bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-white shadow-sm [clip-path:var(--gba-cut-sm)]"
+                >
+                  {megaPillLabel}
+                </span>
+              )}
+            </div>
             <span
               data-testid={`${testIdPrefix}-level`}
               data-max-level={progression.isMaxLevel ? 'true' : 'false'}
@@ -386,7 +457,7 @@ export function AgentHeroCard({
               } ${
                 progression.isMaxLevel
                   ? 'text-[var(--gba-gold-text)]'
-                  : 'text-[#2055AC] dark:text-[#9CCFFF]'
+                  : themeStyles.stageHeader
               }`}
             >
               LV.{progression.level}
@@ -423,10 +494,45 @@ export function AgentHeroCard({
           ) : (
             <div
               data-testid={testIdPrefix === 'agent-drawer' ? 'agent-detail-avatar' : 'team-hero-avatar'}
-              title={partnerName}
+              title={effectivePartnerName}
               className="absolute inset-0 z-[1]"
             >
               {spriteImageEl}
+            </div>
+          )}
+
+          {/* Optional dual-Mega X / Y variant toggle capsule in stage bottom-left */}
+          {megaForm && hasDualMega && onToggleMegaVariant && (
+            <div
+              role="group"
+              aria-label="切换 Mega 形态"
+              data-testid={`${testIdPrefix}-mega-variant-toggle`}
+              className="friday-gba-card absolute bottom-3 left-3 z-[3] inline-flex items-center gap-0.5 bg-[var(--surface-card)]/95 p-0.5 shadow-sm backdrop-blur-[2px]"
+            >
+              {(['x', 'y'] as const).map((variant) => {
+                const active = megaForm.variant === variant;
+                return (
+                  <button
+                    key={variant}
+                    type="button"
+                    data-testid={`${testIdPrefix}-mega-variant-${variant}`}
+                    aria-pressed={active}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onToggleMegaVariant(variant);
+                    }}
+                    className={`font-pixel inline-flex h-6 min-w-[28px] items-center justify-center px-2 text-[11px] font-bold uppercase leading-none transition-colors ${
+                      active
+                        ? variant === 'x'
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-rose-500 text-white'
+                        : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                    }`}
+                  >
+                    {variant.toUpperCase()}
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -491,6 +597,14 @@ export function AgentHeroCard({
                   {agent.name}
                 </h2>
               )}
+              {agent.isCoordinator && (
+                <span
+                  data-testid={`${testIdPrefix}-coordinator-badge`}
+                  className="shrink-0 bg-primary/12 px-1.5 py-0.5 text-[11px] font-medium leading-none text-primary [clip-path:var(--gba-cut-sm)]"
+                >
+                  总控
+                </span>
+              )}
               {isPm && (
                 <span className="font-pixel shrink-0 text-[11px] leading-none text-[var(--gba-gold-text)]">
                   PM
@@ -516,11 +630,11 @@ export function AgentHeroCard({
                   data-testid={`${testIdPrefix}-partner-name`}
                   className="truncate text-[12px] text-muted-foreground"
                 >
-                  {partnerName}
+                  {effectivePartnerName}
                 </span>
               ) : (
                 <span data-testid={`${testIdPrefix}-partner-name`} className="sr-only">
-                  {partnerName}
+                  {effectivePartnerName}
                 </span>
               )}
               {partnerDexMeta?.genus && (
@@ -548,37 +662,7 @@ export function AgentHeroCard({
             </span>
           </div>
 
-          {/* The engine is common to all employees. Only the coordinator has an identity badge. */}
-          <div
-            className={`flex items-center gap-3 ${
-              isUltraCompact ? 'text-[13px] leading-[18px]' : 'text-[14px]'
-            }`}
-          >
-            {agent.isCoordinator && <span className="shrink-0 font-medium text-primary">总控</span>}
-            <div className="flex min-w-0 items-center">
-              <span className="mr-3 shrink-0 text-muted-foreground">引擎</span>
-              <div className="flex min-w-0 items-center gap-1">
-                <span
-                  data-testid={`${testIdPrefix}-provider-badge`}
-                  title={modelSummary ? `${agent.provider || 'agy'} · ${modelSummary}` : (agent.provider || 'agy')}
-                  className="truncate font-medium text-foreground"
-                >
-                  {agent.provider || 'agy'}
-                </span>
-                {modelSummary && (
-                  <span
-                    data-testid={`${testIdPrefix}-model-badge`}
-                    title={modelSummary}
-                    className="sr-only"
-                  >
-                    {modelSummary}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Row 3: Compact 2-col Facts (属性 | 特性) */}
+          {/* Row 2: Compact 2-col Facts (属性 | 特性) */}
           <div
             className={`grid grid-cols-[1fr_45%] items-center gap-3 ${
               isUltraCompact ? 'text-[13px] leading-[18px]' : 'text-[14px]'
@@ -588,11 +672,11 @@ export function AgentHeroCard({
               <span className="mr-3 shrink-0 text-muted-foreground">属性</span>
               <span
                 data-testid={`${testIdPrefix}-pokemon-types`}
-                className="truncate font-medium text-foreground"
+                className={`truncate font-medium ${
+                  megaForm ? 'text-fuchsia-600 dark:text-fuchsia-400' : 'text-foreground'
+                }`}
               >
-                {partnerDexMeta && partnerDexMeta.types.length > 0
-                  ? partnerDexMeta.types.join(' / ')
-                  : '—'}
+                {effectiveTypes.length > 0 ? effectiveTypes.join(' / ') : '—'}
               </span>
             </div>
 
@@ -600,12 +684,12 @@ export function AgentHeroCard({
               <span className="mr-3 shrink-0 text-muted-foreground">特性</span>
               <span
                 data-testid={`${testIdPrefix}-pokemon-abilities`}
-                title={partnerDexMeta?.abilities.join(' / ') || undefined}
-                className="truncate font-medium text-foreground"
+                title={effectiveAbilities.join(' / ') || undefined}
+                className={`truncate font-medium ${
+                  megaForm ? 'text-fuchsia-600 dark:text-fuchsia-400' : 'text-foreground'
+                }`}
               >
-                {partnerDexMeta && partnerDexMeta.abilities.length > 0
-                  ? partnerDexMeta.abilities.join(' / ')
-                  : '—'}
+                {effectiveAbilities.length > 0 ? effectiveAbilities.join(' / ') : '—'}
               </span>
             </div>
           </div>
@@ -632,8 +716,8 @@ export function AgentHeroCard({
             </span>
           </div>
 
-          {/* Row 5: Single-row 4 × 32px Compact Actions (单聊 / 换引擎 / 目录 / 编辑) */}
-          <div className="grid grid-cols-4 gap-2">
+          {/* Row 5: Single-row 3 × 32px Compact Actions (单聊 / 目录 / 编辑) */}
+          <div className="grid grid-cols-3 gap-2">
             {onOpenDm && (
               <button
                 type="button"
@@ -646,32 +730,12 @@ export function AgentHeroCard({
                 <span>{isNodeOffline ? '历史' : '单聊'}</span>
               </button>
             )}
-            <button
-              type="button"
-              data-testid={`${testIdPrefix}-switch-provider-btn`}
-              disabled={isNodeOffline || isArchived || !onSwitchProvider}
-              aria-label="切换底层引擎"
-              title={
-                isNodeOffline
-                  ? '节点离线不可切换'
-                  : isArchived
-                    ? '已归档成员不可切换引擎'
-                    : '切换底层 CLI 引擎'
-              }
-              onClick={onSwitchProvider}
-              className={`${
-                onOpenDm ? 'friday-gba-btn-secondary' : 'friday-gba-btn-primary'
-              } inline-flex h-8 items-center justify-center gap-1.5 px-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45`}
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
-              <span>换引擎</span>
-            </button>
             {onOpenWorkspace && (
               <button
                 type="button"
                 data-testid={`${testIdPrefix}-action-workspace`}
                 disabled={isNodeOffline}
-                title={isNodeOffline ? '所属节点离线，无法访问远端目录' : (agent.workspaceDir || agent.launchCwd || '打开工作目录')}
+                title={isNodeOffline ? '所属节点离线，无法访问远端目录' : (agent.workspaceDir || '打开工作目录')}
                 onClick={onOpenWorkspace}
                 className="friday-gba-btn-secondary inline-flex h-8 items-center justify-center gap-1.5 px-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
               >

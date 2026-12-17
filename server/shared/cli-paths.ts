@@ -92,7 +92,11 @@ export function getPathEnvKey(env: NodeJS.ProcessEnv): string {
   return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
 }
 
-function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
+/** Returns true when `filePath` is an existing regular file executable on `platform`. */
+export function isExecutableFile(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile()) return false;

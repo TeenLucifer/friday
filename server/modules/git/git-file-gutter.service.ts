@@ -10,6 +10,11 @@ import {
   resolveFridayDataDir,
 } from '@/shared/data-dir.js';
 import {
+  expandHomePath,
+  hasParentTraversalSegment,
+  isPathInsideRoot,
+} from '@/shared/fs-utils.js';
+import {
   AppError,
   WORKSPACES_ROOT,
   validateWorkspacePath,
@@ -76,32 +81,6 @@ const NOT_A_REPO_RESULT: GitFileGutterResult = {
   deletions: 0,
 };
 
-function hasParentTraversalSegment(rawPath: string): boolean {
-  return rawPath.split(/[\\/]+/).some((segment) => segment === '..');
-}
-
-function expandHomePath(rawPath: string, homeDir: string): string {
-  const trimmed = rawPath.trim();
-  if (trimmed === '~') return homeDir;
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(homeDir, trimmed.slice(2));
-  }
-  return trimmed;
-}
-
-function normalizeForComparison(candidate: string): string {
-  const resolved = path.resolve(candidate);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
-  const root = normalizeForComparison(rootPath);
-  const candidate = normalizeForComparison(candidatePath);
-  if (candidate === root) return true;
-  const separator = root.endsWith(path.sep) ? '' : path.sep;
-  return candidate.startsWith(`${root}${separator}`);
-}
-
 async function resolveCanonicalPath(
   lexicalPath: string,
   fs: typeof fsPromises,
@@ -147,14 +126,14 @@ function isSensitivePath(
   safeAssetRoots: readonly string[],
   homeDir: string,
 ): boolean {
-  if (safeAssetRoots.some((root) => isPathInsideRoot(root, candidate))) {
+  if (safeAssetRoots.some((root) => isPathInsideRoot(candidate, root))) {
     return false;
   }
   for (const root of SENSITIVE_SYSTEM_ROOTS) {
-    if (isPathInsideRoot(root, candidate)) return true;
+    if (isPathInsideRoot(candidate, root)) return true;
   }
   for (const sub of SENSITIVE_HOME_SUBDIRS) {
-    if (isPathInsideRoot(path.join(homeDir, sub), candidate)) return true;
+    if (isPathInsideRoot(candidate, path.join(homeDir, sub))) return true;
   }
   const fridayDataDirs = [
     resolveFridayDataDir({ homeDir }),
@@ -162,7 +141,7 @@ function isSensitivePath(
     path.join(homeDir, LEGACY_CLOUDCLI_DATA_DIR_NAME),
   ];
   for (const dataDir of fridayDataDirs) {
-    if (isPathInsideRoot(dataDir, candidate)) return true;
+    if (isPathInsideRoot(candidate, dataDir)) return true;
   }
   return false;
 }
@@ -353,7 +332,7 @@ export async function getGitFileGutter(
     ],
     fs,
   );
-  if (!allowedRoots.some((root) => isPathInsideRoot(root, canonicalPath))) {
+  if (!allowedRoots.some((root) => isPathInsideRoot(canonicalPath, root))) {
     throw new AppError('Path is outside allowed node roots', {
       code: 'PATH_OUTSIDE_ROOT',
       statusCode: 403,

@@ -1,18 +1,7 @@
-import os from 'node:os';
 import path from 'node:path';
 
+import { expandHomePath } from '@/shared/fs-utils.js';
 import { AppError } from '@/shared/utils.js';
-
-function expandHomePath(inputPath: string): string {
-  const trimmed = inputPath.trim();
-  if (trimmed === '~') {
-    return os.homedir();
-  }
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2));
-  }
-  return trimmed;
-}
 
 /** Used by the Git routes to inspect a nested or externally linked repository without registering another conversation project. */
 export async function resolveGitStatusPath(

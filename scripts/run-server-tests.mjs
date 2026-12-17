@@ -2,8 +2,8 @@
 /**
  * Cross-platform server test runner (macOS / Linux / Windows).
  *
- * Guarantees `NODE_ENV=test` and an isolated per-run temporary `DATABASE_PATH` under `os.tmpdir()`
- * so server tests can never read or mutate the user's real `~/.cloudcli/auth.db` or `~/.friday/auth.db`.
+ * Guarantees `NODE_ENV=test` and isolated per-run temporary `FRIDAY_DATA_DIR` and `DATABASE_PATH`
+ * under `os.tmpdir()` so server tests can never read or mutate the user's real `~/.friday` or `~/.cloudcli`.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,10 +15,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
 
+const normalize = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+const isSameOrInsideDir = (candidate, rootDir) => {
+  const rel = path.relative(normalize(path.resolve(rootDir)), normalize(path.resolve(candidate)));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
+const isRealUserDataDir = (candidate) => {
+  const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+  if (!trimmed) return false;
+  const home = os.homedir();
+  return [
+    path.join(home, '.friday'),
+    path.join(home, '.cloudcli'),
+  ].some((prodDir) => isSameOrInsideDir(trimmed, prodDir));
+};
+
 const isRealUserDbPath = (candidate) => {
   const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
   if (!trimmed || trimmed === ':memory:') return false;
-  const normalize = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
   const resolvedCandidate = normalize(path.resolve(trimmed));
   const home = os.homedir();
   const prodPaths = [
@@ -34,10 +50,26 @@ const testTargets = extraArgs.length > 0
   : ['server/**/*.test.ts', 'server/**/*.test.js'];
 
 const env = { ...process.env, NODE_ENV: 'test' };
+delete env.FRIDAY_CONFIG_DIR;
+delete env.CLOUDCLI_DATA_DIR;
+delete env.CLOUDCLI_CONFIG_DIR;
+delete env.CLOUDCLI_NODES_PATH;
+delete env.CLOUDCLI_NODE_TOKEN_PATH;
+delete env.CLOUDCLI_DISPATCH_TOKEN_PATH;
+
 let ownedTempDir = null;
+const ensureOwnedTempDir = () => {
+  if (!ownedTempDir) {
+    ownedTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-server-test-'));
+  }
+  return ownedTempDir;
+};
+
+if (!env.FRIDAY_DATA_DIR?.trim() || isRealUserDataDir(env.FRIDAY_DATA_DIR)) {
+  env.FRIDAY_DATA_DIR = ensureOwnedTempDir();
+}
 if (!env.DATABASE_PATH?.trim() || isRealUserDbPath(env.DATABASE_PATH)) {
-  ownedTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-server-test-'));
-  env.DATABASE_PATH = path.join(ownedTempDir, 'auth.db');
+  env.DATABASE_PATH = path.join(ensureOwnedTempDir(), 'auth.db');
 }
 
 const tsxCliPath = path.join(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');

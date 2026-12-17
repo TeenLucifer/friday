@@ -387,15 +387,17 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
     expect(screen.getByTestId('mobile-list-new-dm-btn')).toBeTruthy();
     expect(screen.getByTestId('mobile-list-search-trigger')).toBeTruthy();
 
-    // Flat chronological order: pinned main group first, then project:proj-1 (21:31) before DM (20:44).
+    // Flat chronological order: project (21:31), main group (20:57), DM (20:44).
     const rows = Array.from(screen.getByTestId('mobile-channel-list-items').querySelectorAll('button')).map((el) =>
       el.getAttribute('data-testid'),
     );
     expect(rows).toEqual([
-      'mobile-channel-row-group',
       'mobile-channel-row-project:proj-1',
+      'mobile-channel-row-group',
       'mobile-channel-row-dm:user:global::agent:node-mac:friday-high',
     ]);
+
+    expect(screen.getByTestId('mobile-channel-row-group').getAttribute('data-pinned')).toBe('false');
 
     // Project group strips " · 项目群" suffix, displays unread count 3, and omits MAC/WIN node pills.
     const projRow = screen.getByTestId('mobile-channel-row-project:proj-1');

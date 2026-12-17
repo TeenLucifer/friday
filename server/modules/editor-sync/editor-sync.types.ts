@@ -19,6 +19,7 @@ export type PrepareEditorSyncInput = {
 export type PrepareEditorSyncResult = {
   available: boolean;
   supportsJumpAck?: boolean;
+  supportsLivePreview?: boolean;
   editor: EditorKind;
   command?: string;
   ipcAddress?: string;
@@ -38,6 +39,8 @@ export type EditorSyncClientMessage =
   | { type: 'attach'; syncSessionId: string; filePath?: string }
   | { type: 'jump'; filePath: string; line: number; origin?: 'preview'; rev?: string | number }
   | { type: 'refresh'; filePath: string }
+  | { type: 'preview-subscribe'; subscriptionId: string; filePath: string }
+  | { type: 'preview-unsubscribe'; subscriptionId: string }
   | { type: 'detach' };
 
 export type EditorSyncServerMessage =
@@ -67,5 +70,30 @@ export type EditorSyncServerMessage =
       fileRev: string | null;
       seq: number;
     }
+  | {
+      type: 'preview';
+      subscriptionId: string;
+      filePath: string;
+      content: string;
+      modified: boolean;
+      changedtick: number;
+    }
+  | {
+      type: 'preview-error';
+      changedtick?: number;
+      subscriptionId: string;
+      filePath: string;
+      code: 'PREVIEW_TOO_LARGE' | 'PREVIEW_NOT_CURRENT' | 'PREVIEW_INVALID_PATH' | 'PREVIEW_UNAVAILABLE';
+      message: string;
+    }
   | { type: 'jumped'; rev: number | string; filePath: string; line: number }
-  | { type: 'error'; code: string; message: string; rev?: number | string };
+  | {
+      type: 'error';
+      code: string;
+      message: string;
+      rev?: number | string;
+      // JUMP_BLOCKED can include the last validated editor position, never the requested path.
+      filePath?: string;
+      line?: number;
+      modified?: boolean;
+    };

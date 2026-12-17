@@ -50,74 +50,179 @@ impl Default for DesktopConfig {
     }
 }
 
-/// Resolves the active data directory for a given home path:
-/// prefers `<home>/.friday`, falling back seamlessly to `<home>/.cloudcli`
-/// when `.friday` does not exist yet and `.cloudcli` already exists on disk.
+/// Resolves the active data directory for a given home path.
+/// Runtime strictly uses `<home>/.friday` with zero fallback to `<home>/.cloudcli`.
 pub fn resolve_data_dir_for_home(home: &Path) -> PathBuf {
-    let friday_dir = home.join(".friday");
-    if friday_dir.exists() {
-        return friday_dir;
-    }
-    let legacy_dir = home.join(".cloudcli");
-    if legacy_dir.exists() {
-        return legacy_dir;
-    }
-    friday_dir
+    home.join(".friday")
 }
 
 /// Infers the local developer-mode source directory under `<workspace>`:
-/// prefers `<workspace>/friday` (containing `dist-server`), falling back to `<workspace>/claudecodeui`.
+/// strictly recognizes `<workspace>/friday` (containing `dist-server`) with zero fallback to legacy `claudecodeui`.
 pub fn infer_dev_source_dir(workspace_dir: &Path) -> Option<PathBuf> {
-    for repo_name in ["friday", "claudecodeui"] {
-        let candidate = workspace_dir.join(repo_name);
-        if candidate.join("dist-server").is_dir() {
-            return Some(candidate);
-        }
+    let candidate = workspace_dir.join("friday");
+    if candidate.join("dist-server").is_dir() {
+        return Some(candidate);
     }
     None
 }
 
-/// Resolves the active config/data directory (`~/.friday` with seamless `~/.cloudcli` fallback),
-/// honoring `FRIDAY_DATA_DIR`, `FRIDAY_CONFIG_DIR`, `CLOUDCLI_DATA_DIR`, or `CLOUDCLI_CONFIG_DIR`.
-pub fn config_dir() -> PathBuf {
-    for key in [
-        "FRIDAY_DATA_DIR",
-        "FRIDAY_CONFIG_DIR",
-        "CLOUDCLI_DATA_DIR",
-        "CLOUDCLI_CONFIG_DIR",
-    ] {
-        if let Ok(override_dir) = std::env::var(key) {
-            let trimmed = override_dir.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    // Check HOME/USERPROFILE explicitly first so isolated test harnesses overriding HOME work reliably on macOS.
+fn effective_home_dir() -> PathBuf {
+    // Check HOME/USERPROFILE explicitly first so isolated test harnesses overriding HOME work reliably on macOS/Windows.
     #[cfg(unix)]
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
-            return resolve_data_dir_for_home(Path::new(trimmed));
+            return PathBuf::from(trimmed);
         }
     }
     #[cfg(windows)]
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let trimmed = profile.trim();
         if !trimmed.is_empty() {
-            return resolve_data_dir_for_home(Path::new(trimmed));
+            return PathBuf::from(trimmed);
         }
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    resolve_data_dir_for_home(&home)
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(normalized.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        normalized
+    }
+}
+
+fn is_same_or_inside_dir(candidate: &Path, root: &Path) -> bool {
+    let norm_candidate = normalize_path_for_compare(candidate);
+    let norm_root = normalize_path_for_compare(root);
+    norm_candidate == norm_root || norm_candidate.starts_with(&norm_root)
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+fn find_non_empty_file_in_dir(dir: &Path, max_depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() && meta.len() > 0 {
+                return Some(path);
+            }
+            if meta.is_dir() && max_depth > 0 {
+                if let Some(found) = find_non_empty_file_in_dir(&path, max_depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detects concrete legacy FRIDAY data inside `<home>/.cloudcli` (either non-empty `auth.db` /
+/// `auth.db-wal`, OR explicit legacy config/token/assets artifacts from split-DB Windows hosts).
+fn find_unmigrated_legacy_evidence(legacy_dir: &Path) -> Option<PathBuf> {
+    const LEGACY_FILES: [&str; 7] = [
+        "auth.db",
+        "auth.db-wal",
+        "nodes.json",
+        "node-token",
+        "local-dispatch-token",
+        "desktop.json",
+        "config.json",
+    ];
+    for name in LEGACY_FILES {
+        let candidate = legacy_dir.join(name);
+        if is_non_empty_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    const LEGACY_DIRS: [&str; 4] = ["assets", "sync-blobs", "mcp-actor-configs", "extensions"];
+    for dir_name in LEGACY_DIRS {
+        if let Some(found) = find_non_empty_file_in_dir(&legacy_dir.join(dir_name), 4) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Fail-fast guardrail evaluated against the ACTUAL resolved target data/database paths:
+/// refuses to boot when the resolved target is `<home>/.friday` (even if explicitly set via
+/// `FRIDAY_DATA_DIR` / `DATABASE_PATH`) and its target DB is missing or 0 bytes while
+/// `<home>/.cloudcli` holds unmigrated legacy FRIDAY data (non-empty DB or split-DB artifacts).
+pub fn check_unmigrated_legacy_data_dir_for_paths(
+    home: &Path,
+    target_data_dir: &Path,
+    target_db_path: &Path,
+) -> Result<(), String> {
+    let default_friday_dir = home.join(".friday");
+    let default_friday_db = default_friday_dir.join("auth.db");
+    let legacy_dir = home.join(".cloudcli");
+
+    let targets_default_home = is_same_or_inside_dir(target_data_dir, &default_friday_dir)
+        || is_same_or_inside_dir(target_db_path, &default_friday_dir)
+        || normalize_path_for_compare(target_db_path) == normalize_path_for_compare(&default_friday_db);
+    if !targets_default_home {
+        return Ok(());
+    }
+
+    if !is_non_empty_file(target_db_path) {
+        if let Some(legacy_evidence) = find_unmigrated_legacy_evidence(&legacy_dir) {
+            return Err(format!(
+                "检测到未迁移的旧数据目录 {}，而目标库 {} 不存在或为空文件。拒绝自动新建空库，请先运行离线迁移脚本：node scripts/migrate-friday-data.mjs",
+                legacy_evidence.display(),
+                target_db_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn check_unmigrated_legacy_data_dir_for_home(home: &Path) -> Result<(), String> {
+    let friday_dir = resolve_data_dir_for_home(home);
+    let friday_db = friday_dir.join("auth.db");
+    check_unmigrated_legacy_data_dir_for_paths(home, &friday_dir, &friday_db)
+}
+
+pub fn check_unmigrated_legacy_data_dir() -> Result<(), String> {
+    let home = effective_home_dir();
+    let target_data_dir = config_dir();
+    let target_db_path = database_path();
+    check_unmigrated_legacy_data_dir_for_paths(&home, &target_data_dir, &target_db_path)
+}
+
+/// Resolves the active config/data directory strictly to `FRIDAY_DATA_DIR` or `<home>/.friday`
+/// (zero fallback to `.cloudcli` or `CLOUDCLI_*` env vars).
+pub fn config_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("FRIDAY_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    resolve_data_dir_for_home(&effective_home_dir())
 }
 
 pub fn desktop_config_path() -> PathBuf {
     config_dir().join("desktop.json")
-}
-
-pub fn legacy_config_path() -> PathBuf {
-    config_dir().join("config.json")
 }
 
 pub fn logs_dir() -> PathBuf {
@@ -132,8 +237,24 @@ pub fn app_log_path() -> PathBuf {
     logs_dir().join("desktop-app.log")
 }
 
+fn resolve_database_path_with_override(
+    data_dir: &Path,
+    database_path_env: Option<&str>,
+) -> PathBuf {
+    if let Some(override_db) = database_path_env {
+        let trimmed = override_db.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    data_dir.join("auth.db")
+}
+
+/// Resolves the active SQLite database path strictly matching `check_unmigrated_legacy_data_dir()`:
+/// honors explicit `DATABASE_PATH` (if non-empty), otherwise `<config_dir()>/auth.db`.
 pub fn database_path() -> PathBuf {
-    config_dir().join("auth.db")
+    let env_val = std::env::var("DATABASE_PATH").ok();
+    resolve_database_path_with_override(&config_dir(), env_val.as_deref())
 }
 
 pub fn dispatch_token_path() -> PathBuf {
@@ -172,12 +293,9 @@ pub fn suggested_default_workspace_dir() -> PathBuf {
         .join("workbench")
 }
 
-/// Loads `<config_dir>/desktop.json` (falling back to `<config_dir>/config.json` for compatibility).
-/// Also applies optional `FRIDAY_PORT` / `FRIDAY_WORKSPACE_DIR` env overrides without clobbering disk unless saved.
+/// Loads `<config_dir>/desktop.json` and applies optional `FRIDAY_PORT` / `FRIDAY_WORKSPACE_DIR` env overrides.
 pub fn load_config() -> DesktopConfig {
-    let mut cfg = read_json_file(&desktop_config_path())
-        .or_else(|| read_json_file(&legacy_config_path()))
-        .unwrap_or_default();
+    let mut cfg = read_json_file(&desktop_config_path()).unwrap_or_default();
 
     if cfg.port == 0 {
         cfg.port = DEFAULT_PORT;
@@ -200,7 +318,7 @@ pub fn load_config() -> DesktopConfig {
         }
     }
 
-    // Auto-infer devSourceDir when empty: prefer `<workspace>/friday/dist-server`, fallback to `claudecodeui`.
+    // Auto-infer devSourceDir when empty: strictly `<workspace>/friday/dist-server` (zero legacy `claudecodeui` fallback).
     if cfg.dev_source_dir.as_deref().unwrap_or("").trim().is_empty() {
         if let Some(ws) = cfg.workspace_dir.as_deref() {
             if let Some(candidate) = infer_dev_source_dir(Path::new(ws)) {
@@ -219,6 +337,7 @@ fn read_json_file(path: &Path) -> Option<DesktopConfig> {
 
 /// Persists config to `<config_dir>/desktop.json`.
 pub fn save_config(cfg: &DesktopConfig) -> Result<(), String> {
+    check_unmigrated_legacy_data_dir()?;
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
     let json = serde_json::to_string_pretty(cfg)
@@ -250,6 +369,10 @@ pub fn should_skip_browser_open() -> bool {
 }
 
 pub fn append_app_log(message: &str) {
+    if check_unmigrated_legacy_data_dir().is_err() {
+        eprintln!("[FRIDAY desktop] {message}");
+        return;
+    }
     let dir = logs_dir();
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -349,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_data_dir_prefers_friday_and_falls_back_to_cloudcli() {
+    fn resolve_data_dir_always_uses_friday_without_cloudcli_fallback() {
         let unique = format!(
             "friday-datadir-test-{}-{}",
             std::process::id(),
@@ -360,20 +483,83 @@ mod tests {
 
         // Fresh host -> ~/.friday
         assert_eq!(resolve_data_dir_for_home(&home), home.join(".friday"));
+        assert!(check_unmigrated_legacy_data_dir_for_home(&home).is_ok());
 
-        // Legacy host with only ~/.cloudcli -> falls back to ~/.cloudcli
-        fs::create_dir_all(home.join(".cloudcli")).expect("create .cloudcli");
-        assert_eq!(resolve_data_dir_for_home(&home), home.join(".cloudcli"));
-
-        // Once ~/.friday exists -> switches to ~/.friday
-        fs::create_dir_all(home.join(".friday")).expect("create .friday");
+        // Legacy host with non-empty ~/.cloudcli/auth.db -> still resolves to ~/.friday AND triggers guard!
+        let legacy_dir = home.join(".cloudcli");
+        fs::create_dir_all(&legacy_dir).expect("create .cloudcli");
+        fs::write(legacy_dir.join("auth.db"), b"legacy-db").expect("write legacy auth.db");
         assert_eq!(resolve_data_dir_for_home(&home), home.join(".friday"));
+        assert!(check_unmigrated_legacy_data_dir_for_home(&home).is_err());
+
+        // Case 1 (`blank`): 0-byte ~/.friday/auth.db MUST still be rejected!
+        let friday_dir = home.join(".friday");
+        fs::create_dir_all(&friday_dir).expect("create .friday");
+        fs::write(friday_dir.join("auth.db"), b"").expect("write 0-byte friday auth.db");
+        assert!(check_unmigrated_legacy_data_dir_for_home(&home).is_err());
+
+        // Case 2 (`explicit`): explicit override pointing back at default ~/.friday MUST still be rejected!
+        assert!(check_unmigrated_legacy_data_dir_for_paths(
+            &home,
+            &friday_dir,
+            &friday_dir.join("auth.db"),
+        )
+        .is_err());
+
+        // Case 3 (`separated`): genuinely isolated directory outside ~/.friday MUST be allowed!
+        let separate_dir = home.join("../separate-isolated");
+        assert!(check_unmigrated_legacy_data_dir_for_paths(
+            &home,
+            &separate_dir,
+            &separate_dir.join("auth.db"),
+        )
+        .is_ok());
+
+        // Once ~/.friday/auth.db is non-empty (migrated) while ~/.cloudcli stays as rollback backup -> guard passes.
+        fs::write(friday_dir.join("auth.db"), b"migrated-db").expect("write friday auth.db");
+        assert_eq!(resolve_data_dir_for_home(&home), friday_dir);
+        assert!(check_unmigrated_legacy_data_dir_for_home(&home).is_ok());
+
+        // Case 4 (Windows split-DB host): .cloudcli has 0-byte auth.db + nodes.json & assets,
+        // while ~/.friday/auth.db is missing -> MUST be rejected!
+        fs::write(legacy_dir.join("auth.db"), b"").expect("0-byte legacy auth.db");
+        fs::write(legacy_dir.join("nodes.json"), b"{\"nodes\":[]}").expect("write legacy nodes.json");
+        fs::create_dir_all(legacy_dir.join("assets")).expect("create legacy assets");
+        fs::write(legacy_dir.join("assets").join("example.txt"), b"keep").expect("write legacy asset");
+        fs::remove_file(friday_dir.join("auth.db")).expect("remove friday auth.db");
+        assert!(check_unmigrated_legacy_data_dir_for_home(&home).is_err());
+
+        // Case 5 (split-DB host with explicit non-empty external DATABASE_PATH) -> allowed AND database_path matches!
+        let external_db = home.join("separate").join("actual.db");
+        fs::create_dir_all(external_db.parent().unwrap()).expect("create separate dir");
+        fs::write(&external_db, b"real-external-db").expect("write external db");
+        let resolved_external =
+            resolve_database_path_with_override(&friday_dir, external_db.to_str());
+        assert_eq!(resolved_external, external_db);
+        assert!(check_unmigrated_legacy_data_dir_for_paths(
+            &home,
+            &friday_dir,
+            &resolved_external,
+        )
+        .is_ok());
+
+        // Case 6 (isolated FRIDAY_DATA_DIR + explicit existing ~/.friday/auth.db) -> database_path matches guard!
+        fs::write(friday_dir.join("auth.db"), b"migrated-db").expect("restore friday auth.db");
+        let resolved_split_existing =
+            resolve_database_path_with_override(&separate_dir, friday_dir.join("auth.db").to_str());
+        assert_eq!(resolved_split_existing, friday_dir.join("auth.db"));
+        assert!(check_unmigrated_legacy_data_dir_for_paths(
+            &home,
+            &separate_dir,
+            &resolved_split_existing,
+        )
+        .is_ok());
 
         let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn infer_dev_source_dir_prefers_friday_over_claudecodeui() {
+    fn infer_dev_source_dir_only_recognizes_friday_without_claudecodeui_fallback() {
         let unique = format!(
             "friday-devsrc-test-{}-{}",
             std::process::id(),
@@ -385,11 +571,15 @@ mod tests {
         // Neither exists -> None
         assert_eq!(infer_dev_source_dir(&ws), None);
 
-        // Only legacy claudecodeui exists -> fallback to claudecodeui
+        // Only legacy claudecodeui/dist-server exists -> MUST NOT auto-select legacy repo
         fs::create_dir_all(ws.join("claudecodeui").join("dist-server")).expect("create legacy dist-server");
-        assert_eq!(infer_dev_source_dir(&ws), Some(ws.join("claudecodeui")));
+        assert_eq!(infer_dev_source_dir(&ws), None);
 
-        // Both friday and claudecodeui exist -> prefer friday
+        // Unbuilt friday directory (without dist-server) alongside legacy claudecodeui -> still None
+        fs::create_dir_all(ws.join("friday")).expect("create unbuilt friday dir");
+        assert_eq!(infer_dev_source_dir(&ws), None);
+
+        // Built friday/dist-server exists -> selects friday
         fs::create_dir_all(ws.join("friday").join("dist-server")).expect("create friday dist-server");
         assert_eq!(infer_dev_source_dir(&ws), Some(ws.join("friday")));
 

@@ -31,6 +31,17 @@ import {
 } from '@/modules/agents/types';
 import type { AgentDocumentFilename } from '@/modules/agents/utils/agentTemplatesApi';
 import {
+  getMegaVariantKey,
+  resolveActiveAgentMegaForm,
+  useMegaVariantMap,
+} from '@/modules/agents/utils/megaVariantStore';
+import {
+  fetchAndCacheNodeProviderProbes,
+  getNodeProviderProbes,
+  useProviderProbesVersion,
+} from '@/modules/agents/utils/providerProbesCache';
+import {
+  getPokemonAvatarById,
   getPokemonEasterEggTitle,
   PixelBusyMatrix,
   PokemonAvatar,
@@ -52,6 +63,7 @@ import {
   useContextMenu,
   type FridaySelectOption,
 } from '@/shared/ui';
+import { inferRepoNameFromCwd } from '@/shared/utils';
 
 type StatusFilter = 'all' | 'busy' | 'idle' | 'offline';
 
@@ -63,14 +75,6 @@ const STATUS_FILTER_OPTIONS: readonly FridaySelectOption[] = [
 ];
 
 const MAX_VISIBLE_PROJECTS = 3;
-
-function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): string | undefined {
-  const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!normalized) return undefined;
-  const leaf = normalized.split('/').pop() || '';
-  if (availableRepoNames.has(leaf)) return leaf;
-  return undefined;
-}
 
 function getAgentKey(agent: Pick<AgentRecord, 'id' | 'nodeId'>, selfPeerId?: string): string {
   return `${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`;
@@ -180,6 +184,21 @@ function TeamBoard({
   }, [embedded, hideEmbeddedHeader]);
 
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
+  const providerProbesVersion = useProviderProbesVersion();
+  const megaVariantMap = useMegaVariantMap();
+
+  useEffect(() => {
+    const seen = new Set<string>();
+    for (const agent of allAgents) {
+      if (agent.status === 'archived') continue;
+      const nid = normalizePeerId(agent.nodeId, selfPeerId);
+      if (seen.has(nid) || isNodeOffline(nid)) continue;
+      seen.add(nid);
+      if (getNodeProviderProbes(nid).length === 0) {
+        void fetchAndCacheNodeProviderProbes(nid, selfPeerId);
+      }
+    }
+  }, [allAgents, isNodeOffline, providerProbesVersion, selfPeerId]);
 
   useEffect(() => {
     const handleOpenDetail = (event: Event) => {
@@ -209,12 +228,14 @@ function TeamBoard({
 
   const selectedDetailAgent = useMemo(() => {
     if (!detailAgentKey) return null;
-    if (detailAgentKey.startsWith(':')) {
-      const targetId = detailAgentKey.slice(1);
-      return allAgents.find((agent) => agent.id === targetId) ?? null;
-    }
-    return allAgents.find((agent) => getAgentKey(agent, selfPeerId) === detailAgentKey) ?? null;
-  }, [allAgents, detailAgentKey, selfPeerId]);
+    const scope = embedded && externalSelectedNodeIds?.length === 1 ? externalSelectedNodeIds[0] : null;
+    return allAgents.find((agent) => {
+      if (scope && normalizePeerId(agent.nodeId, selfPeerId) !== scope) return false;
+      return detailAgentKey.startsWith(':')
+        ? agent.id === detailAgentKey.slice(1)
+        : getAgentKey(agent, selfPeerId) === detailAgentKey;
+    }) ?? null;
+  }, [allAgents, detailAgentKey, embedded, externalSelectedNodeIds, selfPeerId]);
 
   // Build ordered department list from all paired nodes (including offline mirrors) + any peerIds seen on agents.
   const departments = useMemo<DepartmentMeta[]>(() => {
@@ -379,11 +400,10 @@ function TeamBoard({
     [allAgents, busySessionIds, departments, effectiveDeptFilter, embedded, normalizedExternalNodeSet, normalizedQuery, statusFilter],
   );
 
+  const singleExternalNode = normalizedExternalNodeSet?.size === 1 ? Array.from(normalizedExternalNodeSet)[0] : null;
+  const creationBlocked = Boolean(singleExternalNode && isNodeOffline(singleExternalNode));
   const openCreateModal = () => {
-    const singleExternalNode =
-      normalizedExternalNodeSet && normalizedExternalNodeSet.size === 1
-        ? Array.from(normalizedExternalNodeSet)[0] ?? null
-        : null;
+    if (creationBlocked) return;
     setCreateDefaultNodeId(singleExternalNode ?? (effectiveDeptFilter !== 'all' ? effectiveDeptFilter : null));
     setCreateModalOpen(true);
   };
@@ -394,7 +414,7 @@ function TeamBoard({
     const activeProject = (agent.projects ?? []).find(
       (proj) => proj.projectStatus !== 'archived',
     );
-    const targetCwd = agent.launchCwd || agent.workspaceDir;
+    const targetCwd = agent.workspaceDir;
     const nodeRepos = getNodeSnapshot?.(normalizedNode)?.availableRepos
       ?? (normalizedNode === normalizePeerId(activeNodeId, selfPeerId) ? availableRepos : []);
     const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
@@ -423,7 +443,7 @@ function TeamBoard({
       provider,
       nodeId: normalizedNode,
       agentId: agent.id,
-      cwd: agent.workspaceDir || agent.launchCwd,
+      cwd: agent.workspaceDir,
       label: agent.name,
     });
   };
@@ -449,7 +469,7 @@ function TeamBoard({
   const handleOpenAgentWorkspace = (agent: AgentRecord) => {
     const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
     if (isNodeOffline(normalizedNode)) return;
-    const dirPath = agent.workspaceDir || agent.launchCwd;
+    const dirPath = agent.workspaceDir;
     if (!dirPath) return;
     openRepoDrawer({
       name: `${agent.name} 工作空间`,
@@ -461,7 +481,7 @@ function TeamBoard({
   const handleOpenAgentFile = (agent: AgentRecord, filename: AgentDocumentFilename) => {
     const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
     if (isNodeOffline(normalizedNode)) return;
-    const baseDir = agent.workspaceDir || agent.launchCwd;
+    const baseDir = agent.workspaceDir;
     if (!baseDir) return;
     const filePath = joinAgentPath(baseDir, filename);
     workspaceActions.openTaskFile(filePath, normalizedNode);
@@ -535,7 +555,28 @@ function TeamBoard({
 
   const renderAgentCard = (agent: AgentRecord, isArchivedCard = false) => {
     const pokemon = resolveAgentPokemonSpec(agent);
+    const normalizedNodeId = normalizePeerId(agent.nodeId, selfPeerId);
     const isAgentOffline = isNodeOffline(agent.nodeId);
+    const preferredMegaVariant = megaVariantMap[getMegaVariantKey(normalizedNodeId, agent.id, selfPeerId)];
+    const activeMegaForm = isArchivedCard
+      ? null
+      : resolveActiveAgentMegaForm(
+          agent,
+          getNodeProviderProbes(normalizedNodeId),
+          preferredMegaVariant,
+        );
+    const displayPokemon = activeMegaForm
+      ? (getPokemonAvatarById(activeMegaForm.formId) ?? pokemon)
+      : pokemon;
+    const megaPillLabel = activeMegaForm
+      ? activeMegaForm.kind === 'primal'
+        ? '原始回归'
+        : activeMegaForm.variant === 'x'
+          ? 'MEGA X'
+          : activeMegaForm.variant === 'y'
+            ? 'MEGA Y'
+            : 'MEGA'
+      : null;
     const liveStatus = isAgentOffline ? 'offline' : resolveAgentLiveStatus(agent, busySessionIds);
     const progression = resolveAgentProgression(agent);
     const canEvolve = !isArchivedCard && !isAgentOffline && progression.availableEvolutions.length > 0;
@@ -564,6 +605,7 @@ function TeamBoard({
         data-agent-status={liveStatus}
         data-node-offline={isAgentOffline ? 'true' : 'false'}
         data-selected={isCardSelected ? 'true' : 'false'}
+        data-mega-active={activeMegaForm ? 'true' : 'false'}
         role="button"
         tabIndex={0}
         onClick={() => setDetailAgentKey(cardKey)}
@@ -598,7 +640,7 @@ function TeamBoard({
               }`}
             >
               <PokemonAvatar
-                spec={pokemon}
+                spec={displayPokemon}
                 size="lg"
                 boxClassName="h-[52px] w-[52px]"
                 status={null}
@@ -636,6 +678,19 @@ function TeamBoard({
                     className="shrink-0 text-[14px] font-medium leading-none text-[var(--gba-gold-text)]"
                   >
                     {easterEggTitle}
+                  </span>
+                )}
+                {megaPillLabel && (
+                  <span
+                    data-testid={`team-card-mega-${agent.id}`}
+                    title={activeMegaForm?.chineseName ?? megaPillLabel}
+                    className={`font-pixel shrink-0 rounded-[2px] px-1 py-0.5 text-[9px] leading-none ${
+                      activeMegaForm?.kind === 'primal'
+                        ? 'bg-orange-500/15 text-orange-600 dark:text-orange-300'
+                        : 'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-300'
+                    }`}
+                  >
+                    {megaPillLabel}
                   </span>
                 )}
               </div>
@@ -840,6 +895,7 @@ function TeamBoard({
       <button
         type="button"
         data-testid="team-board-create-button"
+        disabled={creationBlocked}
         onClick={() => openCreateModal()}
         className="friday-gba-btn-primary inline-flex h-10 items-center justify-center gap-1.5 px-4 text-[14px] font-medium"
       >
@@ -978,7 +1034,7 @@ function TeamBoard({
           ) : (
             <div className="space-y-6">
               {departmentSections.map((dept, deptIndex) => {
-                // When embedded in the unified Workbench and already scoped to a single node by the topbar NodePillSwitcher,
+                // When embedded in the unified Workbench and already scoped to a single node by the global machine picker,
                 // omit the redundant duplicate node heading directly under topbar.
                 const hideRedundantDeptHeader =
                   embedded

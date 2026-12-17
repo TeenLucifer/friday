@@ -2,6 +2,9 @@ import net from 'node:net';
 
 import { encodeMsgpack, MsgpackDecoder } from '@/modules/editor-sync/msgpack.js';
 
+/** Lets the editor bridge distinguish a queued RPC timeout from a Neovim execution error. */
+export class NvimRpcTimeoutError extends Error {}
+
 type PendingRequest = {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -108,7 +111,7 @@ export class NvimRpcClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(msgId);
-        reject(new Error(`Neovim RPC timeout calling ${method}`));
+        reject(new NvimRpcTimeoutError(`Neovim RPC timeout calling ${method}`));
       }, timeoutMs);
 
       this.pending.set(msgId, { resolve, reject, timer });

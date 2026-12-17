@@ -162,8 +162,15 @@ test('NodesProvider keeps paired offline nodes selectable in activeNodeId and cl
     assert.equal(result.current.activeNodeId, WIN_PEER_ID);
     assert.equal(result.current.isNodeOffline(WIN_PEER_ID), true);
 
-    // Unpair removes the peer, falls back activeNodeId to selfPeerId, and broadcasts unpair event.
+    // A partial inventory refresh must not silently redirect reads or writes to this computer.
     currentNodes = [currentNodes[0]!];
+    await act(async () => { await result.current.refreshNodes(); });
+    assert.equal(result.current.activeNodeId, WIN_PEER_ID);
+    assert.equal(result.current.activeNode, null);
+    assert.equal(result.current.isNodeOffline(WIN_PEER_ID), true);
+    assert.equal(localStorage.getItem(ACTIVE_NODE_STORAGE_KEY_V3), WIN_PEER_ID);
+
+    // Explicit unpair resets the active machine and broadcasts an unpair event.
     await act(async () => {
       await result.current.deleteNode(WIN_PEER_ID);
     });

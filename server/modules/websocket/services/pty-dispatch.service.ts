@@ -28,6 +28,7 @@ import {
   cleanupIdleUnboundDispatchPtys,
   evictHotPtys,
   findManagedPtyBySessionId,
+  verifyAgentIdentityForShellInit,
   findReusableUnboundDispatchPty,
   isManagedPtyBusy,
   isUserTypingActive,
@@ -139,6 +140,10 @@ export type DispatchManagedPtyTiming = {
 export type DispatchManagedPtyInput = {
   taskId: string;
   agentId?: string;
+  /** Group-chat channel ID currently being executed by this PTY dispatch (cleared on idle/exit). */
+  activeChannelId?: string | null;
+  /** Alias for `activeChannelId` for callers passing `channelId`. */
+  channelId?: string | null;
   provider: DispatchProvider;
   prompt: string;
   sessionId?: string;
@@ -214,7 +219,7 @@ function splitBracketedPasteChunks(prompt: string, chunkChars: number): string[]
 
 export function resolvePasteInjectionTiming(
   timing?: DispatchManagedPtyTiming,
-  context?: { provider?: string; prompt?: string },
+  context?: { provider?: string; prompt?: string; isColdStart?: boolean },
 ): {
   platform: NodeJS.Platform;
   submitDelayMs: number;
@@ -232,7 +237,12 @@ export function resolvePasteInjectionTiming(
 
   let defaultSubmitDelayMs: number;
   if (isWin32) {
-    if (isClaude && (isLongPrompt || isMultiline)) {
+    // ConPTY also needs time to finish a paste on a reused Codex PTY (e.g.
+    // project onboarding immediately after welcome). Delay from the last chunk.
+    if (context?.provider === 'codex') {
+      const longPaste = promptLength >= DEFAULT_WINDOWS_PASTE_CHUNK_CHARS || /[\r\n]/.test(prompt);
+      defaultSubmitDelayMs = longPaste ? 5000 : context.isColdStart ? 600 : DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS;
+    } else if (isClaude && (isLongPrompt || isMultiline)) {
       defaultSubmitDelayMs = Math.min(
         MAX_WINDOWS_CLAUDE_DISPATCH_SUBMIT_DELAY_MS,
         Math.max(
@@ -373,10 +383,10 @@ function injectBracketedPastePrompt(
   options?: { isColdStart?: boolean; onAbortedBeforeWrite?: () => void },
 ): () => void {
   session.cancelPostSubmitNudge?.();
-  const resolvedTiming =
-    typeof timing === 'number'
-      ? resolvePasteInjectionTiming({ submitDelayMs: timing }, { provider: session.provider, prompt })
-      : resolvePasteInjectionTiming(timing, { provider: session.provider, prompt });
+  const resolvedTiming = resolvePasteInjectionTiming(
+    typeof timing === 'number' ? { submitDelayMs: timing } : timing,
+    { provider: session.provider, prompt, isColdStart: options?.isColdStart },
+  );
   const { platform, submitDelayMs, pasteChunkChars, pasteChunkDelayMs } = resolvedTiming;
   const postSubmitNudgeDelayMs =
     typeof timing === 'object' && timing?.postSubmitNudgeDelayMs !== undefined
@@ -517,6 +527,52 @@ function injectBracketedPastePrompt(
   return cancel;
 }
 
+// A ConPTY can emit control bytes, a PowerShell title and even the Codex composer
+// while the native session is still restoring. Only the model footer completes it.
+const awaitingWindowsCodexSubmit = new WeakSet<PtySessionEntry>();
+
+function needsWindowsCodexStartup(session: PtySessionEntry, timing?: DispatchManagedPtyTiming): boolean {
+  return session.provider === 'codex' && session.lastInjectionCompletedAt == null
+    && ((timing?.platform ?? process.platform) === 'win32' || awaitingWindowsCodexSubmit.has(session));
+}
+
+const CODEX_TRUST_PROMPT_DIAGNOSTIC_REGEX =
+  /Do you trust the contents of this (?:directory|folder|project|workspace)/i;
+
+function createWindowsCodexReadiness() {
+  let output = '';
+  let composerSeen = false;
+  let trustPromptSeen = false;
+  const observe = (chunk: string): boolean => {
+    output = (output + chunk).slice(-32_768);
+    // Ignore complete and split OSC titles. ConPTY can position words with
+    // cursor movement instead of spaces, including "Resuming session".
+    const visible = output.replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|$)/g, '').replace(/\x1b\[\d*C/g, ' ');
+    const text = stripAnsiSequences(visible);
+    if (CODEX_TRUST_PROMPT_DIAGNOSTIC_REGEX.test(text)) {
+      trustPromptSeen = true;
+    }
+    composerSeen ||= /›|\?\s*for\s*shortcuts/i.test(text);
+    // A loading repaint overrides the entire frame, including a stale footer.
+    // Do not match a directory component such as "qa-loading".
+    if (/(?:^|[^\w./\\-])loading(?:\s|…|\.{3}|$)|resuming\s*session|esc\s*to\s*interrupt|shutting\s*down/i.test(text)) {
+      output = '';
+      return false;
+    }
+    if (!composerSeen) return false;
+    // Require a path (optionally preceded by Codex 0.177.x context-left % badge) after
+    // the separator so restored chat mentioning a model is not itself a footer.
+    // Narrow layouts can show just model + effort (optionally with context-left %).
+    return /(?:gpt-[\w.-]+|o\d[\w.-]*|codex-[\w.-]+|[\w.-]\s+(?:default|none|minimal|low|medium|high|xhigh|max))\s*·\s*(?:\d+%\s*(?:context\s*)?(?:left|used)\s*·\s*)?(?:[a-z]:[\\/]|\\\\|\/|~|…)/i.test(text)
+      || /[\w./-]+\s*·\s*\d+%\s*(?:context\s*)?(?:left|used)\s*·\s*(?:[a-z]:[\\/]|\\\\|\/|~|…)/i.test(text)
+      || /(?:gpt-[\w.-]+|o\d[\w.-]*|codex-[\w.-]+)\s+(?:default|none|minimal|low|medium|high|xhigh|max)(?:\s*·\s*\d+%\s*(?:context\s*)?(?:left|used))?\s*$/i.test(text);
+  };
+  return {
+    observe,
+    getDiagnostics: () => ({ composerSeen, trustPromptSeen }),
+  };
+}
+
 export function schedulePromptInjectionWhenReady(
   session: PtySessionEntry,
   promptOrResolver: string | (() => string | null),
@@ -533,6 +589,10 @@ export function schedulePromptInjectionWhenReady(
   const isClaude = normalizedProvider === 'claude';
   const adapterProfile = !isAgy && !isClaude ? resolveAdapterDispatchProfile(normalizedProvider) : null;
   const platform = timing?.platform ?? process.platform;
+  const windowsCodex = needsWindowsCodexStartup(session, timing);
+  const codexReadiness = windowsCodex ? createWindowsCodexReadiness() : null;
+  const observeCodex = codexReadiness ? codexReadiness.observe : null;
+  let codexReady = false;
   const isWin32Claude = isClaude && platform === 'win32';
   const effectiveTiming: DispatchManagedPtyTiming | undefined =
     adapterProfile && timing?.submitDelayMs === undefined
@@ -554,13 +614,15 @@ export function schedulePromptInjectionWhenReady(
     timing?.idleSettleMs ?? (isWin32Claude ? DEFAULT_WINDOWS_CLAUDE_PRE_TUI_IDLE_SETTLE_MS : idleSettleMs);
   const maxWaitMs =
     timing?.maxWaitMs
-    ?? (isAgy
-      ? DEFAULT_AGY_MAX_WAIT_MS
-      : isClaude
-        ? DEFAULT_CLAUDE_MAX_WAIT_MS
-        : adapterProfile
-          ? adapterProfile.maxWaitMs
-          : DEFAULT_DISPATCH_MAX_WAIT_MS);
+    ?? (windowsCodex
+      ? 30_000
+      : isAgy
+        ? DEFAULT_AGY_MAX_WAIT_MS
+        : isClaude
+          ? DEFAULT_CLAUDE_MAX_WAIT_MS
+          : adapterProfile
+            ? adapterProfile.maxWaitMs
+            : DEFAULT_DISPATCH_MAX_WAIT_MS);
 
   let done = false;
   let abortedNotified = false;
@@ -618,7 +680,7 @@ export function schedulePromptInjectionWhenReady(
   let preparing = false;
   let prepared = false;
   const triggerInjection = () => {
-    if (done || preparing) return;
+    if (done || preparing || (windowsCodex && (!codexReady || settleTimer))) return;
     if (deferTimer) {
       clearTimeout(deferTimer);
       deferTimer = null;
@@ -638,7 +700,7 @@ export function schedulePromptInjectionWhenReady(
         clearTimeout(settleTimer);
         settleTimer = null;
       }
-      if (maxTimer) {
+      if (maxTimer && !windowsCodex) {
         clearTimeout(maxTimer);
         maxTimer = null;
       }
@@ -649,7 +711,8 @@ export function schedulePromptInjectionWhenReady(
     // Keep cancellation live while reading the transcript. Re-check typing/exit before claiming it.
     if (options?.prepare && !prepared) {
       preparing = true;
-      cleanupTimersAndHook();
+      // A new loading frame during the async read invalidates earlier readiness.
+      if (!windowsCodex) cleanupTimersAndHook();
       void options.prepare().then(() => {
         prepared = true;
         preparing = false;
@@ -690,7 +753,10 @@ export function schedulePromptInjectionWhenReady(
     if (delayMs <= 0) {
       triggerInjection();
     } else {
-      settleTimer = setTimeout(triggerInjection, delayMs);
+      settleTimer = setTimeout(() => {
+        settleTimer = null;
+        triggerInjection();
+      }, delayMs);
       settleTimer.unref?.();
     }
   };
@@ -699,6 +765,19 @@ export function schedulePromptInjectionWhenReady(
     if (done) return;
     if (session.externalLockDetected) {
       cancel();
+      return;
+    }
+
+    if (observeCodex) {
+      const ready = observeCodex(chunk);
+      if (ready === codexReady) return;
+      codexReady = ready;
+      if (ready) {
+        scheduleReadyInjection(timing?.readySettleMs ?? 1000);
+      } else {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       return;
     }
 
@@ -950,7 +1029,24 @@ export function schedulePromptInjectionWhenReady(
   session.cancelPendingInjection = cancel;
   session.onDataHooks.add(onChunk);
 
-  if (maxWaitMs <= 0) {
+  if (windowsCodex) {
+    // Fail closed, including retries on the same PTY and the delivery Enter nudge.
+    awaitingWindowsCodexSubmit.add(session);
+    if (maxWaitMs <= 0) return cancel();
+    maxTimer = setTimeout(() => {
+      const diag = codexReadiness?.getDiagnostics();
+      console.warn(
+        `[WARN] Windows Codex startup timed out before dispatch ptyKey=${session.ptyKey} composerSeen=${Boolean(diag?.composerSeen)} trustPromptSeen=${Boolean(diag?.trustPromptSeen)} bufferFrames=${session.buffer?.length ?? 0}`,
+      );
+      cancel();
+    }, maxWaitMs);
+    maxTimer.unref?.();
+    // Preserve frame boundaries on a retry. Schedule only from the final state.
+    if (session.buffer?.length && observeCodex) {
+      for (const frame of session.buffer.slice(-128, -1)) observeCodex(frame);
+      onChunk(session.buffer[session.buffer.length - 1]);
+    }
+  } else if (maxWaitMs <= 0) {
     triggerInjection();
   } else {
     maxTimer = setTimeout(triggerInjection, maxWaitMs);
@@ -1030,8 +1126,17 @@ export function dispatchManagedPtySession(
   if (typeof prompt !== 'string' || !prompt.trim()) {
     throw new Error('Dispatch prompt is required');
   }
+  const dispatchChannelId = input.activeChannelId?.trim() || input.channelId?.trim() || null;
 
-  const resolvedCwd = path.resolve(input.cwd);
+  const identity = verifyAgentIdentityForShellInit({
+    agentId: input.agentId,
+    provider: input.provider,
+    localNodeId: dependencies.getLocalNodeId?.(),
+    getAgentById: dependencies.getAgentById,
+  });
+  if (identity.status === 'rejected') throw new Error('无法确认本机人员身份或工作目录');
+  const agent = identity.status === 'verified' ? identity.agent : null;
+  const resolvedCwd = agent?.workspaceDir ?? path.resolve(input.cwd);
   try {
     const stats = fs.statSync(resolvedCwd);
     if (!stats.isDirectory()) {
@@ -1042,8 +1147,11 @@ export function dispatchManagedPtySession(
   }
 
   const binding = input.agentId ? workbenchAgentsDb.getBoundResumeRecord(input.agentId, input.provider) : null;
-  const strictResume = input.requireResume || Boolean(binding);
-  const requestedSessionId = input.sessionId?.trim() || binding?.sessionId || null;
+  const requestedSessionId = input.sessionId?.trim() || agent?.sessionId || binding?.sessionId || null;
+  const strictResume = input.requireResume || Boolean(binding || (agent && requestedSessionId));
+  if (agent?.sessionId && agent.sessionId !== requestedSessionId) {
+    throw new Error('人员会话已变更，请重新选择');
+  }
   if (strictResume && (!requestedSessionId || (binding && binding.sessionId !== requestedSessionId))) {
     throw new Error('原会话绑定已变更，请重新选择');
   }
@@ -1065,7 +1173,8 @@ export function dispatchManagedPtySession(
     return result;
   };
 
-  const deliver = (session: PtySessionEntry, cold: boolean) => {
+  const deliver = (session: PtySessionEntry, created: boolean) => {
+    const cold = created || needsWindowsCodexStartup(session, input.timing);
     const agentId = input.agentId?.trim();
     if (agentId && !input.skipPendingHandoff
       && schedulePendingHandoff(session, agentId, input.provider, dependencies.handoffAgentsRepository ?? workbenchAgentsDb,
@@ -1136,6 +1245,7 @@ export function dispatchManagedPtySession(
       }
       const dispatchedAt = Date.now();
       existingSession.lastDispatchedAt = dispatchedAt;
+      existingSession.activeChannelId = dispatchChannelId;
       deliver(existingSession, false);
       return logDispatchOutcome({
         status: 'reused',
@@ -1148,6 +1258,7 @@ export function dispatchManagedPtySession(
       });
     }
 
+    if (agent && !agent.sessionId) throw new Error('人员尚未绑定此会话');
     if (input.provider === 'agy' && resolvedResumeId) {
       const agySummary = readAgySummary(resolvedResumeId);
       if (agySummary?.status === 'running') {
@@ -1211,6 +1322,7 @@ export function dispatchManagedPtySession(
       }
       const dispatchedAt = Date.now();
       unboundSession.lastDispatchedAt = dispatchedAt;
+      unboundSession.activeChannelId = dispatchChannelId;
       deliver(unboundSession, !unboundSession.tuiStarted && unboundSession.lastInjectionCompletedAt === null);
       return logDispatchOutcome({
         status: 'reused',
@@ -1237,7 +1349,7 @@ export function dispatchManagedPtySession(
       // Best-effort pre-trust must never abort dispatch.
     }
 
-    if (resolvedResumeId) {
+    if (resolvedResumeId && !agent) {
       const checkTranscript =
         dependencies.hasClaudeSessionTranscript
         ?? ((dir: string, sid: string) =>
@@ -1303,6 +1415,7 @@ export function dispatchManagedPtySession(
 
   const dispatchedAt = Date.now();
   sessionEntry.lastDispatchedAt = dispatchedAt;
+  sessionEntry.activeChannelId = dispatchChannelId;
   deliver(sessionEntry, true);
 
   return logDispatchOutcome({
@@ -1328,7 +1441,7 @@ export function nudgeManagedPtyEnter(ptyKey: string): NudgeManagedPtyEnterResult
   if (session.externalLockDetected) {
     return { nudged: false, reason: 'external_locked' };
   }
-  if (session.pendingInjection) {
+  if (session.pendingInjection || (awaitingWindowsCodexSubmit.has(session) && session.lastInjectionCompletedAt == null)) {
     return { nudged: false, reason: 'pending_injection' };
   }
   if (isUserTypingActive(session)) {

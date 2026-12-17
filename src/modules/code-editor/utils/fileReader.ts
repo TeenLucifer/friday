@@ -22,7 +22,7 @@ export function clearReadOnlyViewerProjectCache(): void {
   nodeProjectsCache.clear();
 }
 
-export function normalizePathForMatch(raw?: string | null): string {
+function normalizePathForMatch(raw?: string | null): string {
   if (!raw) return '';
   const slashed = raw.trim().replace(/\\/g, '/').replace(/\/+$/, '');
   if (/^[a-z]:/i.test(slashed) || slashed.startsWith('//')) {
@@ -46,7 +46,7 @@ export function countTextLines(text: string): number {
   return count;
 }
 
-export function hasDiffPayload(diffInfo?: FileReadOnlyDiffInfo | null): boolean {
+function hasDiffPayload(diffInfo?: FileReadOnlyDiffInfo | null): boolean {
   if (!diffInfo) return false;
   return (
     diffInfo.oldContent !== undefined

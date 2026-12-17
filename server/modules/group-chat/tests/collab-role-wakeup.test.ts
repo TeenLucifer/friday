@@ -294,7 +294,7 @@ describe('collab-role-wakeup: project-scoped role identity, shared memory.md, ba
         provider: 'codex',
         sessionId: 'sess-alice',
         workspaceDir: path.join(env.tmpDir, 'agents', 'alice'),
-        launchCwd: path.join(env.tmpDir, 'agents', 'alice'),
+        launchCwd: env.tmpDir,
       });
       env.agentsRepo.createAgent({
         id: 'bob',
@@ -402,6 +402,8 @@ describe('collab-role-wakeup: project-scoped role identity, shared memory.md, ba
         const aBob = dispatched.find((d) => d.agentId === 'bob' && d.prompt.includes('项目 A 全员开工'));
         assert.ok(aAlice, 'Alice should be woken in Project A');
         assert.ok(aBob, 'Bob should be woken in Project A');
+        assert.equal(aAlice.cwd, path.join(env.tmpDir, 'agents', 'alice'));
+        assert.equal(aAlice.sessionId, 'sess-alice');
         assert.ok(aAlice.prompt.includes('本项目身份：PM（遵循 friday-pm skill 推进）'));
         assert.ok(aAlice.prompt.includes(path.join(projADir, 'memory.md')));
         assert.ok(aBob.prompt.includes('本项目身份：成员（按当前任务加载对应岗位 skill）'));

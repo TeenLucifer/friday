@@ -45,15 +45,17 @@ export function GroupChatToastContainer() {
         const isError = notification.reason === 'member_error';
         const isOwner = notification.senderType === 'owner';
         const resolvedTaskId = isOwner ? COORDINATOR_TASK_ID : notification.taskId;
-        const avatarPokemonId = lookupAuthoritativeAvatarPokemonId(
-          {
-            nodeId: notification.nodeId,
-            agentId: notification.agentId,
-            taskId: resolvedTaskId,
-            sessionId: notification.sessionId,
-          },
-          agentAvatarIndex,
-        );
+        const avatarPokemonId =
+          notification.senderAvatarPokemonId
+          ?? lookupAuthoritativeAvatarPokemonId(
+            {
+              nodeId: notification.nodeId,
+              agentId: notification.agentId,
+              taskId: resolvedTaskId,
+              sessionId: notification.sessionId,
+            },
+            agentAvatarIndex,
+          );
         const rawPreview = formatStructuredMentionPreview(notification.body, {
           members,
           nodes: memberNodes,

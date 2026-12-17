@@ -53,6 +53,24 @@ describe('FRIDAY v3.4.2 — PTY Shell Launch Flags for Per-Agent Model & Reasoni
       assert.ok(agyCmd.includes("--model 'gemini-pro-orchestrator'"));
       assert.ok(agyCmd.includes("--effort 'high'"));
 
+      const agyAggregatedCmd = buildShellCommand(
+        { type: 'init', provider: 'agy', projectPath: tmpDir },
+        deps,
+        tmpDir,
+        { model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      ).command;
+      assert.ok(agyAggregatedCmd.includes("--model 'gemini-4-neon-xhigh'"));
+      assert.equal(agyAggregatedCmd.includes('--effort'), false);
+
+      const agyLegacyOverrideCmd = buildShellCommand(
+        { type: 'init', provider: 'agy', projectPath: tmpDir },
+        deps,
+        tmpDir,
+        { model: 'gemini-4-neon-high', reasoningEffort: 'xhigh' },
+      ).command;
+      assert.ok(agyLegacyOverrideCmd.includes("--model 'gemini-4-neon-xhigh'"));
+      assert.equal(agyLegacyOverrideCmd.includes('--effort'), false);
+
       const opencodeCmd = buildShellCommand(
         { type: 'init', provider: 'opencode', projectPath: tmpDir },
         deps,

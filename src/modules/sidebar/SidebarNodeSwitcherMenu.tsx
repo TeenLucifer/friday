@@ -67,11 +67,12 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
     [nodes],
   );
 
+  const missingPeer = Boolean(activeNodeId && activeNodeId !== selfPeerId);
   const resolvedActiveNode: WorkbenchNodeInfo = activeNode ?? {
-    id: selfPeerId,
-    displayName: '本机',
-    status: 'online',
-    isLocal: true,
+    id: activeNodeId || selfPeerId,
+    displayName: missingPeer ? activeNodeId : '本机',
+    status: missingPeer ? 'offline' : 'online',
+    isLocal: !missingPeer,
   };
 
   useEffect(() => {

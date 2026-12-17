@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { useEffect } from 'react';
 
+import { useEffect } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 

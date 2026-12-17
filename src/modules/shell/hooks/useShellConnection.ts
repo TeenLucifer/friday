@@ -26,6 +26,24 @@ const RECONNECT_BASE_DELAY_MS = 500;
 const RECONNECT_MAX_DELAY_MS = 10_000;
 const MAX_HIDDEN_OUTPUT_BYTES = 512 * 1024;
 
+/**
+ * Resolves the `projectPath` sent in `/shell` WS `init`.
+ * For agent-scoped terminals (`agentId` present), never transmit a synthesized fallback/placeholder
+ * project path (e.g. local/remote workbench root or `.`); send empty string so the target node
+ * resolves the agent's authoritative `workspaceDir` from SQLite without tripping `cwd_mismatch`.
+ */
+export function resolveShellInitProjectPath(project: Project, agentId?: string): string {
+  const rawPath = project.fullPath || project.path || '';
+  if (!agentId) {
+    return rawPath;
+  }
+  const trimmed = rawPath.trim();
+  if (project.isFallbackProject || !trimmed || trimmed === '.' || trimmed === './') {
+    return '';
+  }
+  return rawPath;
+}
+
 type PendingReplayPayload = {
   data: string;
   cols?: number;
@@ -434,7 +452,7 @@ export function useShellConnection({
 
           sendSocketMessage(socket, {
             type: 'init',
-            projectPath: currentProject.fullPath || currentProject.path || '',
+            projectPath: resolveShellInitProjectPath(currentProject, resolvedAgentId),
             sessionId: isPlainShellRef.current ? null : selectedSessionRef.current?.id || null,
             terminalId: terminalIdRef?.current,
             ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),

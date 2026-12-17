@@ -9,6 +9,12 @@ import type {
   FeishuBridgeConfigPatch,
   FeishuBridgeTestPayload,
   GitStatusResponse,
+  QuotaChange,
+  QuotaOfficialLoginPasteRequest,
+  QuotaOfficialLoginStartRequest,
+  QuotaPoolProviderId,
+  QuotaProviderId,
+  QuotaRefreshAccountRequest,
 } from '@/shared/types';
 
 // Headers are a plain record rather than the full `HeadersInit` union so the
@@ -89,9 +95,16 @@ export async function readApiJson<T>(response: Response): Promise<T> {
   if (!response.ok || data.success === false) {
     const raw = data.error ?? data.details;
     const payload = raw && typeof raw === 'object' ? raw : {};
-    const message = (typeof raw === 'string' ? raw : payload?.message) || data.details || `Request failed (${response.status})`;
+    const topMessage = typeof data.message === 'string' && data.message.trim() ? data.message.trim() : '';
+    const message = (typeof raw === 'string' ? raw : payload?.message) || topMessage || data.details || `Request failed (${response.status})`;
+    const code =
+      typeof payload?.code === 'string'
+        ? payload.code
+        : typeof data.code === 'string'
+          ? data.code
+          : undefined;
     throw new ApiRequestError(message, {
-      code: typeof payload?.code === 'string' ? payload.code : undefined,
+      code,
       details: payload?.details ?? data.details,
       status: response.status,
     });
@@ -122,6 +135,12 @@ const fileContentPath = (projectId: string, filePath: string, nodeId?: string) =
     `/api/file-tree/projects/${encodeURIComponent(projectId)}/files/content${query({ path: filePath })}`,
     nodeId,
   );
+
+// Bind reads and writes to the same explicit machine, including on the local route.
+function quotaOptions(nodeId: string, options?: ApiRequestOptions): ApiRequestOptions {
+  if (!nodeId.trim()) throw new Error('请选择机器');
+  return { ...options, redirect: 'error', headers: { ...options?.headers, 'X-Friday-Target-Node': nodeId } };
+}
 
 // ─── API endpoints ──────────────────────────────────────────────────────────
 
@@ -444,7 +463,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         name: string;
         provider: string;
         avatarPokemonId?: number | null;
-        launchCwd?: string;
         initialProjects?: Array<{ projectId: string; projectNodeId?: string; memberRole?: string }>;
         customAgentsMd?: string;
       },
@@ -458,7 +476,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         sessionId?: string | null;
         avatarPokemonId?: number | null;
         status?: 'active' | 'archived';
-        launchCwd?: string;
         everstone?: boolean;
       },
       nodeId?: string,
@@ -540,7 +557,7 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   },
 
   groupChat: {
-    listChannels: () => get('/api/group/channels'),
+    listChannels: () => get('/api/group/channels?includeHidden=1'),
     setChannelHidden: (channelId: string, hidden: boolean) =>
       patch(`/api/group/channels/${encodeURIComponent(channelId)}/hidden`, { hidden }),
     ensureDmChannel: (body: {
@@ -631,16 +648,89 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
 
   quota: {
     get: (
-      params?: { scope?: 'local' | 'all'; refresh?: boolean | number },
+      params: { nodeId: string; scope?: 'local'; refresh?: boolean; fast?: boolean; provider?: QuotaProviderId },
       options?: ApiRequestOptions,
-    ) =>
-      get(
+    ) => get(
+      withNodeApiPrefix(
         `/api/quota${query({
-          scope: params?.scope,
-          refresh: params?.refresh ? 1 : undefined,
+          scope: params.scope,
+          refresh: params.refresh ? 1 : undefined,
+          fast: params.fast ? 1 : undefined,
+          provider: params.provider,
         })}`,
-        options,
+        params.nodeId,
       ),
+      quotaOptions(params.nodeId, options),
+    ),
+    change: (nodeId: string, change: QuotaChange, signal: AbortSignal) => {
+      const options = quotaOptions(nodeId, { signal });
+      const route = (path: string) => withNodeApiPrefix('/api/quota/' + path, nodeId);
+      const { provider, expectedRevision } = change;
+      const version = { provider, expectedRevision };
+      const account = 'id' in change ? 'accounts/' + encodeURIComponent(change.id) : '';
+      switch (change.action) {
+        case 'capture': return post(route('accounts/capture'), { ...version, label: change.label }, options);
+        case 'add':
+        case 'edit': {
+          const { action: _action, ...data } = change;
+          if ('id' in data) {
+            const { id: _id, ...fields } = data;
+            return patch(route(account), fields, options);
+          }
+          return post(route('accounts'), { ...data, activate: false }, options);
+        }
+        case 'remove': return del(route(account + query(version)), undefined, options);
+        case 'activate': return post(route(account + '/activate'), { ...version, idempotencyKey: change.idempotencyKey }, options);
+        case 'reopen': return post(route('sessions/reopen'), { ...version, ptyKeys: change.ptyKeys }, options);
+      }
+    },
+    refreshAccount: (
+      nodeId: string,
+      accountId: string,
+      payload: QuotaRefreshAccountRequest,
+      signal?: AbortSignal,
+    ) => post(
+      withNodeApiPrefix(`/api/quota/accounts/${encodeURIComponent(accountId)}/refresh`, nodeId),
+      payload,
+      quotaOptions(nodeId, signal ? { signal } : undefined),
+    ),
+    loginStart: (
+      nodeId: string,
+      payload: QuotaOfficialLoginStartRequest,
+      signal?: AbortSignal,
+    ) => post(
+      withNodeApiPrefix('/api/quota/login/start', nodeId),
+      payload,
+      quotaOptions(nodeId, signal ? { signal } : undefined),
+    ),
+    loginPoll: (
+      nodeId: string,
+      flowId: string,
+      provider: QuotaPoolProviderId,
+      signal?: AbortSignal,
+    ) => get(
+      withNodeApiPrefix(`/api/quota/login/${encodeURIComponent(flowId)}${query({ provider })}`, nodeId),
+      quotaOptions(nodeId, signal ? { signal } : undefined),
+    ),
+    loginPaste: (
+      nodeId: string,
+      flowId: string,
+      payload: QuotaOfficialLoginPasteRequest,
+      signal?: AbortSignal,
+    ) => post(
+      withNodeApiPrefix(`/api/quota/login/${encodeURIComponent(flowId)}/paste`, nodeId),
+      payload,
+      quotaOptions(nodeId, signal ? { signal } : undefined),
+    ),
+    loginCancel: (
+      nodeId: string,
+      flowId: string,
+      provider: QuotaPoolProviderId,
+    ) => del(
+      withNodeApiPrefix(`/api/quota/login/${encodeURIComponent(flowId)}${query({ provider })}`, nodeId),
+      undefined,
+      quotaOptions(nodeId),
+    ),
   },
 
   prepareEditorSync: (

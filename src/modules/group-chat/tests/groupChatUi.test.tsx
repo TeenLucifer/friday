@@ -26,7 +26,6 @@ import {
   formatCompactNodeTag,
   formatOwnerDisplayName,
   FRIDAY_POKEMON,
-  getMemberBusyKey,
   getPokemonAvatarById,
   getPokemonAvatarForTask,
   getPokemonChineseName,
@@ -78,7 +77,6 @@ import {
 import {
   HIDDEN_CHANNELS_STORAGE_KEY,
   hideChannel,
-  isChannelHidden,
   unhideChannel,
 } from '@/modules/group-chat/hiddenChannelsStore';
 import { PINNED_CHANNELS_STORAGE_KEY } from '@/modules/group-chat/pinnedChannelsStore';
@@ -118,6 +116,7 @@ const mockListMembers = vi.fn();
 const mockListMessages = vi.fn();
 const mockSendMessage = vi.fn();
 const mockMarkRead = vi.fn();
+const mockSetChannelHidden = vi.fn();
 const mockUploadImages = vi.fn();
 const mockFetchAssetImage = vi.fn();
 const mockFetchArtifactImage = vi.fn();
@@ -374,6 +373,7 @@ vi.mock('@/shared/api', () => ({
       listMessages: (...args: unknown[]) => mockListMessages(...args),
       sendMessage: (...args: unknown[]) => mockSendMessage(...args),
       markRead: (...args: unknown[]) => mockMarkRead(...args),
+      setChannelHidden: (...args: unknown[]) => mockSetChannelHidden(...args),
       updateChannelAvatar: (channelId: string, avatar: string) =>
         mockAuthenticatedFetch(`/api/group/channels/${encodeURIComponent(channelId)}/avatar`, {
           method: 'PATCH',
@@ -428,6 +428,7 @@ beforeEach(() => {
   mockListMessages.mockReset();
   mockSendMessage.mockReset();
   mockMarkRead.mockReset();
+  mockSetChannelHidden.mockReset();
   mockUploadImages.mockReset();
   mockFetchAssetImage.mockReset();
   mockFetchArtifactImage.mockReset();
@@ -440,7 +441,7 @@ beforeEach(() => {
     const uploadedFiles = formData.getAll('images') as File[];
     return makeJsonResponse({
       images: uploadedFiles.map((file, idx) => ({
-        path: `/Users/dev/.cloudcli/assets/${file.name || `img-${idx + 1}.png`}`,
+        path: `/Users/dev/.friday/assets/${file.name || `img-${idx + 1}.png`}`,
         filename: file.name || `img-${idx + 1}.png`,
       })),
     });
@@ -1603,7 +1604,7 @@ test('composer supports pasting screenshots, file picker image uploads, removing
     });
     assert.equal(mockSendMessage.mock.calls[0][0].content, '[图片]');
     assert.deepEqual(mockSendMessage.mock.calls[0][0].artifacts, [
-      '/Users/dev/.cloudcli/assets/clipboard-shot.png',
+      '/Users/dev/.friday/assets/clipboard-shot.png',
     ]);
     assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
   } finally {
@@ -1612,7 +1613,7 @@ test('composer supports pasting screenshots, file picker image uploads, removing
   }
 });
 
-test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnails with lightbox preview and preserves non-image file pills', async () => {
+test('GroupChatMessageCard renders ~/.friday/assets/ images inline as thumbnails with lightbox preview and preserves non-image file pills', async () => {
   const origCreateObjectURL = URL.createObjectURL;
   URL.createObjectURL = vi.fn(() => 'blob:asset-demo-png');
 
@@ -1634,7 +1635,7 @@ test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnai
       conclusion: null,
       content: '[图片]',
       artifacts: [
-        '/Users/dev/.cloudcli/assets/ui-screenshot.png',
+        '/Users/dev/.friday/assets/ui-screenshot.png',
         'src/modules/group-chat/GroupChatSidebar.tsx',
       ],
       mentions: [],
@@ -6067,7 +6068,98 @@ test('composer busyStatus prefers authoritative latest agent name from /api/agen
   });
 });
 
-test('closing DMs and project groups hides them with localStorage persistence, unpins, falls back to main group, allows search recovery, and auto-resurfaces on new messages', async () => {
+test('read main group can be pinned, hidden, restored by search and resurfaced without stealing focus', async () => {
+  const group = { ...SAMPLE_CHANNELS[0], unreadCount: 0 };
+  const project = { ...group, id: 'project:local:p', title: '研发项目', lastMessageAt: '2026-12-05T12:00:00Z' };
+  mockListChannels.mockImplementation(async () => makeJsonResponse({ channels: [group, project], totalUnreadCount: 0 }));
+  const mount = () => renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+  const row = () => screen.getByTestId('chat-channel-item-group');
+  const first = () => within(screen.getByTestId('chat-flat-channel-list')).getAllByTestId(/^chat-channel-item-/)[0];
+  const choose = (label: string) => {
+    fireEvent.contextMenu(row());
+    const menu = within(screen.getByTestId('chat-channel-context-menu'));
+    assert.equal(menu.queryByText('项目详情'), null);
+    assert.equal(menu.queryByText('标为已读'), null);
+    fireEvent.click(menu.getByText(label));
+  };
+  const chat = mount();
+  const projectRow = await screen.findByTestId('chat-channel-item-project:local:p');
+  assert.equal(first(), projectRow);
+  choose('置顶');
+  assert.equal(first(), row());
+  chat.unmount();
+  mount();
+  await screen.findByTestId('chat-channel-item-project:local:p');
+  assert.equal(row().getAttribute('data-pinned'), 'true');
+  choose('取消置顶');
+  assert.notEqual(first(), row());
+  choose('置顶');
+  choose('不显示');
+  assert.equal(screen.queryByTestId('chat-channel-item-group'), null);
+  assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
+  assert.equal(first().getAttribute('data-active'), 'true');
+  assert.equal(window.localStorage.getItem(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY), project.id);
+  const search = screen.getByLabelText('搜索会话');
+  fireEvent.change(search, { target: { value: '工作群' } });
+  fireEvent.click(row());
+  fireEvent.change(search, { target: { value: '' } });
+  assert.equal(row().getAttribute('data-active'), 'true');
+  choose('不显示');
+  assert.equal(screen.queryByTestId('chat-channel-item-group'), null);
+  const ws = createdSockets.at(-1)!;
+  act(() => {
+    ws.onmessage?.(new MessageEvent('message', { data: JSON.stringify({
+      type: 'group_chat.message', channelId: 'group', message: {
+        ...SAMPLE_MESSAGES[0], channelId: 'group', msgUid: 'new-visible', sortKey: '0000000000099:0000:new-visible',
+      },
+    }) }));
+  });
+  assert.equal((await screen.findByTestId('chat-channel-item-group')).getAttribute('data-active'), 'false');
+});
+
+for (const omitted of [false, true]) {
+  for (const hasLocalEntry of [false, true]) {
+    test('search restores the main group without refreshing its replacement project, local=' + hasLocalEntry + ', omitted=' + omitted, async () => {
+      if (hasLocalEntry) {
+        window.localStorage.setItem(HIDDEN_CHANNELS_STORAGE_KEY, JSON.stringify({
+          group: { hiddenAt: Date.now(), lastMessageSortKey: null },
+        }));
+      }
+      const project = { ...SAMPLE_CHANNELS[0], id: 'project:local:p', title: '研发项目' };
+      mockListChannels.mockImplementation(async () => {
+        if (mockListChannels.mock.calls.length > 4) throw new Error('unexpected project refresh loop');
+        const channels = omitted ? [project] : [project, { ...SAMPLE_CHANNELS[0], hidden: true }];
+        return makeJsonResponse({ channels, totalUnreadCount: 0 });
+      });
+      renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+      const next = await screen.findByTestId('chat-channel-item-project:local:p');
+      await waitFor(() => assert.equal(next.getAttribute('data-active'), 'true'));
+      assert.equal(screen.queryByTestId('chat-channel-item-group'), null);
+      fireEvent.change(screen.getByLabelText('搜索会话'), { target: { value: '工作群' } });
+      fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+      assert.deepEqual(mockSetChannelHidden.mock.calls, [['group', false]]);
+      assert.ok(mockListChannels.mock.calls.length <= 4);
+    });
+  }
+}
+
+test('a hidden last channel stays unselected on refresh until explicitly opened', async () => {
+  window.localStorage.setItem(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY, 'group');
+  mockListChannels.mockImplementation(async () => makeJsonResponse({ channels: [], totalUnreadCount: 0 }));
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+  await screen.findByText('请选择会话，或搜索已隐藏的会话');
+  assert.equal(screen.queryByTestId('chat-channel-item-group'), null);
+  fireEvent.change(screen.getByLabelText('搜索会话'), { target: { value: '工作群' } });
+  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
+  assert.deepEqual(mockSetChannelHidden.mock.calls, [['group', false]]);
+  fireEvent.contextMenu(screen.getByTestId('chat-channel-item-group'));
+  fireEvent.click(within(screen.getByTestId('chat-channel-context-menu')).getByText('不显示'));
+  assert.ok(screen.getByText('请选择会话，或搜索已隐藏的会话'));
+  assert.deepEqual(mockSetChannelHidden.mock.calls.at(-1), ['group', true]);
+});
+
+test('closing DMs and project groups hides them with localStorage persistence, unpins, selects another visible row, allows search recovery, and auto-resurfaces on new messages', async () => {
   const projChannelId = 'project:local:proj-adas';
   const dmAlphaId = 'dm:alpha';
   const dmBetaId = 'dm:beta';
@@ -6151,10 +6243,6 @@ test('closing DMs and project groups hides them with localStorage persistence, u
     },
   ];
 
-  // Store-level guard: Main Group ('group') can NEVER be hidden.
-  assert.equal(hideChannel('group', sk(1)), false);
-  assert.equal(isChannelHidden({ id: 'group', lastMessageSortKey: sk(1) }, {}), false);
-
   const selectedCalls: string[] = [];
   const { rerender } = render(
     <GroupChatChannelSidebar
@@ -6175,7 +6263,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   const flatChannelList = screen.getByTestId('chat-flat-channel-list');
   assert.equal(within(flatChannelList).getAllByTestId(/^chat-channel-item-/).length, 4);
 
-  // 1. Pin active DM `dm:alpha`, then hide it via context menu -> hides from list, unpins, persists lastMessageId=10, switches back to 'group'.
+  // 1. Pin active DM `dm:alpha`, then hide it via context menu -> hides from list, unpins, persists lastMessageId=10, switches to the next visible row.
   fireEvent.contextMenu(screen.getByTestId(`chat-channel-item-${dmAlphaId}`));
   fireEvent.click(within(screen.getByTestId('chat-channel-context-menu')).getByText('置顶'));
   assert.deepEqual(JSON.parse(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY) || '[]'), [dmAlphaId]);
@@ -6185,7 +6273,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${dmAlphaId}`)), false);
   assert.equal(within(flatChannelList).getAllByTestId(/^chat-channel-item-/).length, 3);
   assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
-  assert.equal(selectedCalls[selectedCalls.length - 1], 'group');
+  assert.equal(selectedCalls[selectedCalls.length - 1], projChannelId);
 
   const storedHidden = JSON.parse(window.localStorage.getItem(HIDDEN_CHANNELS_STORAGE_KEY) || '{}') as Record<
     string,
@@ -9129,6 +9217,221 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
   );
   assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
   assert.equal(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a'), null);
+
+  unmount();
+});
+
+test('v3.5.11 project composer keeps busy indicator anchored to member.activeChannelId despite newer @ in main group', async () => {
+  const now = Date.now();
+  const projectChannelId = 'project:local:proj-v3511';
+  const mainGroupChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: new Date(now - 30 * 60_000).toISOString(),
+    updatedAt: new Date(now - 5_000).toISOString(),
+    lastMessageSortKey: '0000000000200:0000:msg-main',
+    lastMessagePreview: '@工程 1 号 顺便帮我看个总群问题',
+    lastMessageAt: new Date(now - 5_000).toISOString(),
+    lastSenderName: '黄皮耗子',
+    unreadCount: 1,
+  };
+  const projectGroupChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: '项目群 · v3.5.11',
+    projectNodeId: 'local',
+    projectId: 'proj-v3511',
+    projectStatus: 'in_progress',
+    participants: [
+      {
+        key: 'agent:local:eng-1',
+        kind: 'task',
+        nodeId: 'local',
+        agentId: 'eng-1',
+        taskId: 'eng-1',
+        sessionId: 'sess-eng1',
+        label: '工程 1 号',
+      },
+    ],
+    createdAt: new Date(now - 30 * 60_000).toISOString(),
+    updatedAt: new Date(now - 3 * 60_000).toISOString(),
+    lastMessageSortKey: '0000000000100:0000:msg-proj',
+    lastMessagePreview: '请修完 v3.5.11',
+    lastMessageAt: new Date(now - 3 * 60_000).toISOString(),
+    lastSenderName: '代欧奇希斯',
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({ channels: [mainGroupChannel, projectGroupChannel], totalUnreadCount: 1 }),
+  );
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: [
+        {
+          memberId: 'local:eng-1:sess-eng1',
+          agentId: 'eng-1',
+          mentionId: 'agent:local:eng-1',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'eng-1',
+          taskTitle: '工程 1 号',
+          taskStatus: 'in_progress',
+          repos: [],
+          sessionId: 'sess-eng1',
+          provider: 'codex',
+          sessionLabel: '工程 1 号',
+          role: 'member',
+          mentionHandle: '@工程 1 号',
+          alive: true,
+          busy: true,
+          activeChannelId: projectChannelId,
+          state: 'running',
+          lastMessageAt: null,
+          messageCount: 1,
+        },
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+    }),
+  );
+  mockListMessages.mockImplementation(async (channelId: string) =>
+    makeJsonResponse({
+      channelId,
+      messages:
+        channelId === 'group'
+          ? [
+              {
+                msgUid: 'msg-main',
+                sortKey: '0000000000200:0000:msg-main',
+                channelId: 'group',
+                senderType: 'user',
+                senderName: '黄皮耗子',
+                nodeId: 'local',
+                nodeName: 'MacBook',
+                taskId: null,
+                taskTitle: null,
+                sessionId: null,
+                provider: null,
+                kind: 'chat',
+                background: null,
+                conclusion: null,
+                content: '@工程 1 号 顺便帮我看个总群问题',
+                artifacts: [],
+                mentions: ['agent:local:eng-1'],
+                needsUserAttention: false,
+                createdAt: new Date(now - 5_000).toISOString(),
+              },
+            ]
+          : [],
+      hasMore: false,
+      latestId: 0,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/agents')) {
+      return makeJsonResponse({
+        agents: [
+          {
+            id: 'eng-1',
+            nodeId: 'local',
+            name: '工程 1 号',
+            sessionId: 'sess-eng1',
+            isCoordinator: false,
+            avatarPokemonId: 9,
+          },
+        ],
+      });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  function SelectProjectChannel() {
+    const { selectChannel } = useGroupChat();
+    useEffect(() => {
+      selectChannel(projectChannelId);
+    }, [selectChannel]);
+    return null;
+  }
+
+  const { unmount } = render(
+    <GroupChatProvider>
+      <SelectProjectChannel />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+
+  await waitFor(() => {
+    const typing = screen.getByTestId('group-chat-typing-indicator');
+    assert.ok(typing.getAttribute('aria-label')?.includes('工程 1 号 正在输入…'));
+  });
+
+  unmount();
+});
+
+test('v3.5.13 Plan C toast prefers notification.senderAvatarPokemonId and renders zero-body copy', async () => {
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({ channels: SAMPLE_CHANNELS, totalUnreadCount: 0 }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/agents')) {
+      return makeJsonResponse({ agents: [] });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  const { unmount } = renderWorkspaceGroupChat({ initialTabOpen: false });
+  await waitFor(() => {
+    assert.ok(createdSockets.length >= 1);
+  });
+  const ws = createdSockets[createdSockets.length - 1];
+  act(() => {
+    ws.onopen?.(new Event('open'));
+  });
+
+  const planCNotif: GroupNotification = {
+    id: 'notif-plan-c-1',
+    msgUid: 'msg-plan-c-1',
+    sortKey: '0000000000100:0000:plan-c-1',
+    channelId: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    channelTitle: 'Agent 任务管理系统 · 项目群',
+    title: 'Agent 任务管理系统',
+    body: '阿尔宙斯 @了你',
+    reason: 'owner_mention',
+    target: 'browser',
+    taskId: '_friday',
+    taskTitle: 'Agent 任务管理系统',
+    agentId: 'friday-high',
+    sessionId: 'sess-owner',
+    provider: 'agy',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    senderType: 'owner',
+    senderName: '阿尔宙斯',
+    senderAvatarPokemonId: 493,
+    createdAt: '2026-12-15T10:00:00.000Z',
+  };
+
+  act(() => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.notification',
+          notification: planCNotif,
+        }),
+      }),
+    );
+  });
+
+  const toast = await screen.findByTestId('group-chat-toast-notif-plan-c-1');
+  assert.ok(toast.textContent?.includes('Agent 任务管理系统'));
+  assert.ok(toast.textContent?.includes('阿尔宙斯 @了你'));
+  const avatarImg = within(screen.getByTestId('group-chat-toast-avatar-notif-plan-c-1')).getByRole('img');
+  assert.ok(avatarImg.getAttribute('src')?.includes('/avatars/pokemon/493.png'));
 
   unmount();
 });

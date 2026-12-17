@@ -6,7 +6,7 @@ import type {
   FileTreeServices,
   FileTreeUploadedFile,
 } from '@/shared/types.js';
-import { AppError } from '@/shared/utils.js';
+import { AppError, readBody } from '@/shared/utils.js';
 
 type FileTreeUploadLimits = {
   maximumFileSizeMegabytes: number;
@@ -16,12 +16,6 @@ type FileTreeUploadLimits = {
 type UploadedRequest = Request & {
   files?: Express.Multer.File[];
 };
-
-function readBody(request: Request): Record<string, unknown> {
-  return typeof request.body === 'object' && request.body !== null
-    ? request.body as Record<string, unknown>
-    : {};
-}
 
 function readRequiredString(value: unknown, fieldName: string, message?: string): string {
   if (typeof value !== 'string' || !value.trim()) {

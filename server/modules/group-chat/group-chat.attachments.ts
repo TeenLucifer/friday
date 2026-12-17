@@ -8,6 +8,7 @@ import path from 'node:path';
 
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
 import { listFridayAssetDirectories, resolveFridayDataDir } from '@/shared/data-dir.js';
+import { expandHomePath, isPathInsideRoot } from '@/shared/fs-utils.js';
 import type {
   GroupArtifactInput,
   GroupMessageAttachment,
@@ -47,7 +48,7 @@ export function isSupportedGroupImagePath(rawPath: string): boolean {
   return SUPPORTED_IMAGE_EXTENSIONS.has(path.extname(rawPath.trim()).toLowerCase());
 }
 
-/** Returns the default global `~/.friday/assets` directory (falling back to `~/.cloudcli/assets`) for a given home directory. */
+/** Returns the default global `~/.friday/assets` directory (or `<FRIDAY_DATA_DIR>/assets`) for a given home directory. */
 export function getDefaultGroupAssetsDir(homeDir: string = os.homedir()): string {
   return path.join(resolveFridayDataDir({ homeDir }), 'assets');
 }
@@ -55,21 +56,6 @@ export function getDefaultGroupAssetsDir(homeDir: string = os.homedir()): string
 function normalizeComparePath(rawPath: string): string {
   const resolved = path.resolve(rawPath);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
-  const normCandidate = normalizeComparePath(candidatePath);
-  const normRoot = normalizeComparePath(rootPath);
-  const rel = path.relative(normRoot, normCandidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function expandHomePath(rawPath: string, homeDir: string): string {
-  if (rawPath === '~') return homeDir;
-  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
-    return path.join(homeDir, rawPath.slice(2));
-  }
-  return rawPath;
 }
 
 function extractDisplayName(rawPath: string): string {
@@ -311,7 +297,7 @@ async function archiveSingleLocalImage(options: {
 
   const displayName = explicitName?.trim() || extractDisplayName(rawPath) || path.basename(realPath);
 
-  // Already a direct child of `~/.cloudcli/assets/` -> reuse directly without copying!
+  // Already a direct child of `~/.friday/assets/` -> reuse directly without copying!
   if (normalizeComparePath(path.dirname(realPath)) === normalizeComparePath(realAssetsDir)) {
     const filename = path.basename(realPath);
     return {
@@ -324,7 +310,7 @@ async function archiveSingleLocalImage(options: {
     };
   }
 
-  // Copy atomically into `~/.cloudcli/assets/<timestamp>-<rand>-<safeName>` so the image stays permanently readable.
+  // Copy atomically into `~/.friday/assets/<timestamp>-<rand>-<safeName>` so the image stays permanently readable.
   const bytes = await fs.readFile(realPath);
   const archivedFilename = buildArchivedAssetFilename(displayName);
   const archivedTargetPath = path.join(path.resolve(assetsDir), archivedFilename);
@@ -343,10 +329,10 @@ async function archiveSingleLocalImage(options: {
 /**
  * Resolves flexible `artifacts` / `attachments` inputs (`string | { path, nodeId?, name? }`)
  * into both structured `GroupMessageAttachment[]` and legacy `artifacts: string[]`:
- * - Supported local images inside whitelisted directories are archived into `~/.cloudcli/assets/`
+ * - Supported local images inside whitelisted directories are archived into `~/.friday/assets/`
  *   (or reused directly if already stored there) with permanent `/api/assets/images/<filename>` URLs.
  * - Explicit remote images (`{ nodeId: 'node-...', path }`) are fetched once via `X-Node-Token`
- *   and archived into Hub's `~/.cloudcli/assets/`.
+ *   and archived into Hub's `~/.friday/assets/`.
  * - Non-image code/doc files are normalized against task repos / `workbenchRoot` with an explicit `nodeId`.
  */
 export async function resolveGroupMessageAttachments(
@@ -446,7 +432,7 @@ export async function resolveGroupMessageAttachments(
 }
 
 /**
- * Asynchronously reads local image attachment bytes from `~/.friday/assets/` (or `~/.cloudcli/assets/`)
+ * Asynchronously reads local image attachment bytes from `~/.friday/assets/`
  * for bidirectional `/ws/group-sync` replication (both upstream Node -> Hub and downstream Hub -> Node).
  */
 export async function readAttachmentBlobsForSync(
@@ -630,7 +616,7 @@ function rewriteSyncedImageArtifacts(
 
 /**
  * Persists synced image blobs received over `/ws/group-sync` (both upstream Node -> Hub
- * and downstream Hub -> Node) into the receiver's local `~/.friday/assets/` (or `~/.cloudcli/assets/`)
+ * and downstream Hub -> Node) into the receiver's local `~/.friday/assets/`
  * synchronously & idempotently, normalizes attachment metadata (`filename`, `url`, `nodeId`),
  * and rewrites `artifacts` image paths to the receiver's local absolute paths while preserving
  * non-image file artifacts untouched.

@@ -1,4 +1,4 @@
-import { getConnection } from '@/modules/database/connection.js';
+import { getConnection, getDefaultLocalPeerId } from '@/modules/database/connection.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import { normalizeProjectPath } from '@/shared/index.js';
 import type { ClearedContextSegment, SessionForkAncestor } from '@/shared/index.js';
@@ -82,6 +82,23 @@ function normalizeProjectPathForProvider(provider: string, projectPath: string):
   return normalizeProjectPath(projectPath);
 }
 
+// Provider logs retain the original turn's cwd forever. A rescan must use the
+// local employee's workspace for both the live session and archived switches.
+function indexedWorkspace(provider: string, nativeId: string) {
+  const db = getConnection();
+  const node = getDefaultLocalPeerId();
+  const owners = db.prepare(`
+    SELECT id, workspace_dir AS workspace FROM workbench_agents
+      WHERE node_id = ? AND provider = ? AND session_id = ?
+    UNION
+    SELECT a.id, a.workspace_dir FROM agent_session_history h
+      JOIN workbench_agents a ON a.id = h.agent_id AND a.node_id = h.node_id
+      WHERE h.node_id = ? AND h.provider = ? AND h.session_id = ?
+  `).all(node, provider, nativeId, node, provider, nativeId) as { id: string; workspace: string }[];
+  if (owners.length > 1) throw new Error('会话对应多位本机人员，无法重建索引');
+  return owners[0]?.workspace;
+}
+
 export const sessionsDb = {
   /**
    * Upserts one session row discovered on disk by a provider synchronizer.
@@ -105,7 +122,8 @@ export const sessionsDb = {
     const db = getConnection();
     const createdAtValue = normalizeTimestamp(createdAt);
     const updatedAtValue = normalizeTimestamp(updatedAt);
-    const normalizedProjectPath = normalizeProjectPathForProvider(provider, projectPath);
+    const workspace = indexedWorkspace(provider, providerSessionId);
+    const normalizedProjectPath = normalizeProjectPathForProvider(provider, workspace || projectPath);
 
     // First, ensure the project path is recorded in the projects table,
     // since it's a foreign key in the sessions table.
@@ -113,13 +131,19 @@ export const sessionsDb = {
 
     const existing = db
       .prepare(
-        `SELECT session_id FROM sessions
+        `SELECT session_id, jsonl_path FROM sessions
          WHERE provider_session_id = ? AND provider = ?
          LIMIT 1`
       )
-      .get(providerSessionId, provider) as { session_id: string } | undefined;
+      .get(providerSessionId, provider) as { session_id: string; jsonl_path: string | null } | undefined;
 
     if (existing) {
+      if (workspace && existing.jsonl_path && (!jsonlPath || existing.jsonl_path !== jsonlPath)) {
+        // An old Claude bucket may be scanned after its migrated copy. Do not
+        // overwrite a newer title/timestamp, or clear an AGY transcript path.
+        if (provider === 'claude') return existing.session_id;
+        jsonlPath = existing.jsonl_path;
+      }
       db.prepare(
         `UPDATE sessions SET
            provider = ?,
@@ -163,7 +187,8 @@ export const sessionsDb = {
            WHEN sessions.session_id <> sessions.provider_session_id AND sessions.custom_name IS NOT NULL
              THEN sessions.custom_name
            ELSE COALESCE(excluded.custom_name, sessions.custom_name)
-         END`
+         END
+       WHERE sessions.provider = excluded.provider`
     ).run(
       providerSessionId,
       provider,

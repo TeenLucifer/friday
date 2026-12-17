@@ -1,7 +1,40 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+/** Returns true when `rawPath` contains any `..` path segment (POSIX or Windows separator). */
+export function hasParentTraversalSegment(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/).some((segment) => segment === '..');
+}
+
+/**
+ * Returns true when `filePath` exists as a regular file with size > 0.
+ * When `customExistsSync` is supplied (e.g. synthetic test probes), returns false if it
+ * reports absent and falls back to `true` if `statSync` cannot inspect a virtual path.
+ */
+export function isNonEmptyFile(
+  filePath: string,
+  customExistsSync?: (targetPath: string) => boolean,
+): boolean {
+  if (customExistsSync) {
+    if (!customExistsSync(filePath)) return false;
+    try {
+      const stat = fsSync.statSync(filePath);
+      return stat.isFile() && stat.size > 0;
+    } catch {
+      // Custom synthetic existsSync without backing disk file.
+      return true;
+    }
+  }
+  try {
+    const stat = fsSync.statSync(filePath);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Expands a leading `~`, `~/...`, or `~\...` path segment against `homeDir`
@@ -83,6 +116,26 @@ export async function writeFileAtomically(
   } catch (error) {
     await fs.unlink(tempPath).catch(() => {});
     throw error;
+  }
+}
+
+/**
+ * Synchronously writes `content` to `filePath` via a sibling temp file + atomic rename,
+ * falling back to direct `writeFileSync` if rename fails (e.g. cross-device or Windows lock).
+ */
+export function writeFileAtomicallySync(filePath: string, content: string): void {
+  fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fsSync.writeFileSync(tempPath, content, 'utf8');
+    fsSync.renameSync(tempPath, filePath);
+  } catch {
+    try {
+      if (fsSync.existsSync(tempPath)) fsSync.unlinkSync(tempPath);
+    } catch {
+      // Ignore cleanup failures.
+    }
+    fsSync.writeFileSync(filePath, content, 'utf8');
   }
 }
 

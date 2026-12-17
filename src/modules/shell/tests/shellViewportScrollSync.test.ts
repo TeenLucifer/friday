@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { act, renderHook } from '@testing-library/react';
 import React from 'react';
-import type { FitAddon } from '@xterm/addon-fit';
+import { FitAddon } from '@xterm/addon-fit';
 import type { Terminal } from '@xterm/xterm';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
@@ -231,18 +231,20 @@ const project = {
 const wrapper = ({ children }: { children: React.ReactNode }) =>
   React.createElement(ThemeProvider, null, children);
 
-function mountShellTerminal(initialActive = true) {
+function mountShellTerminal(initialActive = true, socket: WebSocket | null = null) {
   const container = document.createElement('div');
   Object.defineProperty(container, 'clientWidth', { value: 900, configurable: true });
   Object.defineProperty(container, 'clientHeight', { value: 480, configurable: true });
   document.body.appendChild(container);
 
+  // Match useShellRuntime's stable callback so rerenders cannot dispose the test PTY.
+  const closeSocket = vi.fn();
   const view = renderHook(
     ({ isActive }: { isActive: boolean }) => {
       const terminalContainerRef = React.useRef<HTMLDivElement>(container);
       const terminalRef = React.useRef<Terminal | null>(null);
       const fitAddonRef = React.useRef<FitAddon | null>(null);
-      const wsRef = React.useRef<WebSocket | null>(null);
+      const wsRef = React.useRef<WebSocket | null>(socket);
 
       return useShellTerminal({
         terminalContainerRef,
@@ -253,7 +255,7 @@ function mountShellTerminal(initialActive = true) {
         minimal: false,
         isRestarting: false,
         isActive,
-        closeSocket: vi.fn(),
+        closeSocket,
       });
     },
     { wrapper, initialProps: { isActive: initialActive } },
@@ -448,4 +450,78 @@ test('useShellTerminal swallows DECRQM 2026 CSI queries and avoids viewport refr
   });
   assert.equal(terminal.viewportRefreshCalls, refreshesBefore);
   assert.equal(terminal.scrollToBottomCalls, scrollToBottomBefore);
+});
+
+test('split container reflows fit the same terminal and send the final visible PTY size without window resize', () => {
+  vi.useFakeTimers();
+  try {
+    let notify = () => {};
+    vi.stubGlobal('ResizeObserver', class extends ResizeObserverStub {
+      constructor(callback: () => void) { super(); notify = callback; }
+    });
+    const socket = new FakeWebSocket();
+    const { container, terminal, unmount } = mountShellTerminal(true, socket as unknown as WebSocket);
+    const fit = vi.spyOn(FitAddon.prototype, 'fit').mockImplementation(() => {
+      terminal.cols = Math.floor(container.clientWidth / 9);
+      terminal.rows = Math.floor(container.clientHeight / 16);
+    });
+    const resize = (width: number, height: number) => {
+      Object.defineProperty(container, 'clientWidth', { value: width });
+      Object.defineProperty(container, 'clientHeight', { value: height });
+      act(() => notify());
+    };
+    const settle = () => act(() => { vi.advanceTimersByTime(500); });
+    settle();
+    socket.sent.length = 0;
+    fit.mockClear();
+    resize(450, 480);
+    resize(540, 480);
+    settle();
+    resize(900, 240);
+    settle();
+    resize(0, 0);
+    settle();
+    resize(900, 480);
+    settle();
+    assert.equal(mockTerminals.length, 1);
+    assert.equal(fit.mock.calls.length, 3);
+    assert.deepEqual(socket.sent.map((frame) => JSON.parse(frame)), [
+      { type: 'resize', cols: 60, rows: 30 },
+      { type: 'resize', cols: 100, rows: 15 },
+      { type: 'resize', cols: 100, rows: 30 },
+    ]);
+
+    // At 60 Hz a trailing-only timer never fires during the gesture.
+    const drag = (columns: boolean) => {
+      for (let step = 1; step <= 32; step += 1) {
+        resize(columns ? 900 - step * 9 : 900, columns ? 480 : 480 - step * 8);
+        act(() => { vi.advanceTimersByTime(16); });
+      }
+    };
+    socket.sent.length = 0;
+    drag(true);
+    assert.equal(socket.sent.length, 0, 'ordinary terminal keeps its original debounce');
+    settle();
+    assert.equal(socket.sent.length, 1);
+    resize(900, 480);
+    settle();
+    container.dataset.shellResize = 'continuous';
+    for (const columns of [true, false]) {
+      socket.sent.length = 0;
+      drag(columns);
+      const samples = socket.sent.map((frame) => JSON.parse(frame));
+      assert.ok(samples.length >= 3 && samples.length < 32, 'split PTY gets bounded intermediate sizes');
+      assert.ok(new Set(samples.map((frame) => columns ? frame.cols : frame.rows)).size >= 3);
+      settle();
+      assert.deepEqual(JSON.parse(socket.sent.at(-1)!), {
+        type: 'resize', cols: columns ? 68 : 100, rows: columns ? 30 : 14,
+      });
+      assert.equal(terminal.cols, columns ? 68 : 100);
+      assert.equal(terminal.rows, columns ? 30 : 14);
+    }
+    assert.equal(mockTerminals.length, 1);
+    unmount();
+  } finally {
+    vi.useRealTimers();
+  }
 });

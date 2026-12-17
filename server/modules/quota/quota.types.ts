@@ -1,54 +1,52 @@
-export type QuotaProviderId = 'agy' | 'codex' | 'claude' | 'opencode' | 'pi' | 'gemini';
-
-export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_expired' | 'unsupported' | 'error';
-
-export type QuotaWindow = {
-  id: string;
-  label: string;
-  remainingPercent: number;
-  usedPercent: number;
-  resetAt: string | null;
-  windowSeconds?: number;
-};
-
-export type QuotaGroup = {
-  name: string;
-  description?: string;
-  windows: QuotaWindow[];
-};
-
-export type QuotaBalance = {
-  currency: string;
-  amount: number;
-  display: string;
-  note?: string;
-};
-
-export type ProviderQuotaSnapshot = {
-  provider: QuotaProviderId;
-  displayName: string;
-  nodeId: string;
-  nodeName: string;
-  platform: string;
-  installed: boolean;
-  status: QuotaStatus;
-  source: string;
-  planLabel?: string;
-  endpoint?: string;
-  accountFingerprint?: string;
-  groups: QuotaGroup[];
-  balances: QuotaBalance[];
-  lowestRemainingPercent: number | null;
-  fetchedAt: string;
-  stale?: boolean;
-  errorMessage?: string;
-};
-
-export type QuotaResponse = {
-  items: ProviderQuotaSnapshot[];
-  lowestRemainingPercent: number | null;
-  queriedAt: string;
-  cached: boolean;
-};
-
-export type QuotaScope = 'local' | 'all';
+export {
+  isQuotaPoolProvider,
+  isQuotaProviderId,
+  QUOTA_POOL_PROVIDERS,
+  QUOTA_PROVIDER_ORDER,
+  QUOTA_PROXY_HOP_HEADER,
+  QUOTA_TARGET_NODE_HEADER,
+  resolveProviderQuotaEnabled,
+  type ProviderQuotaSnapshot,
+  type QuotaAccountKind,
+  type QuotaAccountMutationResponse,
+  type QuotaAccountPoolState,
+  type QuotaAccountProtocol,
+  type QuotaAccountSummary,
+  type QuotaActivateAccountRequest,
+  type QuotaActivateAccountResponse,
+  type QuotaBalance,
+  type QuotaCachedSnapshot,
+  type QuotaCaptureAccountRequest,
+  type QuotaControlErrorCode,
+  type QuotaCreateApiAccountRequest,
+  type QuotaCurrentUnmanagedLogin,
+  type QuotaDeleteAccountResponse,
+  type QuotaErrorCode,
+  type QuotaErrorResponse,
+  type QuotaGroup,
+  type QuotaOfficialLoginCancelResponse,
+  type QuotaOfficialLoginFlowSnapshot,
+  type QuotaOfficialLoginMode,
+  type QuotaOfficialLoginPasteRequest,
+  type QuotaOfficialLoginStartRequest,
+  type QuotaOfficialLoginState,
+  type QuotaPoolProviderId,
+  type QuotaProviderId,
+  type QuotaProviderSessionItemStatus,
+  type QuotaProviderSessionSummary,
+  type QuotaRefreshAccountRequest,
+  type QuotaRefreshAccountResponse,
+  type QuotaReopenSessionsRequest,
+  type QuotaResponse,
+  type QuotaScope,
+  type QuotaSealedSecretEnvelope,
+  type QuotaSealPublicKeyResponse,
+  type QuotaSessionReopenItemResult,
+  type QuotaSessionReopenOutcome,
+  type QuotaSessionReopenResponse,
+  type QuotaSessionReopenSkipReason,
+  type QuotaStatus,
+  type QuotaUpdateAccountRequest,
+  type QuotaWindow,
+  type QuotaWireProtocol,
+} from '@shared/quota-contract.js';

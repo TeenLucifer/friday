@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
-import { ChevronDown, Folder, Loader2 } from 'lucide-react';
+import { Folder, Loader2 } from 'lucide-react';
 
 import { canonicalFilePathKey, stripMacPrivateAlias } from '@/modules/file-tree';
 import { isNodeOnline, useNodes } from '@/modules/nodes';
@@ -76,10 +76,25 @@ export type SidebarFilesPanelProps = {
 };
 
 /**
- * Left rail「文件」mode panel: node switcher + real `workbenchRoot` directory tree (zero virtual categories),
+ * Left rail「文件」mode panel: global machine’s real `workbenchRoot` directory tree (zero virtual categories),
  * live filename search, auto-reveal of active preview file, and full right-click / drag-upload preservation.
  */
-export default function SidebarFilesPanel({
+export default function SidebarFilesPanel(props: SidebarFilesPanelProps) {
+  const { activeNodeId, selfPeerId, nodes, getNodeLabel } = useNodes();
+  const nodeId = normalizePeerId(activeNodeId, selfPeerId);
+  const node = nodes.find((candidate) => candidate.id === nodeId);
+  if (!nodeId || (isRemoteNode(nodeId, selfPeerId) && !isNodeOnline(node))) {
+    return (
+      <div data-testid="sidebar-files-offline" className="px-4 py-6 text-center text-xs text-muted-foreground">
+        {nodeId ? `${getNodeLabel(nodeId)} 已离线` : '正在加载机器…'}
+      </div>
+    );
+  }
+  // Folder drafts, search results and late callbacks belong to the selected machine only.
+  return <NodeFilesTree key={nodeId} {...props} />;
+}
+
+function NodeFilesTree({
   projects,
   searchQuery,
   directoryRefreshVersion,
@@ -87,14 +102,7 @@ export default function SidebarFilesPanel({
   createFolderRequestNonce,
   t,
 }: SidebarFilesPanelProps) {
-  const {
-    nodes,
-    onlineNodes,
-    activeNodeId,
-    setActiveNodeId,
-    selfPeerId,
-    getNodeLabel,
-  } = useNodes();
+  const { activeNodeId, selfPeerId } = useNodes();
   const {
     workbenchRoot: localWorkbenchRoot,
     workbenchProjectId: localWorkbenchProjectId,
@@ -103,8 +111,6 @@ export default function SidebarFilesPanel({
   } = useTasks();
 
   const normalizedActiveNode = normalizePeerId(activeNodeId, selfPeerId);
-  const [nodeMenuOpen, setNodeMenuOpen] = useState(false);
-  const nodeMenuRef = useRef<HTMLDivElement | null>(null);
   const [activeFile, setActiveFile] = useState<ActiveWorkspaceFileSnapshot | null>(
     () => getActiveWorkspaceFile(),
   );
@@ -133,56 +139,10 @@ export default function SidebarFilesPanel({
     const handleActiveFileChanged = (event: Event) => {
       const detail = (event as CustomEvent<ActiveWorkspaceFileSnapshot | null>).detail ?? null;
       setActiveFile(detail);
-      if (detail?.nodeId) {
-        const targetNode = normalizePeerId(detail.nodeId, selfPeerId);
-        if (targetNode && targetNode !== normalizedActiveNode) {
-          setActiveNodeId(targetNode);
-        }
-      }
     };
     window.addEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, handleActiveFileChanged);
     return () => window.removeEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, handleActiveFileChanged);
-  }, [normalizedActiveNode, selfPeerId, setActiveNodeId]);
-
-  // Close node switcher menu on outside click or Escape.
-  useEffect(() => {
-    if (!nodeMenuOpen) return undefined;
-    const onMouseDown = (event: MouseEvent) => {
-      if (nodeMenuRef.current && !nodeMenuRef.current.contains(event.target as Node)) {
-        setNodeMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setNodeMenuOpen(false);
-    };
-    window.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [nodeMenuOpen]);
-
-  const sortedOnlineNodes = useMemo(() => {
-    const source = Array.isArray(onlineNodes) && onlineNodes.length > 0
-      ? onlineNodes
-      : nodes.filter((node) => isNodeOnline(node));
-    return [...source].sort((a, b) =>
-      a.isLocal === b.isLocal
-        ? (a.displayName || a.name || a.id).localeCompare(b.displayName || b.name || b.id, 'zh-CN')
-        : a.isLocal
-          ? -1
-          : 1,
-    );
-  }, [nodes, onlineNodes]);
-
-  const currentNodeRecord = useMemo(
-    () =>
-      nodes.find((node) => normalizePeerId(node.id, selfPeerId) === normalizedActiveNode)
-      ?? sortedOnlineNodes[0]
-      ?? null,
-    [nodes, normalizedActiveNode, selfPeerId, sortedOnlineNodes],
-  );
+  }, []);
 
   const nodeSnapshot = getNodeSnapshot?.(normalizedActiveNode);
   const isRemoteTarget = isRemoteNode(normalizedActiveNode, selfPeerId);
@@ -289,7 +249,7 @@ export default function SidebarFilesPanel({
     [normalizedActiveNode, workspaceActions],
   );
 
-  const handleConfirmCreateFolder = useCallback(async () => {
+  async function handleConfirmCreateFolder() {
     const cleanName = newFolderName.trim().replace(/^[\\/]+|[\\/]+$/g, '');
     if (!cleanName || !resolvedRootPath) {
       setCreatingFolder(false);
@@ -311,7 +271,7 @@ export default function SidebarFilesPanel({
     } catch (err) {
       setCreateFolderError(err instanceof Error ? err.message : '创建文件夹失败');
     }
-  }, [newFolderName, normalizedActiveNode, resolvedRootPath]);
+  }
 
   const matchingActiveFilePath = useMemo(() => {
     if (!activeFile?.filePath) return null;
@@ -319,85 +279,12 @@ export default function SidebarFilesPanel({
     return activeFile.filePath;
   }, [activeFile, normalizedActiveNode, selfPeerId]);
 
-  const currentNodeDisplayName =
-    currentNodeRecord?.displayName
-    || currentNodeRecord?.name
-    || getNodeLabel(normalizedActiveNode)
-    || '本机';
-  const currentNodeOnline = currentNodeRecord ? isNodeOnline(currentNodeRecord) : true;
-
   return (
     <div
       data-testid="sidebar-files-panel"
       data-node-id={normalizedActiveNode}
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      {/* Compact single-row node switcher matching r2-read.png */}
-      <div ref={nodeMenuRef} className="relative shrink-0 px-2.5 pb-1.5 pt-0.5">
-        <button
-          type="button"
-          data-testid="files-node-switcher"
-          aria-haspopup={sortedOnlineNodes.length > 1 ? 'menu' : undefined}
-          aria-expanded={sortedOnlineNodes.length > 1 ? nodeMenuOpen : undefined}
-          onClick={() => {
-            if (sortedOnlineNodes.length > 1) {
-              setNodeMenuOpen((prev) => !prev);
-            }
-          }}
-          className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs font-medium text-foreground transition-colors ${
-            sortedOnlineNodes.length > 1 ? 'hover:bg-[var(--surface-hover)]' : 'cursor-default'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`h-2 w-2 shrink-0 rounded-full ${
-              currentNodeOnline ? 'bg-emerald-500' : 'bg-muted-foreground/50'
-            }`}
-          />
-          <span className="min-w-0 flex-1 truncate">{currentNodeDisplayName}</span>
-          {sortedOnlineNodes.length > 1 && (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" />
-          )}
-        </button>
-
-        {nodeMenuOpen && sortedOnlineNodes.length > 1 && (
-          <div
-            role="menu"
-            data-testid="files-node-switcher-menu"
-            className="friday-gba-menu friday-gba-step-enter absolute left-2.5 right-2.5 top-[calc(100%+2px)] z-40 p-1.5"
-          >
-            {sortedOnlineNodes.map((node) => {
-              const nid = normalizePeerId(node.id, selfPeerId);
-              const selected = nid === normalizedActiveNode;
-              return (
-                <button
-                  key={node.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  data-testid={`files-node-option-${nid}`}
-                  onClick={() => {
-                    setNodeMenuOpen(false);
-                    setActiveNodeId(nid);
-                  }}
-                  className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
-                    selected
-                      ? 'bg-[var(--gba-cta)] font-medium text-foreground'
-                      : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-                  }`}
-                >
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                  <span className="min-w-0 flex-1 truncate">{node.displayName || node.name}</span>
-                  {node.isLocal && (
-                    <span className="shrink-0 text-[10px] text-muted-foreground">本机</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
       {/* Inline new folder creator */}
       {creatingFolder && (
         <div className="shrink-0 border-y border-[var(--surface-hairline)] bg-[var(--surface-bubble)]/60 px-2.5 py-1.5">

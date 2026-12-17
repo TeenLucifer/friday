@@ -7,31 +7,24 @@ import {
   validateEditorSyncPath,
   type EditorSyncPathPolicyOptions,
 } from '@/modules/editor-sync/editor-sync.path-policy.js';
+import { EditorPreview } from '@/modules/editor-sync/editor-sync.preview.js';
 import type { EditorSyncService } from '@/modules/editor-sync/editor-sync.service.js';
 import type {
   ActiveEditorKind,
   EditorBridgeConnectionState,
   EditorSyncServerMessage,
 } from '@/modules/editor-sync/editor-sync.types.js';
-import { NvimRpcClient } from '@/modules/editor-sync/nvim-rpc-client.js';
+import { NvimRpcClient, NvimRpcTimeoutError } from '@/modules/editor-sync/nvim-rpc-client.js';
 
 const CONNECT_RETRY_INTERVAL_MS = 120;
 const CONNECT_MAX_WAIT_MS = 12_000;
 const PREVIEW_JUMP_ECHO_WINDOW_MS = 350;
+const JUMP_TIMEOUT_MS = 4000;
+const MODE_PROBE_TIMEOUT_MS = 750;
+// Expire the editor operation slightly before the RPC timer, including coarse OS clocks.
+const JUMP_REPLY_MARGIN_MS = 50;
 
-/**
- * Runtime Lua hook (~22 lines) installed into the connected Neovim instance.
- * Uses a dedicated augroup (`clear = true`) so re-attaching is 100% idempotent and
- * never touches user `init.lua`.
- */
-const NVIM_SYNC_LUA_HOOK = `
-local ch = ...
-local group = vim.api.nvim_create_augroup('FridayEditorSync', { clear = true })
--- Keep the exact viewport and column when a tree click returns to a hidden buffer.
-vim.api.nvim_create_autocmd('BufLeave', {
-  group = group,
-  callback = function() vim.b.friday_view = vim.fn.winsaveview() end,
-})
+const NVIM_EMIT_CURSOR = `
 local function emit(ev)
   pcall(function()
     local buf = vim.api.nvim_get_current_buf()
@@ -43,14 +36,51 @@ local function emit(ev)
     vim.rpcnotify(ch, 'friday_editor_event', ev, name, pos[1], mod)
   end)
 end
+`;
+
+/**
+ * Runtime Lua hook installed into the connected Neovim instance.
+ * Uses a dedicated augroup (`clear = true`) so re-attaching is 100% idempotent and
+ * never touches user `init.lua`.
+ */
+const NVIM_SYNC_LUA_HOOK = `
+local ch = ...
+local group = vim.api.nvim_create_augroup('FridayEditorSync', { clear = true })
+-- Keep the exact viewport and column when a tree click returns to a hidden buffer.
+vim.api.nvim_create_autocmd('BufLeave', {
+  group = group,
+  callback = function() vim.b.friday_view = vim.fn.winsaveview() end,
+})
+${NVIM_EMIT_CURSOR}
+local events = { 'CursorMoved', 'CursorMovedI', 'BufEnter', 'BufWritePost', 'VimLeavePre' }
+local native_modified = vim.fn.exists('##BufModifiedSet') == 1
+local last_modified = vim.bo.modified
+if native_modified then
+  table.insert(events, 'BufModifiedSet')
+else
+  -- Text changes include same-position edits and undo. Only forward dirty-state
+  -- transitions, not every keystroke. OptionSet also catches explicit :set [no]modified.
+  local function check_modified()
+    if vim.bo.modified == last_modified then return end
+    last_modified = vim.bo.modified
+    emit('BufModifiedSet')
+  end
+  local changes = { 'TextChanged', 'TextChangedI' }
+  if vim.fn.exists('##TextChangedP') == 1 then table.insert(changes, 'TextChangedP') end
+  vim.api.nvim_create_autocmd(changes, { group = group, callback = check_modified })
+  vim.api.nvim_create_autocmd('OptionSet', { group = group, pattern = 'modified', callback = check_modified })
+end
 vim.api.nvim_create_autocmd(
-  { 'CursorMoved', 'CursorMovedI', 'BufEnter', 'BufWritePost', 'BufModifiedSet', 'VimLeavePre' },
+  events,
   {
     group = group,
     callback = function(args)
       if args.event == 'VimLeavePre' then
         pcall(vim.rpcnotify, ch, 'friday_editor_event', 'VimLeavePre', '', 0, false)
         return
+      end
+      if not native_modified and (args.event == 'BufEnter' or args.event == 'BufWritePost') then
+        last_modified = vim.bo.modified
       end
       emit(args.event)
     end,
@@ -65,9 +95,16 @@ emit('AttachSync')
  * spaces & CJK paths never need `:edit` escaping, and clamps target line to buffer bounds.
  */
 const NVIM_JUMP_LUA = `
-local target_path, target_line = ...
-vim.o.hidden = true
+local target_path, target_line, deadline = ...
 local uv = vim.uv or vim.loop
+-- A timed-out RPC can still run after the user completes a pending key sequence.
+-- The local bridge and Neovim share the same wall clock on both pipes and sockets.
+local function expired()
+  local sec, usec = uv.gettimeofday()
+  return sec * 1000 + usec / 1000 >= deadline
+end
+if expired() then return false end
+vim.o.hidden = true
 local current = vim.api.nvim_buf_get_name(0)
 local norm_cur = vim.fs and vim.fs.normalize and vim.fs.normalize(current) or current
 local norm_target = vim.fs and vim.fs.normalize and vim.fs.normalize(target_path) or target_path
@@ -77,12 +114,15 @@ if real_cur ~= real_target then
   -- bufadd reuses an existing buffer by literal name. bufnr(string) accepts patterns.
   local buf = vim.fn.bufadd(target_path)
   vim.fn.bufload(buf)
+  -- Loading can itself run slow user autocmds.
+  if expired() then return false end
   vim.bo[buf].buflisted = true
   vim.api.nvim_set_current_buf(buf)
   if target_line == 0 and vim.b.friday_view then
     vim.fn.winrestview(vim.b.friday_view)
   end
 end
+if expired() then return false end
 if target_line == 0 then return vim.api.nvim_win_get_cursor(0)[1] end
 local total = math.max(1, vim.api.nvim_buf_line_count(0))
 local clamped = math.max(1, math.min(target_line, total))
@@ -113,6 +153,8 @@ return ok
 
 export type EditorSyncSubscriber = (message: EditorSyncServerMessage) => void;
 
+type EditorPosition = { filePath: string; line: number; modified: boolean };
+
 type ActiveBridgeSession = {
   syncSessionId: string;
   editor: ActiveEditorKind;
@@ -126,7 +168,9 @@ type ActiveBridgeSession = {
   disposed: boolean;
   retryTimer: ReturnType<typeof setTimeout> | null;
   connectStartedAt: number;
-  lastCursorKey: string | null;
+  channelId: number;
+  preview?: EditorPreview;
+  lastCursor?: EditorPosition;
   lastPreviewJump: { filePath: string; line: number; at: number } | null;
   eventQueue: Promise<void>;
 };
@@ -188,7 +232,7 @@ export class EditorSyncBridge {
         disposed: false,
         retryTimer: null,
         connectStartedAt: Date.now(),
-        lastCursorKey: null,
+        channelId: 0,
         lastPreviewJump: null,
         eventQueue: Promise.resolve(),
       };
@@ -216,6 +260,7 @@ export class EditorSyncBridge {
     return {
       syncSessionId,
       detach: () => {
+        capturedSession.preview?.unsubscribe(subscriber);
         capturedSession.subscribers.delete(subscriber);
         if (capturedSession.subscribers.size === 0) {
           this.disposeSession(capturedSession);
@@ -224,10 +269,24 @@ export class EditorSyncBridge {
     };
   }
 
+  /** The WS handler can change only the preview owned by its attached send callback. */
+  setPreview(syncSessionId: string, send: EditorSyncSubscriber, subscriptionId: string, filePath?: string): void {
+    const session = this.activeSessions.get(syncSessionId);
+    if (!session?.subscribers.has(send) || session.state !== 'connected' || !session.preview) {
+      if (filePath !== undefined) send({
+        type: 'preview-error', subscriptionId, filePath,
+        code: 'PREVIEW_UNAVAILABLE', message: '实时预览暂不可用，请保存后刷新预览。',
+      });
+      return;
+    }
+    if (filePath === undefined) session.preview.unsubscribe(send, subscriptionId);
+    else session.preview.subscribe(send, subscriptionId, filePath);
+  }
+
   async jump(
     rawSyncSessionId: string,
-    input: { filePath: string; line: number; origin?: 'preview'; rev?: string | number },
-  ): Promise<{ ok: true; filePath: string; line: number } | { ok: false; code: string; message: string }> {
+    input: { filePath: string; line: number; origin?: 'preview'; rev?: string | number; receivedAt?: number },
+  ): Promise<{ ok: true; filePath: string; line: number } | { ok: false; code: string; message: string; current?: EditorPosition }> {
     const syncSessionId = sanitizeSyncSessionId(rawSyncSessionId);
     if (!syncSessionId) {
       return { ok: false, code: 'INVALID_SYNC_SESSION_ID', message: 'Invalid syncSessionId' };
@@ -246,6 +305,8 @@ export class EditorSyncBridge {
       };
     }
 
+    // Include time spent behind earlier clicks and in asynchronous path validation.
+    const deadline = (input.receivedAt ?? Date.now()) + JUMP_TIMEOUT_MS;
     const validation = await validateEditorSyncPath(input.filePath, this.pathPolicy);
     if (!validation.valid) {
       return { ok: false, code: validation.code, message: validation.error };
@@ -258,17 +319,37 @@ export class EditorSyncBridge {
     // Zero means "open without moving the cursor". Explicit line references remain 1-based.
     const targetLine = input.line === 0 ? 0 : Math.max(1, Math.trunc(Number(input.line) || 1));
     const targetPath = validation.resolvedPath;
-    session.lastPreviewJump = {
-      filePath: targetPath,
-      line: targetLine,
-      at: Date.now(),
+    const client = session.client;
+    let submitted = false;
+    const blocked = async () => {
+      await session.eventQueue;
+      return {
+        ok: false as const,
+        code: 'JUMP_BLOCKED',
+        message: 'Neovim 正在等待输入或暂时忙，请按 Esc 后重试切换。',
+        current: session.lastCursor,
+      };
     };
-
     try {
-      const clampedRaw = await session.client.request('nvim_exec_lua', [
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return blocked();
+      // nvim_get_mode is a fast API, even when normal requests are queued.
+      const mode = await client.request('nvim_get_mode', [], Math.min(remaining, MODE_PROBE_TIMEOUT_MS));
+      if (!mode || typeof mode !== 'object' || !('blocking' in mode) || mode.blocking !== false) {
+        return blocked();
+      }
+      const timeout = deadline - Date.now();
+      if (timeout <= JUMP_REPLY_MARGIN_MS || session.disposed || session.client !== client) return blocked();
+      submitted = true;
+      session.lastPreviewJump = { filePath: targetPath, line: targetLine, at: Date.now() };
+      const clampedRaw = await client.request('nvim_exec_lua', [
         NVIM_JUMP_LUA,
-        [targetPath, targetLine],
-      ]);
+        [targetPath, targetLine, deadline - JUMP_REPLY_MARGIN_MS],
+      ], timeout);
+      if (clampedRaw === false) {
+        session.lastPreviewJump = null;
+        return blocked();
+      }
       const clampedLine = Math.max(1, Math.trunc(Number(clampedRaw) || targetLine));
       session.lastPreviewJump = {
         filePath: targetPath,
@@ -280,6 +361,17 @@ export class EditorSyncBridge {
       await session.eventQueue;
       return { ok: true, filePath: targetPath, line: clampedLine };
     } catch (err) {
+      session.lastPreviewJump = null;
+      if (err instanceof NvimRpcTimeoutError) {
+        // Read back the actual buffer once the editor unblocks. Never replay a jump.
+        if (submitted && client === session.client) {
+          client.notify('nvim_exec_lua', [
+            `local ch = ...\n${NVIM_EMIT_CURSOR}\nemit('AttachSync')`,
+            [session.channelId],
+          ]);
+        }
+        return blocked();
+      }
       return {
         ok: false,
         code: 'JUMP_FAILED',
@@ -343,6 +435,7 @@ export class EditorSyncBridge {
       const client = await NvimRpcClient.connect(session.ipcAddress, {
         connectTimeoutMs: 1200,
         onNotification: (method, params) => {
+          if (method === 'friday_preview_change') session.preview?.onChange(params[0]);
           if (method === 'friday_editor_event') {
             session.eventQueue = session.eventQueue
               .then(() => this.handleNvimEvent(session, params))
@@ -351,6 +444,8 @@ export class EditorSyncBridge {
         },
         onClose: () => {
           if (session.disposed) return;
+          session.preview?.dispose();
+          session.preview = undefined;
           session.client = null;
           session.connecting = false;
           const nextState: EditorBridgeConnectionState = session.exitedCleanly ? 'exited' : 'disconnected';
@@ -373,12 +468,14 @@ export class EditorSyncBridge {
         throw new Error('Failed to obtain Neovim RPC channel ID');
       }
 
+      session.channelId = channelId;
       await client.request('nvim_exec_lua', [NVIM_SYNC_LUA_HOOK, [channelId]]);
       if (session.disposed) {
         client.close();
         return;
       }
 
+      session.preview = new EditorPreview(client, channelId, this.pathPolicy);
       session.connecting = false;
       this.setState(session, 'connected');
     } catch {
@@ -420,6 +517,7 @@ export class EditorSyncBridge {
     // Strict security boundary: silently drop any out-of-root or sensitive file paths!
     const validation = await validateEditorSyncPath(rawFilePath, this.pathPolicy);
     if (!validation.valid || session.disposed) {
+      session.lastCursor = undefined;
       return;
     }
 
@@ -427,10 +525,12 @@ export class EditorSyncBridge {
     const fileRev = await computeFileRev(filePath);
     if (session.disposed) return;
 
+    const previous = session.lastCursor;
+    session.lastCursor = { filePath, line, modified };
+
     // BufModifiedSet MUST bypass cursor (filePath, line) deduplication and always report immediately.
     if (eventName === 'BufModifiedSet') {
       session.seq += 1;
-      session.lastCursorKey = `${filePath}:${line}:${modified ? 1 : 0}`;
       this.broadcast(session, {
         type: 'modified',
         filePath,
@@ -444,7 +544,6 @@ export class EditorSyncBridge {
 
     if (eventName === 'BufWritePost') {
       session.seq += 1;
-      session.lastCursorKey = `${filePath}:${line}:0`;
       this.broadcast(session, {
         type: 'saved',
         filePath,
@@ -457,15 +556,15 @@ export class EditorSyncBridge {
     }
 
     // CursorMoved / CursorMovedI / BufEnter / AttachSync
-    const cursorKey = `${filePath}:${line}:${modified ? 1 : 0}`;
     if (
       eventName !== 'AttachSync'
       && eventName !== 'BufEnter'
-      && session.lastCursorKey === cursorKey
+      && previous?.filePath === filePath
+      && previous.line === line
+      && previous.modified === modified
     ) {
       return;
     }
-    session.lastCursorKey = cursorKey;
 
     const isPreviewEcho = Boolean(
       session.lastPreviewJump
@@ -488,6 +587,7 @@ export class EditorSyncBridge {
 
   private disposeSession(session: ActiveBridgeSession): void {
     session.disposed = true;
+    session.preview?.dispose();
     session.connecting = false;
     if (session.retryTimer) {
       clearTimeout(session.retryTimer);

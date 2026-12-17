@@ -546,7 +546,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
           url: '/api/assets/images/demo-shot.png',
           name: 'demo-shot.png',
           nodeId: 'local',
-          originalPath: '/Users/boss/.cloudcli/assets/demo-shot.png',
+          originalPath: '/Users/boss/.friday/assets/demo-shot.png',
         },
       ],
       mentions: [],
@@ -572,7 +572,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     // 复制 falls back cleanly to copying the image originalPath when ClipboardItem is absent.
     fireEvent.click(within(imgMenu).getByText('复制'));
     await waitFor(() => {
-      assert.equal(writeTextMock.mock.calls.at(-1)?.[0], '/Users/boss/.cloudcli/assets/demo-shot.png');
+      assert.equal(writeTextMock.mock.calls.at(-1)?.[0], '/Users/boss/.friday/assets/demo-shot.png');
     });
 
     // Left-clicking the thumbnail opens ImageLightboxModal directly.
@@ -873,12 +873,12 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     assert.equal(screen.queryByTestId('chat-channel-pin-project:proj-alpha'), null);
     assert.equal(screen.queryByTestId('chat-channel-close-project:proj-alpha'), null);
 
-    // 1. Main work group (`group`): only 标为已读 (no 修改群徽章, no 删除).
+    // 1. Main work group (`group`): pin, mark read, hide. No project actions.
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-group'), { clientX: 50, clientY: 50 });
     const mainMenu = screen.getByTestId('chat-channel-context-menu');
     assert.deepEqual(
       within(mainMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
-      ['标为已读'],
+      ['置顶', '标为已读', '不显示'],
     );
     fireEvent.click(within(mainMenu).getByText('标为已读'));
     await waitFor(() => {

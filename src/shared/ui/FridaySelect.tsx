@@ -20,8 +20,11 @@ export type FridaySelectProps = {
   options: readonly FridaySelectOption[];
   onChange: (value: string) => void;
   ariaLabel?: string;
+  title?: string;
   placeholder?: string;
   disabled?: boolean;
+  /** Visual trigger variant: `'default'` uses GBA bordered input; `'inline'` uses a borderless compact trigger for toolbars/status bars. */
+  variant?: 'default' | 'inline';
   /** When true, automatically expands the portaled listbox on mount (e.g. one-click add-member picker). */
   defaultOpen?: boolean;
   size?: 'xs' | 'sm' | 'md' | 'lg'; // xs: h-6 text-[11px], sm: h-7 text-xs, md: h-8 text-xs, lg: h-10 text-[14px] (42px options)
@@ -195,8 +198,10 @@ export function FridaySelect({
   options,
   onChange,
   ariaLabel,
+  title,
   placeholder = '请选择',
   disabled = false,
+  variant = 'default',
   defaultOpen = false,
   size = 'sm',
   menuMaxHeight = MENU_MAX_HEIGHT,
@@ -554,6 +559,7 @@ export function FridaySelect({
         aria-expanded={open}
         aria-controls={open ? listboxId : undefined}
         aria-label={ariaLabel}
+        title={title}
         data-testid={testId}
         data-value={value}
         disabled={disabled}
@@ -565,7 +571,11 @@ export function FridaySelect({
           }
         }}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex items-center justify-between friday-gba-input font-medium text-foreground transition-colors ${open ? '' : 'hover:bg-[var(--surface-hover)]'} disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
+        className={
+          variant === 'inline'
+            ? `inline-flex items-center justify-between gap-1 rounded-[2px] bg-transparent px-1 py-0.5 font-medium text-foreground transition-colors ${open ? 'bg-[var(--surface-hover)]' : 'hover:bg-[var(--surface-hover)]'} focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:bg-transparent ${className}`
+            : `inline-flex items-center justify-between friday-gba-input font-medium text-foreground transition-colors ${open ? '' : 'hover:bg-[var(--surface-hover)]'} disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`
+        }
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {selectedOption?.icon && (
@@ -583,7 +593,7 @@ export function FridaySelect({
         </span>
         <ChevronDown
           aria-hidden="true"
-          className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`}
+          className={`${variant === 'inline' ? 'h-3 w-3 opacity-70' : 'h-3.5 w-3.5'} shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`}
         />
       </button>
       {menuNode}

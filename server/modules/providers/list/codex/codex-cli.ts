@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
+import { isExecutableFile } from '@/shared/cli-paths.js';
 import type { CliVersionProbe } from '@/shared/types.js';
 import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
 
@@ -68,21 +69,6 @@ function isFile(filePath: string): boolean {
 function isDirectory(directoryPath: string): boolean {
   try {
     return fs.statSync(directoryPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function isExecutableFile(filePath: string): boolean {
-  if (!isFile(filePath)) {
-    return false;
-  }
-  if (process.platform === 'win32') {
-    return true;
-  }
-  try {
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
   } catch {
     return false;
   }

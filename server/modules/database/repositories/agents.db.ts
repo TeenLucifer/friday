@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+
 import type { Database } from 'better-sqlite3';
 
 import { getConnection, getDefaultLocalPeerId } from '@/modules/database/connection.js';
@@ -450,7 +453,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       snapshotsJson,
       everstone,
       input.workspaceDir ?? '',
-      input.launchCwd ?? input.workspaceDir ?? '',
+      input.workspaceDir ?? '',
       input.status ?? 'active',
       createdAt,
       updatedAt,
@@ -516,7 +519,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       nextSnapshotsJson,
       nextEverstone,
       patch.workspaceDir !== undefined ? patch.workspaceDir : existing.workspace_dir,
-      patch.launchCwd !== undefined ? patch.launchCwd : existing.launch_cwd,
+      patch.workspaceDir ?? existing.workspace_dir,
       patch.status !== undefined ? patch.status : existing.status,
       updatedAt,
       id,
@@ -1287,7 +1290,84 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     return rows.map(mapAgentSessionHistoryRow);
   };
 
+  // Collect every local archive, including pre-reset rows, without the UI's page limit.
+  // Never infer ownership from a shared working directory.
+  const workspaceSessions = (agent: WorkbenchAgentDbRecord) => {
+    const db = resolveDb();
+    const archive = hasTable(db, 'agent_session_history')
+      ? db.prepare(`SELECT * FROM agent_session_history WHERE agent_id = ? AND node_id = ?
+          AND session_id <> '' ORDER BY id DESC`).all(agent.id, agent.nodeId) as AgentSessionHistoryRow[]
+      : [];
+    const bindings = new Map<string, { provider: string; sessionId: string; transcripts: string[] }>();
+    const add = (provider: string, sessionId: string, file?: string | null) => {
+      const key = JSON.stringify([provider, sessionId]);
+      const binding = bindings.get(key) ?? { provider, sessionId, transcripts: [] as string[] };
+      if (file && !binding.transcripts.includes(file)) binding.transcripts.push(file);
+      bindings.set(key, binding);
+    };
+    if (agent.sessionId) add(agent.provider, agent.sessionId);
+    for (const row of archive) add(row.provider, row.session_id, row.transcript_path);
+    const lookup = hasTable(db, 'sessions') ? db.prepare(`SELECT session_id AS appId,
+      provider_session_id AS nativeId, project_path AS projectPath, jsonl_path AS jsonlPath
+      FROM sessions WHERE provider = ? AND (session_id = ? OR provider_session_id = ?)`) : null;
+    return [...bindings.values()].map(binding => {
+      const { provider, sessionId } = binding;
+      const rows = (lookup?.all(provider, sessionId, sessionId) ?? []) as {
+        appId: string; nativeId: string | null; projectPath: string | null; jsonlPath: string | null;
+      }[];
+      if (rows.length > 1) throw new Error(`人员 ${agent.id} 的 ${provider} 会话索引存在歧义，迁移已停止`);
+      return { ...binding, index: rows[0] ?? null };
+    });
+  };
+
+  // Called inside a single SQLite transaction only after all source files have been verified.
+  const applyWorkspaceMigration = (
+    agent: WorkbenchAgentDbRecord, workspace: string,
+    changes: Array<{ provider: string; sessionId: string; nativeId: string; appId?: string; transcript: string | null }>,
+  ) => {
+    const db = resolveDb();
+    const updated = db.prepare(`UPDATE workbench_agents SET workspace_dir = ?, launch_cwd = ?
+      WHERE id = ? AND node_id = ? AND provider = ? AND session_id IS ? AND workspace_dir = ? AND launch_cwd = ?`)
+      .run(workspace, workspace, agent.id, agent.nodeId, agent.provider, agent.sessionId, agent.workspaceDir, agent.launchCwd);
+    if (!updated.changes) throw new Error(`人员 ${agent.id} 在迁移期间发生变更`);
+    const indexClaude = hasTable(db, 'sessions') && hasTable(db, 'projects');
+    if (changes.some(item => item.appId || (indexClaude && item.provider === 'claude' && item.transcript))) {
+      db.prepare(`INSERT INTO projects(project_id, project_path, custom_project_name, isArchived) VALUES(?, ?, ?, ?)
+        ON CONFLICT(project_path) DO UPDATE SET isArchived = 0 WHERE excluded.isArchived = 0 AND projects.isArchived = 1`)
+        .run(randomUUID(), workspace, path.basename(workspace), agent.status === 'active' ? 0 : 1);
+    }
+    for (const { provider, sessionId, nativeId, appId, transcript } of changes) {
+      if (appId) {
+        const result = db.prepare(`UPDATE sessions SET project_path = ?, jsonl_path = COALESCE(?, jsonl_path),
+          provider_session_id = COALESCE(provider_session_id, ?) WHERE session_id = ? AND provider = ? AND (provider_session_id IS NULL OR provider_session_id = ?)`)
+          .run(workspace, transcript, nativeId, appId, provider, nativeId);
+        if (!result.changes) throw new Error(`人员 ${agent.id} 会话索引已变更`);
+      } else if (indexClaude && provider === 'claude' && transcript) {
+        // Either bucket may be scanned first. Pin the validated personal copy even
+        // when the legacy synchronizer had never indexed the original.
+        db.prepare(`INSERT INTO sessions(session_id, provider, provider_session_id, project_path, jsonl_path, isArchived)
+          VALUES(?, ?, ?, ?, ?, ?)`).run(nativeId, provider, nativeId, workspace, transcript, agent.status === 'active' ? 0 : 1);
+      }
+      if (agent.provider === provider && agent.sessionId === sessionId && nativeId !== sessionId) {
+        db.prepare('UPDATE workbench_agents SET session_id = ? WHERE id = ? AND node_id = ?')
+          .run(nativeId, agent.id, agent.nodeId);
+      }
+      if (!hasTable(db, 'agent_session_history')) continue;
+      if (transcript) {
+        db.prepare(`UPDATE workbench_agents SET pending_handoff_path = ? WHERE id = ? AND node_id = ?
+          AND pending_handoff_path IN (SELECT transcript_path FROM agent_session_history
+            WHERE agent_id = ? AND node_id = ? AND provider = ? AND session_id = ? AND handoff_path IS NULL)`)
+          .run(transcript, agent.id, agent.nodeId, agent.id, agent.nodeId, provider, sessionId);
+      }
+      db.prepare(`UPDATE agent_session_history SET session_id = ?, transcript_path = COALESCE(?, transcript_path)
+        WHERE agent_id = ? AND node_id = ? AND provider = ? AND session_id = ?`)
+        .run(nativeId, transcript, agent.id, agent.nodeId, provider, sessionId);
+    }
+  };
+
   return {
+    workspaceSessions,
+    applyWorkspaceMigration,
     hasAgent,
     getAgent,
     getAgentBySession,

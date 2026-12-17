@@ -16,6 +16,7 @@ import {
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
 import {
+  AgyProviderAdapter,
   buildProviderModelLaunchArgs,
   clearAvailableProvidersCache,
   getProviderAdapter,
@@ -23,7 +24,11 @@ import {
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
 } from '@/modules/providers/index.js';
-import { stripAnsiAndSpinnerFrames } from '@/modules/providers/adapters/adapter.shared.js';
+import {
+  clearAgyVariantCatalogCache,
+  stripAnsiAndSpinnerFrames,
+} from '@/modules/providers/adapters/adapter.shared.js';
+import type { ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
 
 function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -208,12 +213,13 @@ fi`,
           },
         ]);
 
-        // AGY
+        // AGY: suffixed variants aggregate into base family while non-suffixed models keep --help efforts
         const agy = byId.get('agy')!;
-        const agyBaked = agy.models?.find((m) => m.id === 'gemini-4-neon-high');
+        const agyAggregated = agy.models?.find((m) => m.id === 'gemini-4-neon');
         const agyOpen = agy.models?.find((m) => m.id === 'gemini-pro-orchestrator');
-        assert.equal(agyBaked?.label, 'Gemini 4 Neon (High)');
-        assert.equal(agyBaked?.supportedReasoningEfforts, undefined);
+        assert.equal(agyAggregated?.label, 'Gemini 4 Neon');
+        assert.equal(agyAggregated?.defaultReasoningEffort, 'high');
+        assert.deepEqual(agyAggregated?.supportedReasoningEfforts, ['high']);
         assert.equal(agyOpen?.label, 'Orchestrator (Carbon)');
         assert.deepEqual(agyOpen?.supportedReasoningEfforts, ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -675,6 +681,709 @@ fi`,
       }
     } finally {
       db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('probes real defaultModel & defaultReasoningEffort across all 6 adapters and forwards them via /api/agents/available-providers without leaking secrets', async () => {
+    if (process.platform === 'win32') return;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v342-defaults-'));
+    const dbPath = path.join(tmpDir, 'defaults-test.db');
+    const db = new Database(dbPath);
+    try {
+      const homeDir = path.join(tmpDir, 'home');
+      const binDir = path.join(tmpDir, 'bin');
+      const codexHome = path.join(homeDir, '.codex');
+      const claudeDir = path.join(homeDir, '.claude');
+      const agyDir = path.join(homeDir, '.gemini', 'antigravity-cli');
+      const geminiDir = path.join(homeDir, '.gemini');
+      const piDir = path.join(homeDir, '.pi', 'agent');
+      const opencodeDir = path.join(homeDir, '.config', 'opencode');
+      for (const dir of [binDir, codexHome, claudeDir, agyDir, geminiDir, piDir, opencodeDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+
+      // 1. Codex: config.toml overrides models_cache.json, and ignores [subtable] model keys
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        [
+          'model = "gpt-6.3-astra"',
+          'model_reasoning_effort = "xhigh"',
+          '',
+          '[profiles.other]',
+          'model = "should-not-win"',
+          'model_reasoning_effort = "low"',
+        ].join('\n'),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'models_cache.json'),
+        JSON.stringify({
+          models: [
+            {
+              slug: 'gpt-6.3-astra',
+              display_name: 'GPT-6.3-Astra',
+              visibility: 'list',
+              default_reasoning_level: 'medium',
+              supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }],
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      // 2. Claude: settings.json env.ANTHROPIC_MODEL + effortLevel + secret that MUST NEVER leak
+      fs.writeFileSync(
+        path.join(claudeDir, 'settings.json'),
+        JSON.stringify({
+          effortLevel: 'max',
+          env: {
+            ANTHROPIC_AUTH_TOKEN: 'sk-claude-secret-do-not-leak',
+            ANTHROPIC_MODEL: 'deepseek-flash',
+          },
+        }),
+        'utf8',
+      );
+
+      // 3. AGY: settings.json explicit model + effort + gateway secret that MUST NEVER leak
+      fs.writeFileSync(
+        path.join(agyDir, 'settings.json'),
+        JSON.stringify({
+          model: 'claude-opus-4-6-thinking',
+          effort: 'high',
+          gateway: { enabled: true, apiKey: 'sk-agy-secret-do-not-leak', url: 'https://example.invalid' },
+        }),
+        'utf8',
+      );
+
+      // 4. Pi: settings.json defaultProvider + defaultModel + defaultThinkingLevel
+      fs.writeFileSync(
+        path.join(piDir, 'settings.json'),
+        JSON.stringify({
+          defaultProvider: 'anthropic',
+          defaultModel: 'claude-sonnet-4-5',
+          defaultThinkingLevel: 'high',
+        }),
+        'utf8',
+      );
+
+      // 5. OpenCode: JSONC config with model
+      fs.writeFileSync(
+        path.join(opencodeDir, 'opencode.jsonc'),
+        '// user default\n{\n  "model": "deepseek/deepseek-reasoner",\n}\n',
+        'utf8',
+      );
+
+      // 6. Gemini: ~/.gemini/settings.json model object
+      fs.writeFileSync(
+        path.join(geminiDir, 'settings.json'),
+        JSON.stringify({ model: { name: 'gemini-3-pro-preview' } }),
+        'utf8',
+      );
+
+      makeFakeExecutable(binDir, 'codex', 'echo "codex-cli 0.177.4"');
+      makeFakeExecutable(
+        binDir,
+        'claude',
+        `if [ "$1" = "--help" ]; then
+  echo "  --effort <level>   Effort level (low, medium, high, max)"
+else
+  echo "2.1.346 (Claude Code)"
+fi`,
+      );
+      makeFakeExecutable(
+        binDir,
+        'agy',
+        `if [ "$1" = "models" ]; then
+  printf "gemini-4-neon-high\\tGemini 4 Neon (High)\\n"
+  printf "claude-opus-4-6-thinking\\tClaude Opus 4.6 Thinking\\n"
+elif [ "$1" = "--help" ]; then
+  echo "  --effort  Reasoning effort (none|low|medium|high|xhigh|max)"
+else
+  echo "agy 1.5.30"
+fi`,
+      );
+      makeFakeExecutable(
+        binDir,
+        'opencode',
+        `if [ "$1" = "models" ]; then
+  echo "deepseek/deepseek-reasoner"
+else
+  echo "opencode 1.2.3"
+fi`,
+      );
+      makeFakeExecutable(
+        binDir,
+        'pi',
+        `if [ "$1" = "--list-models" ]; then
+  echo "anthropic/claude-sonnet-4-5"
+elif [ "$1" = "--help" ]; then
+  echo "  --thinking <level>  Thinking level (off, minimal, low, medium, high, xhigh)"
+else
+  echo "pi-coding-agent 0.55.1"
+fi`,
+      );
+      makeFakeExecutable(binDir, 'gemini', 'echo "0.24.0"');
+
+      const testEnv: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        HOME: homeDir,
+        CODEX_HOME: codexHome,
+        CLAUDE_CONFIG_DIR: claudeDir,
+        ANTIGRAVITY_CLI_DIR: agyDir,
+        PI_CODING_AGENT_DIR: piDir,
+        GEMINI_CLI_HOME: homeDir,
+        XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+      };
+
+      const probed = await probeAvailableProviders({
+        env: testEnv,
+        homeDir,
+        platform: 'linux',
+      });
+
+      const serialized = JSON.stringify(probed);
+      assert.equal(serialized.includes('sk-claude-secret-do-not-leak'), false);
+      assert.equal(serialized.includes('sk-agy-secret-do-not-leak'), false);
+
+      const byId = new Map(probed.providers.map((p) => [p.provider, p]));
+      assert.equal(byId.get('codex')?.defaultModel, 'gpt-6.3-astra');
+      assert.equal(byId.get('codex')?.defaultReasoningEffort, 'xhigh');
+
+      assert.equal(byId.get('claude')?.defaultModel, 'deepseek-flash');
+      assert.equal(byId.get('claude')?.defaultReasoningEffort, 'max');
+
+      assert.equal(byId.get('agy')?.defaultModel, 'claude-opus-4-6-thinking');
+      assert.equal(byId.get('agy')?.defaultReasoningEffort, 'high');
+
+      assert.equal(byId.get('pi')?.defaultModel, 'anthropic/claude-sonnet-4-5');
+      assert.equal(byId.get('pi')?.defaultReasoningEffort, 'high');
+
+      assert.equal(byId.get('opencode')?.defaultModel, 'deepseek/deepseek-reasoner');
+      assert.equal(byId.get('opencode')?.defaultReasoningEffort, null);
+
+      assert.equal(byId.get('gemini')?.defaultModel, 'gemini-3-pro-preview');
+      assert.equal(byId.get('gemini')?.defaultReasoningEffort, null);
+
+      // Verify /api/agents/available-providers exposes defaultModel & defaultReasoningEffort cleanly
+      db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
+      db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+      const repo = createWorkbenchAgentsRepository(() => db);
+      const service = createAgentsService({
+        nodeId: 'node-self',
+        nodeName: 'Defaults Test Node',
+        workbenchRoot: tmpDir,
+        agentsRepository: repo,
+        probeProviders: async () => probed,
+      });
+
+      const app = express();
+      app.use(express.json());
+      app.use('/api/agents', createAgentsRouter(service));
+      const server = http.createServer(app);
+      const port = await listenEphemeral(server);
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/agents/available-providers`);
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          providers: Array<{
+            id: string;
+            defaultModel?: string | null;
+            defaultReasoningEffort?: string | null;
+          }>;
+        };
+        const apiById = new Map(body.providers.map((p) => [p.id, p]));
+        assert.equal(apiById.get('codex')?.defaultModel, 'gpt-6.3-astra');
+        assert.equal(apiById.get('codex')?.defaultReasoningEffort, 'xhigh');
+        assert.equal(apiById.get('claude')?.defaultModel, 'deepseek-flash');
+        assert.equal(apiById.get('claude')?.defaultReasoningEffort, 'max');
+        assert.equal(apiById.get('agy')?.defaultModel, 'claude-opus-4-6-thinking');
+        assert.equal(apiById.get('agy')?.defaultReasoningEffort, 'high');
+        assert.equal(apiById.get('pi')?.defaultModel, 'anthropic/claude-sonnet-4-5');
+        assert.equal(apiById.get('pi')?.defaultReasoningEffort, 'high');
+        assert.equal(apiById.get('opencode')?.defaultModel, 'deepseek/deepseek-reasoner');
+        assert.equal(apiById.get('opencode')?.defaultReasoningEffort, null);
+        assert.equal(apiById.get('gemini')?.defaultModel, 'gemini-3-pro-preview');
+        assert.equal(apiById.get('gemini')?.defaultReasoningEffort, null);
+      } finally {
+        await closeServer(server);
+      }
+
+      // Fallback checks:
+      // 1) Codex missing config.toml falls back to models_cache.json first item + default_reasoning_level
+      fs.unlinkSync(path.join(codexHome, 'config.toml'));
+      const codexFallback = await getProviderAdapter('codex')!.probeDefaults!({
+        env: testEnv,
+        homeDir,
+      });
+      assert.deepEqual(codexFallback, {
+        defaultModel: 'gpt-6.3-astra',
+        defaultReasoningEffort: 'medium',
+      });
+
+      // 2) AGY missing settings.json falls back to `agy models` first aggregated family + default tier
+      fs.unlinkSync(path.join(agyDir, 'settings.json'));
+      const agyFallback = await getProviderAdapter('agy')!.probeDefaults!({
+        binaryPath: path.join(binDir, 'agy'),
+        env: testEnv,
+        homeDir,
+        platform: 'linux',
+      });
+      assert.deepEqual(agyFallback, {
+        defaultModel: 'gemini-4-neon',
+        defaultReasoningEffort: 'high',
+      });
+
+      // 3) Empty home returns nulls across config-driven adapters (never fabricates defaults)
+      const emptyHome = path.join(tmpDir, 'empty-home');
+      fs.mkdirSync(emptyHome, { recursive: true });
+      const emptyEnv: NodeJS.ProcessEnv = { HOME: emptyHome, XDG_CONFIG_HOME: path.join(emptyHome, '.config') };
+      for (const id of ['codex', 'claude', 'pi', 'opencode', 'gemini'] as const) {
+        const res = await getProviderAdapter(id)!.probeDefaults!({ env: emptyEnv, homeDir: emptyHome });
+        assert.deepEqual(res, { defaultModel: null, defaultReasoningEffort: null }, `${id} empty defaults`);
+      }
+    } finally {
+      clearAvailableProvidersCache();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks busy PATCH runtime config changes with 409 AGENT_BUSY and recycles idle PTY while preserving sessionId', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v342-busy-guard-'));
+    const dbPath = path.join(tmpDir, 'busy-guard.db');
+    const db = new Database(dbPath);
+    try {
+      db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
+      db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+      const repo = createWorkbenchAgentsRepository(() => db);
+
+      let liveSnapshots: ManagedPtyStatusSnapshot[] = [];
+      const stopCalls: Array<{ agentId: string; sessionId?: string | null; provider?: string | null }> = [];
+      const makeSnapshot = (overrides: Partial<ManagedPtyStatusSnapshot>): ManagedPtyStatusSnapshot => ({
+        taskId: null,
+        agentId: 'codex-guard-worker',
+        provider: 'codex',
+        sessionId: 'sess-guard-1',
+        ptyKey: 'codex::sess-guard-1',
+        cwd: tmpDir,
+        alive: true,
+        attachedClients: 0,
+        busy: false,
+        state: 'idle',
+        turnCompleted: true,
+        recentOutput: '',
+        lastOutputAt: null,
+        lastDispatchedAt: null,
+        userTypingActive: false,
+        externalLockDetected: false,
+        agySummary: null,
+        ...overrides,
+      });
+
+      const service = createAgentsService({
+        nodeId: 'node-self',
+        nodeName: 'Guard Test Node',
+        workbenchRoot: tmpDir,
+        agentsRepository: repo,
+        isProviderInstalled: () => true,
+        listAllPtySnapshots: () => liveSnapshots,
+        stopManagedPtysForAgent: async (input) => {
+          stopCalls.push(input);
+          liveSnapshots = liveSnapshots.map((s) => ({ ...s, alive: false, busy: false, state: 'exited' }));
+          return { stoppedCount: 1, ptyKeys: ['codex::sess-guard-1'] };
+        },
+        switchFlushDelayMs: 0,
+      });
+
+      await service.createAgent({
+        id: 'codex-guard-worker',
+        name: '守门专员',
+        isCoordinator: false,
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'medium',
+        sessionId: 'sess-guard-1',
+        skipSessionBootstrap: true,
+      });
+
+      const app = express();
+      app.use(express.json());
+      app.use('/api/agents', createAgentsRouter(service));
+      const server = http.createServer(app);
+      const port = await listenEphemeral(server);
+
+      const patchAgent = (body: Record<string, unknown>) =>
+        fetch(`http://127.0.0.1:${port}/api/agents/codex-guard-worker`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+
+      try {
+        // 1. Busy state: changing model, reasoningEffort, or provider returns 409 AGENT_BUSY and never stops PTY
+        liveSnapshots = [makeSnapshot({ alive: true, busy: true, state: 'running' })];
+        for (const payload of [
+          { model: 'gpt-6.2-sol' },
+          { reasoningEffort: 'xhigh' },
+          { provider: 'claude' },
+        ]) {
+          const res = await patchAgent(payload);
+          assert.equal(res.status, 409);
+          const body = (await res.json()) as { code: string; busy?: boolean; message?: string };
+          assert.equal(body.code, 'AGENT_BUSY');
+          assert.equal(body.busy, true);
+          assert.equal(body.message, '该员工正在处理任务，完成后再切换模型或档位');
+        }
+        assert.equal(stopCalls.length, 0);
+        assert.equal(repo.getAgent('codex-guard-worker')?.model, 'gpt-6.3-astra');
+        assert.equal(repo.getAgent('codex-guard-worker')?.reasoningEffort, 'medium');
+        assert.equal(repo.getAgent('codex-guard-worker')?.provider, 'codex');
+
+        // 2. Busy state via sessionId match alone (even without agentId on PTY snapshot) is also blocked
+        liveSnapshots = [makeSnapshot({ agentId: null, alive: true, busy: true, state: 'running' })];
+        const sessionBusyRes = await patchAgent({ reasoningEffort: 'high' });
+        assert.equal(sessionBusyRes.status, 409);
+        assert.equal(((await sessionBusyRes.json()) as { code: string }).code, 'AGENT_BUSY');
+        assert.equal(stopCalls.length, 0);
+
+        // 3. Busy state still allows non-runtime updates (name, everstone) and no-op model/effort payloads
+        liveSnapshots = [makeSnapshot({ alive: true, busy: true, state: 'running' })];
+        const metaRes = await patchAgent({ name: '守门专员改名', everstone: true });
+        assert.equal(metaRes.status, 200);
+        assert.equal(((await metaRes.json()) as { agent: { name: string } }).agent.name, '守门专员改名');
+        const noopRes = await patchAgent({ model: 'gpt-6.3-astra', reasoningEffort: 'medium' });
+        assert.equal(noopRes.status, 200);
+        assert.equal(stopCalls.length, 0);
+
+        // 4. Idle alive PTY: same-provider effort change preserves sessionId and gracefully recycles idle PTY
+        liveSnapshots = [makeSnapshot({ alive: true, busy: false, state: 'idle' })];
+        const idleEffortRes = await patchAgent({ reasoningEffort: 'xhigh' });
+        assert.equal(idleEffortRes.status, 200);
+        const idleEffortBody = (await idleEffortRes.json()) as {
+          agent: { model: string | null; reasoningEffort: string | null; sessionId: string | null };
+        };
+        assert.equal(idleEffortBody.agent.model, 'gpt-6.3-astra');
+        assert.equal(idleEffortBody.agent.reasoningEffort, 'xhigh');
+        assert.equal(idleEffortBody.agent.sessionId, 'sess-guard-1');
+        assert.equal(stopCalls.length, 1);
+        assert.deepEqual(stopCalls[0], {
+          agentId: 'codex-guard-worker',
+          sessionId: 'sess-guard-1',
+          provider: 'codex',
+        });
+
+        // 5. Already-exited PTY: model change persists and preserves sessionId without redundant stop call
+        const idleModelRes = await patchAgent({ model: 'gpt-6.2-sol' });
+        assert.equal(idleModelRes.status, 200);
+        const idleModelBody = (await idleModelRes.json()) as {
+          agent: { model: string | null; sessionId: string | null };
+        };
+        assert.equal(idleModelBody.agent.model, 'gpt-6.2-sol');
+        assert.equal(idleModelBody.agent.sessionId, 'sess-guard-1');
+        assert.equal(stopCalls.length, 1);
+      } finally {
+        await closeServer(server);
+      }
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aggregates AGY suffixed variant families, splits defaults, and reconstructs warm/cold CLI launch flags accurately', async () => {
+    if (process.platform === 'win32') return;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v342-agy-family-'));
+    try {
+      const homeDir = path.join(tmpDir, 'home');
+      const binDir = path.join(tmpDir, 'bin');
+      const agyDir = path.join(homeDir, '.gemini', 'antigravity-cli');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(agyDir, { recursive: true });
+
+      const agyBin = makeFakeExecutable(
+        binDir,
+        'agy',
+        `if [ "$1" = "models" ]; then
+  printf "Fetching available models...\\n"
+  printf "gemini-4-neon-high\\tGemini 4 Neon (High)\\n"
+  printf "gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)\\n"
+  printf "gemini-4-neon-medium\\tGemini 4 Neon (Medium)\\n"
+  printf "gemini-4-neon-low\\tGemini 4 Neon (Low)\\n"
+  printf "gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\n"
+  printf "gemini-4-carbon-high\\tGemini 4 Carbon (High)\\n"
+  printf "gemini-4-carbon-low\\tGemini 4 Carbon (Low)\\n"
+  printf "gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\n"
+  printf "gemini-4-hydrogen-xhigh\\tGemini 4 Hydrogen (XHigh)\\n"
+  printf "gemini-4-hydrogen-medium\\tGemini 4 Hydrogen (Medium)\\n"
+  printf "gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)\\n"
+  printf "gemini-pro-orchestrator-neon\\tOrchestrator (Neon)\\n"
+  printf "gemini-pro-orchestrator\\tOrchestrator (Carbon)\\n"
+  printf "gemini-pro-orchestrator-argon\\tOrchestrator (Argon)\\n"
+  printf "claude-opus-5-5-low\\tClaude Opus 5.5 (Low)\\n"
+  printf "claude-opus-5-5-medium\\tClaude Opus 5.5 (Medium) (Default)\\n"
+  printf "claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n"
+  printf "claude-sonnet-5-5-low\\tClaude Sonnet 5.5 (Low)\\n"
+  printf "claude-sonnet-5-5-medium\\tClaude Sonnet 5.5 (Medium)\\n"
+  printf "claude-sonnet-5-5-high\\tClaude Sonnet 5.5 (High)\\n"
+elif [ "$1" = "--help" ]; then
+  echo "  --effort  Reasoning effort for the current CLI session (none|low|medium|high|xhigh|max)"
+else
+  echo "agy 1.5.30"
+fi`,
+      );
+
+      const baseCtx = {
+        agentId: 'agy-worker',
+        isCoordinator: false,
+        actorToken: 'fmat1.test.token',
+        dispatchToken: 'dispatch-secret',
+        serverPort: 3001,
+        cwd: tmpDir,
+        workspaceDir: tmpDir,
+        platform: 'darwin' as const,
+        dataDir: tmpDir,
+        homeDir,
+      };
+
+      // 1. Cold start: brand new adapter instance BEFORE probeModels() has ever run
+      clearAgyVariantCatalogCache();
+      const coldAdapter = new AgyProviderAdapter();
+
+      const coldNeonXhigh = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-neon',
+        reasoningEffort: 'xhigh',
+      });
+      assert.deepEqual(coldNeonXhigh.args.slice(-2), ['--model', 'gemini-4-neon-xhigh']);
+      assert.equal(coldNeonXhigh.args.includes('--effort'), false);
+
+      // Cold start without effort MUST still pass a valid suffixed variant (never bare `gemini-4-neon`)
+      const coldNeonDefault = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-neon',
+        reasoningEffort: null,
+      });
+      assert.deepEqual(coldNeonDefault.args.slice(-2), ['--model', 'gemini-4-neon-high']);
+      assert.equal(coldNeonDefault.args.includes('--effort'), false);
+
+      const coldCarbonDefault = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-carbon',
+        reasoningEffort: null,
+      });
+      assert.deepEqual(coldCarbonDefault.args.slice(-2), ['--model', 'gemini-4-carbon-medium']);
+      assert.equal(coldCarbonDefault.args.includes('--effort'), false);
+
+      const coldOpusHigh = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'claude-opus-5-5',
+        reasoningEffort: 'high',
+      });
+      assert.deepEqual(coldOpusHigh.args.slice(-2), ['--model', 'claude-opus-5-5-high']);
+      assert.equal(coldOpusHigh.args.includes('--effort'), false);
+
+      // Cold start legacy suffixed model + new effort replaces suffix without emitting --effort
+      const coldLegacyOverride = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-neon-high',
+        reasoningEffort: 'xhigh',
+      });
+      assert.deepEqual(coldLegacyOverride.args.slice(-2), ['--model', 'gemini-4-neon-xhigh']);
+      assert.equal(coldLegacyOverride.args.includes('--effort'), false);
+
+      // Cold start legacy suffixed model without effort passes through as-is
+      const coldLegacyPassthrough = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-neon-high',
+        reasoningEffort: null,
+      });
+      assert.deepEqual(coldLegacyPassthrough.args.slice(-2), ['--model', 'gemini-4-neon-high']);
+      assert.equal(coldLegacyPassthrough.args.includes('--effort'), false);
+
+      // Cold start non-suffixed orchestrator keeps --model <id> --effort <effort>
+      const coldOrchestrator = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-pro-orchestrator-neon',
+        reasoningEffort: 'high',
+      });
+      assert.deepEqual(coldOrchestrator.args.slice(-4), [
+        '--model',
+        'gemini-pro-orchestrator-neon',
+        '--effort',
+        'high',
+      ]);
+
+      // 2. Warm probeModels() aggregation across full 20-item catalog
+      const probedModels = await coldAdapter.probeModels({
+        binaryPath: agyBin,
+        env: { PATH: binDir, HOME: homeDir, ANTIGRAVITY_CLI_DIR: agyDir },
+        homeDir,
+        platform: 'linux',
+      });
+
+      assert.deepEqual(probedModels, [
+        {
+          id: 'gemini-4-neon',
+          label: 'Gemini 4 Neon',
+          defaultReasoningEffort: 'high',
+          supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+        {
+          id: 'gemini-4-carbon',
+          label: 'Gemini 4 Carbon',
+          defaultReasoningEffort: 'medium',
+          supportedReasoningEfforts: ['low', 'medium', 'high'],
+        },
+        {
+          id: 'gemini-4-hydrogen',
+          label: 'Gemini 4 Hydrogen',
+          defaultReasoningEffort: 'high',
+          supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+        {
+          id: 'gemini-pro-orchestrator-neon',
+          label: 'Orchestrator (Neon)',
+          supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+        },
+        {
+          id: 'gemini-pro-orchestrator',
+          label: 'Orchestrator (Carbon)',
+          supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+        },
+        {
+          id: 'gemini-pro-orchestrator-argon',
+          label: 'Orchestrator (Argon)',
+          supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+        },
+        {
+          id: 'claude-opus-5-5',
+          label: 'Claude Opus 5.5',
+          defaultReasoningEffort: 'medium',
+          supportedReasoningEfforts: ['low', 'medium', 'high'],
+        },
+        {
+          id: 'claude-sonnet-5-5',
+          label: 'Claude Sonnet 5.5',
+          defaultReasoningEffort: 'low',
+          supportedReasoningEfforts: ['low', 'medium', 'high'],
+        },
+      ]);
+
+      // 3. Warm buildLaunchSpec() + shared buildProviderModelLaunchArgs('agy', ...)
+      const warmNeonXhigh = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-neon',
+        reasoningEffort: 'xhigh',
+      });
+      assert.deepEqual(warmNeonXhigh.args.slice(-2), ['--model', 'gemini-4-neon-xhigh']);
+      assert.equal(warmNeonXhigh.args.includes('--effort'), false);
+
+      // Warm start honors `(Default)` tier for claude-opus-5-5 (`medium`) when reasoningEffort is null
+      const warmOpusDefault = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'claude-opus-5-5',
+        reasoningEffort: null,
+      });
+      assert.deepEqual(warmOpusDefault.args.slice(-2), ['--model', 'claude-opus-5-5-medium']);
+      assert.equal(warmOpusDefault.args.includes('--effort'), false);
+
+      // Warm start clamps unsupported tier (`xhigh` on carbon which only has low/medium/high) to valid CLI model
+      const warmCarbonClamped = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'xhigh',
+      });
+      assert.deepEqual(warmCarbonClamped.args.slice(-2), ['--model', 'gemini-4-carbon-high']);
+      assert.equal(warmCarbonClamped.args.includes('--effort'), false);
+
+      // Warm start legacy suffixed model + new effort
+      const warmLegacyOverride = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-4-neon-low',
+        reasoningEffort: 'xhigh',
+      });
+      assert.deepEqual(warmLegacyOverride.args.slice(-2), ['--model', 'gemini-4-neon-xhigh']);
+      assert.equal(warmLegacyOverride.args.includes('--effort'), false);
+
+      // Warm start non-suffixed orchestrator retains --effort
+      const warmOrchestrator = coldAdapter.buildLaunchSpec({
+        ...baseCtx,
+        model: 'gemini-pro-orchestrator-neon',
+        reasoningEffort: 'xhigh',
+      });
+      assert.deepEqual(warmOrchestrator.args.slice(-4), [
+        '--model',
+        'gemini-pro-orchestrator-neon',
+        '--effort',
+        'xhigh',
+      ]);
+
+      assert.deepEqual(
+        buildProviderModelLaunchArgs('agy', { model: 'gemini-4-neon', reasoningEffort: 'xhigh' }),
+        ['--model', 'gemini-4-neon-xhigh'],
+      );
+      assert.deepEqual(
+        buildProviderModelLaunchArgs('agy', { model: 'gemini-pro-orchestrator-neon', reasoningEffort: 'high' }),
+        ['--model', 'gemini-pro-orchestrator-neon', '--effort', 'high'],
+      );
+
+      // 4. probeDefaults() splits suffixed settings.json & falls back to `(Default)` family
+      const env = { PATH: binDir, HOME: homeDir, ANTIGRAVITY_CLI_DIR: agyDir };
+
+      // 4a. Missing settings.json -> picks `(Default)` family (`claude-opus-5-5` + `medium`)
+      const defaultFromMarked = await coldAdapter.probeDefaults({
+        binaryPath: agyBin,
+        env,
+        homeDir,
+        platform: 'linux',
+        discoveredModels: probedModels,
+      });
+      assert.deepEqual(defaultFromMarked, {
+        defaultModel: 'claude-opus-5-5',
+        defaultReasoningEffort: 'medium',
+      });
+
+      // 4b. Suffixed settings.json model splits cleanly into base model + effort
+      fs.writeFileSync(
+        path.join(agyDir, 'settings.json'),
+        JSON.stringify({ model: 'gemini-4-neon-high' }),
+        'utf8',
+      );
+      const splitFromSettings = await coldAdapter.probeDefaults({
+        binaryPath: agyBin,
+        env,
+        homeDir,
+        platform: 'linux',
+        discoveredModels: probedModels,
+      });
+      assert.deepEqual(splitFromSettings, {
+        defaultModel: 'gemini-4-neon',
+        defaultReasoningEffort: 'high',
+      });
+
+      // 4c. Non-suffixed settings.json model preserves explicit effort
+      fs.writeFileSync(
+        path.join(agyDir, 'settings.json'),
+        JSON.stringify({ model: 'gemini-pro-orchestrator-neon', effort: 'xhigh' }),
+        'utf8',
+      );
+      const explicitNonSuffixed = await coldAdapter.probeDefaults({
+        binaryPath: agyBin,
+        env,
+        homeDir,
+        platform: 'linux',
+        discoveredModels: probedModels,
+      });
+      assert.deepEqual(explicitNonSuffixed, {
+        defaultModel: 'gemini-pro-orchestrator-neon',
+        defaultReasoningEffort: 'xhigh',
+      });
+    } finally {
+      clearAgyVariantCatalogCache();
+      clearAvailableProvidersCache();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

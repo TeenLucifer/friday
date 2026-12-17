@@ -1,0 +1,543 @@
+import { createHash, randomUUID } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  isQuotaPoolProvider, type QuotaPoolProviderId, type QuotaCachedSnapshot, type QuotaAccountSummary,
+} from '@shared/quota-contract.js';
+import { resolveFridayDataDir } from '@/shared/data-dir.js';
+import {
+  QuotaControlError, type QuotaAccountVaultOptions, type QuotaAccountVaultPort, type QuotaLaunchEnvPatch,
+} from '@/modules/quota/quota.vault-port.js';
+import { systemRing, type RingFactory } from '@/modules/quota/accounts/keyring.js';
+import { openNative } from '@/modules/quota/accounts/native.js';
+import { openLedger } from '@/modules/quota/accounts/ledger.js';
+import { hasLedger, withVaultLock } from '@/modules/quota/accounts/private-files.js';
+import type { NativeProfile } from '@/modules/quota/accounts/profiles.js';
+import {
+  cleanSnapshot, createProfile, defaultAccountLabel, describe, fingerprint, material, redactMaterial,
+  resolveDisplayAccountLabel,
+} from '@/modules/quota/accounts/metadata.js';
+import { checkResume } from '@/modules/quota/accounts/resume.js';
+
+type RecordEntry = {
+  id: string;
+  label: string;
+  profile: NativeProfile;
+  createdAt: string;
+  updatedAt: string;
+  lastActivatedAt?: string;
+  cachedQuota?: QuotaCachedSnapshot;
+};
+
+type Ledger = {
+  revision: number;
+  accounts: RecordEntry[];
+  recent: Array<{ key: string; accountId: string; revision: number }>;
+  dismissed?: string[];
+  lastObservedLiveKey?: string | null;
+};
+
+export const REMOVE: Record<QuotaPoolProviderId, readonly string[]> = {
+  codex: ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT_ID', 'CODEX_ACCESS_TOKEN'],
+  claude: ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'],
+  agy: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_BASE_URL', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_GENAI_USE_VERTEXAI'],
+};
+
+function protect(error: unknown): never {
+  if (error instanceof QuotaControlError) throw error;
+  switch (error instanceof Error ? error.message : '') {
+    case 'VAULT_BUSY': throw new QuotaControlError('QUOTA_SWITCH_IN_PROGRESS', '账号正在变更，请稍后重试。');
+    case 'ACCOUNT_CHANGED': throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '本机登录已变化，请刷新后重试。');
+    case 'UNSAFE_PATH':
+    case 'ACCESS_DENIED': throw new QuotaControlError('QUOTA_VAULT_PERMISSION_DENIED', '账号存储路径或权限不安全。');
+    case 'CUSTOM_CODEX_PROVIDER':
+      throw new QuotaControlError('QUOTA_UNMANAGED_CAPTURE_UNAVAILABLE',
+        'Codex 正使用自定义 model_provider，原会话依赖该提供方，无法无损收录。已保留原配置，请先在 CLI 中确认切回内置 openai。');
+    case 'UNKNOWN_IDENTITY':
+    case 'EXTERNAL_CONFIG':
+    case 'UNSUPPORTED_STORE': throw new QuotaControlError('QUOTA_UNMANAGED_CAPTURE_UNAVAILABLE', '无法确认本机账号或认证来源，请先在 CLI 中检查登录。');
+    case 'ROLLBACK_FAILED': throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '本机配置发生并发更改，无法完整回滚，请先核对 CLI 登录。');
+    case 'STORE_UNAVAILABLE': throw new QuotaControlError('QUOTA_KEYRING_UNAVAILABLE', '无法访问本机系统密钥环，请解锁后重试。');
+    default: throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '无法安全读取或写入本机账号，请检查配置和权限。');
+  }
+}
+
+function checkedRing(factory: RingFactory): RingFactory {
+  function run<T>(fn: () => T) {
+    try { return fn(); } catch (error) {
+      if (error instanceof Error && error.message === 'ACCOUNT_CHANGED') throw error;
+      throw new Error('STORE_UNAVAILABLE');
+    }
+  }
+  return (service, account) => {
+    const slot = run(() => factory(service, account));
+    return { read: () => run(() => slot.read()), replace: (before, after) => run(() => slot.replace(before, after)) };
+  };
+}
+
+function label(raw: string, profile: NativeProfile) {
+  const value = raw.trim();
+  if (!value || value.length > 80 || /\p{C}/u.test(value) || redactMaterial(profile, value) !== value) {
+    throw new QuotaControlError('QUOTA_INVALID_REQUEST', '请输入不含密钥的账号名称。');
+  }
+  return value;
+}
+
+/** Local quota-control port. The second parameter lets isolated tests substitute a private keyring. */
+export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, keyring: RingFactory = systemRing): QuotaAccountVaultPort {
+  const home = options.homeDir ?? os.homedir();
+  const env = options.env ?? process.env;
+  const root = path.resolve(options.dataDir ?? resolveFridayDataDir({ homeDir: home, env }), 'quota-accounts');
+  const now = () => (options.now?.() ?? new Date()).toISOString();
+  const ring = checkedRing(keyring);
+
+  function session(provider: QuotaPoolProviderId) {
+    const native = openNative(provider, home, env, ring, options.platform);
+    const vault = openLedger<Ledger>(root, provider, ring, { revision: 0, accounts: [], recent: [] });
+    const { data } = vault;
+    const live = native.profile;
+    const identity = (profile: NativeProfile) => fingerprint(provider, profile);
+    const key = live ? identity(live) : null;
+    const active = data.accounts.find(x => identity(x.profile) === key);
+    function isDismissedLive(liveKey: string | null): boolean {
+      return Boolean(
+        liveKey
+        && data.lastObservedLiveKey === liveKey
+        && Array.isArray(data.dismissed)
+        && data.dismissed.includes(liveKey),
+      );
+    }
+    function clearDismissal(): boolean {
+      const had = (Array.isArray(data.dismissed) && data.dismissed.length > 0) || Boolean(data.lastObservedLiveKey);
+      if (had) {
+        data.dismissed = [];
+        data.lastObservedLiveKey = null;
+      }
+      return had;
+    }
+    function displayLabel(item: RecordEntry, meta = describe(provider, item.profile)): string {
+      const fullEmail = meta.accountEmailMasked;
+      if (!fullEmail) return item.label;
+      const hasDuplicateEmail = data.accounts.some(
+        other => other !== item && describe(provider, other.profile).accountEmailMasked === fullEmail,
+      );
+      return resolveDisplayAccountLabel(item.label, fullEmail, hasDuplicateEmail);
+    }
+    function pickAutoLabel(profile: NativeProfile): string {
+      const base = defaultAccountLabel(provider, profile);
+      const used = new Set(data.accounts.map(x => displayLabel(x)));
+      if (!used.has(base)) return base;
+      const suffix = ` (${identity(profile).slice(-4)})`;
+      const prefix = base.slice(0, Math.max(1, 80 - suffix.length)).trimEnd();
+      return `${prefix}${suffix}`;
+    }
+    function launchPatch(): QuotaLaunchEnvPatch & { model: string | null } {
+      const profile = live;
+      const identityKey = profile && identity(profile);
+      const item = data.accounts.find(x => identity(x.profile) === identityKey);
+      const model = profile?.model ?? profile?.settings.model;
+      return {
+        model: item && typeof model === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,149}$/.test(model) && redactMaterial(profile!, model) === model ? model : null,
+        kind: profile?.kind ?? null, accountId: item?.id ?? null, identityKey,
+        revision: data.revision, set: {}, unset: item ? [...REMOVE[provider]] : [],
+      };
+    }
+    function check(expected?: number) {
+      if (expected !== undefined && expected !== data.revision) {
+        throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '账号列表已变化，请刷新。', { revision: data.revision });
+      }
+    }
+    function find(id: string) {
+      const entry = data.accounts.find(x => x.id === id);
+      if (!entry) throw new QuotaControlError('QUOTA_ACCOUNT_NOT_FOUND', '账号已不存在。');
+      return entry;
+    }
+    function summary(item: RecordEntry, isActive = item === active): QuotaAccountSummary {
+      const { id, createdAt, updatedAt, lastActivatedAt, cachedQuota } = item;
+      const meta = describe(provider, item.profile);
+      return { provider, id, label: displayLabel(item, meta), createdAt, updatedAt, lastActivatedAt, ...meta,
+        isActive, hasSecret: true, cachedQuota: cachedQuota ? structuredClone(cachedQuota) : null };
+    }
+    function poolSnapshot(activeEntry: RecordEntry | undefined = active) {
+      return {
+        revision: data.revision,
+        activeAccountId: activeEntry?.id ?? null,
+        activeIdentityKey: key,
+        activeKind: live?.kind ?? null,
+        currentUnmanaged: live && !activeEntry ? {
+          ...describe(provider, live),
+          canCapture: true,
+          suggestedLabel: defaultAccountLabel(provider, live),
+        } : null,
+        accounts: data.accounts.map(item => summary(item, item === activeEntry)),
+      };
+    }
+    function collectorTargetForProfile(
+      profile: NativeProfile | null,
+      entry: RecordEntry | undefined,
+      includeUnsetEnv: boolean,
+    ) {
+      const profileKey = profile ? identity(profile) : null;
+      const base = { provider, accountId: entry?.id ?? null, identityKey: profileKey, revision: data.revision };
+      if (!profile) return { ...base, mode: 'unconfigured' as const };
+      const meta = describe(provider, profile);
+      const { protocol, wireProtocol, workspaceName } = meta;
+      return {
+        ...base,
+        mode: profile.kind,
+        label: entry ? displayLabel(entry, meta) : undefined,
+        ...material(profile),
+        protocol,
+        wireProtocol,
+        workspaceName,
+        baseUrl: profile.baseUrl,
+        model: profile.model,
+        unsetEnv: includeUnsetEnv ? [...REMOVE[provider]] : [],
+      };
+    }
+    function collectorTarget(activeEntry: RecordEntry | undefined = active) {
+      return collectorTargetForProfile(live, activeEntry, Boolean(activeEntry));
+    }
+    function unique(profile: NativeProfile, except?: RecordEntry) {
+      if (data.accounts.some(x => x !== except && identity(x.profile) === identity(profile))) {
+        throw new QuotaControlError('QUOTA_ACCOUNT_DUPLICATE', '此账号已在本机列表中。');
+      }
+    }
+    function add(profile: NativeProfile, name?: string) {
+      unique(profile);
+      const title = name?.trim() || pickAutoLabel(profile);
+      const entry: RecordEntry = { id: randomUUID(), label: label(title, profile), profile, createdAt: now(), updatedAt: now() };
+      data.accounts.push(entry);
+      return entry;
+    }
+    function save(target?: RecordEntry) {
+      let previous = active;
+      if (target && live && target !== active) {
+        // Stash an unregistered login as a selectable rollback target unless the user
+        // explicitly deleted its vault copy while it remained continuously active.
+        if (!isDismissedLive(key)) {
+          previous ??= add(live);
+          previous.profile = live;
+          previous.updatedAt = now();
+        }
+      }
+      if (target) {
+        target.lastActivatedAt = now();
+        clearDismissal();
+      }
+      data.revision++;
+      const commit = vault.prepare();
+      if (target) native.activate(target.profile, commit);
+      else { native.assertFresh(); commit(); }
+      return previous;
+    }
+    return {
+      data, native, active, key, live, find, displayLabel, summary, poolSnapshot, collectorTarget, collectorTargetForProfile,
+      isDismissedLive, clearDismissal, unique, add, save, check, launchPatch, prepare: vault.prepare,
+    };
+  }
+
+  function run<T>(provider: QuotaPoolProviderId, op: (state: ReturnType<typeof session>) => T) {
+    if (!isQuotaPoolProvider(provider)) throw new QuotaControlError('QUOTA_INVALID_REQUEST', '引擎不支持账号管理。');
+    try {
+      return withVaultLock(root, () => op(session(provider)));
+    } catch (error) { return protect(error); }
+  }
+  return {
+    async getProviderPoolState(provider) {
+      return run(provider, s => s.poolSnapshot());
+    },
+    async resolveActiveCollectorTarget(provider) {
+      return run(provider, s => s.collectorTarget());
+    },
+    async resolveAccountCollectorTarget(input) {
+      return run(input.provider, s => {
+        s.check(input.expectedRevision);
+        const entry = s.find(input.accountId);
+        const isActive = s.active === entry;
+        const profile = isActive && s.live ? s.live : entry.profile;
+        return {
+          target: s.collectorTargetForProfile(profile, entry, true),
+          isActive,
+          account: s.summary(entry, isActive),
+          revision: s.data.revision,
+        };
+      });
+    },
+    async saveAccountQuotaSnapshot(input) {
+      return run(input.provider, s => {
+        const entry = s.find(input.accountId);
+        const isActive = s.active === entry;
+        if (fingerprint(input.provider, entry.profile) !== input.identityKey) {
+          return { account: s.summary(entry, isActive), pool: s.poolSnapshot(), saved: false };
+        }
+        const next = cleanSnapshot(entry.profile, input.snapshot);
+        if (entry.cachedQuota && entry.cachedQuota.capturedAt > next.capturedAt) {
+          return { account: s.summary(entry, isActive), pool: s.poolSnapshot(), saved: false };
+        }
+        entry.cachedQuota = next;
+        const commit = s.prepare();
+        if (isActive) {
+          s.native.assertFresh();
+        }
+        commit();
+        return { account: s.summary(entry, isActive), pool: s.poolSnapshot(), saved: true };
+      });
+    },
+    async prepareQuotaCollection(provider) {
+      return run(provider, s => {
+        const prevActiveEntry = s.active;
+        const prevActiveProfile = prevActiveEntry?.profile;
+        const prevActiveUpdatedAt = prevActiveEntry?.updatedAt;
+        const prevAccountsLen = s.data.accounts.length;
+        const prevRevision = s.data.revision;
+        const prevDismissed = Array.isArray(s.data.dismissed) ? [...s.data.dismissed] : s.data.dismissed;
+        const prevLastObservedLiveKey = s.data.lastObservedLiveKey;
+        let activeEntry = s.active;
+        let dirty = false;
+        let autoRecorded = false;
+        let syncedStorage = false;
+        const hasDismissed = Array.isArray(s.data.dismissed) && s.data.dismissed.length > 0;
+        if (hasDismissed && s.key !== (s.data.lastObservedLiveKey ?? null)) {
+          s.clearDismissal();
+          dirty = true;
+        }
+        if (s.live && !activeEntry && !s.isDismissedLive(s.key)) {
+          const entry = s.add(s.live);
+          entry.lastActivatedAt = now();
+          s.clearDismissal();
+          s.data.revision++;
+          activeEntry = entry;
+          autoRecorded = true;
+          dirty = true;
+        } else if (
+          s.live
+          && activeEntry
+          && (
+            s.live.agyStorage?.slot !== activeEntry.profile.agyStorage?.slot
+            || s.live.agyStorage?.encoded !== activeEntry.profile.agyStorage?.encoded
+          )
+        ) {
+          // Same-account AGY slot or encoding upgrade (e.g. legacy -> unified): sync vault copy.
+          activeEntry.profile = s.live;
+          activeEntry.updatedAt = now();
+          syncedStorage = true;
+          dirty = true;
+        }
+        if (dirty) {
+          try {
+            const commit = s.prepare();
+            s.native.assertFresh();
+            commit();
+          } catch (error) {
+            if ((autoRecorded || syncedStorage) && error instanceof Error && error.message === 'STORE_UNAVAILABLE') {
+              // Passive auto-record / slot-sync must not break file-backed quota reads when the OS keyring
+              // is unavailable (e.g. headless Linux / locked keychain / Windows SSH LogonType=3).
+              // Never swallow ACCOUNT_CHANGED, permission errors, or existing-ledger decryption failures,
+              // and never downgrade to plaintext disk storage.
+              s.data.accounts.length = prevAccountsLen;
+              s.data.revision = prevRevision;
+              s.data.dismissed = prevDismissed;
+              s.data.lastObservedLiveKey = prevLastObservedLiveKey;
+              if (prevActiveEntry && syncedStorage && prevActiveProfile && prevActiveUpdatedAt) {
+                prevActiveEntry.profile = prevActiveProfile;
+                prevActiveEntry.updatedAt = prevActiveUpdatedAt;
+              }
+              activeEntry = prevActiveEntry;
+              autoRecorded = false;
+            } else {
+              throw error;
+            }
+          }
+        }
+        return {
+          pool: s.poolSnapshot(activeEntry),
+          target: s.collectorTarget(activeEntry),
+          autoRecorded,
+        };
+      });
+    },
+    async completeQuotaCollection(input) {
+      return run(input.provider, s => {
+        const unchanged =
+          s.data.revision === input.expectedRevision
+          && (s.active?.id ?? null) === input.expectedAccountId
+          && s.key === input.expectedIdentityKey;
+        if (!unchanged) {
+          return { pool: s.poolSnapshot(), unchanged: false, savedSnapshot: false };
+        }
+        let savedSnapshot = false;
+        if (input.snapshot && s.active && s.live && s.active.id === input.expectedAccountId && s.key === input.expectedIdentityKey) {
+          const next = cleanSnapshot(s.live, input.snapshot);
+          if (!s.active.cachedQuota || s.active.cachedQuota.capturedAt < next.capturedAt) {
+            const prevCachedQuota = s.active.cachedQuota;
+            const prevProfile = s.active.profile;
+            s.active.cachedQuota = next;
+            s.active.profile = s.live;
+            try {
+              const commit = s.prepare();
+              s.native.assertFresh();
+              commit();
+              savedSnapshot = true;
+            } catch (error) {
+              s.active.cachedQuota = prevCachedQuota;
+              s.active.profile = prevProfile;
+              if (error instanceof Error && error.message === 'ACCOUNT_CHANGED') {
+                return { pool: s.poolSnapshot(), unchanged: false, savedSnapshot: false };
+              }
+              // Best-effort snapshot persistence; never fail active quota response.
+            }
+          }
+        }
+        return { pool: s.poolSnapshot(), unchanged: true, savedSnapshot };
+      });
+    },
+    getLaunchEnv(provider) {
+      // A second server process or an external CLI login can replace the
+      // identity between two spawns. Never reuse an old account/model stamp.
+      try {
+        if (isQuotaPoolProvider(provider) && hasLedger(root, provider)) {
+          return run(provider, state => state.launchPatch());
+        }
+      } catch (error) { return protect(error); }
+      return { set: {}, unset: [], kind: null, identityKey: null, accountId: null, revision: 0, model: null };
+    },
+    async captureCurrentLogin({ provider, label: name, expectedRevision }) {
+      return run(provider, s => {
+        s.check(expectedRevision);
+        if (!s.live) throw new QuotaControlError('QUOTA_UNMANAGED_CAPTURE_UNAVAILABLE', '未找到可收录的当前登录。');
+        const entry = s.add(s.live, name);
+        entry.lastActivatedAt = now();
+        s.clearDismissal();
+        s.save();
+        return { account: s.summary(entry, true), revision: s.data.revision };
+      });
+    },
+    async createApiAccount(input) {
+      return run(input.provider, s => {
+        s.check(input.expectedRevision);
+        const profile = createProfile(input);
+        const entry = s.add(profile, input.label);
+        const same = s.key === fingerprint(input.provider, profile);
+        if (same && s.live) {
+          entry.profile = s.live;
+          s.clearDismissal();
+        }
+        s.save(input.activate && !same ? entry : undefined);
+        const activated = Boolean(input.activate || same);
+        return { account: s.summary(entry, activated), activated, revision: s.data.revision };
+      });
+    },
+    async updateAccount(input) {
+      return run(input.provider, s => {
+        s.check(input.expectedRevision);
+        const item = s.find(input.accountId);
+        const isActive = s.active === item;
+        if (isActive && s.live) item.profile = s.live;
+        if (input.label !== undefined) item.label = label(input.label, item.profile);
+        const edit = [input.baseUrl, input.model, input.protocol, input.wireProtocol].some(x => x !== undefined) || Boolean(input.apiKey?.trim());
+        if (edit) {
+          if (item.profile.kind !== 'api') throw new QuotaControlError('QUOTA_INVALID_REQUEST', '官方账号仅支持改名。');
+          const old = item.profile;
+          const meta = describe(input.provider, old);
+          const profile = createProfile({
+            ...input, label: item.label, baseUrl: input.baseUrl ?? old.baseUrl!,
+            apiKey: input.apiKey?.trim() || material(old).apiKey!, model: input.model ?? old.model,
+            protocol: input.protocol ?? (input.wireProtocol ? undefined : meta.protocol),
+          });
+          if (!input.apiKey?.trim() && new URL(profile.baseUrl!).origin !== new URL(old.baseUrl!).origin) {
+            throw new QuotaControlError('QUOTA_INVALID_REQUEST', '接口来源已变更，请重新填写 API 密钥。');
+          }
+          s.unique(profile, item);
+          item.label = label(item.label, profile);
+          item.profile = profile;
+          item.cachedQuota = undefined;
+        }
+        item.updatedAt = now();
+        s.save(isActive && edit ? item : undefined);
+        return { account: s.summary(item, isActive), isActive, revision: s.data.revision };
+      });
+    },
+    async deleteAccount(input) {
+      return run(input.provider, s => {
+        s.check(input.expectedRevision);
+        const entry = s.find(input.accountId);
+        const wasActive = s.active === entry && Boolean(s.key);
+        s.data.accounts.splice(s.data.accounts.indexOf(entry), 1);
+        if (wasActive && s.key) {
+          s.data.dismissed = [s.key];
+          s.data.lastObservedLiveKey = s.key;
+        }
+        s.save();
+        return { deletedAccountId: input.accountId, revision: s.data.revision };
+      });
+    },
+    async activateAccount(input) {
+      return run(input.provider, s => {
+        const key = input.idempotencyKey ? createHash('sha256').update(input.idempotencyKey).digest('hex') : null;
+        const replay = s.data.recent.find(x => x.key === key);
+        if (replay && (replay.accountId !== input.accountId || replay.revision !== s.data.revision || s.active?.id !== input.accountId)) {
+          throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '原切换请求已失效，请刷新。', { revision: s.data.revision });
+        }
+        if (!replay) s.check(input.expectedRevision);
+        const target = s.find(input.accountId);
+        const alreadyActive = s.active === target;
+        let cleared = false;
+        if (alreadyActive) {
+          cleared = s.clearDismissal();
+        }
+        if (key && !replay) {
+          s.data.recent = [...s.data.recent.slice(-31), { key, accountId: target.id, revision: s.data.revision + Number(!alreadyActive) }];
+          if (alreadyActive) s.prepare()();
+        } else if (alreadyActive && cleared) {
+          s.prepare()();
+        }
+        const previous = alreadyActive ? s.active : s.save(target);
+        return { alreadyActive, previousAccountId: previous?.id ?? null, previousAccountLabel: previous ? s.displayLabel(previous) : null,
+          activeAccount: s.summary(target, true), revision: s.data.revision };
+      });
+    },
+    async saveActiveQuotaSnapshot(input) {
+      run(input.provider, s => {
+        if (!s.active || !s.live || s.active.id !== input.accountId || s.key !== input.identityKey) return;
+        const next = cleanSnapshot(s.live, input.snapshot);
+        if (s.active.cachedQuota && s.active.cachedQuota.capturedAt >= next.capturedAt) return;
+        s.active.cachedQuota = next;
+        s.active.profile = s.live;
+        const commit = s.prepare();
+        s.native.assertFresh();
+        commit();
+      });
+    },
+    async importOfficialProfile(input) {
+      return run(input.provider, s => {
+        s.check(input.expectedRevision);
+        const isolated = openNative(input.provider, home, input.sourceEnv, ring, options.platform);
+        if (!isolated.profile || isolated.profile.kind !== 'official') {
+          throw new QuotaControlError('QUOTA_UNMANAGED_CAPTURE_UNAVAILABLE', '未能读取到新的官方登录凭证，请重试。');
+        }
+        const importedKey = fingerprint(input.provider, isolated.profile);
+        let target = s.data.accounts.find(x => fingerprint(input.provider, x.profile) === importedKey);
+        if (target) {
+          target.profile = isolated.profile;
+          target.updatedAt = now();
+        } else {
+          target = s.add(isolated.profile);
+        }
+        const previous = s.save(target);
+        return {
+          account: s.summary(target, true),
+          previousAccountId: previous?.id ?? null,
+          previousAccountLabel: previous ? s.displayLabel(previous) : null,
+          revision: s.data.revision,
+        };
+      });
+    },
+    async checkSessionResumeCompatibility(input) {
+      return run(input.provider, s => checkResume(input, s.active?.id, s.live));
+    },
+  };
+}

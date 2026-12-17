@@ -14,7 +14,7 @@ export const CHAT_IMAGE_MAX_BYTES = 15 * 1024 * 1024;
 export const CHAT_IMAGE_MAX_COUNT = 5;
 
 const IMAGE_EXT_REGEX = /\.(?:png|jpe?g|webp|gif)$/i;
-const CLOUDCLI_ASSET_IMAGE_REGEX = /(?:^|\/)\.(?:friday|cloudcli)\/assets\/([^/]+)$/i;
+const FRIDAY_ASSET_IMAGE_REGEX = /(?:^|\/)\.friday\/assets\/([^/]+)$/i;
 
 function inferImageMimeFromFilename(filename: string): string | null {
   const lower = filename.trim().toLowerCase();
@@ -49,12 +49,12 @@ export function isImageArtifactPath(filePath: string): boolean {
 
 /**
  * Extracts the stored asset filename if the artifact path resides in `~/.friday/assets/`
- * (or legacy `~/.cloudcli/assets/`) and is an image file; returns `null` otherwise.
+ * and is an image file; returns `null` otherwise.
  */
 export function extractCloudCliAssetImageFilename(filePath: string): string | null {
   const normalized = filePath.trim().replace(/\\/g, '/');
   if (!isImageArtifactPath(normalized)) return null;
-  const match = CLOUDCLI_ASSET_IMAGE_REGEX.exec(normalized);
+  const match = FRIDAY_ASSET_IMAGE_REGEX.exec(normalized);
   if (!match) return null;
   const filename = match[1]?.trim();
   return filename && !filename.includes('..') ? filename : null;
@@ -194,7 +194,7 @@ export function loadAuthenticatedArtifactImageUrl(
 
 /**
  * Unified authenticated image loader for chat message `artifacts`:
- * - `~/.friday/assets/<file>` (or legacy `~/.cloudcli/assets/<file>`) user uploads use `/api/assets/images/<file>`;
+ * - `~/.friday/assets/<file>` user uploads use `/api/assets/images/<file>`;
  * - all other local/remote image artifact paths use `/api/group/artifact-image?path=...&nodeId=...`.
  */
 export function loadAuthenticatedChatImageUrl(

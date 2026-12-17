@@ -76,9 +76,11 @@ vi.mock('@/modules/group-chat', async (importOriginal) => {
 });
 
 import { CommandPalette, PaletteOpsProvider } from '@/modules/command-palette';
+import { buildAgentAvatarIndex } from '@/modules/group-chat';
 import { FRIDAY_OPEN_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
 import {
   arrangeCrewBusyCentered,
+  buildAllActiveLakesideCrew,
   computeHomeUnreadSummary,
   computeLakesidePixelScale,
   FRIDAY_RETURN_HOME_EVENT,
@@ -87,6 +89,14 @@ import {
   stabilizeCrewOrder,
   type LakesideCrewMember,
 } from '@/modules/project-workspace/home';
+import {
+  __resetMegaVariantStoreForTests,
+  setPreferredMegaVariant,
+} from '@/shared/megaVariantStore';
+import {
+  clearAvailableProvidersCache,
+  setNodeProviderProbes,
+} from '@/shared/providerProbesStore';
 import { FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT } from '@/modules/project-workspace/workbenchDetailNav';
 
 function makeCrewMember(overrides: Partial<LakesideCrewMember> & { key: string; displayName: string }): LakesideCrewMember {
@@ -873,6 +883,129 @@ describe('FRIDAY v3.4.4 Track 2 — Lakeside Home ("湖岸继续冒险") & ⌘K 
       expect(stage.scrollTop).toBe(0);
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
+    }
+  });
+
+  test('buildAllActiveLakesideCrew renders Mega Evolution sprites from agentAvatarIndex and preserves floating semantics', () => {
+    try {
+      setNodeProviderProbes('local', [
+        {
+          provider: 'codex',
+          installed: true,
+          binaryPath: '/usr/local/bin/codex',
+          version: '0.118.0',
+          supportsManagedAgent: true,
+          defaultModel: 'gpt-6.3-astra',
+          defaultReasoningEffort: 'high',
+          models: [
+            {
+              id: 'gpt-6.3-astra',
+              defaultReasoningEffort: 'medium',
+              supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+            },
+          ],
+        },
+        {
+          provider: 'claude',
+          installed: true,
+          binaryPath: '/usr/local/bin/claude',
+          version: '2.1.0',
+          supportsManagedAgent: true,
+          defaultModel: 'claude-opus-4-6',
+          defaultReasoningEffort: 'high',
+          models: [
+            {
+              id: 'claude-opus-4-6',
+              defaultReasoningEffort: 'medium',
+              supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+            },
+          ],
+        },
+      ]);
+
+      const sampleAgents = [
+        {
+          id: 'agent-charizard',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          name: '工程 2 号',
+          sessionId: 'sess-charizard',
+          isCoordinator: false,
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'xhigh',
+          status: 'active' as const,
+          alive: true,
+          busy: false,
+          avatarPokemonId: 6,
+          workspaceDir: '/tmp/charizard',
+          launchCwd: '/tmp/charizard',
+          createdAt: '2026-12-16T00:00:00.000Z',
+          updatedAt: '2026-12-16T00:00:00.000Z',
+        },
+        {
+          id: 'agent-gengar',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          name: '幽灵工程师',
+          sessionId: 'sess-gengar',
+          isCoordinator: false,
+          provider: 'claude',
+          model: 'claude-opus-4-6',
+          reasoningEffort: 'max',
+          status: 'active' as const,
+          alive: true,
+          busy: true,
+          avatarPokemonId: 94,
+          workspaceDir: '/tmp/gengar',
+          launchCwd: '/tmp/gengar',
+          createdAt: '2026-12-16T00:00:00.000Z',
+          updatedAt: '2026-12-16T00:00:00.000Z',
+        },
+        {
+          id: 'agent-normal',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          name: '普通喷火龙',
+          sessionId: 'sess-normal',
+          isCoordinator: false,
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'high',
+          status: 'active' as const,
+          alive: true,
+          busy: false,
+          avatarPokemonId: 6,
+          workspaceDir: '/tmp/normal',
+          launchCwd: '/tmp/normal',
+          createdAt: '2026-12-16T00:00:00.000Z',
+          updatedAt: '2026-12-16T00:00:00.000Z',
+        },
+      ];
+
+      setPreferredMegaVariant('local', 'agent-charizard', 'y');
+      const megaIndex = buildAgentAvatarIndex(sampleAgents, { resolveMega: true });
+      const crew = buildAllActiveLakesideCrew({
+        members: [],
+        agents: sampleAgents,
+        agentAvatarIndex: megaIndex,
+      });
+
+      const charizard = crew.find((member) => member.agentId === 'agent-charizard');
+      const gengar = crew.find((member) => member.agentId === 'agent-gengar');
+      const normal = crew.find((member) => member.agentId === 'agent-normal');
+
+      expect(charizard?.pokemonId).toBe(10035);
+      expect(charizard?.pokemonSrc).toBe('/avatars/pokemon/10035.png');
+      expect(charizard?.easterEggTitle).toBe('老喷');
+      expect(gengar?.pokemonId).toBe(10038);
+      expect(gengar?.pokemonSrc).toBe('/avatars/pokemon/10038.png');
+      expect(gengar?.isFloating).toBe(true);
+      expect(normal?.pokemonId).toBe(6);
+      expect(normal?.pokemonSrc).toBe('/avatars/pokemon/6.png');
+    } finally {
+      __resetMegaVariantStoreForTests();
+      clearAvailableProvidersCache();
     }
   });
 });

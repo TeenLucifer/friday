@@ -127,12 +127,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
   const selfPeerIdRef = useRef(selfPeerId);
   const activeNodeIdRef = useRef(activeNodeId);
-  const mirroredNodesRef = useRef<WorkbenchNodeInfo[]>(mirroredNodesRaw);
   const lastRefreshAtRef = useRef(0);
-
-  useEffect(() => {
-    mirroredNodesRef.current = mirroredNodesRaw;
-  }, [mirroredNodesRaw]);
 
   useEffect(() => {
     selfPeerIdRef.current = selfPeerId;
@@ -166,11 +161,8 @@ export function NodesProvider({ children }: { children: ReactNode }) {
       setNodes((previous) => (areNodeListsEqual(previous, nextNodes) ? previous : nextNodes));
 
       const current = activeNodeIdRef.current.trim();
-      const matched = current
-        ? nextNodes.find((node) => node.id === current)
-          ?? mirroredNodesRef.current.find((node) => node.id === current)
-        : undefined;
-      if (!matched && resolvedSelfPeerId) {
+      // A missing remote may be temporarily unreachable. Only explicit unpair resets selection.
+      if (!current && resolvedSelfPeerId) {
         activeNodeIdRef.current = resolvedSelfPeerId;
         setActiveNodeIdState(resolvedSelfPeerId);
         writeStoredActiveNodeId(resolvedSelfPeerId);
@@ -341,8 +333,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     () =>
       nodes.find((node) => node.id === activeNodeId)
       ?? mirroredNodes.find((node) => node.id === activeNodeId)
-      ?? nodes.find((node) => node.isLocal)
-      ?? nodes[0]
+      ?? (!activeNodeId ? nodes.find((node) => node.isLocal) : null)
       ?? null,
     [activeNodeId, mirroredNodes, nodes],
   );

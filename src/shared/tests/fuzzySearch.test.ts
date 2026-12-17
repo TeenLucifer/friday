@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+
 import { test } from 'vitest';
 
 import {
@@ -6,7 +7,7 @@ import {
   matchesFuzzyQuery,
   scoreAnyFuzzyField,
   scoreFuzzyMatch,
-} from '@/shared/index';
+} from '@/shared/fuzzySearch';
 
 test('empty and whitespace queries always match cleanly', () => {
   assert.equal(matchesFuzzyQuery('杰尼龟', ''), true);

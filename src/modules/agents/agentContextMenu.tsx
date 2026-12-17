@@ -53,7 +53,7 @@ export function buildAgentContextMenuItems(
   const isArchived = agent.status === 'archived';
   const isCoordinator = isCoordinatorAgent(agent);
   const isOffline = Boolean(options.isNodeOffline);
-  const hasWorkspaceDir = Boolean(agent.workspaceDir || agent.launchCwd);
+  const hasWorkspaceDir = Boolean(agent.workspaceDir);
 
   if (isArchived) {
     return [

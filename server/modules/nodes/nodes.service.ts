@@ -195,8 +195,7 @@ export function getLocalMachineName(options?: {
 }
 
 function getDefaultNodesFilePath(): string {
-  return process.env.FRIDAY_NODES_PATH
-    || process.env.CLOUDCLI_NODES_PATH
+  return process.env.FRIDAY_NODES_PATH?.trim()
     || path.join(resolveFridayDataDir(), 'nodes.json');
 }
 
@@ -662,7 +661,7 @@ function isValidStoredNode(candidate: unknown): candidate is StoredRemoteNode {
     && typeof record.token === 'string';
 }
 
-/** File-backed Hub node registry managing ~/.cloudcli/nodes.json (0600) and live node health probing. */
+/** File-backed Hub node registry managing `~/.friday/nodes.json` (0600) and live node health probing. */
 export function createNodesService(options: NodesServiceOptions = {}) {
   const nodesFilePath = options.nodesFilePath ?? getDefaultNodesFilePath();
   const serverPort = options.serverPort ?? (Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001);

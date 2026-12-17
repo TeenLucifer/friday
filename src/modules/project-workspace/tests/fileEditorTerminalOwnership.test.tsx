@@ -16,7 +16,7 @@ import {
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { api } from '@/shared/api';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
-import type { CodeEditorFile, Project, ProjectSession } from '@/shared/types';
+import type { Project, ProjectSession } from '@/shared/types';
 
 const lifecycle = vi.hoisted(() => ({
   mount: vi.fn(),
@@ -871,7 +871,6 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
       {
         sessionId: 'sess-first-run-99',
         provider: 'codex',
-        launchCwd: '/Users/dev/workbench/claudecodeui',
       },
       undefined,
     );

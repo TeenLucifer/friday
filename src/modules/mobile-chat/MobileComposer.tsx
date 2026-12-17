@@ -15,6 +15,7 @@ import {
   buildMentionCandidates,
   filterMentionCandidates,
   findActiveMentionQuery,
+  formatQuotedReplyPrefix,
   formatStructuredMentionToken,
   isStructuredMentionId,
   PixelBusyMatrix,
@@ -80,12 +81,6 @@ export type MobileComposerProps = {
     artifacts?: string[];
   }) => Promise<boolean>;
 };
-
-function formatQuotedReplyPrefix(quote: MobileMessageQuote): string {
-  const safeSender = quote.senderName.replace(/\r?\n+/g, ' ').replace(/\*/g, '').trim() || '成员';
-  const safeExcerpt = quote.excerpt.replace(/\r?\n+/g, ' ').trim() || '…';
-  return `> **${safeSender}**: ${safeExcerpt}\n\n`;
-}
 
 /**
  * Valid trailing boundary after `@<displayName>`:

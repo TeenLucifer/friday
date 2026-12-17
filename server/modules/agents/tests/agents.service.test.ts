@@ -294,6 +294,15 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     const server = await startHttpServer(app);
 
     try {
+      const rejectCwd = async (method: string, suffix: string) => {
+        const response = await fetch(server.baseUrl + '/api/agents' + suffix, {
+          method, headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'forbidden', id: 'outside', launchCwd: root }),
+        });
+        assert.equal(response.status, 400);
+      };
+      await rejectCwd('POST', '');
+      assert.equal(agentsRepository.getAgent('outside'), null);
       // 1. POST /api/agents creates personal workspace + AGENTS.md + memory.md + binds initialProjects.
       const createRes = await fetch(`${server.baseUrl}/api/agents`, {
         method: 'POST',
@@ -322,6 +331,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(createdJson.agent.id, 'fe-specialist');
       assert.equal(BASE_FORM_POKEMON_IDS.has(createdJson.agent.avatarPokemonId), true);
       assert.equal(createdJson.agent.launchCwd, createdJson.agent.workspaceDir);
+      await rejectCwd('PATCH', '/fe-specialist');
+      assert.equal(agentsRepository.getAgent('fe-specialist')?.launchCwd, createdJson.agent.workspaceDir);
       assert.equal(createdJson.agent.alive, true);
       assert.equal(createdJson.agent.busy, true);
       assert.equal(createdJson.agent.projects.length, 1);
@@ -1147,11 +1158,10 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const claudeAgent = await service.createAgent({
         name: '工程 2 号',
         provider: 'claude',
-        launchCwd: customCwd,
       });
       assert.match(claudeAgent.id, /^agent-[0-9a-f]{6}$/);
       assert.notEqual(claudeAgent.id, agyAgent.id);
-      assert.ok(trustedDirs.includes(path.resolve(customCwd)));
+      assert.ok(!trustedDirs.includes(path.resolve(customCwd)));
       assert.ok(trustedDirs.includes(path.resolve(claudeAgent.workspaceDir)));
 
       // Switching an existing agent to claude also pre-trusts its launchCwd.
@@ -2122,7 +2132,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const oldClaudeProjectDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(legacyDir));
       const newClaudeProjectDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(workspaceDir));
       fs.mkdirSync(path.join(oldClaudeProjectDir, 'sess-1111', 'subagents'), { recursive: true });
-      fs.writeFileSync(path.join(oldClaudeProjectDir, 'sess-1111.jsonl'), '{"msg":"old-main"}\n', 'utf8');
+      fs.writeFileSync(path.join(oldClaudeProjectDir, 'sess-1111.jsonl'), '{"type":"user","message":{"role":"user","content":"old-main"}}\n', 'utf8');
       fs.writeFileSync(
         path.join(oldClaudeProjectDir, 'sess-1111', 'subagents', 'agent-sub.jsonl'),
         '{"msg":"old-sub"}\n',
@@ -2141,7 +2151,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         sessionId: 'sess-1111',
         avatarPokemonId: 487,
         workspaceDir,
-        launchCwd: legacyDir,
         status: 'active',
       });
 
@@ -2159,6 +2168,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         },
       });
 
+      db.prepare('UPDATE workbench_agents SET launch_cwd = ? WHERE id = ?').run(legacyDir, 'friday-legacy');
       // 1. First startup migrates configs, Claude transcripts, trust cache, and DB launch_cwd.
       const first = await service.ensureStartupCoordinator();
       assert.deepEqual(first.createdAgentIds, []);
@@ -2187,7 +2197,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       // Claude transcripts migrated without overwriting newer target `.jsonl`.
       assert.equal(
         fs.readFileSync(path.join(newClaudeProjectDir, 'sess-1111.jsonl'), 'utf8'),
-        '{"msg":"old-main"}\n',
+        '{"type":"user","message":{"role":"user","content":"old-main"}}\n',
       );
       assert.equal(
         fs.readFileSync(path.join(newClaudeProjectDir, 'sess-1111', 'subagents', 'agent-sub.jsonl'), 'utf8'),
@@ -2219,9 +2229,9 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
           sessionId: null,
           avatarPokemonId: null,
           workspaceDir: symlinkLegacyWorkspace,
-          launchCwd: legacyDir,
           status: 'active',
         });
+        db.prepare('UPDATE workbench_agents SET launch_cwd = ? WHERE id = ?').run(legacyDir, 'friday-symlink-case');
         const third = await service.ensureStartupCoordinator();
         assert.deepEqual(third.migratedCoordinatorAgentIds, ['friday-symlink-case']);
         assert.equal(agentsRepository.getAgent('friday-symlink-case')?.launchCwd, symlinkLegacyWorkspace);
@@ -2239,12 +2249,17 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     const legacyDir = path.join(root, 'tasks', '_friday');
     const claudeWorkspaceDir = path.join(root, 'agents', 'friday-claude-v290');
     const agyWorkspaceDir = path.join(root, 'agents', 'friday-agy-v290');
+    const previousAgyDir = process.env.ANTIGRAVITY_CLI_DIR;
+    process.env.ANTIGRAVITY_CLI_DIR = root;
     const unrelatedDir = path.join(root, 'tasks', 'other-project');
     const { db, agentsRepository, tasksRepository } = createMemoryRepos();
 
     const encodeClaudePath = (cwd: string) => path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
 
     try {
+      const logs = path.join(root, 'brain', 'sess-agy-provider', '.system_generated', 'logs');
+      fs.mkdirSync(logs, { recursive: true });
+      fs.writeFileSync(path.join(logs, 'transcript.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: 'old' }));
       // Create `projects` and `sessions` tables with the real production FOREIGN KEY constraint.
       db.exec(`
         CREATE TABLE IF NOT EXISTS projects (
@@ -2288,7 +2303,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const newClaudeDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(claudeWorkspaceDir));
       fs.mkdirSync(oldClaudeDir, { recursive: true });
       const oldJsonlPath = path.join(oldClaudeDir, 'sess-claude-bound.jsonl');
-      fs.writeFileSync(oldJsonlPath, '{"msg":"claude-history"}\n', 'utf8');
+      fs.writeFileSync(oldJsonlPath, '{"type":"user","message":{"role":"user","content":"claude-history"}}\n', 'utf8');
       fs.writeFileSync(path.join(oldClaudeDir, 'sess-keep-new.jsonl'), '{"msg":"old-stale"}\n', 'utf8');
       fs.mkdirSync(newClaudeDir, { recursive: true });
       fs.writeFileSync(path.join(newClaudeDir, 'sess-keep-new.jsonl'), '{"msg":"new-fresh"}\n', 'utf8');
@@ -2331,7 +2346,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         name: '其他总控',
         isCoordinator: true,
         provider: 'claude',
-        sessionId: 'sess-unrelated',
+        sessionId: null,
         avatarPokemonId: 483,
         workspaceDir: path.join(root, 'agents', 'friday-other-cwd'),
         launchCwd: path.join(root, 'agents', 'friday-other-cwd'),
@@ -2344,7 +2359,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         agentsRepository,
         tasksRepository,
         claudeConfigDir,
-        getSessionsDb: () => db,
         broadcast: () => undefined,
         listAllPtySnapshots: () => [],
         ensureClaudeProjectTrusted: (cwd) => {
@@ -2370,7 +2384,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(claudeSessionRow.jsonl_path, path.join(newClaudeDir, 'sess-claude-bound.jsonl'));
       assert.equal(
         fs.readFileSync(path.join(newClaudeDir, 'sess-claude-bound.jsonl'), 'utf8'),
-        '{"msg":"claude-history"}\n',
+        '{"type":"user","message":{"role":"user","content":"claude-history"}}\n',
       );
       assert.equal(
         fs.readFileSync(path.join(newClaudeDir, 'sess-keep-new.jsonl'), 'utf8'),
@@ -2400,6 +2414,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.deepEqual(second.migratedCoordinatorAgentIds, []);
       assert.deepEqual(trustedDirs, []);
     } finally {
+      if (previousAgyDir === undefined) delete process.env.ANTIGRAVITY_CLI_DIR;
+      else process.env.ANTIGRAVITY_CLI_DIR = previousAgyDir;
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -2605,6 +2621,343 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     } finally {
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces AGENT_BUSY 409 on runtime config updates, recycles idle PTYs, and never kills a PTY that turns busy mid-update', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-busy-guard-'));
+    const { db, agentsRepository } = createMemoryRepos('node-self');
+    try {
+      let callIndex = 0;
+      let flipBusyOnSecondCheck = false;
+      let isBusy = true;
+      let isAlive = true;
+      const stopped: Array<{ agentId: string; sessionId?: string | null; provider?: string | null }> = [];
+
+      const service = createAgentsService({
+        nodeId: 'node-self',
+        nodeName: 'Local Mac',
+        workbenchRoot: root,
+        agentsRepository,
+        listAllPtySnapshots: (): ManagedPtyStatusSnapshot[] => {
+          callIndex += 1;
+          const busyNow = flipBusyOnSecondCheck && callIndex >= 2 ? true : isBusy;
+          return [
+            {
+              taskId: null,
+              agentId: 'eng-runtime',
+              provider: 'codex',
+              sessionId: 'sess-rt-1',
+              ptyKey: 'codex::sess-rt-1',
+              cwd: root,
+              alive: isAlive,
+              attachedClients: 0,
+              busy: busyNow,
+              state: busyNow ? 'running' : isAlive ? 'idle' : 'exited',
+              turnCompleted: !busyNow,
+              recentOutput: '',
+              lastOutputAt: null,
+              lastDispatchedAt: null,
+              userTypingActive: false,
+              externalLockDetected: false,
+              agySummary: null,
+            },
+          ];
+        },
+        stopManagedPtysForAgent: async (input) => {
+          stopped.push(input);
+          isAlive = false;
+          return { stoppedCount: 1, ptyKeys: ['codex::sess-rt-1'] };
+        },
+      });
+
+      await service.createAgent({
+        id: 'eng-runtime',
+        name: '运行态专员',
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'medium',
+        sessionId: 'sess-rt-1',
+        skipSessionBootstrap: true,
+      });
+
+      // 1. Busy blocks model/effort/provider changes with 409 AGENT_BUSY
+      await assert.rejects(
+        () => service.updateAgent('eng-runtime', { model: 'gpt-6.2-sol' }),
+        (err: unknown) =>
+          Boolean(
+            err
+            && typeof err === 'object'
+            && (err as { statusCode?: number }).statusCode === 409
+            && (err as { code?: string }).code === 'AGENT_BUSY',
+          ),
+      );
+      assert.equal(stopped.length, 0);
+
+      // 2. Non-runtime updates (name, everstone) still succeed while busy
+      const renamed = await service.updateAgent('eng-runtime', { name: '忙碌改名专员', everstone: true });
+      assert.equal(renamed.name, '忙碌改名专员');
+      assert.equal(renamed.everstone, true);
+      assert.equal(stopped.length, 0);
+
+      // 3. Race-window protection: if PTY transitions idle -> busy before stop check, never kill the busy PTY
+      isBusy = false;
+      isAlive = true;
+      callIndex = 0;
+      flipBusyOnSecondCheck = true;
+      const raceUpdated = await service.updateAgent('eng-runtime', {
+        name: '并发转忙专员',
+        reasoningEffort: 'high',
+      });
+      assert.equal(raceUpdated.reasoningEffort, 'high');
+      assert.equal(raceUpdated.sessionId, 'sess-rt-1');
+      assert.equal(stopped.length, 0);
+
+      // 4. Clean idle update recycles alive idle PTY and keeps sessionId intact
+      flipBusyOnSecondCheck = false;
+      isBusy = false;
+      isAlive = true;
+      const idleUpdated = await service.updateAgent('eng-runtime', { reasoningEffort: 'xhigh' });
+      assert.equal(idleUpdated.reasoningEffort, 'xhigh');
+      assert.equal(idleUpdated.sessionId, 'sess-rt-1');
+      assert.equal(stopped.length, 1);
+      assert.deepEqual(stopped[0], {
+        agentId: 'eng-runtime',
+        sessionId: 'sess-rt-1',
+        provider: 'codex',
+      });
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('replicates agent model & reasoningEffort across P2P sync, preserves values on legacy frames, and reconciles on upgrade boot', async () => {
+    const winRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-p2p-model-win-'));
+    const macRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-p2p-model-mac-'));
+    const winEnv = createMemoryRepos('node-win');
+    const macEnv = createMemoryRepos('node-mac');
+    try {
+      // 1. Full P2P sync roundtrip: Win emits model & reasoningEffort -> Mac applies and exposes via listAgents & getAgent
+      const winService = createAgentsService({
+        workbenchRoot: winRoot,
+        agentsRepository: winEnv.agentsRepository,
+        tasksRepository: winEnv.tasksRepository,
+        syncService: winEnv.syncService,
+        nodeId: 'node-win',
+        nodeName: 'Win主机',
+      });
+      const macService = createAgentsService({
+        workbenchRoot: macRoot,
+        agentsRepository: macEnv.agentsRepository,
+        tasksRepository: macEnv.tasksRepository,
+        syncService: macEnv.syncService,
+        nodeId: 'node-mac',
+        nodeName: 'Mac主机',
+        nodesService: {
+          getSelfId: () => 'node-mac',
+          getSelfDisplayName: () => 'Mac主机',
+          isPeerOnline: (peerId) => peerId === 'node-win',
+          listStoredRemoteNodes: () => [
+            {
+              id: 'node-win',
+              peerId: 'node-win',
+              name: 'Win主机',
+              url: 'https://10.0.0.218:3443',
+              token: 'tok-win',
+              insecureTls: false,
+              createdAt: '2026-12-16T00:00:00.000Z',
+              updatedAt: '2026-12-16T00:00:00.000Z',
+            },
+          ],
+        },
+      });
+
+      const created = await winService.createAgent({
+        id: '_friday',
+        name: '固拉多',
+        isCoordinator: true,
+        provider: 'agy',
+        model: 'gemini-4-neon',
+        reasoningEffort: 'medium',
+        avatarPokemonId: 383,
+        sessionId: 'sess-groudon',
+        skipSessionBootstrap: true,
+      });
+      assert.equal(created.model, 'gemini-4-neon');
+      assert.equal(created.reasoningEffort, 'medium');
+
+      await winService.updateAgent('_friday', {
+        model: 'gemini-4-carbon',
+        reasoningEffort: 'high',
+      });
+
+      const winOps = winEnv.syncService.getChangesSince(0, { limit: 100 }).ops;
+      macEnv.syncService.applySyncOps(winOps, { isReplay: false });
+
+      const repOnMac = macEnv.syncRepo.getReplicatedAgent('node-win', '_friday');
+      assert.equal(repOnMac?.model, 'gemini-4-carbon');
+      assert.equal(repOnMac?.reasoningEffort, 'high');
+
+      const listedAll = await macService.listAgents({ scope: 'all', includeArchived: true });
+      const listedGroudon = listedAll.agents.find((a) => a.nodeId === 'node-win' && a.id === '_friday');
+      assert.equal(listedGroudon?.model, 'gemini-4-carbon');
+      assert.equal(listedGroudon?.reasoningEffort, 'high');
+
+      const fetchedGroudon = await macService.getAgent('_friday', 'node-win');
+      assert.equal(fetchedGroudon?.model, 'gemini-4-carbon');
+      assert.equal(fetchedGroudon?.reasoningEffort, 'high');
+
+      // 3. Legacy peer sync frames (e.g. v3.5.13 omitting `model` / `reasoningEffort`):
+      //    - Existing row must retain its saved model & reasoningEffort
+      //    - Brand-new row stores null / null
+      //    - Explicit null clears the stored values
+      const currentRev = repOnMac!.rev;
+      macEnv.syncService.applySyncOps(
+        [
+          {
+            originPeerId: 'node-win',
+            originEpoch: 'legacy-epoch',
+            originSeq: 1,
+            hlc: '1800000000100_0000_node-win',
+            domain: 'agent',
+            entityKey: 'node-win:_friday',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'node-win',
+              agentId: '_friday',
+              name: '固拉多(旧帧)',
+              isCoordinator: true,
+              avatarPokemonId: 383,
+              level: 50,
+              exp: 100,
+              totalTokens: 500000,
+              everstone: false,
+              status: 'active',
+              boundSessionId: 'sess-groudon',
+              provider: 'agy',
+              rev: currentRev + 1,
+              deletedAt: null,
+            },
+          },
+          {
+            originPeerId: 'node-xiaoxin',
+            originEpoch: 'legacy-xx',
+            originSeq: 1,
+            hlc: '1800000000101_0000_node-xiaoxin',
+            domain: 'agent',
+            entityKey: 'node-xiaoxin:xx-legacy',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'node-xiaoxin',
+              agentId: 'xx-legacy',
+              name: '小新旧版员工',
+              isCoordinator: false,
+              avatarPokemonId: 25,
+              level: 10,
+              exp: 0,
+              totalTokens: 0,
+              everstone: false,
+              status: 'active',
+              boundSessionId: null,
+              provider: 'codex',
+              rev: 1,
+              deletedAt: null,
+            },
+          },
+        ],
+        { isReplay: false },
+      );
+
+      const preservedOnMac = macEnv.syncRepo.getReplicatedAgent('node-win', '_friday');
+      assert.equal(preservedOnMac?.name, '固拉多(旧帧)');
+      assert.equal(preservedOnMac?.model, 'gemini-4-carbon', 'legacy frame omitting model must preserve existing value');
+      assert.equal(
+        preservedOnMac?.reasoningEffort,
+        'high',
+        'legacy frame omitting reasoningEffort must preserve existing value',
+      );
+
+      const newLegacyOnMac = macEnv.syncRepo.getReplicatedAgent('node-xiaoxin', 'xx-legacy');
+      assert.equal(newLegacyOnMac?.model, null);
+      assert.equal(newLegacyOnMac?.reasoningEffort, null);
+
+      macEnv.syncService.applySyncOps(
+        [
+          {
+            originPeerId: 'node-win',
+            originEpoch: 'modern-epoch',
+            originSeq: 1,
+            hlc: '1800000000200_0000_node-win',
+            domain: 'agent',
+            entityKey: 'node-win:_friday',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'node-win',
+              agentId: '_friday',
+              name: '固拉多',
+              isCoordinator: true,
+              avatarPokemonId: 383,
+              level: 50,
+              exp: 100,
+              totalTokens: 500000,
+              everstone: false,
+              status: 'active',
+              boundSessionId: 'sess-groudon',
+              provider: 'agy',
+              model: null,
+              reasoningEffort: null,
+              rev: currentRev + 2,
+              deletedAt: null,
+            },
+          },
+        ],
+        { isReplay: false },
+      );
+      const clearedOnMac = macEnv.syncRepo.getReplicatedAgent('node-win', '_friday');
+      assert.equal(clearedOnMac?.model, null, 'explicit null must clear model');
+      assert.equal(clearedOnMac?.reasoningEffort, null, 'explicit null must clear reasoningEffort');
+
+      // 4. Startup upgrade reconciliation: local workbench_agents has model/reasoning_effort while
+      //    replicated_agents has pre-upgrade NULLs -> ensureStartupCoordinator emits upsert op once (idempotent)
+      winEnv.db
+        .prepare('UPDATE workbench_agents SET exp_tokens = 1500000 WHERE id = ?')
+        .run('_friday');
+      winEnv.db
+        .prepare('UPDATE replicated_agents SET model = NULL, reasoning_effort = NULL WHERE owner_peer_id = ? AND agent_id = ?')
+        .run('node-win', '_friday');
+      const seqBeforeBoot = winEnv.syncRepo.getLocalChangeSeq();
+
+      const firstBoot = await winService.ensureStartupCoordinator();
+      assert.deepEqual(firstBoot.reconciledRuntimeSyncAgentIds, ['_friday']);
+      const repAfterBoot = winEnv.syncRepo.getReplicatedAgent('node-win', '_friday');
+      assert.equal(repAfterBoot?.model, 'gemini-4-carbon');
+      assert.equal(repAfterBoot?.reasoningEffort, 'high');
+      assert.ok((repAfterBoot?.level ?? 1) > 1, 'reconciled upsert must preserve hydrated progression level');
+      assert.equal(repAfterBoot?.totalTokens, 1500000);
+
+      // Replaying the startup-reconciled ops delivers the upgraded runtime config to Mac automatically
+      const bootOps = winEnv.syncService.getChangesSince(seqBeforeBoot, { limit: 50 }).ops;
+      assert.ok(bootOps.length >= 1, 'startup reconciliation must emit a sync op');
+      // Bump Mac's rev baseline check: simulate realistic upgrade where Mac had older rev before boot
+      macEnv.db
+        .prepare('UPDATE replicated_agents SET rev = 1, model = NULL, reasoning_effort = NULL WHERE owner_peer_id = ? AND agent_id = ?')
+        .run('node-win', '_friday');
+      macEnv.syncService.applySyncOps(bootOps, { isReplay: false });
+      const syncedToMacAfterBoot = await macService.getAgent('_friday', 'node-win');
+      assert.equal(syncedToMacAfterBoot?.model, 'gemini-4-carbon');
+      assert.equal(syncedToMacAfterBoot?.reasoningEffort, 'high');
+
+      // Second boot is strictly idempotent: no duplicate sync op emitted
+      const seqAfterFirstBoot = winEnv.syncRepo.getLocalChangeSeq();
+      const secondBoot = await winService.ensureStartupCoordinator();
+      assert.equal(secondBoot.reconciledRuntimeSyncAgentIds, undefined);
+      assert.equal(winEnv.syncRepo.getLocalChangeSeq(), seqAfterFirstBoot);
+    } finally {
+      winEnv.db.close();
+      macEnv.db.close();
+      fs.rmSync(winRoot, { recursive: true, force: true });
+      fs.rmSync(macRoot, { recursive: true, force: true });
     }
   });
 });

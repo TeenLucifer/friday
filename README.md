@@ -1,49 +1,83 @@
-<p align="center">
-  <img src="./docs/banner.svg" alt="FRIDAY" width="100%" />
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/lakeside-night.png" />
+  <img src="./docs/lakeside-day.png" width="100%" alt="FRIDAY · Six pixel companions gathered by the lake" />
+</picture>
+
+<h1 align="center">Build something with your AI team</h1>
 
 <p align="center">
   <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
-Run persistent `AGY`, `Claude Code`, and `Codex` agents as a cross-machine team (Mac + Windows), with real-token Pokémon progression, project group chats, Feishu IM bridge, and built-in MCP servers.
+**FRIDAY** is a workspace for AI teammates that runs on your computer. Give each teammate a name, choose their AI engine, and invite them to a project. Talk through ideas in the project chat, follow the work on the board, and open a task to see what the team delivered.
 
-## What it does
+## It’s Friday night and the forecast just changed
 
-- **Persistent Agents & Pokémon Progression** — Each agent owns a managed CLI session, `AGENTS.md`/`memory.md`, real non-cached token EXP, GBA evolution cutscenes (press `B` to cancel), and a 1,025 Pokédex.
-- **Multi-Node Mac + Win Mesh** — Pair local and remote machines; each node runs autonomously offline and syncs live over WebSocket when connected.
-- **Project Kanban & 82 Gym Badges** — 5-state board, single-PM team bindings, Gen 1–9 pixel Gym Badges, and cross-node arbitrary directory linking.
-- **Group Chat & Feishu Bridge** — Main group, immutable UUID project rooms, 1v1 DMs, `@` terminal wakeups with busy queueing, and two-way Feishu sync.
-- **Pinyin + Fuzzy Search** — Full pinyin, initials, mixed Chinese/pinyin, subsequence, and 1-edit typo search across every picker, board, chat, and file tree.
-- **Tauri Tray App** — Native macOS and Windows Poké Ball tray companion that jumps straight to channels from OS notifications.
+Imagine you’re building *Weekend Walks*, a little app that suggests places to explore on foot. Here’s how a conversation in your project chat might go.
 
-## Quick Start
+> **You**　Looks like rain tomorrow. Can we suggest indoor places? I still want to keep that riverside walk in my favorites.
+>
+> **Xiaoman · Project lead**　`@Ayan` Swap in indoor suggestions when it rains. Leave favorites alone. `@Paopao` What if someone has location access turned off?
+>
+> **Paopao**　They can pick a city by hand now. I’ve marked it ready for review. Want to try it on your phone?
 
-Requires **Node.js 22+**.
+Open the **Progress** tab and three of the seven tasks are done. Ayan is working on rainy-day suggestions, and Paopao’s city picker is ready to try.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/weekend-dark.png" />
+  <img src="./docs/weekend-light.png" width="100%" alt="The Weekend Walks demo board in Chinese, with six teammates and seven tasks grouped under project lead Xiaoman." />
+</picture>
+
+## Pick up where you left off
+
+- **Ask a teammate.** Everyone has their own session. Type `@` in chat and select Ayan to ask how the rainy-day suggestions are coming along. Click his avatar in the conversation to open his terminal.
+- **Keep a shared notebook.** Write down “Weather can change suggestions, but never favorites” in the project notes. New teammates can find that decision when they join.
+- **Switch engines.** FRIDAY hands off the work to the new engine. When you switch back, pick an earlier conversation by date and topic or start a fresh one.
+- **Bring your other computers.** Pair Mac, Windows, and Linux machines to reach teammates, browse files, and check on projects from one workspace. You can also connect a Feishu group chat.
+
+That little Charmander by the lake grows with your team. Teammates earn experience as they work and can evolve as they level up. Want to keep Charmander around? Press <kbd>B</kbd> during evolution.
+
+## Meet your first teammate
+
+Install Git and Node.js (22.12 or newer recommended). You’ll also need one AI tool you can already chat with in your terminal. FRIDAY supports Claude Code, Codex, AGY, Gemini CLI, OpenCode, and Pi.
 
 ```bash
 git clone https://github.com/TeenLucifer/friday.git
-cd friday && npm install
+cd friday
+npm install
 npm run dev
 ```
 
-Production server (`http://127.0.0.1:3001`) and Tauri desktop companion:
+Open the address printed in your terminal, usually [localhost:5173](http://localhost:5173).
+
+1. Go to **工作台 → 人员** (Team) and click **新建人员**. Give your teammate a name and choose an engine.
+2. Under **项目** (Projects), click **新建项目**. Add your teammate and choose a project lead.
+3. Open **项目群** (Project chat) and try “I want to make a map of weekend walks. What are the first three things we should build?”
+
+<details>
+<summary>Deployment, desktop app, and tool connections</summary>
+
+Run `npm start` from the repository root to build and start the server. The default address is [127.0.0.1:3001](http://127.0.0.1:3001).
+
+For the macOS or Windows tray app, set up Rust and the Tauri prerequisites. Then open a second terminal at the repository root and run the following commands.
 
 ```bash
-npm run build && npm run server
-cd desktop && npm install && npm run dev
+cd desktop
+npm install
+npm run dev
 ```
 
-## MCP Endpoints
-
-| Server | Endpoint | Scope |
+| Built-in MCP server | Purpose | Path |
 | --- | --- | --- |
-| `friday-agents` | `/mcp/agents` | Team roster, roles, and project membership |
-| `friday-tasks` | `/mcp/tasks` | Projects, subtasks, status, and artifacts |
-| `friday-group` | `/mcp/group` | Channels, messages, and `@` wakeups |
+| `friday-agents` | Teammates and project membership | `/mcp/agents` |
+| `friday-tasks` | Projects, tasks, and deliverables | `/mcp/tasks` |
+| `friday-group` | Channels, direct messages, and mentions | `/mcp/group` |
 
-## License
+</details>
 
-`AGPL-3.0-or-later` · [LICENSE](./LICENSE) · [NOTICE](./NOTICE)
+---
 
-<sub>Co-built by <a href="https://github.com/TeenLucifer">@TeenLucifer</a> & FRIDAY.</sub>
+<p align="center">
+  Built by <a href="https://github.com/TeenLucifer">@TeenLucifer</a> and FRIDAY<br />
+  <sub><a href="./LICENSE">AGPL-3.0-or-later</a> · <a href="./NOTICE">NOTICE</a></sub>
+</p>

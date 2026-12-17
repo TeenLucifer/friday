@@ -12,5 +12,9 @@
   <true/>
   <key>NSUserNotificationAlertStyle</key>
   <string>banner</string>
+  <key>NSUserActivityTypes</key>
+  <array>
+    <string>INSendMessageIntent</string>
+  </array>
 </dict>
 </plist>

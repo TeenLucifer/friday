@@ -165,6 +165,9 @@ function runLarkCliCommand(
         });
       });
 
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE/ENOENT stream errors on early exit or Windows `.cmd` fallback retry.
+      });
       if (options?.stdin !== undefined) {
         child.stdin?.write(options.stdin, 'utf8');
       }
@@ -668,6 +671,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
     const tmpFile = path.join(tmpDir, fileName);
     await fs.writeFile(tmpFile, imageBuffer);
     try {
+      // Pass JSON body via `--data -` + stdin instead of CLI args so Windows `.cmd` (`cmd.exe`) never strips double quotes.
       const result = await this.execCli(
         [
           'im',
@@ -676,13 +680,17 @@ export class FeishuLarkCliTransport implements FeishuTransport {
           '--as',
           'bot',
           '--data',
-          JSON.stringify({ image_type: imageType }),
+          '-',
           '--file',
           `./${fileName}`,
           '--format',
           'json',
         ],
-        { binary: this.binary, cwd: tmpDir },
+        {
+          binary: this.binary,
+          cwd: tmpDir,
+          stdin: JSON.stringify({ image_type: imageType }),
+        },
       );
       const parsed = parseJsonObjectLenient(result.stdout);
       const data = (parsed?.data as Record<string, unknown> | undefined) ?? parsed ?? {};

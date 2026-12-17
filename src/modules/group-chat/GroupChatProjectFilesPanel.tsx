@@ -29,6 +29,7 @@ import { buildGitDecorations } from '@/shared/gitDecorations';
 import { isLocalNode, normalizePathKey, normalizePeerId } from '@/shared/nodeRouting';
 import type { FileGitDecoration, GitStatusResponse, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 import { FridaySelect, type FridaySelectOption, type LightboxImageItem } from '@/shared/ui';
+import { copyTextToClipboard } from '@/shared/utils';
 
 export type ProjectFilesRootItem = {
   id: string;
@@ -213,32 +214,6 @@ function sortDirectoryEntries(
     return a.name.localeCompare(b.name, 'zh-CN');
   });
   return copy;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall back to execCommand below.
-  }
-  try {
-    if (typeof document === 'undefined') return false;
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', 'true');
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 /**

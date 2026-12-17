@@ -17,10 +17,10 @@ export type { AgentDetailDrawerProps } from '@/modules/agents/AgentDetailDrawer'
 export { default as AgentEditModal } from '@/modules/agents/AgentEditModal';
 export type { AgentEditModalProps } from '@/modules/agents/AgentEditModal';
 export {
-  default as AgentSwitchProviderModal,
+  AgentRuntimeControlCard,
   __resetAvailableProvidersCacheForTests,
-} from '@/modules/agents/AgentSwitchProviderModal';
-export type { AgentSwitchProviderModalProps } from '@/modules/agents/AgentSwitchProviderModal';
+} from '@/modules/agents/components/AgentRuntimeControlCard';
+export type { AgentRuntimeControlCardProps } from '@/modules/agents/components/AgentRuntimeControlCard';
 export {
   default as GlobalAutoEvolutionWatcher,
   addDismissedAutoEvolutionKey,
@@ -48,6 +48,17 @@ export type { SidebarAgentsPanelProps } from '@/modules/agents/SidebarAgentsPane
 export { default as TeamBoard } from '@/modules/agents/TeamBoard';
 export type { TeamBoardProps } from '@/modules/agents/TeamBoard';
 export {
+  __resetMegaVariantStoreForTests,
+  getMegaVariantKey,
+  MEGA_VARIANT_STORAGE_KEY,
+  resolveActiveAgentMegaForm,
+  resolveActiveAgentMegaFormId,
+  setPreferredMegaVariant,
+  togglePreferredMegaVariant,
+  useMegaVariantMap,
+} from '@/modules/agents/utils/megaVariantStore';
+export type { MegaVariantMap } from '@/modules/agents/utils/megaVariantStore';
+export {
   AgentProviderSwitchError,
   formatCompactTokens,
   getEvolutionTriggerLabel,
@@ -60,21 +71,28 @@ export {
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
   resolveAgentProgression,
+  resolveDefaultEffortForModel,
+  resolveDefaultModelForProvider,
+  resolveEffectiveAgentRuntime,
+  resolveProviderSelectableModels,
   toAgentProvider,
 } from '@/modules/agents/types';
 export type {
   AddProjectMemberInput,
   AgentArchivedProjectSummary,
   AgentAssignedTaskSummary,
+  AgentHeroMegaForm,
   AgentProgressionFields,
   AgentProjectStatus,
   AgentProjectSummary,
+  AgentProviderProbeWithModels,
   AgentRecord,
   AgentSessionHistoryEntry,
   AgentSessionHistorySwitchReason,
   AgentStatus,
   AgentTemplateRecord,
   AgentTemplatesResponse,
+  AvailableProviderInfo,
   CloseTaskResult,
   CreateAgentInput,
   EvolveAgentResult,
@@ -83,7 +101,9 @@ export type {
   ProjectMemberRecord,
   ProjectMemberRole,
   ProviderInstallProbe,
+  ProviderModelOption,
   ResolvedAgentProgression,
+  ResolvedAgentRuntime,
   SupportedAgentProvider,
   SwitchAgentProviderInput,
   SwitchAgentProviderResult,
