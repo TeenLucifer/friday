@@ -44,11 +44,10 @@ function formatNodeTooltip(node: WorkbenchNodeInfo): string {
 
 type SidebarNodeSwitcherMenuProps = {
   /**
-   * - `default`: labeled dropdown capsule for mobile drawer headers.
-   * - `rail`: compact lower Activity Rail utility trigger with upward-right popover.
+   * - `default`: labeled dropdown capsule for standalone headers.
    * - `rail-brand`: full top-left 40px brand slot showing a 22px color pixel Poké Ball + status dot with downward-right popover.
    */
-  variant?: 'default' | 'rail' | 'rail-brand';
+  variant?: 'default' | 'rail-brand';
 };
 
 /** Compact machine switcher dropdown capsule mounted inside the 44px Activity Rail or mobile drawer header. */
@@ -96,7 +95,6 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
   }, [menuOpen]);
 
   const activeCompactLabel = formatUltraCompactNodeLabel(resolvedActiveNode);
-  const isRail = variant === 'rail';
   const isRailBrand = variant === 'rail-brand';
 
   return (
@@ -126,29 +124,6 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
               className="absolute bottom-1.5 right-1.5 h-1.5 w-1.5 rounded-[1px] bg-destructive ring-1 ring-background"
             />
           )}
-        </button>
-      ) : isRail ? (
-        <button
-          type="button"
-          data-testid="node-switcher-trigger"
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          aria-label={`切换机器：${activeCompactLabel}`}
-          title={formatNodeTooltip(resolvedActiveNode)}
-          onClick={() => setMenuOpen((prev) => !prev)}
-          className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
-            menuOpen
-              ? 'bg-[var(--surface-active)] text-foreground'
-              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-          }`}
-        >
-          <PixelPokeBallIcon className="h-[18px] w-[18px] shrink-0" />
-          <span
-            aria-hidden="true"
-            className={`absolute bottom-1 right-1 h-1.5 w-1.5 rounded-[1px] ${
-              resolvedActiveNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
-            }`}
-          />
         </button>
       ) : (
         <button
@@ -190,9 +165,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           className={
             isRailBrand
               ? 'friday-gba-menu friday-gba-step-enter absolute left-[calc(100%+6px)] top-1 z-50 w-56 p-2'
-              : isRail
-                ? 'friday-gba-menu friday-gba-step-enter absolute bottom-0 left-full z-50 ml-1.5 w-56 p-2'
-                : 'friday-gba-menu friday-gba-step-enter absolute right-0 top-full z-40 mt-1.5 w-56 p-2'
+              : 'friday-gba-menu friday-gba-step-enter absolute right-0 top-full z-40 mt-1.5 w-56 p-2'
           }
         >
           <div className="space-y-0.5">

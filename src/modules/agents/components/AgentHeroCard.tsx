@@ -2,7 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FolderOpen, MessageSquare, Pencil, Zap } from 'lucide-react';
 
 import type { PokemonDexMeta } from '@shared/pokemonDexData';
-import { hasDualMegaForms } from '@shared/pokemonMega';
+import {
+  hasDualMegaForms,
+  hasPokemonShinyForm,
+  resolvePokemonShinyForm,
+  type PokemonShinyVariant,
+} from '@shared/pokemonMega';
 import {
   HERO_MEGA_THEME_STYLES,
   resolveHeroCardMegaTheme,
@@ -13,8 +18,8 @@ import {
   type AvailableProviderInfo,
   type ResolvedAgentProgression,
 } from '@/modules/agents/types';
-import { resolveActiveAgentMegaForm } from '@/modules/agents/utils/megaVariantStore';
 import { getPokemonEasterEggTitle, type PokemonAvatarSpec } from '@/modules/group-chat';
+import { resolveActiveAgentMegaForm } from '@/shared/megaVariantStore';
 import { PixelBusyMatrix, PixelExpBar } from '@/shared/ui';
 
 export const HERO_CARD_CUT_CLIP =
@@ -46,7 +51,7 @@ export type HeroSpriteLayout = {
 
 const DEFAULT_STAGE_INNER_WIDTH = 464;
 export const MAX_HERO_CARD_HEIGHT = 678; // Giratina #0487 reference cap (62px bottom breathing room at 1470×842)
-const MIN_HERO_CARD_HEIGHT = 490; // Guarantees non-sprite budget (<= 196px) never exceeds 40% of card height
+const MIN_HERO_CARD_HEIGHT = 420; // Allows compact short viewports (e.g. 1280×600 + expanded RuntimeControlCard) while keeping non-sprite <= 38%
 const STANDARD_INFO_HEIGHT = 184;
 const TIGHT_INFO_HEIGHT = 172;
 const ULTRA_COMPACT_INFO_HEIGHT = 154; // Fits 5 rows (24+18+18+18px EXP+32px actions = 110px) + 44px breathing room
@@ -223,6 +228,12 @@ export type AgentHeroCardProps = {
   hasDualMega?: boolean;
   /** Callback invoked when toggling between Mega X and Mega Y variants. */
   onToggleMegaVariant?: (variant: 'x' | 'y') => void;
+  /** True when curated official shiny form is currently active (e.g. Shiny Black Rayquaza / Shiny Mega Rayquaza). */
+  isShiny?: boolean;
+  /** True when the base Pokémon supports interactive shiny form toggling (e.g. Rayquaza `#384`). */
+  hasShinyVariant?: boolean;
+  /** Callback invoked when toggling between normal and shiny forms. */
+  onToggleShinyVariant?: (variant: PokemonShinyVariant) => void;
   /** Available viewport height cap passed from AgentDetailDrawer scroll container (defaults to 678px). */
   maxCardHeight?: number;
   /** Prefix for data-testid attributes (`agent-drawer` in 043 detail, `team-hero` in 028 list). */
@@ -255,6 +266,9 @@ export function AgentHeroCard({
   megaForm: megaFormProp,
   hasDualMega: hasDualMegaProp,
   onToggleMegaVariant,
+  isShiny: isShinyProp = false,
+  hasShinyVariant: hasShinyVariantProp,
+  onToggleShinyVariant,
   maxCardHeight = MAX_HERO_CARD_HEIGHT,
   testIdPrefix,
   canPickInitialPokemon = false,
@@ -276,16 +290,28 @@ export function AgentHeroCard({
     hasDualMegaProp !== undefined
       ? hasDualMegaProp
       : agent.avatarPokemonId != null && hasDualMegaForms(agent.avatarPokemonId);
+  const hasShinyVariant =
+    hasShinyVariantProp !== undefined
+      ? hasShinyVariantProp
+      : agent.avatarPokemonId != null && hasPokemonShinyForm(agent.avatarPokemonId);
+  const activeShinyForm =
+    !isArchived && isShinyProp
+      ? resolvePokemonShinyForm(agent.avatarPokemonId, megaForm?.formId ?? null)
+      : null;
+  const isShinyActive = Boolean(activeShinyForm);
   const paddedDexNo =
     agent.avatarPokemonId != null
       ? String(Math.max(0, Math.floor(agent.avatarPokemonId))).padStart(4, '0')
       : '----';
   const easterEggTitle = getPokemonEasterEggTitle(agent.avatarPokemonId);
-  const effectivePartnerName = megaForm?.chineseName?.trim() || partnerName;
-  const effectiveSpriteSrc = megaForm
-    ? (('src' in megaForm && typeof megaForm.src === 'string' && megaForm.src.trim())
-        || `/avatars/pokemon/${megaForm.formId}.png`)
-    : pokemonSpec.src;
+  const effectivePartnerName =
+    activeShinyForm?.chineseName || megaForm?.chineseName?.trim() || partnerName;
+  const effectiveSpriteSrc = activeShinyForm
+    ? `/avatars/pokemon/${activeShinyForm.spriteFile}`
+    : megaForm
+      ? (('src' in megaForm && typeof megaForm.src === 'string' && megaForm.src.trim())
+          || `/avatars/pokemon/${megaForm.formId}.png`)
+      : pokemonSpec.src;
   const effectiveTypes =
     megaForm && megaForm.types.length > 0
       ? megaForm.types
@@ -297,17 +323,36 @@ export function AgentHeroCard({
   const partnerDiffersFromName =
     agent.avatarPokemonId != null && effectivePartnerName.trim() !== agent.name.trim();
   const isDimmedSprite = isNodeOffline || isArchived;
-  const megaTheme = resolveHeroCardMegaTheme(megaForm);
+  const megaTheme = resolveHeroCardMegaTheme(megaForm, isShinyActive, agent.avatarPokemonId);
   const themeStyles = HERO_MEGA_THEME_STYLES[megaTheme];
   const megaPillLabel = megaForm
     ? megaForm.kind === 'primal'
-      ? '原始回归'
+      ? isShinyActive
+        ? '原始回归 ★'
+        : '原始回归'
       : megaForm.variant === 'x'
-        ? 'MEGA X'
+        ? isShinyActive
+          ? 'MEGA X ★'
+          : 'MEGA X'
         : megaForm.variant === 'y'
-          ? 'MEGA Y'
-          : 'MEGA'
-    : null;
+          ? isShinyActive
+            ? 'MEGA Y ★'
+            : 'MEGA Y'
+          : isShinyActive
+            ? 'MEGA ★'
+            : 'MEGA'
+    : isShinyActive
+      ? '闪光 ★'
+      : null;
+  const shinyToggleLabel = agent.avatarPokemonId === 384 ? '黑色' : '闪光';
+  const showDualMegaToggle = Boolean(megaForm && hasDualMega && onToggleMegaVariant);
+  const showShinyToggle = Boolean(!isArchived && hasShinyVariant && onToggleShinyVariant);
+  const stagePillClassName =
+    isShinyActive && megaForm
+      ? 'font-pixel inline-flex items-center bg-gradient-to-r from-amber-400 via-yellow-300 to-rose-500 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-zinc-950 shadow-sm [clip-path:var(--gba-cut-sm)]'
+      : isShinyActive
+        ? 'font-pixel inline-flex items-center bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-amber-200 ring-1 ring-amber-400/55 shadow-sm [clip-path:var(--gba-cut-sm)]'
+        : 'font-pixel inline-flex items-center bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-white shadow-sm [clip-path:var(--gba-cut-sm)]';
 
   const expTooltipText = progression.isMaxLevel
     ? `LV.${progression.level} MAX · 累计 ${progression.exp.toLocaleString('en-US')} EXP (${formatCompactTokens(progression.expTokens)} Token)`
@@ -357,6 +402,14 @@ export function AgentHeroCard({
 
   const heroLayout = computeHeroSpriteLayout(spriteBounds, stageInnerWidth, maxCardHeight);
   const isUltraCompact = heroLayout.cardHeight < 560;
+  const showEvolveBtn = Boolean(!isNodeOffline && progression.availableEvolutions.length > 0 && onEvolve);
+  const hasStageRightActions = Boolean((canPickInitialPokemon && onPickInitialPokemon) || showEvolveBtn);
+  const hasStageBottomBar = Boolean(showDualMegaToggle || showShinyToggle || hasStageRightActions);
+  const isCompactPills =
+    isUltraCompact
+    || stageInnerWidth < 360
+    || Boolean(showDualMegaToggle && showShinyToggle && hasStageRightActions && stageInnerWidth < 430);
+  const isDarkObsidianStage = megaTheme === 'shiny-obsidian' || megaTheme === 'mega-shiny-obsidian';
 
   const spriteImageEl = (
     <img
@@ -377,7 +430,13 @@ export function AgentHeroCard({
       }}
       data-offline-sprite={isDimmedSprite ? 'true' : 'false'}
       data-sprite-height-ratio={heroLayout.heightRatio.toFixed(3)}
-      className={`pointer-events-none absolute left-1/2 z-[1] block max-w-none select-none object-contain [image-rendering:pixelated] drop-shadow-[0_5px_0_rgba(20,36,67,0.16)] ${
+      className={`pointer-events-none absolute left-1/2 z-[1] block max-w-none select-none object-contain [image-rendering:pixelated] ${
+        isShinyActive && megaForm
+          ? '[filter:drop-shadow(0_0_16px_rgba(251,191,36,0.42))_drop-shadow(0_5px_0_rgba(0,0,0,0.48))]'
+          : isShinyActive
+            ? '[filter:drop-shadow(0_0_12px_rgba(251,191,36,0.28))_drop-shadow(0_5px_0_rgba(0,0,0,0.42))]'
+            : 'drop-shadow-[0_5px_0_rgba(20,36,67,0.16)]'
+      } ${
         isDimmedSprite ? 'opacity-75 saturate-[0.35]' : ''
       }`}
     />
@@ -388,6 +447,7 @@ export function AgentHeroCard({
         data-testid={testIdPrefix === 'agent-drawer' ? 'agent-drawer-progression' : 'team-hero-card'}
         data-hero-compact={heroLayout.isCompact ? 'true' : 'false'}
         data-mega-active={megaForm ? 'true' : 'false'}
+        data-shiny-active={isShinyActive ? 'true' : 'false'}
         data-mega-theme={megaTheme}
         className={`h-[678px] w-full p-[2px] transition-colors ${themeStyles.outerShell}`}
         style={{
@@ -443,7 +503,7 @@ export function AgentHeroCard({
               {megaPillLabel && (
                 <span
                   data-testid={`${testIdPrefix}-stage-mega-pill`}
-                  className="font-pixel inline-flex items-center bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-white shadow-sm [clip-path:var(--gba-cut-sm)]"
+                  className={stagePillClassName}
                 >
                   {megaPillLabel}
                 </span>
@@ -456,7 +516,9 @@ export function AgentHeroCard({
                 isUltraCompact ? 'text-[14px]' : 'text-[17px]'
               } ${
                 progression.isMaxLevel
-                  ? 'text-[var(--gba-gold-text)]'
+                  ? isDarkObsidianStage
+                    ? 'text-[#FDE047] dark:text-[#FEF08A]'
+                    : 'text-[var(--gba-gold-text)]'
                   : themeStyles.stageHeader
               }`}
             >
@@ -487,9 +549,11 @@ export function AgentHeroCard({
               className="group/stage absolute inset-0 z-[1] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             >
               {spriteImageEl}
-              <span className="pointer-events-none absolute bottom-3 right-3 z-[2] rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-foreground opacity-0 shadow-sm transition-opacity group-hover/stage:opacity-100">
-                查看档案 ›
-              </span>
+              {!hasStageRightActions && (
+                <span className="pointer-events-none absolute bottom-3 right-3 z-[2] rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-foreground opacity-0 shadow-sm transition-opacity group-hover/stage:opacity-100">
+                  查看档案 ›
+                </span>
+              )}
             </button>
           ) : (
             <div
@@ -501,64 +565,149 @@ export function AgentHeroCard({
             </div>
           )}
 
-          {/* Optional dual-Mega X / Y variant toggle capsule in stage bottom-left */}
-          {megaForm && hasDualMega && onToggleMegaVariant && (
+          {/* Unified bottom stage bar: left dual-Mega X/Y + Shiny capsules & right evolution/pick actions never overlap */}
+          {hasStageBottomBar && (
             <div
-              role="group"
-              aria-label="切换 Mega 形态"
-              data-testid={`${testIdPrefix}-mega-variant-toggle`}
-              className="friday-gba-card absolute bottom-3 left-3 z-[3] inline-flex items-center gap-0.5 bg-[var(--surface-card)]/95 p-0.5 shadow-sm backdrop-blur-[2px]"
+              data-testid={`${testIdPrefix}-stage-bottom-bar`}
+              data-compact-pills={isCompactPills ? 'true' : 'false'}
+              className={`pointer-events-none absolute z-[3] flex flex-wrap items-end justify-between gap-1.5 ${
+                isUltraCompact ? 'bottom-2 left-2.5 right-2.5' : 'bottom-3 left-3 right-3'
+              }`}
             >
-              {(['x', 'y'] as const).map((variant) => {
-                const active = megaForm.variant === variant;
-                return (
-                  <button
-                    key={variant}
-                    type="button"
-                    data-testid={`${testIdPrefix}-mega-variant-${variant}`}
-                    aria-pressed={active}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onToggleMegaVariant(variant);
-                    }}
-                    className={`font-pixel inline-flex h-6 min-w-[28px] items-center justify-center px-2 text-[11px] font-bold uppercase leading-none transition-colors ${
-                      active
-                        ? variant === 'x'
-                          ? 'bg-sky-600 text-white'
-                          : 'bg-rose-500 text-white'
-                        : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-                    }`}
-                  >
-                    {variant.toUpperCase()}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+              {(showDualMegaToggle || showShinyToggle) && (
+                <div
+                  data-testid={`${testIdPrefix}-stage-variant-controls`}
+                  className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-1"
+                >
+                  {showDualMegaToggle && megaForm && onToggleMegaVariant && (
+                    <div
+                      role="group"
+                      aria-label="切换 Mega 形态"
+                      data-testid={`${testIdPrefix}-mega-variant-toggle`}
+                      className="friday-gba-card inline-flex shrink-0 items-center gap-0.5 bg-[color-mix(in_srgb,var(--surface-card)_95%,transparent)] p-0.5 shadow-sm backdrop-blur-[2px]"
+                    >
+                      {(['x', 'y'] as const).map((variant) => {
+                        const active = megaForm.variant === variant;
+                        return (
+                          <button
+                            key={variant}
+                            type="button"
+                            data-testid={`${testIdPrefix}-mega-variant-${variant}`}
+                            aria-pressed={active}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onToggleMegaVariant(variant);
+                            }}
+                            className={`font-pixel inline-flex items-center justify-center font-bold uppercase leading-none transition-colors ${
+                              isCompactPills
+                                ? 'h-[22px] min-w-[24px] px-1.5 text-[10px]'
+                                : 'h-6 min-w-[28px] px-2 text-[11px]'
+                            } ${
+                              active
+                                ? variant === 'x'
+                                  ? 'bg-sky-600 text-white'
+                                  : 'bg-rose-500 text-white'
+                                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                            }`}
+                          >
+                            {variant.toUpperCase()}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
-          {/* Optional floating action pills inside stage bottom-right (keeps 750px card height locked) */}
-          {(canPickInitialPokemon || (!isNodeOffline && progression.availableEvolutions.length > 0 && onEvolve)) && (
-            <div className="absolute bottom-3 right-3 z-[3] flex items-center gap-2">
-              {canPickInitialPokemon && onPickInitialPokemon && (
-                <button
-                  type="button"
-                  data-testid={`${testIdPrefix}-pick-pokemon-btn`}
-                  onClick={onPickInitialPokemon}
-                  className="friday-gba-btn-secondary inline-flex h-7 items-center px-2.5 text-[12px] font-medium text-primary"
-                >
-                  选择伙伴宝可梦
-                </button>
+                  {showShinyToggle && onToggleShinyVariant && (
+                    <div
+                      role="group"
+                      aria-label="切换闪光形态"
+                      data-testid={`${testIdPrefix}-shiny-variant-toggle`}
+                      className="friday-gba-card inline-flex shrink-0 items-center gap-0.5 bg-[color-mix(in_srgb,var(--surface-card)_95%,transparent)] p-0.5 shadow-sm backdrop-blur-[2px]"
+                    >
+                      <button
+                        type="button"
+                        data-testid={`${testIdPrefix}-shiny-variant-normal`}
+                        aria-pressed={!isShinyActive}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onToggleShinyVariant('normal');
+                        }}
+                        className={`inline-flex items-center justify-center font-bold leading-none transition-colors ${
+                          isCompactPills
+                            ? 'h-[22px] min-w-[32px] px-1.5 text-[10px]'
+                            : 'h-6 min-w-[38px] px-2 text-[11px]'
+                        } ${
+                          !isShinyActive
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                        }`}
+                      >
+                        通常
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`${testIdPrefix}-shiny-variant-shiny`}
+                        aria-pressed={isShinyActive}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onToggleShinyVariant('shiny');
+                        }}
+                        className={`inline-flex items-center justify-center gap-0.5 font-bold leading-none transition-colors ${
+                          isCompactPills
+                            ? 'h-[22px] min-w-[40px] px-1.5 text-[10px]'
+                            : 'h-6 min-w-[46px] px-2 text-[11px]'
+                        } ${
+                          isShinyActive
+                            ? 'bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 text-amber-200'
+                            : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                        }`}
+                      >
+                        <span>{shinyToggleLabel}</span>
+                        <span
+                          aria-hidden="true"
+                          className={`text-[10px] ${
+                            isShinyActive ? 'text-amber-300' : 'text-amber-600 dark:text-amber-400'
+                          }`}
+                        >
+                          ★
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
-              {!isNodeOffline && progression.availableEvolutions.length > 0 && onEvolve && (
-                <button
-                  type="button"
-                  data-testid={`${testIdPrefix}-evolve-btn`}
-                  onClick={onEvolve}
-                  className="animate-pulse inline-flex h-7 items-center gap-1 rounded-sm bg-[var(--gba-gold-fill)] px-2.5 text-[12px] font-bold text-[#152842] shadow-sm transition-opacity hover:opacity-90"
+
+              {hasStageRightActions && (
+                <div
+                  data-testid={`${testIdPrefix}-stage-action-controls`}
+                  className="pointer-events-auto ml-auto flex shrink-0 items-center gap-1.5"
                 >
-                  <Zap className="h-3.5 w-3.5" />
-                  <span>立即进化</span>
-                </button>
+                  {canPickInitialPokemon && onPickInitialPokemon && (
+                    <button
+                      type="button"
+                      data-testid={`${testIdPrefix}-pick-pokemon-btn`}
+                      onClick={onPickInitialPokemon}
+                      className={`friday-gba-btn-secondary inline-flex items-center font-medium text-primary ${
+                        isCompactPills ? 'h-[26px] px-2 text-[11px]' : 'h-7 px-2.5 text-[12px]'
+                      }`}
+                    >
+                      选择伙伴宝可梦
+                    </button>
+                  )}
+                  {showEvolveBtn && onEvolve && (
+                    <button
+                      type="button"
+                      data-testid={`${testIdPrefix}-evolve-btn`}
+                      onClick={onEvolve}
+                      className={`animate-pulse inline-flex items-center gap-1 rounded-sm bg-[var(--gba-gold-fill)] font-bold text-[#152842] shadow-sm transition-opacity hover:opacity-90 ${
+                        isCompactPills ? 'h-[26px] px-2 text-[11px]' : 'h-7 px-2.5 text-[12px]'
+                      }`}
+                    >
+                      <Zap className={isCompactPills ? 'h-3 w-3' : 'h-3.5 w-3.5'} />
+                      <span>立即进化</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

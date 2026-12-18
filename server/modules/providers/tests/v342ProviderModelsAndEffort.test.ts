@@ -1072,6 +1072,7 @@ fi`,
           agentId: 'codex-guard-worker',
           sessionId: 'sess-guard-1',
           provider: 'codex',
+          closeReason: 'runtime_config_updated',
         });
 
         // 5. Already-exited PTY: model change persists and preserves sessionId without redundant stop call
@@ -1383,6 +1384,123 @@ fi`,
       });
     } finally {
       clearAgyVariantCatalogCache();
+      clearAvailableProvidersCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v3.5.19: Codex probeModels & probeDefaults detect active quota API lock without leaking secrets or touching OS keychain', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v3519-codex-api-lock-'));
+    try {
+      const homeDir = path.join(tmpDir, 'home');
+      const binDir = path.join(tmpDir, 'bin');
+      const codexHome = path.join(homeDir, '.codex');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(codexHome, { recursive: true });
+
+      // Stale official models_cache.json remains on disk when Codex switches to an API account.
+      fs.writeFileSync(
+        path.join(codexHome, 'models_cache.json'),
+        JSON.stringify({
+          models: [
+            {
+              slug: 'gpt-6.3-astra',
+              display_name: 'GPT-6.3-Astra',
+              visibility: 'list',
+              default_reasoning_level: 'high',
+              supported_reasoning_levels: [
+                { effort: 'low' },
+                { effort: 'medium' },
+                { effort: 'high' },
+                { effort: 'xhigh' },
+              ],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        'model = "deepseek-chat"\nopenai_base_url = "https://api.deepseek.com/v1"\nmodel_reasoning_effort = "xhigh"\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ OPENAI_API_KEY: 'sk-codex-secret-must-never-leak', auth_mode: 'apikey' }),
+        'utf8',
+      );
+
+      const codexAdapter = getProviderAdapter('codex')!;
+      const env = { PATH: binDir, HOME: homeDir, CODEX_HOME: codexHome };
+
+      // 1. Active API account via auth.json -> returns ONLY locked model (no official cache/efforts), no secret leak.
+      const apiModels = await codexAdapter.probeModels!({ env, homeDir, platform: 'linux' });
+      assert.deepEqual(apiModels, [{ id: 'deepseek-chat', label: 'deepseek-chat' }]);
+
+      const apiDefaults = await codexAdapter.probeDefaults!({ env, homeDir, platform: 'linux', discoveredModels: apiModels });
+      assert.deepEqual(apiDefaults, {
+        defaultModel: 'deepseek-chat',
+        defaultReasoningEffort: null,
+        quotaAccountKind: 'api',
+        quotaLockedModel: 'deepseek-chat',
+      });
+
+      if (process.platform !== 'win32') {
+        makeFakeExecutable(binDir, 'codex', 'echo "codex-cli 0.177.4"');
+        const probed = await probeAvailableProviders({
+          env,
+          homeDir,
+          platform: 'linux',
+          adapters: [codexAdapter],
+        });
+        assert.equal(JSON.stringify(probed).includes('sk-codex-secret-must-never-leak'), false);
+        assert.equal(probed.providers[0]?.quotaAccountKind, 'api');
+        assert.equal(probed.providers[0]?.quotaLockedModel, 'deepseek-chat');
+        assert.equal(probed.providers[0]?.defaultModel, 'deepseek-chat');
+        assert.equal(probed.providers[0]?.defaultReasoningEffort, null);
+        assert.deepEqual(probed.providers[0]?.models, [{ id: 'deepseek-chat', label: 'deepseek-chat' }]);
+      }
+
+      // 2. Switching back to official OAuth auth.json restores full official catalog & reasoning efforts.
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ tokens: { access_token: 'oauth-secret-never-leak' } }),
+        'utf8',
+      );
+      const officialModels = await codexAdapter.probeModels!({ env, homeDir, platform: 'linux' });
+      assert.equal(officialModels.length, 1);
+      assert.equal(officialModels[0]?.id, 'gpt-6.3-astra');
+      assert.deepEqual(officialModels[0]?.supportedReasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+
+      const officialDefaults = await codexAdapter.probeDefaults!({ env, homeDir, platform: 'linux', discoveredModels: officialModels });
+      assert.deepEqual(officialDefaults, {
+        defaultModel: 'gpt-6.3-astra',
+        defaultReasoningEffort: 'high',
+        quotaAccountKind: 'official',
+        quotaLockedModel: null,
+      });
+      assert.equal(JSON.stringify(officialDefaults).includes('oauth-secret-never-leak'), false);
+
+      // 3. Keyring-backed API account (no auth.json, openai_base_url + model in config.toml) still detects API lock.
+      fs.rmSync(path.join(codexHome, 'auth.json'));
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        'cli_auth_credentials_store = "keyring"\nmodel = "gpt-6.1-sol"\nopenai_base_url = "https://relay.example.com/v1"\n',
+        'utf8',
+      );
+      const keyringApiDefaults = await codexAdapter.probeDefaults!({ env, homeDir, platform: 'linux' });
+      assert.deepEqual(keyringApiDefaults, {
+        defaultModel: 'gpt-6.1-sol',
+        defaultReasoningEffort: null,
+        quotaAccountKind: 'api',
+        quotaLockedModel: 'gpt-6.1-sol',
+      });
+    } finally {
       clearAvailableProvidersCache();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

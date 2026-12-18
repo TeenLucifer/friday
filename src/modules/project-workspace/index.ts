@@ -2,9 +2,12 @@ export { default as ProjectWorkspaceRoute } from '@/modules/project-workspace/Pr
 export {
   FRIDAY_ACTIVE_FILE_CHANGED_EVENT,
   FRIDAY_OPEN_FILES_WORKSPACE_EVENT,
+  FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT,
   getActiveWorkspaceFile,
   requestOpenFilesWorkspace,
+  requestRevealWorkspaceDirectory,
   type ActiveWorkspaceFileSnapshot,
+  type RevealWorkspaceDirectoryRequest,
 } from '@/modules/project-workspace/filesWorkspaceNav';
 export {
   dispatchWorkbenchDetailReturn,

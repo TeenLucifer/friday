@@ -37,7 +37,6 @@ import {
   GroupChatPanel,
   GroupChatProvider,
   GroupChatToastContainer,
-  GroupChatToggleButton,
   GYM_BADGE_OPTIONS,
   GYM_BADGE_REGIONS,
   KANTO_GYM_BADGE_OPTIONS,
@@ -659,6 +658,7 @@ function MockDockviewGroupChatHost({
     startDmChannel,
     registerOpenGroupChatPanel,
     setPanelActive,
+    totalUnreadCount,
   } = useGroupChat();
   const { draftsByChannel } = useGroupChatDrafts();
   const [tabOpen, setTabOpen] = useState(initialTabOpen);
@@ -678,7 +678,13 @@ function MockDockviewGroupChatHost({
 
   return (
     <>
-      <GroupChatToggleButton variant={variant} />
+      <button
+        type="button"
+        data-testid="group-chat-toggle-button"
+        onClick={() => openGroupChat()}
+      >
+        <span data-testid="group-chat-unread-badge">{totalUnreadCount}</span>
+      </button>
       {withChannelSidebar && (
         <GroupChatChannelSidebar
           embedded
@@ -850,27 +856,6 @@ test('auto-opens group-chat Dockview tab when ?openGroup=1 is in URL and clears 
   } finally {
     window.history.replaceState(null, '', '/');
   }
-});
-
-test('GroupChatToggleButton icon variant renders a compact h-6 w-6 icon button with unread badge and opens Dockview tab', async () => {
-  const onOpenPanel = vi.fn();
-  renderWorkspaceGroupChat({ onOpenPanel, variant: 'icon' });
-
-  const toggle = await screen.findByTestId('group-chat-toggle-button');
-  assert.equal(toggle.getAttribute('data-variant'), 'icon');
-  assert.ok(toggle.className.includes('h-6'));
-  assert.ok(toggle.className.includes('w-6'));
-  assert.equal(toggle.textContent, '2');
-  assert.equal(toggle.getAttribute('title'), '聊天（2 条未读）');
-  assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
-
-  fireEvent.click(toggle);
-  assert.equal(onOpenPanel.mock.calls.length, 1);
-  assert.ok(screen.getByTestId('group-chat-panel'));
-  await waitFor(() => {
-    assert.equal(toggle.getAttribute('aria-pressed'), 'true');
-  });
-  assert.ok(toggle.className.includes('text-primary'));
 });
 
 test('GroupChatMessageCard applies scoped group-chat-markdown class while preserving nested list, code, and table semantics', () => {

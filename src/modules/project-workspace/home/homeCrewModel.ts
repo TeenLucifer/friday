@@ -1,4 +1,8 @@
-import { getPokemonMegaFormById } from '@shared/pokemonMega';
+import {
+  getBasePokemonIdForFormId,
+  getPokemonMegaFormById,
+  getPokemonShinyFormById,
+} from '@shared/pokemonMega';
 import {
   getPokemonAvatarForTask,
   getPokemonEasterEggTitle,
@@ -10,9 +14,15 @@ import {
   type AgentAvatarIndex,
 } from '@/modules/group-chat';
 import {
+  resolveActiveAgentDisplayAvatarId,
+  type MegaVariantMap,
+  type ShinyVariantMap,
+} from '@/shared/megaVariantStore';
+import {
   COORDINATOR_TASK_ID,
   normalizePeerId,
 } from '@/shared/nodeRouting';
+import { getNodeProviderProbes } from '@/shared/providerProbesStore';
 import type {
   AgentRecord,
   GroupChannelSummary,
@@ -41,11 +51,27 @@ export type LakesideCrewMember = {
   pokemonId: number;
   pokemonSrc: string;
   easterEggTitle: string | null;
+  /** True when the displayed sprite is a Shiny form (`20001..21025` or `30033..30090`). */
+  isShiny: boolean;
+  /** Curated Chinese form name when displaying a Shiny or Mega/Primal form (e.g. `黑色烈空坐` / `闪光喷火龙`). */
+  formName: string | null;
   busy: boolean;
   alive: boolean;
   isOwner: boolean;
   isFloating: boolean;
 };
+
+function resolveCrewFormMeta(pokemonId: number): { isShiny: boolean; formName: string | null } {
+  const shiny = getPokemonShinyFormById(pokemonId);
+  if (shiny) {
+    return { isShiny: true, formName: shiny.chineseName };
+  }
+  const mega = getPokemonMegaFormById(pokemonId);
+  if (mega) {
+    return { isShiny: false, formName: mega.chineseName };
+  }
+  return { isShiny: false, formName: null };
+}
 
 export type HomeRecentProjectItem = {
   key: string;
@@ -161,14 +187,30 @@ export function buildAllActiveLakesideCrew(params: {
   members: readonly GroupMemberRecord[];
   agents: readonly AgentRecord[];
   agentAvatarIndex?: AgentAvatarIndex | null;
+  megaVariantMap?: MegaVariantMap;
+  shinyVariantMap?: ShinyVariantMap;
+  selfPeerId?: string;
   maxCount?: number;
 }): LakesideCrewMember[] {
-  const { members, agents, agentAvatarIndex, maxCount = MAX_LAKESIDE_CREW } = params;
+  const {
+    members,
+    agents,
+    agentAvatarIndex,
+    megaVariantMap,
+    shinyVariantMap,
+    selfPeerId,
+    maxCount = MAX_LAKESIDE_CREW,
+  } = params;
   const byKey = new Map<string, LakesideCrewMember>();
+  const agentsByKey = new Map<string, AgentRecord>();
+  for (const agent of agents) {
+    if (agent.status === 'archived') continue;
+    agentsByKey.set(`${normalizePeerId(agent.nodeId, selfPeerId)}:agent:${agent.id}`, agent);
+  }
 
   // 1. Live members from GroupChatContext (authoritative busy/alive runtime states)
   for (const member of members) {
-    const nodeId = normalizePeerId(member.nodeId);
+    const nodeId = normalizePeerId(member.nodeId, selfPeerId);
     const rawAgentId = (member as GroupMemberRecord & { agentId?: string | null }).agentId?.trim() || null;
     const authMeta = lookupAuthoritativeAgentMeta(
       { nodeId, agentId: rawAgentId, taskId: member.taskId, sessionId: member.sessionId },
@@ -178,12 +220,24 @@ export function buildAllActiveLakesideCrew(params: {
 
     const agentId = rawAgentId || null;
     const key = agentId ? `${nodeId}:agent:${agentId}` : `${nodeId}:${member.taskId}:${member.sessionId}`;
-    const avatarId = lookupAuthoritativeAvatarPokemonId(
+    const matchedAgent = agentId ? agentsByKey.get(key) : undefined;
+    const indexedAvatarId = lookupAuthoritativeAvatarPokemonId(
       { nodeId, agentId, taskId: member.taskId, sessionId: member.sessionId },
       agentAvatarIndex,
     );
+    const fallbackResolvedAvatarId =
+      indexedAvatarId == null && matchedAgent
+        ? resolveActiveAgentDisplayAvatarId(matchedAgent, {
+            availableProviders: getNodeProviderProbes(nodeId),
+            megaVariantMap,
+            shinyVariantMap,
+            selfPeerId,
+          })
+        : null;
+    const avatarId = indexedAvatarId ?? fallbackResolvedAvatarId;
     const displayName = authMeta?.name?.trim() || member.sessionLabel?.trim() || member.taskTitle?.trim() || member.taskId;
     const pokemon = getPokemonAvatarForTask(member.taskId, nodeId, displayName, member.sessionId, avatarId);
+    const formMeta = resolveCrewFormMeta(pokemon.id);
     const isBusy = Boolean(member.alive && member.busy);
     const existing = byKey.get(key);
     if (existing && (existing.busy || (!isBusy && existing.alive))) continue;
@@ -200,11 +254,13 @@ export function buildAllActiveLakesideCrew(params: {
       pokemonId: pokemon.id,
       pokemonSrc: pokemon.src,
       easterEggTitle: getPokemonEasterEggTitle(pokemon.id),
+      isShiny: formMeta.isShiny,
+      formName: formMeta.formName,
       busy: isBusy,
       alive: Boolean(member.alive),
       isOwner: member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID,
       isFloating: FLOATING_POKEMON_IDS.has(
-        getPokemonMegaFormById(pokemon.id)?.basePokemonId ?? pokemon.id,
+        getBasePokemonIdForFormId(pokemon.id) ?? pokemon.id,
       ),
     });
   }
@@ -212,18 +268,27 @@ export function buildAllActiveLakesideCrew(params: {
   // 2. Supplement with published active agents (when member list is sparse or idle)
   for (const agent of agents) {
     if (agent.status === 'archived') continue;
-    const nodeId = normalizePeerId(agent.nodeId);
+    const nodeId = normalizePeerId(agent.nodeId, selfPeerId);
     const key = `${nodeId}:agent:${agent.id}`;
     if (byKey.has(key)) continue;
 
     const isOwner = agent.isCoordinator;
     const taskId = isOwner ? COORDINATOR_TASK_ID : agent.id;
+    const indexedAvatarId = lookupAuthoritativeAvatarPokemonId(
+      { nodeId, agentId: agent.id, taskId, sessionId: agent.sessionId },
+      agentAvatarIndex,
+    );
     const avatarId =
-      lookupAuthoritativeAvatarPokemonId(
-        { nodeId, agentId: agent.id, taskId, sessionId: agent.sessionId },
-        agentAvatarIndex,
-      ) ?? agent.avatarPokemonId;
+      indexedAvatarId
+      ?? resolveActiveAgentDisplayAvatarId(agent, {
+        availableProviders: getNodeProviderProbes(nodeId),
+        megaVariantMap,
+        shinyVariantMap,
+        selfPeerId,
+      })
+      ?? agent.avatarPokemonId;
     const pokemon = getPokemonAvatarForTask(taskId, nodeId, agent.name, agent.sessionId, avatarId);
+    const formMeta = resolveCrewFormMeta(pokemon.id);
     byKey.set(key, {
       key,
       agentId: agent.id,
@@ -236,11 +301,13 @@ export function buildAllActiveLakesideCrew(params: {
       pokemonId: pokemon.id,
       pokemonSrc: pokemon.src,
       easterEggTitle: getPokemonEasterEggTitle(pokemon.id),
+      isShiny: formMeta.isShiny,
+      formName: formMeta.formName,
       busy: Boolean(agent.busy),
       alive: Boolean(agent.alive),
       isOwner,
       isFloating: FLOATING_POKEMON_IDS.has(
-        getPokemonMegaFormById(pokemon.id)?.basePokemonId ?? pokemon.id,
+        getBasePokemonIdForFormId(pokemon.id) ?? pokemon.id,
       ),
     });
   }
@@ -339,6 +406,7 @@ export function buildRecentHomeProjects(params: {
         const pTaskId = liveMatch?.taskId || participant.taskId || taskId;
         const pSessionId = liveMatch?.sessionId || authMeta?.sessionId || participant.sessionId || null;
         const pokemon = getPokemonAvatarForTask(pTaskId, pNode, displayName, pSessionId, avatarId);
+        const formMeta = resolveCrewFormMeta(pokemon.id);
         const memberKey = pAgentId ? `${pNode}:agent:${pAgentId}` : `${pNode}:${pTaskId}:${pSessionId || displayName}`;
         picked.set(memberKey, {
           key: memberKey,
@@ -352,11 +420,13 @@ export function buildRecentHomeProjects(params: {
           pokemonId: pokemon.id,
           pokemonSrc: pokemon.src,
           easterEggTitle: getPokemonEasterEggTitle(pokemon.id),
+          isShiny: formMeta.isShiny,
+          formName: formMeta.formName,
           busy: Boolean(liveMatch?.alive && liveMatch?.busy),
           alive: Boolean(liveMatch?.alive),
           isOwner: participant.kind === 'owner' || pTaskId === COORDINATOR_TASK_ID,
           isFloating: FLOATING_POKEMON_IDS.has(
-            getPokemonMegaFormById(pokemon.id)?.basePokemonId ?? pokemon.id,
+            getBasePokemonIdForFormId(pokemon.id) ?? pokemon.id,
           ),
         });
       }

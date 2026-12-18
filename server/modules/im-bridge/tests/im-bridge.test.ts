@@ -331,17 +331,22 @@ describe('FRIDAY v3.2.0 Feishu Coordinator-1v1 Bridge (Red Lines 1-7)', () => {
         p2pTargetChannelId: 'group',
         p2pChatId: 'oc_mac_p2p_1',
       });
+      const legacyTs = new Date().toISOString();
+      const insertLegacyBinding = h.db.prepare(`
+        INSERT INTO im_channel_bindings (
+          platform, friday_channel_id, friday_channel_title, friday_channel_kind,
+          external_chat_id, external_chat_name, sync_mode, enabled, created_at, updated_at
+        ) VALUES ('feishu', ?, ?, 'project', ?, ?, 'important', 1, ?, ?)
+      `);
       for (let i = 1; i <= 5; i += 1) {
-        h.imRepo.createBinding({
-          platform: 'feishu',
-          fridayChannelId: `project:legacy-${i}`,
-          fridayChannelTitle: `旧项目群 ${i}`,
-          fridayChannelKind: 'project',
-          externalChatId: `oc_legacy_group_${i}`,
-          externalChatName: `飞书旧群 ${i}`,
-          syncMode: 'important',
-          enabled: true,
-        });
+        insertLegacyBinding.run(
+          `project:legacy-${i}`,
+          `旧项目群 ${i}`,
+          `oc_legacy_group_${i}`,
+          `飞书旧群 ${i}`,
+          legacyTs,
+          legacyTs,
+        );
       }
       h.imRepo.recordMessageMap({
         platform: 'feishu',
@@ -356,6 +361,11 @@ describe('FRIDAY v3.2.0 Feishu Coordinator-1v1 Bridge (Red Lines 1-7)', () => {
 
       // 1. All 5 legacy bindings cleared; credentials/owner/p2pChatId/dedupe history 100% preserved.
       assert.equal(h.imRepo.listBindings('feishu').length, 0);
+      assert.equal('createBinding' in h.imRepo, false);
+      assert.equal('updateBinding' in h.imRepo, false);
+      assert.equal('deleteBinding' in h.imRepo, false);
+      assert.equal(typeof h.imRepo.listBindings, 'function');
+      assert.equal(typeof h.imRepo.migrateLegacyV320CoordinatorOnly, 'function');
       const rawSettings = h.imRepo.getSettings('feishu');
       assert.equal(rawSettings.enabled, true);
       assert.equal(rawSettings.mode, 'sdk');

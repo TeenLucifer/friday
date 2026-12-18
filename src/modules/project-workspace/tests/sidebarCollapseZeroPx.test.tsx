@@ -336,7 +336,6 @@ test('v3.2.1 Track 1C: activeDockPanel === "home" auto-collapses on boot, collap
   });
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(drawer.style.width).toBe('0px');
-  expect(mockOpenRepoDrawer).toHaveBeenCalledWith(null);
 
   // 4. Opening 'groupChat' auto-expands chat drawer, whereas 'kanban' keeps Workbench full-width.
   act(() => {

@@ -525,7 +525,7 @@ export function buildMentionCandidates(options: {
       sessionLabel: participantSessionLabel || (authMeta?.name && authMeta.name !== '星期五' ? authMeta.name : null),
       authoritativeName: resolvedOwnerName,
       status: fridayPrimaryStatusByNode.get(nodeId) ?? 'idle',
-      avatarPokemonId: participantAvatarId ?? authMeta?.avatarPokemonId ?? null,
+      avatarPokemonId: authMeta?.avatarPokemonId ?? participantAvatarId ?? null,
       isPrimaryOwner: isLocalNode(nodeId, selfPeerId) && !effectiveSessionId && !effectiveAgentId,
       isNodeOffline: isRemoteNodeOffline(nodeId, offlineRemoteNodeIds),
       nodes,

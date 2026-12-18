@@ -387,6 +387,7 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
 
   assert.deepEqual(mockQuotaGet.mock.calls[0]?.[0], { nodeId: 'local', scope: 'local', refresh: undefined, fast: true });
   assert.ok(screen.getByTestId('quota-machine').textContent?.includes('MacBook'));
+  assert.ok(screen.getByRole('heading', { name: '额度' }).className.includes('text-[18px]'));
   assert.equal(screen.queryByTestId('quota-board-node-switcher'), null);
   assert.ok(screen.getByTestId('quota-board-grid').className.includes('md:grid-cols-3'));
   assert.equal(screen.getByTestId('quota-updated-at').textContent, '刚刚');
@@ -1281,4 +1282,77 @@ test('v3.5.10 Plan B compact label/countdown formatters and active-card per-prov
     refresh: true,
     provider: 'agy',
   });
+});
+
+test('v3.5.19: QuotaBoardPanel keeps clean header without duplicate node switcher and uses compiled color-mix surfaces', async () => {
+  const nowMs = Date.now();
+  const sample = buildSampleQuotaResponse(nowMs);
+  const sampleWithPool: QuotaResponse = {
+    ...sample,
+    items: sample.items.map((item) =>
+      item.provider === 'codex' && item.nodeId === 'local'
+        ? {
+            ...item,
+            supportsAccountPool: true,
+            accountPool: {
+              accounts: [
+                {
+                  id: 'acc-active',
+                  label: '官方号',
+                  provider: 'codex',
+                  kind: 'official',
+                  isActive: true,
+                  identityKey: 'id-1',
+                  createdAt: new Date(nowMs).toISOString(),
+                  updatedAt: new Date(nowMs).toISOString(),
+                },
+                {
+                  id: 'acc-standby',
+                  label: '备用号',
+                  provider: 'codex',
+                  kind: 'api',
+                  baseUrl: 'https://api.example.com/v1',
+                  model: 'deepseek-chat',
+                  isActive: false,
+                  identityKey: 'id-2',
+                  createdAt: new Date(nowMs).toISOString(),
+                  updatedAt: new Date(nowMs).toISOString(),
+                },
+              ],
+              activeAccountId: 'acc-active',
+              activeIdentityKey: 'id-1',
+              activeKind: 'official',
+              revision: 3,
+              currentUnmanaged: null,
+              sessions: {
+                liveTotal: 1,
+                staleCount: 1,
+                idleReopenableCount: 1,
+                busyCount: 0,
+                draftCount: 0,
+                nonResumableCount: 0,
+                pendingSwitchBanner: true,
+                sessions: [],
+              },
+            },
+          }
+        : item,
+    ),
+  };
+
+  mockQuotaGet.mockResolvedValueOnce(makeJsonResponse(sampleWithPool));
+  render(<QuotaBoardPanel />);
+  await screen.findByTestId('quota-provider-section-codex-local');
+
+  // Pending banner & standby card use Tailwind-compilable color-mix translucent surfaces (never dropped bg-[var(--hex)]/NN).
+  assert.ok(
+    screen.getByTestId('quota-pending-codex-local').className.includes('color-mix(in_srgb,var(--surface-hover)_70%,transparent)'),
+  );
+  assert.ok(
+    screen.getByTestId('quota-standby-item-acc-standby').className.includes('color-mix(in_srgb,var(--surface-hover)_35%,transparent)'),
+  );
+
+  // Clean quota header never renders a duplicate node switcher (top-left Pokeball switcher owns machine selection).
+  assert.equal(screen.queryByTestId('quota-board-node-switcher'), null);
+  assert.ok(screen.getByTestId('quota-machine').textContent?.includes('MacBook'));
 });

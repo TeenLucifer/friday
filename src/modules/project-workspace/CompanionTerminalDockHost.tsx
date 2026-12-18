@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 
 import {
+  getPokemonAvatarById,
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   useGroupChatOptional,
@@ -1492,8 +1493,7 @@ function CompanionTerminalDockHost({
                   ),
               );
             const liveAvatarId =
-              tab.avatarPokemonId
-              ?? (!tab.isPlainShell
+              (!tab.isPlainShell
                 ? lookupAuthoritativeAvatarPokemonId(
                     {
                       nodeId: tab.nodeId,
@@ -1503,7 +1503,9 @@ function CompanionTerminalDockHost({
                     },
                     agentAvatarIndex,
                   )
-                : null);
+                : null)
+              ?? tab.avatarPokemonId;
+            const liveAvatarSrc = liveAvatarId ? (getPokemonAvatarById(liveAvatarId)?.src ?? null) : null;
             return (
               <div
                 key={tab.id}
@@ -1528,9 +1530,9 @@ function CompanionTerminalDockHost({
                   className="flex h-full max-w-[168px] items-center gap-1.5 px-2 text-xs font-medium"
                   title={tab.label}
                 >
-                  {!tab.isPlainShell && liveAvatarId && (
+                  {!tab.isPlainShell && liveAvatarSrc && (
                     <img
-                      src={`/avatars/pokemon/${liveAvatarId}.png`}
+                      src={liveAvatarSrc}
                       alt=""
                       className="h-4 w-4 shrink-0 object-contain [image-rendering:pixelated]"
                     />

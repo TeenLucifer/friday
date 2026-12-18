@@ -16,6 +16,10 @@ export type ProviderInstallProbe = {
   diagnostics?: string;
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  /** Active quota-pool account kind on this node when known (`'official' | 'api'`). */
+  quotaAccountKind?: 'official' | 'api' | null;
+  /** Locked model enforced by an active third-party API quota account (e.g. Codex API account `model`). */
+  quotaLockedModel?: string | null;
 };
 
 /** A single conversation inside a project, as returned by the sessions API and rendered in the sidebar and chat. */
@@ -306,16 +310,6 @@ export type QuickSettingsTab = 'settings' | 'commands';
 
 /** Identifier of a top-level section in the settings dialog; use it whenever a tab is stored, compared or requested so deep links, the sidebar and the command palette all agree on the same set of names. */
 export type SettingsMainTab = 'agents' | 'appearance' | 'git' | 'api' | 'voice' | 'tasks' | 'browser' | 'notifications' | 'plugins' | 'im' | 'about';
-
-/** The code editor display preferences shown in the appearance tab (word wrap, minimap, line numbers and font size), stored together as one server-backed `codeEditorSettings` preference. */
-export type CodeEditorSettingsState = {
-  wordWrap: boolean;
-  showMinimap: boolean;
-  lineNumbers: boolean;
-  fontSize: string;
-  /** Enables Vim keybindings in code and Markdown source, independently of document preview. */
-  vimMode?: boolean;
-};
 
 /** Handle returned when touch text-selection is installed on an xterm terminal; call updateHandles after the terminal reflows and dispose when tearing the terminal down. */
 export type MobileTerminalSelectionManager = {

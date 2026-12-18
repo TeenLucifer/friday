@@ -40,7 +40,7 @@ import {
   mergeChatNodeStatuses,
   resolveStructuredMentionBadge,
 } from '@/modules/group-chat/structuredMentions';
-import { subscribeMegaVariantMap } from '@/shared/megaVariantStore';
+import { subscribeMegaVariantMap, subscribeShinyVariantMap } from '@/shared/megaVariantStore';
 import {
   fetchAndCacheNodeProviderProbes,
   getNodeProviderProbes,
@@ -1292,9 +1292,11 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     };
     const unsubProbes = subscribeProviderProbes(rebuildFromLast);
     const unsubVariants = subscribeMegaVariantMap(rebuildFromLast);
+    const unsubShiny = subscribeShinyVariantMap(rebuildFromLast);
     return () => {
       unsubProbes();
       unsubVariants();
+      unsubShiny();
     };
   }, [selfPeerId]);
 

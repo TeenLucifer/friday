@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
-import { hasDualMegaForms } from '@shared/pokemonMega';
+import { hasDualMegaForms, hasPokemonShinyForm } from '@shared/pokemonMega';
 import { AgentHeroCard } from '@/modules/agents/components/AgentHeroCard';
 import { AgentRuntimeControlCard } from '@/modules/agents/components/AgentRuntimeControlCard';
 import {
@@ -17,15 +17,6 @@ import {
   type AvailableProviderInfo,
 } from '@/modules/agents/types';
 import {
-  __resetMegaVariantStoreForTests,
-  getMegaVariantKey,
-  MEGA_VARIANT_STORAGE_KEY,
-  resolveActiveAgentMegaForm,
-  setPreferredMegaVariant,
-  togglePreferredMegaVariant,
-  useMegaVariantMap,
-} from '@/modules/agents/utils/megaVariantStore';
-import {
   buildAgentAvatarIndex,
   getPokemonAvatarById,
   getPokemonEasterEggTitle,
@@ -35,9 +26,21 @@ import {
   readAvatarPokemonId,
 } from '@/modules/group-chat';
 import {
+  __resetMegaVariantStoreForTests,
+  getMegaVariantKey,
+  resolveActiveAgentDisplayAvatarId,
+  resolveActiveAgentMegaForm,
+  setPreferredMegaVariant,
+  setPreferredShinyVariant,
+  togglePreferredMegaVariant,
+  useMegaVariantMap,
+  useShinyVariantMap,
+} from '@/shared/megaVariantStore';
+import {
   clearAvailableProvidersCache,
   setNodeProviderProbes,
 } from '@/shared/providerProbesStore';
+import { readUserPreference } from '@/shared/userSettings';
 
 afterEach(() => {
   cleanup();
@@ -554,9 +557,13 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     const stageImgY = screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement;
     expect(stageImgY.getAttribute('src')).toBe('/avatars/pokemon/10035.png');
 
-    const persistedRaw = window.localStorage.getItem(MEGA_VARIANT_STORAGE_KEY);
-    expect(persistedRaw).toBeTruthy();
-    expect(JSON.parse(persistedRaw!)).toEqual({
+    const persistedMega = readUserPreference<Record<string, string>>('agentMegaVariants', {});
+    expect(persistedMega).toEqual({
+      'local:agent-charizard': 'y',
+    });
+    const mirrorRaw = window.localStorage.getItem('user-preferences');
+    expect(mirrorRaw).toBeTruthy();
+    expect((JSON.parse(mirrorRaw!) as { agentMegaVariants?: Record<string, string> }).agentMegaVariants).toEqual({
       'local:agent-charizard': 'y',
     });
 
@@ -899,5 +906,511 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
       expect(control.title).toBe('正在处理任务，完成后可切换');
     }
     expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-runtime-locked')).toBe('true');
+  });
+
+  test('Shiny Black Rayquaza (#384) toggles cleanly in BOTH normal and Mega forms with obsidian-gold themes and full-site avatar propagation', () => {
+    const rayquazaSpec = resolveAgentPokemonSpec({
+      id: 'agent-rayquaza',
+      nodeId: 'local',
+      name: '裂空座',
+      avatarPokemonId: 384,
+    });
+    const progression = resolveAgentProgression({
+      avatarPokemonId: 384,
+      expTokens: 52_000_000,
+    });
+
+    function LiveRayquazaHarness({ effort }: { effort: string }) {
+      const shinyMap = useShinyVariantMap();
+      const key = getMegaVariantKey('local', 'agent-rayquaza');
+      const agent: AgentRecord = {
+        id: 'agent-rayquaza',
+        nodeId: 'local',
+        name: '裂空座',
+        isCoordinator: false,
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: effort,
+        avatarPokemonId: 384,
+        sessionId: 'sess-rayquaza',
+        workspaceDir: '/tmp/rayquaza',
+        launchCwd: '/tmp/rayquaza',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        status: 'active',
+        alive: true,
+        busy: false,
+      };
+      const activeMega = resolveActiveAgentMegaForm(agent, SAMPLE_PROBES);
+      const isShiny = shinyMap[key] === 'shiny';
+      return (
+        <div>
+          <AgentHeroCard
+            agent={agent}
+            pokemonSpec={rayquazaSpec}
+            partnerName="烈空坐"
+            partnerDexMeta={getPokemonDexMeta(384)}
+            progression={progression}
+            liveStatus="idle"
+            isNodeOffline={false}
+            availableProviders={SAMPLE_PROBES}
+            megaForm={activeMega}
+            isShiny={isShiny}
+            hasShinyVariant={hasPokemonShinyForm(384)}
+            onToggleShinyVariant={(variant) =>
+              setPreferredShinyVariant('local', 'agent-rayquaza', variant)
+            }
+            testIdPrefix="agent-drawer"
+          />
+          <AgentRuntimeControlCard
+            agent={agent}
+            availableProviders={SAMPLE_PROBES}
+            liveStatus="idle"
+            isNodeOffline={false}
+            megaForm={activeMega}
+            isShiny={isShiny}
+            testIdPrefix="agent-drawer"
+          />
+        </div>
+      );
+    }
+
+    // 1. Normal tier (high): starts green Rayquaza with bottom-left 通常 | 黑色 ★ capsule
+    const { rerender } = render(<LiveRayquazaHarness effort="high" />);
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active')).toBe('false');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-shiny-active')).toBe('false');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('normal');
+    expect(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+    ).toBe('/avatars/pokemon/384.png');
+    expect(screen.getByTestId('agent-drawer-shiny-variant-normal').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('agent-drawer-shiny-variant-shiny').getAttribute('aria-pressed')).toBe('false');
+
+    // 2. Click 黑色 ★ -> transforms live into Black Rayquaza (384-shiny.png) + shiny-obsidian theme + localStorage persistence
+    fireEvent.click(screen.getByTestId('agent-drawer-shiny-variant-shiny'));
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-shiny-active')).toBe('true');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('shiny-obsidian');
+    expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-mega-theme')).toBe('shiny-obsidian');
+    expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('闪光 ★');
+    expect(screen.getByTestId('agent-drawer-shiny-badge').textContent).toBe('闪光 ★');
+    expect(screen.getByTestId('agent-drawer-partner-name').textContent).toBe('黑色烈空坐');
+    expect(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+    ).toBe('/avatars/pokemon/384-shiny.png');
+    expect(readUserPreference<Record<string, string>>('agentShinyVariants', {})).toEqual({
+      'local:agent-rayquaza': 'shiny',
+    });
+
+    // 3. Upgrade effort to max tier (xhigh) -> auto-transforms into Shiny Black Mega Rayquaza (10079-shiny.png) + mega-shiny-obsidian gold theme
+    rerender(<LiveRayquazaHarness effort="xhigh" />);
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active')).toBe('true');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-shiny-active')).toBe('true');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+    expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+    expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('MEGA ★');
+    expect(screen.getByTestId('agent-drawer-mega-badge').textContent).toBe('MEGA ★');
+    expect(screen.getByTestId('agent-drawer-partner-name').textContent).toBe('黑色超级烈空坐');
+    expect(screen.getByTestId('agent-drawer-pokemon-abilities').textContent).toBe('德尔塔气流');
+    expect(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+    ).toBe('/avatars/pokemon/10079-shiny.png');
+
+    // 4. Full-site avatar index propagation (Group Chat, Sidebar, Lakeside Home)
+    setNodeProviderProbes('local', SAMPLE_PROBES);
+    const shinyMegaAgent = {
+      id: 'agent-rayquaza',
+      nodeId: 'local',
+      name: '裂空座',
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'xhigh',
+      avatarPokemonId: 384,
+      status: 'active',
+    };
+    const shinyNormalAgent = { ...shinyMegaAgent, reasoningEffort: 'high' };
+    expect(resolveActiveAgentDisplayAvatarId(shinyNormalAgent)).toBe(20384);
+    expect(resolveActiveAgentDisplayAvatarId(shinyMegaAgent)).toBe(30079);
+
+    const megaIndex = buildAgentAvatarIndex([shinyMegaAgent], { resolveMega: true });
+    const megaAvatarId = lookupAuthoritativeAvatarPokemonId(
+      { nodeId: 'local', agentId: 'agent-rayquaza' },
+      megaIndex,
+    );
+    expect(megaAvatarId).toBe(30079);
+    expect(getPokemonAvatarById(megaAvatarId)?.src).toBe('/avatars/pokemon/10079-shiny.png');
+    expect(getPokemonEasterEggTitle(megaAvatarId)).toBe('天空之龙');
+
+    const normalIndex = buildAgentAvatarIndex([shinyNormalAgent], { resolveMega: true });
+    const normalAvatarId = lookupAuthoritativeAvatarPokemonId(
+      { nodeId: 'local', agentId: 'agent-rayquaza' },
+      normalIndex,
+    );
+    expect(normalAvatarId).toBe(20384);
+    expect(getPokemonAvatarById(normalAvatarId)?.src).toBe('/avatars/pokemon/384-shiny.png');
+    expect(getPokemonEasterEggTitle(normalAvatarId)).toBe('天空之龙');
+
+    // 5. Switch back to 通常 -> reverts cleanly to green Mega Rayquaza (10079.png) and clears localStorage key
+    fireEvent.click(screen.getByTestId('agent-drawer-shiny-variant-normal'));
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-shiny-active')).toBe('false');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('mega-x');
+    expect(screen.getByTestId('agent-drawer-partner-name').textContent).toBe('超级烈空坐');
+    expect(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+    ).toBe('/avatars/pokemon/10079.png');
+    expect(readUserPreference<Record<string, string>>('agentShinyVariants', {})).toEqual({});
+  });
+
+  test('Universal Shiny works for Dual-Mega Charizard (X/Y + Shiny coexist), Starlight Mew (#151), and Obsidian Primal Groudon (#383/#10078)', () => {
+    const charizardSpec = resolveAgentPokemonSpec({
+      id: 'agent-charizard',
+      nodeId: 'local',
+      name: '工程 2 号',
+      avatarPokemonId: 6,
+    });
+    const progression = resolveAgentProgression({
+      avatarPokemonId: 6,
+      expTokens: 52_000_000,
+    });
+
+    function DualMegaAndShinyHarness() {
+      const megaMap = useMegaVariantMap();
+      const shinyMap = useShinyVariantMap();
+      const key = getMegaVariantKey('local', 'agent-charizard');
+      const agent: AgentRecord = {
+        id: 'agent-charizard',
+        nodeId: 'local',
+        name: '工程 2 号',
+        isCoordinator: false,
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'xhigh',
+        avatarPokemonId: 6,
+        sessionId: 'sess-charizard',
+        workspaceDir: '/tmp/charizard',
+        launchCwd: '/tmp/charizard',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        status: 'active',
+        alive: true,
+        busy: false,
+      };
+      const activeMega = resolveActiveAgentMegaForm(agent, SAMPLE_PROBES, megaMap[key]);
+      const isShiny = shinyMap[key] === 'shiny';
+      return (
+        <AgentHeroCard
+          agent={agent}
+          pokemonSpec={charizardSpec}
+          partnerName="喷火龙"
+          partnerDexMeta={getPokemonDexMeta(6)}
+          progression={progression}
+          liveStatus="idle"
+          isNodeOffline={false}
+          availableProviders={SAMPLE_PROBES}
+          megaForm={activeMega}
+          hasDualMega={hasDualMegaForms(6)}
+          onToggleMegaVariant={(variant) => setPreferredMegaVariant('local', 'agent-charizard', variant)}
+          isShiny={isShiny}
+          hasShinyVariant={hasPokemonShinyForm(6)}
+          onToggleShinyVariant={(variant) => setPreferredShinyVariant('local', 'agent-charizard', variant)}
+          testIdPrefix="agent-drawer"
+        />
+      );
+    }
+
+    const { unmount } = render(<DualMegaAndShinyHarness />);
+    // Both X/Y toggle AND 通常/闪光 ★ toggle are simultaneously present for Dual-Mega Charizard!
+    expect(screen.getByTestId('agent-drawer-mega-variant-toggle')).toBeTruthy();
+    expect(screen.getByTestId('agent-drawer-shiny-variant-toggle')).toBeTruthy();
+
+    // Flip Shiny ON while in Mega X -> 10034-shiny.png + MEGA X ★ + starlight mega theme
+    fireEvent.click(screen.getByTestId('agent-drawer-shiny-variant-shiny'));
+    expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('MEGA X ★');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('mega-shiny-starlight');
+    expect(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+    ).toBe('/avatars/pokemon/10034-shiny.png');
+
+    // Flip Mega X -> Mega Y while staying Shiny -> 10035-shiny.png + MEGA Y ★ + obsidian mega theme
+    fireEvent.click(screen.getByTestId('agent-drawer-mega-variant-y'));
+    expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('MEGA Y ★');
+    expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+    expect(
+      (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
+    ).toBe('/avatars/pokemon/10035-shiny.png');
+    unmount();
+
+    // Verify Starlight Mew (#151) & Obsidian Primal Groudon (#383/#10078) avatar propagation
+    setPreferredShinyVariant('local', 'agent-mew', 'shiny');
+    setPreferredShinyVariant('local', 'agent-groudon', 'shiny');
+    setNodeProviderProbes('local', SAMPLE_PROBES);
+    const index = buildAgentAvatarIndex(
+      [
+        {
+          id: 'agent-mew',
+          nodeId: 'local',
+          name: '梦幻',
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'high',
+          avatarPokemonId: 151,
+          status: 'active',
+        },
+        {
+          id: 'agent-groudon',
+          nodeId: 'local',
+          name: '固拉多',
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'xhigh',
+          avatarPokemonId: 383,
+          status: 'active',
+        },
+      ],
+      { resolveMega: true },
+    );
+    const mewId = lookupAuthoritativeAvatarPokemonId({ nodeId: 'local', agentId: 'agent-mew' }, index);
+    const groudonId = lookupAuthoritativeAvatarPokemonId({ nodeId: 'local', agentId: 'agent-groudon' }, index);
+    expect(mewId).toBe(20151);
+    expect(getPokemonAvatarById(mewId)?.src).toBe('/avatars/pokemon/151-shiny.png');
+    expect(getPokemonAvatarById(mewId)?.englishName).toBe('Shiny MEW');
+    expect(groudonId).toBe(30078);
+    expect(getPokemonAvatarById(groudonId)?.src).toBe('/avatars/pokemon/10078-shiny.png');
+  });
+
+  test('AgentHeroCard keeps Dual-Mega (X/Y) + Shiny pills and 立即进化 in a single flex-wrap bottom bar without overlap on ultra-compact viewports, and preserves light-mode contrast on Obsidian Shiny MAX level', () => {
+    const charizardSpec = resolveAgentPokemonSpec({
+      id: 'agent-charizard-compact',
+      nodeId: 'local',
+      name: '老喷紧缩测试',
+      avatarPokemonId: 6,
+    });
+    const progressionWithEvolve = {
+      ...resolveAgentProgression({
+        avatarPokemonId: 6,
+        expTokens: 52_000_000,
+      }),
+      isMaxLevel: true,
+      level: 100,
+      availableEvolutions: [
+        {
+          to: 6,
+          trigger: 'level-up' as const,
+          minLevel: 36,
+        },
+      ],
+    };
+    const agent: AgentRecord = {
+      id: 'agent-charizard-compact',
+      nodeId: 'local',
+      name: '老喷紧缩测试',
+      isCoordinator: false,
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'xhigh',
+      avatarPokemonId: 6,
+      sessionId: 'sess-charizard-compact',
+      workspaceDir: '/tmp/charizard',
+      launchCwd: '/tmp/charizard',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      status: 'active',
+      alive: true,
+      busy: false,
+    };
+    const megaYForm: AgentHeroMegaForm = {
+      basePokemonId: 6,
+      formId: 10035,
+      variant: 'y',
+      kind: 'mega',
+      chineseName: '超级喷火龙Y',
+      englishName: 'Mega Charizard Y',
+      types: ['火', '飞行'],
+      ability: '日照',
+    };
+
+    const { rerender } = render(
+      <div>
+        <AgentHeroCard
+          agent={agent}
+          pokemonSpec={charizardSpec}
+          partnerName="喷火龙"
+          partnerDexMeta={getPokemonDexMeta(6)}
+          progression={progressionWithEvolve}
+          liveStatus="idle"
+          isNodeOffline={false}
+          availableProviders={SAMPLE_PROBES}
+          megaForm={megaYForm}
+          hasDualMega
+          onToggleMegaVariant={vi.fn()}
+          isShiny
+          hasShinyVariant
+          onToggleShinyVariant={vi.fn()}
+          maxCardHeight={520}
+          testIdPrefix="agent-drawer"
+          onOpenProfile={vi.fn()}
+          onEvolve={vi.fn()}
+        />
+        <AgentRuntimeControlCard
+          agent={agent}
+          availableProviders={SAMPLE_PROBES}
+          liveStatus="idle"
+          isNodeOffline={false}
+          megaForm={megaYForm}
+          isShiny
+          testIdPrefix="agent-drawer"
+        />
+      </div>,
+    );
+
+    const bottomBar = screen.getByTestId('agent-drawer-stage-bottom-bar');
+    const variantControls = screen.getByTestId('agent-drawer-stage-variant-controls');
+    const actionControls = screen.getByTestId('agent-drawer-stage-action-controls');
+    const megaToggle = screen.getByTestId('agent-drawer-mega-variant-toggle');
+    const shinyToggle = screen.getByTestId('agent-drawer-shiny-variant-toggle');
+    const evolveBtn = screen.getByTestId('agent-drawer-evolve-btn');
+
+    // Unified flex-wrap bottom bar prevents absolute-positioned pill collisions on compact/narrow cards.
+    expect(bottomBar.getAttribute('data-compact-pills')).toBe('true');
+    expect(bottomBar.className).toContain('flex-wrap');
+    expect(bottomBar.contains(variantControls)).toBe(true);
+    expect(bottomBar.contains(actionControls)).toBe(true);
+    expect(variantControls.contains(megaToggle)).toBe(true);
+    expect(variantControls.contains(shinyToggle)).toBe(true);
+    expect(actionControls.contains(evolveBtn)).toBe(true);
+    expect(actionControls.className).toContain('ml-auto');
+    // Hover-only profile badge is suppressed when right-side stage action (立即进化) is present.
+    expect(screen.queryByText('查看档案 ›')).toBeNull();
+
+    // Obsidian Shiny stage (dark background even in light mode) uses luminous gold for LV.100 MAX (never dark brown --gba-gold-text).
+    const levelEl = screen.getByTestId('agent-drawer-level');
+    expect(levelEl.getAttribute('data-max-level')).toBe('true');
+    expect(levelEl.className).toContain('text-[#FDE047]');
+    expect(levelEl.className).not.toContain('--gba-gold-text');
+
+    // Runtime control card exposes data-shiny-active and accessible amber-700 light contrast.
+    const runtimeCard = screen.getByTestId('agent-drawer-runtime-control-card');
+    expect(runtimeCard.getAttribute('data-shiny-active')).toBe('true');
+    expect(screen.getByTestId('agent-drawer-runtime-effort').className).toContain('text-amber-700');
+
+    // Inactive shiny button star uses light-safe amber-600 contrast (not washed-out amber-400 on white).
+    rerender(
+      <AgentHeroCard
+        agent={agent}
+        pokemonSpec={charizardSpec}
+        partnerName="喷火龙"
+        partnerDexMeta={getPokemonDexMeta(6)}
+        progression={progressionWithEvolve}
+        liveStatus="idle"
+        isNodeOffline={false}
+        availableProviders={SAMPLE_PROBES}
+        megaForm={megaYForm}
+        hasDualMega
+        onToggleMegaVariant={vi.fn()}
+        isShiny={false}
+        hasShinyVariant
+        onToggleShinyVariant={vi.fn()}
+        maxCardHeight={520}
+        testIdPrefix="agent-drawer"
+        onEvolve={vi.fn()}
+      />,
+    );
+    const inactiveStar = screen.getByTestId('agent-drawer-shiny-variant-shiny').querySelector('span[aria-hidden="true"]');
+    expect(inactiveStar?.className).toContain('text-amber-600');
+    // Variant pill shells use valid Tailwind v3 color-mix translucent surface (never dropped bg-[var(--hex)]/95).
+    expect(screen.getByTestId('agent-drawer-mega-variant-toggle').className).toContain('color-mix(in_srgb,var(--surface-card)_95%,transparent)');
+    expect(screen.getByTestId('agent-drawer-shiny-variant-toggle').className).toContain('color-mix(in_srgb,var(--surface-card)_95%,transparent)');
+  });
+
+  test('v3.5.19: Codex API quota lock shows read-only locked model, disables model/effort overrides, and suppresses false official Mega', () => {
+    const codexApiProbes: AvailableProviderInfo[] = [
+      {
+        provider: 'codex',
+        installed: true,
+        binaryPath: '/usr/local/bin/codex',
+        version: '0.177.4',
+        supportsManagedAgent: true,
+        defaultModel: 'deepseek-chat',
+        defaultReasoningEffort: null,
+        quotaAccountKind: 'api',
+        quotaLockedModel: 'deepseek-chat',
+        models: [{ id: 'deepseek-chat', label: 'deepseek-chat' }],
+      },
+      {
+        provider: 'claude',
+        installed: true,
+        binaryPath: '/usr/local/bin/claude',
+        version: '2.1.300',
+        supportsManagedAgent: true,
+        defaultModel: 'claude-opus-4-6',
+        defaultReasoningEffort: 'high',
+        models: [
+          {
+            id: 'claude-opus-4-6',
+            label: 'Claude Opus 4.6',
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+          },
+        ],
+      },
+    ];
+
+    const codexAgent: AgentRecord = {
+      id: 'agent-codex-api',
+      nodeId: 'local',
+      name: '裂空座',
+      isCoordinator: false,
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'xhigh',
+      sessionId: 'sess-codex-api',
+      avatarPokemonId: 384,
+      workspaceDir: '/tmp/agent-codex-api',
+      launchCwd: '/tmp/agent-codex-api',
+      status: 'active',
+      createdAt: '2026-12-17T00:00:00.000Z',
+      updatedAt: '2026-12-17T00:00:00.000Z',
+      expTokens: 50_000_000,
+    };
+
+    // Even though agent record still remembers old official model/effort, API lock suppresses official Mega.
+    expect(resolveActiveAgentMegaForm(codexAgent, codexApiProbes)).toBeNull();
+
+    const onUpdateRuntime = vi.fn();
+    render(
+      <AgentRuntimeControlCard
+        agent={codexAgent}
+        availableProviders={codexApiProbes}
+        liveStatus="idle"
+        isNodeOffline={false}
+        megaForm={{
+          basePokemonId: 384,
+          formId: 10079,
+          variant: 'default',
+          kind: 'mega',
+          chineseName: '超级烈空坐',
+          englishName: 'Mega Rayquaza',
+          types: ['龙', '飞行'],
+          ability: '德尔塔气流',
+        }}
+        onUpdateRuntime={onUpdateRuntime}
+        testIdPrefix="agent-drawer"
+      />,
+    );
+
+    const card = screen.getByTestId('agent-drawer-runtime-control-card');
+    expect(card.getAttribute('data-quota-api-locked')).toBe('true');
+    expect(card.getAttribute('data-mega-theme')).toBe('normal');
+    expect(screen.queryByTestId('agent-drawer-mega-badge')).toBeNull();
+
+    const lockBanner = screen.getByTestId('agent-drawer-runtime-quota-lock');
+    expect(lockBanner.textContent).toContain('由额度池 API 账号锁定为 deepseek-chat');
+
+    const modelBtn = screen.getByTestId('agent-drawer-runtime-model') as HTMLButtonElement;
+    const effortBtn = screen.getByTestId('agent-drawer-runtime-effort') as HTMLButtonElement;
+    expect(modelBtn.disabled).toBe(true);
+    expect(effortBtn.disabled).toBe(true);
+    expect(modelBtn.textContent).toContain('deepseek-chat');
+    expect(effortBtn.textContent).toContain('—');
+    expect(onUpdateRuntime).not.toHaveBeenCalled();
   });
 });

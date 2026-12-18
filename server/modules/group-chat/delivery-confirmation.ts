@@ -23,6 +23,81 @@ export const DEFAULT_DELIVERY_RETRY_DELAY_MS = 3_000;
 export const DEFAULT_DELIVERY_INJECTION_POLL_MS = 250;
 export const DEFAULT_DELIVERY_INJECTION_MAX_WAIT_MS = 25_000;
 
+export type WakeupFailureCause = 'pty_exited' | 'turn_error' | 'startup_timeout';
+
+export type WakeupFailureInfo = {
+  cause: WakeupFailureCause;
+  channelId: string;
+  taskId: string;
+  agentId?: string;
+  provider: DispatchProvider;
+  sessionId: string | null;
+  ptyKey: string | null;
+  exitCode?: number | null;
+  signal?: number | null;
+  recentOutput?: string;
+};
+
+const ANSI_STRIP_REGEX = /\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+
+/**
+ * Maps raw PTY/provider output onto fixed, secret-free diagnostic categories so failure
+ * toasts never leak tokens, URLs, credentials, stack traces, or local file paths.
+ */
+function classifySanitizedFailureHint(rawOutput?: string | null): string | null {
+  if (!rawOutput) return null;
+  const plain = rawOutput.replace(ANSI_STRIP_REGEX, ' ').replace(/\s+/g, ' ').trim();
+  if (!plain) return null;
+  if (/(?:\b401\b|\b403\b|unauthorized|invalid[_\s-]*api[_\s-]*key|authentication\s+failed|token\s+expired|login\s+required)/i.test(plain)) {
+    return '鉴权失败或凭证已失效';
+  }
+  if (/(?:\b429\b|rate[_\s-]*limit|too\s+many\s+requests|insufficient[_\s-]*quota|usage\s+limit|quota\s+exceeded)/i.test(plain)) {
+    return '触发限流或额度不足';
+  }
+  if (/(?:econnrefused|etimedout|enotfound|econnreset|socket\s+hang\s+up|fetch\s+failed|network\s+error|tls|ssl\s+error|connection\s+refused|timed?\s*out)/i.test(plain)) {
+    return '网络连接异常或超时';
+  }
+  if (/(?:\b500\b|\b502\b|\b503\b|\b504\b|bad\s+gateway|service\s+unavailable|overloaded|internal\s+server\s+error)/i.test(plain)) {
+    return '上游模型服务暂时不可用';
+  }
+  if (/(?:model[_\s-]*not[_\s-]*found|unsupported\s+model|invalid\s+model|unknown\s+model)/i.test(plain)) {
+    return '所选模型不可用或不受支持';
+  }
+  if (/(?:command\s+not\s+found|is\s+not\s+recognized\s+as\s+an\s+internal|enoent)/i.test(plain)) {
+    return '未找到对应 CLI 可执行文件';
+  }
+  return null;
+}
+
+/** Formats a strictly sanitized, single-line Chinese toast body for a failed background wakeup. */
+export function formatSanitizedWakeupFailureBody(
+  cause: WakeupFailureCause,
+  details?: { exitCode?: number | null; signal?: number | null; recentOutput?: string | null },
+): string {
+  const hint = classifySanitizedFailureHint(details?.recentOutput);
+  if (cause === 'turn_error') {
+    return hint
+      ? `模型回合异常中止（${hint}），请打开终端查看或重试`
+      : '模型回合异常中止，请打开终端查看或重试';
+  }
+  if (cause === 'startup_timeout') {
+    return hint
+      ? `后台终端启动超时（${hint}），唤醒未送达`
+      : '后台终端启动超时，唤醒未送达';
+  }
+  const exitDetail =
+    details?.exitCode != null && details.exitCode !== 0
+      ? `退出码 ${details.exitCode}`
+      : details?.signal != null
+        ? `信号 ${details.signal}`
+        : null;
+  const suffixParts = [exitDetail, hint].filter((part): part is string => Boolean(part));
+  if (suffixParts.length > 0) {
+    return `后台终端提前退出（${suffixParts.join(' · ')}），唤醒未送达`;
+  }
+  return '后台终端提前退出，唤醒未送达';
+}
+
 export type PendingDeliveryConfirmation = {
   id: number;
   confirmKey: string;
@@ -41,17 +116,20 @@ export type PendingDeliveryConfirmation = {
   baselineAgyLastModifiedMs: number | null;
   baselineClaudeStatusUpdatedAt: number | null;
   onSessionBound?: (sessionId: string) => void;
+  onWakeupFailed?: (failure: WakeupFailureInfo) => void;
   stage: 'awaiting_injection' | 'awaiting_confirm' | 'awaiting_retry' | 'done';
   injectionWaitStartedAt: number;
   turnIdleObserved: boolean;
+  turnErrorObserved: boolean;
   repliedObserved: boolean;
+  errorNotified: boolean;
   timer: ReturnType<typeof setTimeout> | null;
 };
 
 type DeliveryCheckOutcome =
   | { status: 'pending_injection' }
   | { status: 'confirmed'; reason: 'turn_idle' | 'replied' | 'pty_busy' | 'pty_activity' | 'agy_activity' | 'claude_activity' }
-  | { status: 'aborted'; reason: 'pty_exited' | 'user_typing' | 'external_locked' }
+  | { status: 'aborted'; reason: 'pty_exited' | 'user_typing' | 'external_locked' | 'turn_error'; snapshot?: ManagedPtyStatusSnapshot | null }
   | { status: 'unconfirmed'; snapshot: ManagedPtyStatusSnapshot };
 
 export type ScheduleDeliveryConfirmationParams = {
@@ -71,6 +149,7 @@ export type ScheduleDeliveryConfirmationParams = {
   baselineAgyLastModifiedMs: number | null;
   baselineClaudeStatusUpdatedAt: number | null;
   onSessionBound?: (sessionId: string) => void;
+  onWakeupFailed?: (failure: WakeupFailureInfo) => void;
 };
 
 export type DeliveryConfirmationManagerDependencies = {
@@ -93,6 +172,7 @@ export type DeliveryConfirmationManagerDependencies = {
   deliveryInjectionMaxWaitMs: number;
   isStopped: () => boolean;
   now: () => number;
+  onWakeupFailed?: (failure: WakeupFailureInfo) => void;
 };
 
 /**
@@ -117,6 +197,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     deliveryInjectionMaxWaitMs,
     isStopped,
     now,
+    onWakeupFailed,
   } = dependencies;
 
   const pendingDeliveryConfirmations = new Map<string, PendingDeliveryConfirmation>();
@@ -135,6 +216,33 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     const current = pendingDeliveryConfirmations.get(conf.confirmKey);
     if (current && current.id === conf.id) {
       pendingDeliveryConfirmations.delete(conf.confirmKey);
+    }
+  };
+
+  const reportWakeupFailure = (
+    conf: PendingDeliveryConfirmation,
+    cause: WakeupFailureCause,
+    details?: { exitCode?: number | null; signal?: number | null; recentOutput?: string },
+  ): void => {
+    if (conf.errorNotified || conf.repliedObserved || conf.turnIdleObserved) return;
+    conf.errorNotified = true;
+    const failure: WakeupFailureInfo = {
+      cause,
+      channelId: conf.channelId,
+      taskId: conf.taskId,
+      agentId: conf.agentId,
+      provider: conf.provider,
+      sessionId: conf.sessionId,
+      ptyKey: conf.ptyKey,
+      exitCode: details?.exitCode ?? null,
+      signal: details?.signal ?? null,
+      recentOutput: details?.recentOutput,
+    };
+    try {
+      conf.onWakeupFailed?.(failure);
+      onWakeupFailed?.(failure);
+    } catch {
+      // Best-effort wakeup failure callback must never break confirmation cleanup.
     }
   };
 
@@ -209,6 +317,9 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
   };
 
   const evaluateDeliveryConfirmation = (conf: PendingDeliveryConfirmation): DeliveryCheckOutcome => {
+    if (conf.turnErrorObserved) {
+      return { status: 'aborted', reason: 'turn_error' };
+    }
     if (conf.turnIdleObserved) {
       return { status: 'confirmed', reason: 'turn_idle' };
     }
@@ -218,7 +329,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
 
     const snapshot = resolveDeliverySnapshot(conf);
     if (!snapshot || !snapshot.alive || snapshot.state === 'exited') {
-      return { status: 'aborted', reason: 'pty_exited' };
+      return { status: 'aborted', reason: 'pty_exited', snapshot };
     }
     if (snapshot.externalLockDetected || snapshot.state === 'external_locked') {
       return { status: 'aborted', reason: 'external_locked' };
@@ -295,13 +406,40 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       if (!matchesKey && !matchesSession) continue;
 
       if (event.type === 'exit') {
+        const isIntentionalEviction = Boolean(event.reason);
+        const isAbnormalOrEarlyExit =
+          !isIntentionalEviction
+          && (
+            (event.exitCode != null && event.exitCode !== 0)
+            || event.signal != null
+            || conf.stage === 'awaiting_injection'
+          );
+        if (isAbnormalOrEarlyExit) {
+          reportWakeupFailure(conf, 'pty_exited', {
+            exitCode: event.exitCode,
+            signal: event.signal,
+            recentOutput: event.recentOutput,
+          });
+        }
         completeDeliveryConfirmation(conf);
         continue;
       }
       if (event.type === 'turn_idle') {
-        const afterDispatch = conf.stage !== 'awaiting_injection'
-          || (event.lastDispatchedAt !== null && event.lastDispatchedAt >= conf.dispatchedAt - 500);
+        const stillPendingInjection =
+          conf.stage === 'awaiting_injection' && resolveDeliverySnapshot(conf)?.pendingInjection === true;
+        const afterDispatch = !stillPendingInjection
+          && (conf.stage !== 'awaiting_injection'
+            || (event.lastDispatchedAt !== null && event.lastDispatchedAt >= conf.dispatchedAt - 500));
         if (afterDispatch) {
+          if (event.turnOutcome === 'error') {
+            conf.turnErrorObserved = true;
+            console.warn(
+              `[WARN] GroupChat delivery ended with provider turn error (not confirmed) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId}`,
+            );
+            reportWakeupFailure(conf, 'turn_error', { recentOutput: event.recentOutput });
+            completeDeliveryConfirmation(conf);
+            continue;
+          }
           conf.turnIdleObserved = true;
           completeDeliveryConfirmation(conf);
         }
@@ -339,10 +477,13 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       baselineAgyLastModifiedMs: params.baselineAgyLastModifiedMs,
       baselineClaudeStatusUpdatedAt: params.baselineClaudeStatusUpdatedAt,
       onSessionBound: params.onSessionBound,
+      onWakeupFailed: params.onWakeupFailed,
       stage: shouldAwaitInjection ? 'awaiting_injection' : 'awaiting_confirm',
       injectionWaitStartedAt: now(),
       turnIdleObserved: false,
+      turnErrorObserved: false,
       repliedObserved: false,
+      errorNotified: false,
       timer: null,
     };
 
@@ -381,6 +522,13 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
         return;
       }
       if (outcome.status === 'aborted' || outcome.status === 'pending_injection') {
+        if (outcome.status === 'aborted') {
+          if (outcome.reason === 'turn_error') {
+            reportWakeupFailure(conf, 'turn_error');
+          } else if (outcome.reason === 'pty_exited' && outcome.snapshot && (!outcome.snapshot.alive || outcome.snapshot.state === 'exited')) {
+            reportWakeupFailure(conf, 'pty_exited', { recentOutput: outcome.snapshot.recentOutput });
+          }
+        }
         completeDeliveryConfirmation(conf);
         return;
       }
@@ -419,6 +567,13 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     const runStage1ConfirmCheck = (): void => {
       const outcome = evaluateDeliveryConfirmation(conf);
       if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
+        if (outcome.status === 'aborted') {
+          if (outcome.reason === 'turn_error') {
+            reportWakeupFailure(conf, 'turn_error');
+          } else if (outcome.reason === 'pty_exited' && outcome.snapshot && (!outcome.snapshot.alive || outcome.snapshot.state === 'exited')) {
+            reportWakeupFailure(conf, 'pty_exited', { recentOutput: outcome.snapshot.recentOutput });
+          }
+        }
         completeDeliveryConfirmation(conf);
         return;
       }
@@ -463,16 +618,19 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     };
 
     const runInjectionWaitPoll = (): void => {
-      if (conf.turnIdleObserved || hasTargetRepliedAfterDispatch(conf)) {
+      if (conf.turnErrorObserved || conf.turnIdleObserved || hasTargetRepliedAfterDispatch(conf)) {
         completeDeliveryConfirmation(conf);
         return;
       }
 
       const snapshot = resolveDeliverySnapshot(conf);
+      if (snapshot && (!snapshot.alive || snapshot.state === 'exited')) {
+        reportWakeupFailure(conf, 'pty_exited', { recentOutput: snapshot.recentOutput });
+        completeDeliveryConfirmation(conf);
+        return;
+      }
       if (
         !snapshot
-        || !snapshot.alive
-        || snapshot.state === 'exited'
         || snapshot.externalLockDetected
         || snapshot.state === 'external_locked'
         || snapshot.userTypingActive
@@ -512,6 +670,13 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
 
       const outcome = evaluateDeliveryConfirmation(conf);
       if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
+        if (outcome.status === 'aborted') {
+          if (outcome.reason === 'turn_error') {
+            reportWakeupFailure(conf, 'turn_error');
+          } else if (outcome.reason === 'pty_exited' && outcome.snapshot && (!outcome.snapshot.alive || outcome.snapshot.state === 'exited')) {
+            reportWakeupFailure(conf, 'pty_exited', { recentOutput: outcome.snapshot.recentOutput });
+          }
+        }
         completeDeliveryConfirmation(conf);
         return;
       }
@@ -528,6 +693,13 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     return conf;
   };
 
+  const cancel = (confirmKey: string): void => {
+    const existing = pendingDeliveryConfirmations.get(confirmKey);
+    if (existing) {
+      completeDeliveryConfirmation(existing);
+    }
+  };
+
   const clearAll = (): void => {
     for (const conf of [...pendingDeliveryConfirmations.values()]) {
       completeDeliveryConfirmation(conf);
@@ -537,6 +709,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
 
   return {
     schedule,
+    cancel,
     notifyMessageCreated,
     notifyLifecycleEvent,
     clearAll,

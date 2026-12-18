@@ -36,6 +36,7 @@ import {
   resolveCodexCommandLine,
   resolvePiSessionFilePath,
   sanitizeSafeModelId,
+  sanitizeSafeReasoningEffort,
   SUPPORTED_AGENT_PROVIDERS,
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
@@ -152,6 +153,8 @@ export type PtySessionEntry = {
   onSessionBound?: (sessionId: string) => void;
   onDataHooks: Set<(chunk: string) => void>;
   busyStartedAt: number | null;
+  lastCodexTurnSettledAt?: number | null;
+  lastCodexTurnOutcome?: 'completed' | 'error' | null;
   activityBuffer: string;
   claudeColorScheme: ShellColorScheme | null;
   pendingOutput: string;
@@ -247,6 +250,7 @@ export type ManagedPtyLifecycleEvent = {
   reason?: HotPtyEvictionReason;
   recentOutput: string;
   lastDispatchedAt: number | null;
+  turnOutcome?: 'completed' | 'error';
 };
 
 export type SpawnManagedPtyOptions = {
@@ -1057,6 +1061,17 @@ export function isManagedPtyBusy(
 
   if (session.busyStartedAt !== null) return true;
 
+  if (session.provider === 'codex') {
+    if (session.lastDispatchedAt !== null && now - session.lastDispatchedAt < busyGraceMs) {
+      const settledAt = session.lastCodexTurnSettledAt ?? null;
+      const completedAfterDispatch = settledAt !== null && settledAt >= session.lastDispatchedAt;
+      if (!completedAfterDispatch) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   if (session.provider === 'agy') {
     const nativeId = session.providerSessionId ?? session.sessionId;
     const agySummary = nativeId
@@ -1333,20 +1348,128 @@ function probeCodex(command: string[], args: string[]): string {
   return result.status === 0 ? result.stdout : '';
 }
 
-function confirmedOfficialModel(command: string[], agentModel?: string | null): string | null {
+type OfficialCodexCatalogEntry = {
+  slug: string;
+  supportedEfforts: string[] | null;
+};
+
+export type ManagedCodexLaunchOptions = {
+  reasoningEffort?: string | null;
+  codexHome?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+};
+
+function mergeOfficialCodexCatalogEntries(
+  rawJson: string,
+  target: Map<string, OfficialCodexCatalogEntry>,
+): void {
+  if (!rawJson) return;
+  try {
+    const parsed = JSON.parse(rawJson) as { models?: unknown };
+    const list = Array.isArray(parsed?.models) ? parsed.models : [];
+    for (const rawItem of list) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      // Strictly require `visibility === 'list'` so hidden/reserve models are never confirmed as public official models.
+      if (item.visibility !== 'list') continue;
+      const slug = sanitizeSafeModelId(item.slug);
+      if (!slug) continue;
+      let supportedEfforts: string[] | null = null;
+      if (Array.isArray(item.supported_reasoning_levels)) {
+        const efforts: string[] = [];
+        const seen = new Set<string>();
+        for (const lvl of item.supported_reasoning_levels) {
+          const rawEffort =
+            typeof lvl === 'string'
+              ? lvl
+              : lvl && typeof lvl === 'object'
+                ? (lvl as Record<string, unknown>).effort
+                : null;
+          const clean = sanitizeSafeReasoningEffort(rawEffort);
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            efforts.push(clean);
+          }
+        }
+        if (efforts.length > 0) {
+          supportedEfforts = efforts;
+        }
+      }
+      const existing = target.get(slug);
+      if (!existing) {
+        target.set(slug, { slug, supportedEfforts });
+      } else if (supportedEfforts) {
+        if (!existing.supportedEfforts) {
+          existing.supportedEfforts = supportedEfforts;
+        } else {
+          const merged = new Set(existing.supportedEfforts);
+          for (const effort of supportedEfforts) merged.add(effort);
+          existing.supportedEfforts = [...merged];
+        }
+      }
+    }
+  } catch {
+    // Older CLIs or malformed caches fall through cleanly.
+  }
+}
+
+function resolveCodexModelsCachePath(options?: ManagedCodexLaunchOptions): string | null {
+  const explicitCodexHome = options?.codexHome?.trim();
+  if (explicitCodexHome) {
+    return path.join(path.resolve(explicitCodexHome), 'models_cache.json');
+  }
+  const env = options?.env ?? process.env;
+  const envCodexHome = env.CODEX_HOME?.trim();
+  if (envCodexHome) {
+    return path.join(path.resolve(envCodexHome), 'models_cache.json');
+  }
+  const explicitHome = options?.homeDir?.trim();
+  if (explicitHome) {
+    return path.join(path.resolve(explicitHome), '.codex', 'models_cache.json');
+  }
+  const envHome = env.HOME?.trim() || env.USERPROFILE?.trim();
+  if (envHome) {
+    return path.join(path.resolve(envHome), '.codex', 'models_cache.json');
+  }
+  if (options?.env) {
+    return null;
+  }
+  return path.join(os.homedir(), '.codex', 'models_cache.json');
+}
+
+function readOfficialCodexCatalog(
+  command: string[],
+  options?: ManagedCodexLaunchOptions,
+): Map<string, OfficialCodexCatalogEntry> {
+  const catalog = new Map<string, OfficialCodexCatalogEntry>();
+  // Primary: offline CLI bundled catalog (`codex debug models --bundled`).
+  mergeOfficialCodexCatalogEntries(probeCodex(command, ['debug', 'models', '--bundled']), catalog);
+  // Fallback/supplement: `$CODEX_HOME/models_cache.json` or `~/.codex/models_cache.json`.
+  const cachePath = resolveCodexModelsCachePath(options);
+  if (cachePath) {
+    try {
+      const stat = fs.statSync(cachePath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 4 * 1024 * 1024) {
+        mergeOfficialCodexCatalogEntries(fs.readFileSync(cachePath, 'utf8'), catalog);
+      }
+    } catch {
+      // Missing or unreadable cache is non-fatal.
+    }
+  }
+  return catalog;
+}
+
+function confirmedOfficialModel(
+  command: string[],
+  agentModel?: string | null,
+  options?: ManagedCodexLaunchOptions,
+  catalog?: ReadonlyMap<string, OfficialCodexCatalogEntry>,
+): OfficialCodexCatalogEntry | null {
   const candidate = sanitizeSafeModelId(agentModel);
   if (!candidate) return null;
-  try {
-    // The CLI's offline catalog can confirm an explicit selection, never infer
-    // an account's entitlement or default from ordering / a previous API run.
-    const catalog = JSON.parse(probeCodex(command, ['debug', 'models', '--bundled']));
-    if (Array.isArray(catalog?.models) && catalog.models.some(
-      (entry: { slug?: string; visibility?: string }) => entry?.slug === candidate && entry.visibility === 'list',
-    )) return candidate;
-  } catch {
-    // Older CLIs may not provide a bundled catalog.
-  }
-  return null;
+  const resolvedCatalog = catalog ?? readOfficialCodexCatalog(command, options);
+  return resolvedCatalog.get(candidate) ?? null;
 }
 
 // Use the exact executable (including any npm wrapper) the PTY will run.
@@ -1356,7 +1479,8 @@ export function prepareManagedCodexLaunch(
   agentModel: string | null | undefined,
   resume: boolean,
   resolveCommand = resolveCodexCommandLine,
-): { command: string[]; model: string | null } {
+  options?: ManagedCodexLaunchOptions,
+): { command: string[]; model: string | null; reasoningEffort: string | null } {
   const { accountId, identityKey, kind, model } = patch;
   if (!accountId?.trim() || !identityKey?.trim() || (kind !== 'api' && kind !== 'official')) {
     throw new Error('Codex 号池身份不完整，请重新确认当前账号。');
@@ -1372,15 +1496,48 @@ export function prepareManagedCodexLaunch(
   } catch {
     throw new Error('无法确认 Codex 支持 --no-daemon 和 -m，请检查或升级 CLI 后重试。');
   }
-  const target = kind === 'official' && !model
-    ? confirmedOfficialModel(command, agentModel)
-    : sanitizeSafeModelId(model);
-  if (!target && (kind === 'api' || resume || model != null)) {
-    throw new Error(kind === 'api'
-      ? '请在额度页编辑 Codex API 账号并填写有效模型，或切回原账号后重试。'
-      : '无法确认 Codex 官方模型，请在人员设置中选择官方模型，或切回原账号后重试。');
+
+  const safePatchModel = sanitizeSafeModelId(model);
+  const safeAgentModel = sanitizeSafeModelId(agentModel);
+  const safeAgentEffort = sanitizeSafeReasoningEffort(options?.reasoningEffort);
+
+  let target: string | null;
+  let reasoningEffort: string | null = safeAgentEffort;
+
+  if (kind === 'api') {
+    // Strictly pin third-party API accounts to the account's own model to prevent cross-account leakage.
+    target = safePatchModel;
+    if (!target) {
+      throw new Error('请在额度页编辑 Codex API 账号并填写有效模型，或切回原账号后重试。');
+    }
+    if (!safeAgentModel || target !== safeAgentModel) {
+      reasoningEffort = null;
+    }
+  } else {
+    if (model != null && !safePatchModel) {
+      throw new Error('无法确认 Codex 官方模型，请在人员设置中选择官方模型，或切回原账号后重试。');
+    }
+    const officialCatalog = readOfficialCodexCatalog(command, options);
+    const confirmedAgent = confirmedOfficialModel(command, safeAgentModel, options, officialCatalog);
+    target = confirmedAgent ? confirmedAgent.slug : safePatchModel;
+    if (!target && resume) {
+      throw new Error('无法确认 Codex 官方模型，请在人员设置中选择官方模型，或切回原账号后重试。');
+    }
+
+    if (reasoningEffort) {
+      const targetEntry = target ? (officialCatalog.get(target) ?? null) : null;
+      const fellBackFromAgentModel = Boolean(safeAgentModel && target !== safeAgentModel);
+      if (fellBackFromAgentModel) {
+        reasoningEffort = null;
+      } else if (!safeAgentModel && target && !targetEntry) {
+        reasoningEffort = null;
+      } else if (targetEntry?.supportedEfforts && !targetEntry.supportedEfforts.includes(reasoningEffort)) {
+        reasoningEffort = null;
+      }
+    }
   }
-  return { command: [...command, '--no-daemon'], model: target };
+
+  return { command: [...command, '--no-daemon'], model: target, reasoningEffort };
 }
 
 export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
@@ -1582,9 +1739,19 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     // One authoritative snapshot for both PTY metadata and argv. Never inherit
     // the previous account's stored model, even when resuming the same ID.
     const launch = prepareManagedCodexLaunch(
-      quotaLaunchPatch, internalBuildOptions.model, resume, dependencies.resolveCodexCommandLine,
+      quotaLaunchPatch,
+      internalBuildOptions.model,
+      resume,
+      dependencies.resolveCodexCommandLine,
+      {
+        reasoningEffort: internalBuildOptions.reasoningEffort,
+        codexHome: dependencies.codexHome,
+        homeDir: dependencies.sessionDiscoveryHomeDir,
+        env: dependencies.sessionDiscoveryEnv,
+      },
     );
     internalBuildOptions.model = launch.model;
+    internalBuildOptions.reasoningEffort = launch.reasoningEffort;
     launchDependencies.resolveCodexCommandLine = () => launch.command;
   }
   const hasInternalBuildOptions = Boolean(
@@ -1700,6 +1867,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     env: spawnEnv,
   });
 
+  let lastDispatchedAtValue: number | null = null;
   const sessionEntry: PtySessionEntry = {
     ptyKey,
     pty: shellProcess,
@@ -1720,7 +1888,21 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     activeChannelId: null,
     createdAt: spawnedAt,
     lastOutputAt: null,
-    lastDispatchedAt: null,
+    get lastDispatchedAt(): number | null {
+      return lastDispatchedAtValue;
+    },
+    set lastDispatchedAt(value: number | null) {
+      lastDispatchedAtValue = value;
+      if (
+        provider === 'codex'
+        && (value === null || (!sessionEntry.pendingInjection && sessionEntry.busyStartedAt === null))
+      ) {
+        // A fresh turn dispatch invalidates any prior Codex OSC 7501 turn settlement, even
+        // when two consecutive turns occur within the same millisecond.
+        sessionEntry.lastCodexTurnSettledAt = null;
+        sessionEntry.lastCodexTurnOutcome = null;
+      }
+    },
     lastInjectionCompletedAt: null,
     lastClaudeStatusUpdatedAt: null,
     lastUserInputAt: null,
@@ -1734,6 +1916,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     onSessionBound,
     onDataHooks: new Set(),
     busyStartedAt: null,
+    lastCodexTurnSettledAt: null,
+    lastCodexTurnOutcome: null,
     activityBuffer: '',
     claudeColorScheme,
     pendingOutput: '',
@@ -1903,10 +2087,20 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
 
     session.lastOutputAt = Date.now();
 
+    session.buffer.push(chunk);
+    session.bufferBytes += chunk.length;
+    while (
+      session.buffer.length > MAX_REPLAY_CHUNKS
+      || (session.buffer.length > 1 && session.bufferBytes > MAX_REPLAY_BYTES)
+    ) {
+      const removed = session.buffer.shift();
+      if (removed) session.bufferBytes -= removed.length;
+    }
+
     if (session.provider === 'codex') {
       session.activityBuffer = `${session.activityBuffer}${chunk}`;
       const frames =
-        /\x1b\](?:[02];([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{12}|[0-9a-f]{1,11}(?:\.{3}|…)))|7501;state=(working|idle|blocked|done|clear)(?::[^\x07\x1b]*)?)(?:\x07|\x1b\\)/gi;
+        /\x1b\](?:[02];([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{12}|[0-9a-f]{1,11}(?:\.{3}|…)))|7501;(?:[^\x07\x1b]*[:;])?state=(working|idle|blocked|done|clear|error)(?:[:;][^\x07\x1b]*)?)(?:\x07|\x1b\\)/gi;
       let parsedThrough = 0;
       for (const match of session.activityBuffer.matchAll(frames)) {
         if (match[1]) {
@@ -1924,11 +2118,18 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
             }
           }
         } else if (match[2]) {
+          const oscState = match[2].toLowerCase() as 'working' | 'idle' | 'blocked' | 'done' | 'clear' | 'error';
           const wasBusy = session.busyStartedAt !== null;
-          const nextBusy = match[2] === 'working';
+          const nextBusy = oscState === 'working';
           session.busyStartedAt = nextBusy ? (session.busyStartedAt ?? Date.now()) : null;
-          if (wasBusy && !nextBusy) {
+          if (nextBusy) {
+            session.lastCodexTurnSettledAt = null;
+            session.lastCodexTurnOutcome = null;
+          } else if (wasBusy) {
+            const turnOutcome: 'completed' | 'error' = oscState === 'error' ? 'error' : 'completed';
             if (!session.pendingInjection) {
+              session.lastCodexTurnSettledAt = Math.max(Date.now(), session.lastDispatchedAt ?? 0);
+              session.lastCodexTurnOutcome = turnOutcome;
               session.activeChannelId = null;
             }
             emitManagedPtyLifecycle({
@@ -1940,23 +2141,14 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
               cwd: session.projectPath,
               recentOutput: extractRecentOutput(session.buffer),
               lastDispatchedAt: session.lastDispatchedAt,
+              turnOutcome,
             });
             evictHotPtys({ readAgySummary, readClaudeSessionBusy: readClaudeBusy });
           }
         }
         parsedThrough = match.index! + match[0].length;
       }
-      session.activityBuffer = session.activityBuffer.slice(parsedThrough).slice(-512);
-    }
-
-    session.buffer.push(chunk);
-    session.bufferBytes += chunk.length;
-    while (
-      session.buffer.length > MAX_REPLAY_CHUNKS
-      || (session.buffer.length > 1 && session.bufferBytes > MAX_REPLAY_BYTES)
-    ) {
-      const removed = session.buffer.shift();
-      if (removed) session.bufferBytes -= removed.length;
+      session.activityBuffer = session.activityBuffer.slice(parsedThrough).slice(-1024);
     }
 
     if (session.provider === 'claude') {
@@ -2385,10 +2577,12 @@ export function stopManagedPtysForAgent(options: {
   agentId: string;
   sessionId?: string | null;
   provider?: string | null;
+  closeReason?: string | null;
 }): { stoppedCount: number; ptyKeys: string[] } {
   const targetAgentId = options.agentId.trim();
   const targetSessionId = normalizeSessionLookupId(options.sessionId);
   const targetProvider = options.provider?.trim().toLowerCase() || null;
+  const closeReason = options.closeReason?.trim() || 'Agent stopped';
   const stoppedKeys: string[] = [];
 
   for (const [key, session] of [...ptySessionsMap.entries()]) {
@@ -2413,7 +2607,7 @@ export function stopManagedPtysForAgent(options: {
     session.ws = null;
     if (attachedWs && attachedWs.readyState === WebSocket.OPEN) {
       try {
-        attachedWs.close(1000, 'Agent stopped');
+        attachedWs.close(1000, closeReason);
       } catch {
         // Ignore close errors during cleanup.
       }
@@ -2558,6 +2752,12 @@ export function getManagedPtySnapshot(options: {
         || !Number.isFinite(lastModifiedMs)
         || lastModifiedMs >= matchedSession.lastDispatchedAt - 1000)
     : null;
+  const codexTurnCompleted =
+    provider === 'codex'
+    && matchedSession.lastCodexTurnOutcome !== undefined
+    && matchedSession.lastCodexTurnOutcome !== null
+      ? !busy && matchedSession.lastCodexTurnOutcome === 'completed'
+      : null;
 
   const state: ManagedPtyStatusSnapshot['state'] = matchedSession.externalLockDetected
     ? 'external_locked'
@@ -2577,7 +2777,7 @@ export function getManagedPtySnapshot(options: {
     busy,
     activeChannelId: busy ? (matchedSession.activeChannelId ?? null) : null,
     state,
-    turnCompleted: agyTurnCompleted,
+    turnCompleted: provider === 'agy' ? agyTurnCompleted : codexTurnCompleted,
     recentOutput: extractRecentOutput(matchedSession.buffer),
     lastOutputAt: matchedSession.lastOutputAt ? new Date(matchedSession.lastOutputAt).toISOString() : null,
     lastDispatchedAt: matchedSession.lastDispatchedAt ? new Date(matchedSession.lastDispatchedAt).toISOString() : null,

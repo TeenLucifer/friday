@@ -2624,24 +2624,36 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     }
   });
 
-  it('enforces AGENT_BUSY 409 on runtime config updates, recycles idle PTYs, and never kills a PTY that turns busy mid-update', async () => {
+  it('enforces AGENT_BUSY 409 on runtime config updates (busy & userTypingActive), rolls back races, and recycles idle PTYs with runtime_config_updated', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-busy-guard-'));
     const { db, agentsRepository } = createMemoryRepos('node-self');
     try {
       let callIndex = 0;
       let flipBusyOnSecondCheck = false;
+      let flipTypingOnSecondCheck = false;
       let isBusy = true;
+      let isUserTyping = false;
       let isAlive = true;
-      const stopped: Array<{ agentId: string; sessionId?: string | null; provider?: string | null }> = [];
+      const broadcasts: Array<Record<string, unknown>> = [];
+      const stopped: Array<{
+        agentId: string;
+        sessionId?: string | null;
+        provider?: string | null;
+        closeReason?: string | null;
+      }> = [];
 
       const service = createAgentsService({
         nodeId: 'node-self',
         nodeName: 'Local Mac',
         workbenchRoot: root,
         agentsRepository,
+        broadcast: (payload) => {
+          broadcasts.push(payload);
+        },
         listAllPtySnapshots: (): ManagedPtyStatusSnapshot[] => {
           callIndex += 1;
           const busyNow = flipBusyOnSecondCheck && callIndex >= 2 ? true : isBusy;
+          const typingNow = flipTypingOnSecondCheck && callIndex >= 2 ? true : isUserTyping;
           return [
             {
               taskId: null,
@@ -2658,7 +2670,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
               recentOutput: '',
               lastOutputAt: null,
               lastDispatchedAt: null,
-              userTypingActive: false,
+              userTypingActive: typingNow,
               externalLockDetected: false,
               agySummary: null,
             },
@@ -2694,28 +2706,84 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       );
       assert.equal(stopped.length, 0);
 
-      // 2. Non-runtime updates (name, everstone) still succeed while busy
+      // 1b. Idle PTY with unsubmitted user draft (`userTypingActive`) also blocks with 409 AGENT_BUSY
+      isBusy = false;
+      isUserTyping = true;
+      await assert.rejects(
+        () => service.updateAgent('eng-runtime', { model: 'gpt-6.2-sol' }),
+        (err: unknown) =>
+          Boolean(
+            err
+            && typeof err === 'object'
+            && (err as { statusCode?: number }).statusCode === 409
+            && (err as { code?: string }).code === 'AGENT_BUSY'
+            && (err as { details?: { userTypingActive?: boolean } }).details?.userTypingActive === true
+            && String((err as { message?: string }).message ?? '').includes('草稿'),
+          ),
+      );
+      assert.equal(stopped.length, 0);
+      assert.equal(service.readAgent('eng-runtime')?.model, 'gpt-6.3-astra');
+
+      // 2. Non-runtime updates (name, everstone) still succeed while busy or typing
+      isBusy = true;
+      isUserTyping = false;
       const renamed = await service.updateAgent('eng-runtime', { name: '忙碌改名专员', everstone: true });
       assert.equal(renamed.name, '忙碌改名专员');
       assert.equal(renamed.everstone, true);
       assert.equal(stopped.length, 0);
 
-      // 3. Race-window protection: if PTY transitions idle -> busy before stop check, never kill the busy PTY
+      // 3a. Race-window protection (idle -> busy mid-update): rolls back DB atomically & rejects 409 AGENT_BUSY (never silent 200)
       isBusy = false;
+      isUserTyping = false;
       isAlive = true;
       callIndex = 0;
       flipBusyOnSecondCheck = true;
-      const raceUpdated = await service.updateAgent('eng-runtime', {
-        name: '并发转忙专员',
-        reasoningEffort: 'high',
-      });
-      assert.equal(raceUpdated.reasoningEffort, 'high');
-      assert.equal(raceUpdated.sessionId, 'sess-rt-1');
+      const broadcastsBeforeBusyRace = broadcasts.length;
+      await assert.rejects(
+        () =>
+          service.updateAgent('eng-runtime', {
+            name: '并发转忙专员',
+            reasoningEffort: 'high',
+          }),
+        (err: unknown) =>
+          Boolean(
+            err
+            && typeof err === 'object'
+            && (err as { statusCode?: number }).statusCode === 409
+            && (err as { code?: string }).code === 'AGENT_BUSY',
+          ),
+      );
       assert.equal(stopped.length, 0);
+      assert.equal(broadcasts.length, broadcastsBeforeBusyRace);
+      const afterBusyRace = service.readAgent('eng-runtime');
+      assert.equal(afterBusyRace?.name, '忙碌改名专员');
+      assert.equal(afterBusyRace?.reasoningEffort, 'medium');
+      assert.equal(afterBusyRace?.sessionId, 'sess-rt-1');
 
-      // 4. Clean idle update recycles alive idle PTY and keeps sessionId intact
+      // 3b. Race-window protection (idle -> userTypingActive mid-update): rolls back DB atomically & rejects 409 AGENT_BUSY
       flipBusyOnSecondCheck = false;
+      flipTypingOnSecondCheck = true;
+      callIndex = 0;
+      const broadcastsBeforeTypingRace = broadcasts.length;
+      await assert.rejects(
+        () => service.updateAgent('eng-runtime', { reasoningEffort: 'high' }),
+        (err: unknown) =>
+          Boolean(
+            err
+            && typeof err === 'object'
+            && (err as { statusCode?: number }).statusCode === 409
+            && (err as { code?: string }).code === 'AGENT_BUSY'
+            && (err as { details?: { userTypingActive?: boolean } }).details?.userTypingActive === true,
+          ),
+      );
+      assert.equal(stopped.length, 0);
+      assert.equal(broadcasts.length, broadcastsBeforeTypingRace);
+      assert.equal(service.readAgent('eng-runtime')?.reasoningEffort, 'medium');
+
+      // 4. Clean idle update recycles alive idle PTY with `runtime_config_updated` closeReason and keeps sessionId intact
+      flipTypingOnSecondCheck = false;
       isBusy = false;
+      isUserTyping = false;
       isAlive = true;
       const idleUpdated = await service.updateAgent('eng-runtime', { reasoningEffort: 'xhigh' });
       assert.equal(idleUpdated.reasoningEffort, 'xhigh');
@@ -2725,6 +2793,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         agentId: 'eng-runtime',
         sessionId: 'sess-rt-1',
         provider: 'codex',
+        closeReason: 'runtime_config_updated',
       });
     } finally {
       db.close();

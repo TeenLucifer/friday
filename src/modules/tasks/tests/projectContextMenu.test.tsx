@@ -4,6 +4,10 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import {
+  FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT,
+  __resetFilesWorkspaceNavForTests,
+} from '@/shared/filesWorkspaceNav';
+import {
   buildProjectContextMenuItems,
   resolveProjectReadmePath,
 } from '@/modules/tasks/projectContextMenu';
@@ -383,11 +387,22 @@ test('KanbanBoard right-click menu works on active & archived cards across nodes
   fireEvent.contextMenu(winCard, { clientX: 200, clientY: 160, shiftKey: true });
   assert.equal(screen.queryByTestId('kanban-project-context-menu'), null);
 
-  // Right-click Win card -> Open project directory forwards `nodeId: 'node-win'`.
-  fireEvent.contextMenu(winCard, { clientX: 200, clientY: 160 });
-  fireEvent.click(within(screen.getByTestId('kanban-project-context-menu')).getByText('打开项目目录'));
-  assert.equal(mockOpenRepoDrawer.mock.calls.length, 1);
-  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.nodeId, 'node-win');
+  // Right-click Win card -> Open project directory dispatches workspace Files reveal with `nodeId: 'node-win'`.
+  __resetFilesWorkspaceNavForTests();
+  const revealed: Array<{ name: string; path: string; nodeId?: string }> = [];
+  const onReveal = (event: Event) => {
+    const detail = (event as CustomEvent<{ name: string; path: string; nodeId?: string }>).detail;
+    if (detail) revealed.push(detail);
+  };
+  window.addEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, onReveal);
+  try {
+    fireEvent.contextMenu(winCard, { clientX: 200, clientY: 160 });
+    fireEvent.click(within(screen.getByTestId('kanban-project-context-menu')).getByText('打开项目目录'));
+    assert.equal(revealed.length, 1);
+    assert.equal(revealed[0]?.nodeId, 'node-win');
+  } finally {
+    window.removeEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, onReveal);
+  }
 
   // Right-click Win card -> Edit project opens TaskFormModal in edit mode and forwards `node-win`.
   fireEvent.contextMenu(winCard, { clientX: 200, clientY: 160 });

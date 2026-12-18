@@ -34,7 +34,7 @@ export default function SettingsSidebar({
   return (
     <div
       data-testid="settings-tab-bar"
-      className="flex h-[51px] flex-shrink-0 items-center justify-between gap-4 border-b border-[var(--surface-divider)] bg-[#F6F9FC] px-[26px] dark:border-[var(--surface-hairline)] dark:bg-[var(--surface-sidebar)]"
+      className="flex h-[51px] flex-shrink-0 items-center justify-between gap-4 border-b border-[var(--surface-divider)] bg-[var(--surface-sidebar)] px-[26px] dark:border-[var(--surface-hairline)]"
     >
       <nav
         role="tablist"

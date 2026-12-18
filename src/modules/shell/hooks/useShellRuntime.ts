@@ -40,6 +40,7 @@ type UseShellRuntimeResult = {
   isConnecting: boolean;
   hasReceivedOutput: boolean;
   connectionError: string | null;
+  runtimeNotice: string | null;
   isScrolledUp: boolean;
   // A live Claude CLI was launched in the other theme and keeps those colours
   // until it is restarted.
@@ -156,6 +157,7 @@ export function useShellRuntime({
     isConnecting,
     hasReceivedOutput,
     connectionError,
+    runtimeNotice,
     claudeLaunchColorScheme,
     externalLock,
     connectToShell,
@@ -226,6 +228,7 @@ export function useShellRuntime({
     isConnecting,
     hasReceivedOutput,
     connectionError,
+    runtimeNotice,
     isScrolledUp,
     isClaudeThemeOutdated,
     externalLock,

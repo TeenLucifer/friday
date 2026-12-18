@@ -92,6 +92,7 @@ import {
 import {
   __resetMegaVariantStoreForTests,
   setPreferredMegaVariant,
+  setPreferredShinyVariant,
 } from '@/shared/megaVariantStore';
 import {
   clearAvailableProvidersCache,
@@ -110,6 +111,8 @@ function makeCrewMember(overrides: Partial<LakesideCrewMember> & { key: string; 
     pokemonId: 386,
     pokemonSrc: '/avatars/pokemon/386.png',
     easterEggTitle: '外星人',
+    isShiny: false,
+    formName: null,
     busy: false,
     alive: true,
     isOwner: false,
@@ -1003,6 +1006,125 @@ describe('FRIDAY v3.4.4 Track 2 — Lakeside Home ("湖岸继续冒险") & ⌘K 
       expect(gengar?.isFloating).toBe(true);
       expect(normal?.pokemonId).toBe(6);
       expect(normal?.pokemonSrc).toBe('/avatars/pokemon/6.png');
+    } finally {
+      __resetMegaVariantStoreForTests();
+      clearAvailableProvidersCache();
+    }
+  });
+
+  test('LakesideHomeStage displays Shiny sprite, floating hover, shiny form name + easter-egg title in hover nameplate, and updates reactively when shiny toggles', () => {
+    try {
+      setNodeProviderProbes('local', [
+        {
+          provider: 'codex',
+          installed: true,
+          binaryPath: '/usr/local/bin/codex',
+          version: '0.118.0',
+          supportsManagedAgent: true,
+          defaultModel: 'gpt-6.3-astra',
+          defaultReasoningEffort: 'high',
+          models: [
+            {
+              id: 'gpt-6.3-astra',
+              defaultReasoningEffort: 'medium',
+              supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+            },
+          ],
+        },
+      ]);
+
+      mockState.members = [];
+      mockState.tasks = [];
+      mockState.channels = [];
+      mockState.agents = [
+        {
+          id: 'agent-rayquaza',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          name: '裂空座',
+          sessionId: 'sess-ray',
+          isCoordinator: false,
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'xhigh',
+          status: 'active',
+          alive: true,
+          busy: false,
+          avatarPokemonId: 384,
+          workspaceDir: '/tmp/ray',
+          launchCwd: '/tmp/ray',
+          createdAt: '2026-12-17T00:00:00.000Z',
+          updatedAt: '2026-12-17T00:00:00.000Z',
+        },
+        {
+          id: 'agent-charizard',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          name: '工程 2 号',
+          sessionId: 'sess-char',
+          isCoordinator: false,
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'xhigh',
+          status: 'active',
+          alive: true,
+          busy: false,
+          avatarPokemonId: 6,
+          workspaceDir: '/tmp/char',
+          launchCwd: '/tmp/char',
+          createdAt: '2026-12-17T00:00:00.000Z',
+          updatedAt: '2026-12-17T00:00:00.000Z',
+        },
+      ];
+
+      setPreferredShinyVariant('local', 'agent-rayquaza', 'shiny');
+      setPreferredMegaVariant('local', 'agent-charizard', 'y');
+      setPreferredShinyVariant('local', 'agent-charizard', 'shiny');
+
+      render(
+        <LakesideHomeActionsProvider value={{ openKanban: mockState.openKanban, openGroupChat: mockState.openGroupChat }}>
+          <LakesideHomeStage containerApi={{} as IWatermarkPanelProps['containerApi']} />
+        </LakesideHomeActionsProvider>,
+      );
+
+      // 1. Shiny Mega Rayquaza: 10079-shiny.png + floating + hover nameplate shows BOTH 黑色超级烈空坐 and 天空之龙
+      const raySlot = screen.getByTestId('lakeside-crew-slot-local:agent:agent-rayquaza');
+      expect(raySlot.getAttribute('data-shiny-active')).toBe('true');
+      expect(raySlot.getAttribute('data-pokemon-id')).toBe('30079');
+      const rayImg = raySlot.querySelector('img') as HTMLImageElement;
+      expect(rayImg.getAttribute('src')).toBe('/avatars/pokemon/10079-shiny.png');
+      expect(rayImg.className).toContain('mb-3.5'); // floating preserved
+
+      const rayBtn = screen.getByTestId('lakeside-crew-btn-local:agent:agent-rayquaza');
+      expect(rayBtn.getAttribute('aria-label')).toContain('天空之龙');
+      expect(rayBtn.getAttribute('aria-label')).toContain('★黑色超级烈空坐');
+      fireEvent.mouseEnter(rayBtn);
+      const rayNameplate = screen.getByTestId('lakeside-crew-nameplate-local:agent:agent-rayquaza');
+      expect(rayNameplate.textContent).toContain('天空之龙');
+      const rayFormLine = screen.getByTestId('lakeside-crew-form-local:agent:agent-rayquaza');
+      expect(rayFormLine.textContent).toContain('★');
+      expect(rayFormLine.textContent).toContain('黑色超级烈空坐');
+
+      // 2. Shiny Dual-Mega Charizard Y: 10035-shiny.png + hover nameplate shows 老喷 + ★闪光超级喷火龙Y
+      const charSlot = screen.getByTestId('lakeside-crew-slot-local:agent:agent-charizard');
+      expect(charSlot.getAttribute('data-shiny-active')).toBe('true');
+      const charBtn = screen.getByTestId('lakeside-crew-btn-local:agent:agent-charizard');
+      fireEvent.mouseEnter(charBtn);
+      const charNameplate = screen.getByTestId('lakeside-crew-nameplate-local:agent:agent-charizard');
+      expect(charNameplate.textContent).toContain('老喷');
+      expect(screen.getByTestId('lakeside-crew-form-local:agent:agent-charizard').textContent).toContain('闪光超级喷火龙 Y');
+
+      // 3. Reactive toggle OFF on Rayquaza updates LakesideHomeStage immediately (no reload needed)
+      act(() => {
+        setPreferredShinyVariant('local', 'agent-rayquaza', 'normal');
+      });
+      fireEvent.mouseEnter(screen.getByTestId('lakeside-crew-btn-local:agent:agent-rayquaza'));
+      const updatedRaySlot = screen.getByTestId('lakeside-crew-slot-local:agent:agent-rayquaza');
+      expect(updatedRaySlot.getAttribute('data-shiny-active')).toBe('false');
+      expect((updatedRaySlot.querySelector('img') as HTMLImageElement).getAttribute('src')).toBe('/avatars/pokemon/10079.png');
+      const updatedRayForm = screen.getByTestId('lakeside-crew-form-local:agent:agent-rayquaza');
+      expect(updatedRayForm.textContent).toBe('超级烈空坐');
+      expect(updatedRayForm.textContent).not.toContain('★');
     } finally {
       __resetMegaVariantStoreForTests();
       clearAvailableProvidersCache();

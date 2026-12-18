@@ -7,7 +7,10 @@ import type { FitAddon } from '@xterm/addon-fit';
 import type { Terminal } from '@xterm/xterm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { useShellConnection } from '@/modules/shell/hooks/useShellConnection';
+import {
+  RUNTIME_CONFIG_UPDATED_CLOSE_REASON,
+  useShellConnection,
+} from '@/modules/shell/hooks/useShellConnection';
 import ShellConnectionOverlay from '@/modules/shell/ShellConnectionOverlay';
 import ShellMinimalView from '@/modules/shell/ShellMinimalView';
 import type { Project, ProjectSession } from '@/shared/types';
@@ -24,7 +27,7 @@ class FakeSocket {
   readyState = 1;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code?: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   sent: string[] = [];
 
@@ -81,7 +84,7 @@ function renderShellHook() {
       clearTerminalScreen,
     }),
   );
-  return { view, write, closeSocket };
+  return { view, write, closeSocket, clearTerminalScreen };
 }
 
 describe('UX-09 Shell connecting / error + retry status feedback', () => {
@@ -166,5 +169,57 @@ describe('UX-09 Shell connecting / error + retry status feedback', () => {
     assert.ok(alert.textContent?.includes('PTY spawn failed'));
     fireEvent.click(screen.getByTestId('shell-retry-btn'));
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto-clears, reconnects seamlessly, and displays transient runtimeNotice on runtime_config_updated close reason', () => {
+    vi.useFakeTimers();
+    try {
+      const { view, clearTerminalScreen } = renderShellHook();
+
+      act(() => {
+        view.result.current.connectToShell();
+      });
+      const first = FakeSocket.instances[0]!;
+      act(() => {
+        first.onopen?.();
+        first.onmessage?.({ data: JSON.stringify({ type: 'output', data: 'old prompt$ ' }) });
+      });
+      expect(view.result.current.isConnected).toBe(true);
+      expect(view.result.current.hasReceivedOutput).toBe(true);
+      expect(view.result.current.runtimeNotice).toBeNull();
+
+      // Backend closes PTY stream with `runtime_config_updated` after model/effort change.
+      act(() => {
+        first.readyState = 3;
+        first.onclose?.({ code: 1000, reason: RUNTIME_CONFIG_UPDATED_CLOSE_REASON });
+      });
+
+      expect(clearTerminalScreen).toHaveBeenCalled();
+      expect(view.result.current.isConnected).toBe(false);
+      expect(view.result.current.hasReceivedOutput).toBe(false);
+      expect(view.result.current.connectionError).toBeNull();
+      expect(view.result.current.runtimeNotice).toContain('配置已更新');
+
+      // Schedules automatic reconnect even though autoConnect=false.
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(FakeSocket.instances.length).toBe(2);
+
+      const second = FakeSocket.instances[1]!;
+      act(() => {
+        second.onopen?.();
+      });
+      expect(view.result.current.isConnected).toBe(true);
+      expect(view.result.current.runtimeNotice).toContain('重新连接');
+
+      // Notice auto-dismisses cleanly after 3.5s.
+      act(() => {
+        vi.advanceTimersByTime(3600);
+      });
+      expect(view.result.current.runtimeNotice).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 
 import type { AgentRecord } from '@/modules/agents';
 import { formatStructuredMentionPreview, type ResolveStructuredMentionContext } from '@/modules/group-chat/structuredMentions';
-import { useTasks } from '@/modules/tasks';
 import { getFreshAgentsSnapshot, subscribeAgentsSnapshot } from '@/shared/api';
 import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
 import { copyTextToClipboard } from '@/shared/utils';
@@ -16,18 +15,6 @@ export type ComposerReplyQuote = {
 };
 
 const DEFAULT_QUOTE_EXCERPT_MAX_LENGTH = 100;
-
-/** Safely reads `TasksContext` without throwing when a chat component is mounted standalone in tests. */
-export function useTasksSafe(): ReturnType<typeof useTasks> | null {
-  try {
-    // `useTasks()` unconditionally invokes `useContext(TasksContext)` before throwing if provider is absent,
-    // so hook call order is strictly preserved across renders.
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    return useTasks();
-  } catch {
-    return null;
-  }
-}
 
 /** Subscribes to the shared `/api/agents` snapshot without statically importing `@/modules/agents` runtime code. */
 export function usePublishedAgentsSnapshot(): readonly AgentRecord[] {

@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 
 import { PokemonAvatar } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { resolveTaskAgentDisplaySpec } from '@/modules/tasks/utils/taskAgentAvatars';
 import {
   BOARD_COLUMNS,
   PROJECT_BOARD_COLUMNS,
@@ -15,16 +16,17 @@ import {
   makeMemberCompositeKey,
   normalizeBoardTaskStatus,
   parseMemberCompositeKey,
-  resolvePokemonSpecById,
   type BoardTaskStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
+import { useMegaVariantMap, useShinyVariantMap } from '@/shared/megaVariantStore';
 import {
   COORDINATOR_TASK_ID,
   isLocalNode,
   isRemoteNode,
   normalizePeerId,
 } from '@/shared/nodeRouting';
+import { useProviderProbesVersion } from '@/shared/providerProbesStore';
 import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
@@ -98,6 +100,9 @@ export default function TaskFormModal({
   const [goal, setGoal] = useState('');
 
   const { selfPeerId, nodes, activeNodeId } = useNodes();
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  const probesVersion = useProviderProbesVersion();
   const targetProjectNodeId = normalizePeerId(nodeId ?? activeNodeId, selfPeerId);
   const platformByNodeId = useMemo(() => {
     const map = new Map<string, string | undefined>();
@@ -234,6 +239,7 @@ export default function TaskFormModal({
   );
 
   const pmSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    void probesVersion;
     const sorted = [...activeAgents].sort(compareGroupedAgents);
     const nameCounts = new Map<string, number>();
     for (const agent of sorted) {
@@ -258,7 +264,7 @@ export default function TaskFormModal({
               nodeId={agent.nodeId}
               sessionId={agent.sessionId}
               label={agent.name}
-              spec={resolvePokemonSpecById(agent.avatarPokemonId)}
+              spec={resolveTaskAgentDisplaySpec(agent, { megaVariantMap, shinyVariantMap, selfPeerId })}
               size="xs"
               boxClassName="h-4 w-4"
             />
@@ -272,7 +278,7 @@ export default function TaskFormModal({
         };
       }),
     ];
-  }, [activeAgents, nodeNameById, platformByNodeId]);
+  }, [activeAgents, megaVariantMap, nodeNameById, platformByNodeId, probesVersion, selfPeerId, shinyVariantMap]);
 
   const handleParentChange = (nextParentId: string) => {
     setParentId(nextParentId);
@@ -491,7 +497,7 @@ export default function TaskFormModal({
                             nodeId={agent.nodeId}
                             sessionId={agent.sessionId}
                             label={displayName}
-                            spec={resolvePokemonSpecById(agent.avatarPokemonId)}
+                            spec={resolveTaskAgentDisplaySpec(agent, { megaVariantMap, shinyVariantMap, selfPeerId })}
                             size="xs"
                             boxClassName="h-4 w-4"
                           />

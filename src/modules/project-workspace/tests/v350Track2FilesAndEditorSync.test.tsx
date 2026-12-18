@@ -292,7 +292,7 @@ describe('FRIDAY v3.5.0 Track 2 (Files rail, remote single-file watch, Files nav
 
   test('SidebarActivityRail mode helpers resolve files mode cleanly when expanded or collapsed', () => {
     expect(normalizeSidebarMode('files')).toBe('files');
-    expect(resolveSidebarSyncForDockPanel('files', true)).toEqual({ mode: 'files', closeRepoDrawer: true });
+    expect(resolveSidebarSyncForDockPanel('files', true)).toEqual({ mode: 'files' });
     expect(
       resolveActiveRailItem({ activeDockPanel: 'files', sidebarVisible: true, sidebarMode: 'files', hasGroupChat: true }),
     ).toBe('files');

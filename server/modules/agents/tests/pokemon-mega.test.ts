@@ -8,13 +8,18 @@ import sharp from 'sharp';
 
 import { POKEMON_CHINESE_NAMES } from '@shared/pokemonCatalog.js';
 import {
+  getBasePokemonIdForFormId,
   getPokemonMegaFormById,
   getPokemonMegaForms,
+  getPokemonShinyFormById,
   hasDualMegaForms,
+  hasPokemonShinyForm,
   isMaxReasoningTier,
   POKEMON_MEGA_FORMS,
+  POKEMON_SHINY_FORMS,
   resolveEffectiveAgentModelAndEffort,
   resolvePokemonMegaForm,
+  resolvePokemonShinyForm,
 } from '@shared/pokemonMega.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -379,5 +384,86 @@ describe('shared/pokemonMega — 50 Mega/Primal catalog, sprites & max-tier reso
       isMaxReasoningTier({ model: 'gemini-4-neon-xhigh', providerModels: aggregatedAgyModels }),
       true,
     );
+  });
+
+  it('supports universal official Shiny forms across all #1-#1025 species and all 50 Mega/Primal forms on disk', async () => {
+    // Shiny catalog stays cleanly separate from the 50 official Mega/Primal catalog entries.
+    assert.equal(POKEMON_MEGA_FORMS.length, 50);
+    assert.equal(hasPokemonShinyForm(384), true);
+    assert.equal(hasPokemonShinyForm(6), true);
+    assert.equal(hasPokemonShinyForm(151), true);
+    assert.equal(hasPokemonShinyForm(1025), true);
+    assert.equal(hasPokemonShinyForm(0), false);
+    assert.equal(hasPokemonShinyForm(1026), false);
+    assert.equal(hasPokemonShinyForm(null), false);
+
+    // Rayquaza curated black names
+    const shinyBase = resolvePokemonShinyForm(384, null);
+    const shinyMega = resolvePokemonShinyForm(384, 10079);
+    assert.ok(shinyBase);
+    assert.ok(shinyMega);
+    assert.equal(shinyBase.shinyId, 20384);
+    assert.equal(shinyBase.spriteFile, '384-shiny.png');
+    assert.equal(shinyBase.chineseName, '黑色烈空坐');
+    assert.equal(shinyMega.shinyId, 30079);
+    assert.equal(shinyMega.spriteFile, '10079-shiny.png');
+    assert.equal(shinyMega.chineseName, '黑色超级烈空坐');
+
+    // Universal base + Mega + Primal shiny resolution (Mew, Deoxys, Mega Gardevoir, Primal Groudon, Dual Charizard X/Y)
+    assert.equal(resolvePokemonShinyForm(151, null)?.shinyId, 20151);
+    assert.equal(resolvePokemonShinyForm(151, null)?.chineseName, '闪光梦幻');
+    assert.equal(resolvePokemonShinyForm(386, null)?.shinyId, 20386);
+    assert.equal(resolvePokemonShinyForm(386, null)?.chineseName, '闪光代欧奇希斯');
+    assert.equal(resolvePokemonShinyForm(282, 10051)?.shinyId, 30051);
+    assert.equal(resolvePokemonShinyForm(282, 10051)?.chineseName, '闪光超级沙奈朵');
+    assert.equal(resolvePokemonShinyForm(383, 10078)?.shinyId, 30078);
+    assert.equal(resolvePokemonShinyForm(383, 10078)?.chineseName, '闪光原始固拉多');
+    assert.equal(resolvePokemonShinyForm(6, 10034)?.shinyId, 30034);
+    assert.equal(resolvePokemonShinyForm(6, 10035)?.shinyId, 30035);
+    // Rejects mismatched (basePokemonId, megaFormId) pair
+    assert.equal(resolvePokemonShinyForm(151, 10079), null);
+
+    assert.deepEqual(getPokemonShinyFormById(20384), shinyBase);
+    assert.deepEqual(getPokemonShinyFormById(30079), shinyMega);
+    assert.equal(getPokemonShinyFormById(20151)?.basePokemonId, 151);
+    assert.equal(getPokemonShinyFormById(30051)?.basePokemonId, 282);
+    assert.equal(getPokemonShinyFormById(10079), null);
+    assert.equal(getBasePokemonIdForFormId(384), 384);
+    assert.equal(getBasePokemonIdForFormId(10079), 384);
+    assert.equal(getBasePokemonIdForFormId(20384), 384);
+    assert.equal(getBasePokemonIdForFormId(30079), 384);
+    assert.equal(getBasePokemonIdForFormId(20151), 151);
+    assert.equal(getBasePokemonIdForFormId(30051), 282);
+
+    const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    // Verify ALL 1,025 base shiny sprites exist with valid PNG header
+    for (let id = 1; id <= POKEMON_CHINESE_NAMES.length; id += 1) {
+      const shinyPath = path.join(POKEMON_AVATARS_DIR, `${id}-shiny.png`);
+      assert.equal(fs.existsSync(shinyPath), true, `missing base shiny sprite ${shinyPath}`);
+      const fd = fs.openSync(shinyPath, 'r');
+      try {
+        const header = Buffer.alloc(8);
+        fs.readSync(fd, header, 0, 8, 0);
+        assert.equal(header.equals(pngSignature), true, `${id}-shiny.png invalid PNG header`);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    // Verify ALL 50 Mega/Primal shiny sprites exist as square RGBA PNGs matching their normal Mega/Primal dimensions
+    for (const mega of POKEMON_MEGA_FORMS) {
+      const shinyPath = path.join(POKEMON_AVATARS_DIR, `${mega.formId}-shiny.png`);
+      const refPath = path.join(POKEMON_AVATARS_DIR, `${mega.formId}.png`);
+      assert.equal(fs.existsSync(shinyPath), true, `missing mega shiny sprite ${shinyPath}`);
+      const buf = fs.readFileSync(shinyPath);
+      assert.equal(buf.subarray(0, 8).equals(pngSignature), true, `${mega.formId}-shiny.png invalid PNG header`);
+      const [meta, refMeta] = await Promise.all([sharp(buf).metadata(), sharp(refPath).metadata()]);
+      assert.equal(meta.format, 'png');
+      assert.equal(meta.channels, 4, `${mega.formId}-shiny.png must be RGBA`);
+      assert.equal(meta.hasAlpha, true, `${mega.formId}-shiny.png must preserve alpha`);
+      assert.equal(meta.width, refMeta.width, `${mega.formId}-shiny.png width should match ${mega.formId}.png`);
+      assert.equal(meta.height, refMeta.height, `${mega.formId}-shiny.png height should match ${mega.formId}.png`);
+    }
+    assert.equal(POKEMON_SHINY_FORMS.length >= 2, true);
   });
 });

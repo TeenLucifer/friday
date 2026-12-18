@@ -1,8 +1,8 @@
 export {
   formatQuotedReplyPrefix,
   usePublishedAgentsSnapshot,
-  useTasksSafe,
 } from '@/modules/group-chat/chatContextMenuHelpers';
+export { useTasksSafe } from '@/modules/group-chat/useTasksSafe';
 export {
   buildAgentAvatarIndex,
   EMPTY_AGENT_AVATAR_INDEX,
@@ -188,7 +188,6 @@ export {
   type ResolveStructuredMentionContext,
 } from '@/modules/group-chat/structuredMentions';
 export { GroupChatToastContainer } from '@/modules/group-chat/GroupChatToastContainer';
-export { GroupChatToggleButton } from '@/modules/group-chat/GroupChatToggleButton';
 export {
   AGENT_POKEMON_POOL,
   FRIDAY_POKEMON,

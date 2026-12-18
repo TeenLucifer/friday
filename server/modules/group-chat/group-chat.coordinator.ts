@@ -26,7 +26,9 @@ import {
   DEFAULT_DELIVERY_INJECTION_MAX_WAIT_MS,
   DEFAULT_DELIVERY_INJECTION_POLL_MS,
   DEFAULT_DELIVERY_RETRY_DELAY_MS,
+  formatSanitizedWakeupFailureBody,
   type PendingDeliveryConfirmation,
+  type WakeupFailureCause,
 } from '@/modules/group-chat/delivery-confirmation.js';
 import type { GroupChatService } from '@/modules/group-chat/group-chat.service.js';
 import {
@@ -1403,6 +1405,31 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
       const dispatchRequestedAt = now();
       const dispatchAgentId = cleanAgentId || agentRecord?.id;
+      const displayAgentName =
+        agentRecord?.name?.trim()
+        || (taskId === OWNER_TASK_ID ? OWNER_DISPLAY_NAME : task?.title?.trim() || dispatchAgentId || taskId);
+      let wakeupFailureNotified = false;
+      let earlyInjectionAbortReason: 'exited' | 'timeout' | null = null;
+      let latestSessionIdForAlert: string | null = targetSessionId ?? null;
+      const emitSanitizedWakeupFailure = (
+        cause: WakeupFailureCause,
+        details?: { exitCode?: number | null; signal?: number | null; recentOutput?: string | null },
+      ): void => {
+        if (wakeupFailureNotified) return;
+        wakeupFailureNotified = true;
+        groupChatService.emitMemberErrorNotification?.({
+          channelId: selectedChannelId,
+          taskId,
+          taskTitle: task?.title ?? null,
+          agentId: dispatchAgentId ?? null,
+          sessionId: latestSessionIdForAlert,
+          provider: targetProvider,
+          senderName: displayAgentName,
+          title: `${displayAgentName} 唤醒失败`,
+          body: formatSanitizedWakeupFailureBody(cause, details),
+        });
+      };
+
       const result = dispatchPty({
         taskId,
         ...(dispatchAgentId ? { agentId: dispatchAgentId } : {}),
@@ -1412,7 +1439,18 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         cwd,
         prompt,
         onSessionBound: (boundId) => {
+          latestSessionIdForAlert = boundId.trim() || latestSessionIdForAlert;
           persistNewlyBoundSession(boundId, targetProvider);
+        },
+        onInjectionAborted: (reason) => {
+          if (reason === 'exited' || reason === 'timeout') {
+            earlyInjectionAbortReason = reason;
+            emitSanitizedWakeupFailure(reason === 'timeout' ? 'startup_timeout' : 'pty_exited');
+            if (activeDeliveryConfirmation) {
+              activeDeliveryConfirmation.errorNotified = true;
+              deliveryConfirmation.cancel(activeDeliveryConfirmation.confirmKey);
+            }
+          }
         },
       });
 
@@ -1491,26 +1529,37 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       }
 
       const effectiveDispatchedSessionId = result.sessionId || targetSessionId;
-      activeDeliveryConfirmation = deliveryConfirmation.schedule({
-        agentId: dispatchAgentId,
-        wakeKey,
-        taskId,
-        channelId: selectedChannelId,
-        provider: result.provider,
-        sessionId: effectiveDispatchedSessionId ?? null,
-        ptyKey: result.ptyKey,
-        cwd,
-        prompt,
-        dispatchStatus: result.status,
-        dispatchedAt: result.dispatchedAt ?? dispatchRequestedAt,
-        pendingInjection: result.pendingInjection,
-        baselineSortKey,
-        baselineAgyLastModifiedMs,
-        baselineClaudeStatusUpdatedAt,
-        onSessionBound: (boundId) => {
-          persistNewlyBoundSession(boundId, result.provider);
-        },
-      });
+      latestSessionIdForAlert = effectiveDispatchedSessionId ?? latestSessionIdForAlert;
+      if (!earlyInjectionAbortReason) {
+        activeDeliveryConfirmation = deliveryConfirmation.schedule({
+          agentId: dispatchAgentId,
+          wakeKey,
+          taskId,
+          channelId: selectedChannelId,
+          provider: result.provider,
+          sessionId: effectiveDispatchedSessionId ?? null,
+          ptyKey: result.ptyKey,
+          cwd,
+          prompt,
+          dispatchStatus: result.status,
+          dispatchedAt: result.dispatchedAt ?? dispatchRequestedAt,
+          pendingInjection: result.pendingInjection,
+          baselineSortKey,
+          baselineAgyLastModifiedMs,
+          baselineClaudeStatusUpdatedAt,
+          onSessionBound: (boundId) => {
+            latestSessionIdForAlert = boundId.trim() || latestSessionIdForAlert;
+            persistNewlyBoundSession(boundId, result.provider);
+          },
+          onWakeupFailed: (failure) => {
+            emitSanitizedWakeupFailure(failure.cause, {
+              exitCode: failure.exitCode,
+              signal: failure.signal,
+              recentOutput: failure.recentOutput,
+            });
+          },
+        });
+      }
       wakeupFailureBackoff.delete(wakeKey);
       return {
         status: 'dispatched',

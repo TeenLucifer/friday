@@ -122,7 +122,6 @@ vi.mock('@/shared/api', async (importOriginal) => {
 const {
   AgentCreateModal,
   AgentsProvider,
-  SidebarAgentsPanel,
   TeamBoard,
   useAgents,
 } = await import('@/modules/agents');
@@ -360,7 +359,7 @@ test('AgentCreateModal filters offline host nodes, lists all online node project
   assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');
 });
 
-test('SidebarAgentsPanel and TeamBoard display 0-member online nodes with 暂无成员, reset TeamBoard deptFilter on disconnect, and resolve per-node repos on terminal open', async () => {
+test('TeamBoard displays 0-member online nodes with 暂无成员, keeps offline node read-only, and resolves per-node repos on terminal open', async () => {
   // Make node-linux ONLINE with 0 agents.
   mockNodesState = [
     { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
@@ -386,13 +385,11 @@ test('SidebarAgentsPanel and TeamBoard display 0-member online nodes with 暂无
 
   const { rerender } = render(
     <AgentsProvider>
-      <SidebarAgentsPanel />
       <TeamBoard />
     </AgentsProvider>,
   );
 
-  await screen.findByTestId('agents-dept-node-linux');
-  assert.equal(screen.getByTestId('agents-dept-empty-node-linux').textContent, '暂无成员');
+  await screen.findByTestId('team-dept-empty-node-linux');
   assert.equal(screen.getByTestId('team-dept-empty-node-linux').textContent, '暂无成员');
 
   // Clicking terminal on Win agent uses the remote personal directory even when launchCwd still names a repo.
@@ -401,7 +398,7 @@ test('SidebarAgentsPanel and TeamBoard display 0-member online nodes with 暂无
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'D:/workbench/agents/win-1');
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[3], 'node-win');
 
-  // Filter TeamBoard to node-win, then take node-win offline -> deptFilter resets to 'all' and local dept reappears.
+  // Filter TeamBoard to node-win, then take node-win offline -> local-first keeps offline node read-only.
   fireEvent.click(screen.getByTestId('team-filter-dept-node-win'));
   assert.equal(screen.queryByTestId('team-dept-section-local'), null);
   assert.ok(screen.getByTestId('team-dept-section-node-win'));
@@ -413,7 +410,6 @@ test('SidebarAgentsPanel and TeamBoard display 0-member online nodes with 暂无
   ];
   rerender(
     <AgentsProvider>
-      <SidebarAgentsPanel />
       <TeamBoard />
     </AgentsProvider>,
   );

@@ -100,8 +100,11 @@ vi.mock('@/modules/agents/AgentEditModal', () => ({
   },
 }));
 
-const { default: SidebarAgentsPanel } = await import('@/modules/agents/SidebarAgentsPanel');
 const { default: TeamBoard } = await import('@/modules/agents/TeamBoard');
+const {
+  FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT,
+  __resetFilesWorkspaceNavForTests,
+} = await import('@/shared/filesWorkspaceNav');
 
 function makeAgent(overrides: Partial<AgentRecord> & Pick<AgentRecord, 'id' | 'name' | 'isCoordinator'>): AgentRecord {
   return {
@@ -131,6 +134,7 @@ beforeEach(() => {
   mockDeleteAgent.mockReset().mockResolvedValue(undefined);
   mockRefreshAgents.mockReset().mockResolvedValue([]);
   mockStartDmChannel.mockReset().mockResolvedValue(null);
+  __resetFilesWorkspaceNavForTests();
   mockOpenRepoDrawer.mockReset();
   mockOpenTaskSession.mockReset();
   mockLaunchTaskTerminal.mockReset();
@@ -252,87 +256,35 @@ test('buildAgentContextMenuItems enforces coordinator archive+delete lock, non-r
   assert.equal(onViewAgent.mock.calls.length, 1);
 });
 
-test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step confirm reset/archive/delete, coordinator guard, and archived restore', async () => {
-  render(<SidebarAgentsPanel />);
+test('TeamBoard right-click menu works on active & archived cards, respects Shift+Right-Click escape hatch, reveals workspace dir in Files, and confirms archive', async () => {
+  const revealed: Array<{ name: string; path: string; nodeId?: string }> = [];
+  const onReveal = (event: Event) => {
+    const detail = (event as CustomEvent<{ name: string; path: string; nodeId?: string }>).detail;
+    if (detail) revealed.push(detail);
+  };
+  window.addEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, onReveal);
+  try {
+    render(<TeamBoard />);
 
-  // 1. Right-click active Win agent -> open workspace forwards `nodeId: 'node-win'`.
-  const winRow = screen.getByTestId('agent-row-win-eng-4');
-  fireEvent.contextMenu(winRow, { clientX: 120, clientY: 160 });
-  const menu = screen.getByTestId('sidebar-agent-context-menu');
-  assert.ok(within(menu).getByText('打开终端'));
-  assert.ok(within(menu).getByText('发起私聊'));
-  assert.ok(within(menu).getByText('编辑员工信息'));
-  assert.ok(within(menu).getByText('查看员工工作目录'));
-  assert.ok(within(menu).getByText('重置会话（新开对话）'));
-  assert.ok(within(menu).getByText('归档员工'));
-  assert.ok(within(menu).getByText('删除员工'));
+    // Shift+Right-Click leaves native browser menu unintercepted (custom menu does NOT open).
+    const winCard = screen.getByTestId('team-agent-card-win-eng-4');
+    fireEvent.contextMenu(winCard, { clientX: 200, clientY: 180, shiftKey: true });
+    assert.equal(screen.queryByTestId('team-agent-context-menu'), null);
 
-  fireEvent.click(within(menu).getByText('查看员工工作目录'));
-  assert.equal(mockOpenRepoDrawer.mock.calls.length, 1);
-  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.nodeId, 'node-win');
-  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, 'D:/workbench/agents/win-eng-4');
+    // Right-click active Win card -> "查看员工工作目录" reveals the directory in SidebarFilesPanel.
+    fireEvent.contextMenu(winCard, { clientX: 200, clientY: 180 });
+    fireEvent.click(within(screen.getByTestId('team-agent-context-menu')).getByText('查看员工工作目录'));
+    assert.equal(revealed.length, 1);
+    assert.equal(revealed[0]?.nodeId, 'node-win');
+    assert.equal(revealed[0]?.path, 'D:/workbench/agents/win-eng-4');
 
-  // 2. Right-click Win agent -> Reset session requires 2-step confirmation and forwards `node-win`.
-  fireEvent.contextMenu(winRow, { clientX: 120, clientY: 160 });
-  fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('重置会话（新开对话）'));
-  const resetModal = screen.getByTestId('agent-context-confirm-modal');
-  assert.ok(resetModal.querySelector('[data-confirm-kind="reset-session"]'));
-  assert.equal(mockResetAgentSession.mock.calls.length, 0);
-  fireEvent.click(screen.getByTestId('agent-context-confirm-modal-confirm'));
-  await waitFor(() => {
-    assert.equal(mockResetAgentSession.mock.calls.length, 1);
-  });
-  assert.deepEqual(mockResetAgentSession.mock.calls[0], ['win-eng-4', 'node-win']);
-
-  // 3. Right-click Win agent -> Edit opens AgentEditModal directly.
-  fireEvent.contextMenu(winRow, { clientX: 120, clientY: 160 });
-  fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('编辑员工信息'));
-  const editModal = screen.getByTestId('mock-agent-edit-modal');
-  assert.equal(editModal.getAttribute('data-agent-id'), 'win-eng-4');
-  assert.equal(editModal.getAttribute('data-node-id'), 'node-win');
-  fireEvent.click(within(editModal).getByText('关闭'));
-
-  // 4. Right-click Coordinator (`总控`) -> delete item is disabled.
-  fireEvent.contextMenu(screen.getByTestId('agent-row-friday-high'), { clientX: 100, clientY: 100 });
-  const coordMenu = screen.getByTestId('sidebar-agent-context-menu');
-  const deleteCoordBtn = within(coordMenu).getByRole('menuitem', { name: /删除员工/ });
-  assert.equal(deleteCoordBtn.hasAttribute('disabled'), true);
-  fireEvent.keyDown(document, { key: 'Escape' });
-
-  // 5. Expand Win node's archived agents and right-click archived Win agent -> Restore & Delete with 2-step confirm.
-  fireEvent.click(screen.getByTestId('agents-node-archived-toggle-node-win'));
-  const archivedRow = screen.getByTestId('agent-archived-row-archived-eng');
-  fireEvent.contextMenu(archivedRow, { clientX: 140, clientY: 200 });
-  const archivedMenu = screen.getByTestId('sidebar-agent-context-menu');
-  assert.equal(within(archivedMenu).queryByText('打开终端'), null);
-  fireEvent.click(within(archivedMenu).getByText('恢复员工'));
-  await waitFor(() => {
-    assert.equal(mockUpdateAgent.mock.calls.length, 1);
-  });
-  assert.deepEqual(mockUpdateAgent.mock.calls[0], ['archived-eng', { status: 'active' }, 'node-win']);
-
-  // Delete archived Win agent with 2-step confirm.
-  fireEvent.contextMenu(archivedRow, { clientX: 140, clientY: 200 });
-  fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('删除员工'));
-  fireEvent.click(screen.getByTestId('agent-context-confirm-modal-confirm'));
-  await waitFor(() => {
-    assert.equal(mockDeleteAgent.mock.calls.length, 1);
-  });
-  assert.deepEqual(mockDeleteAgent.mock.calls[0], ['archived-eng', 'node-win']);
-});
-
-test('TeamBoard right-click menu works on active & archived cards, respects Shift+Right-Click escape hatch, and confirms archive', async () => {
-  render(<TeamBoard />);
-
-  // Shift+Right-Click leaves native browser menu unintercepted (custom menu does NOT open).
-  const winCard = screen.getByTestId('team-agent-card-win-eng-4');
-  fireEvent.contextMenu(winCard, { clientX: 200, clientY: 180, shiftKey: true });
-  assert.equal(screen.queryByTestId('team-agent-context-menu'), null);
-
-  // Normal right-click opens TeamBoard context menu; confirm archive calls updateAgent with `node-win`.
-  fireEvent.contextMenu(winCard, { clientX: 200, clientY: 180 });
-  const menu = screen.getByTestId('team-agent-context-menu');
-  fireEvent.click(within(menu).getByText('归档员工'));
+    // Normal right-click opens TeamBoard context menu; confirm archive calls updateAgent with `node-win`.
+    fireEvent.contextMenu(winCard, { clientX: 200, clientY: 180 });
+    const menu = screen.getByTestId('team-agent-context-menu');
+    fireEvent.click(within(menu).getByText('归档员工'));
+  } finally {
+    window.removeEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, onReveal);
+  }
   const archiveModal = screen.getByTestId('agent-context-confirm-modal');
   assert.ok(archiveModal.querySelector('[data-confirm-kind="archive"]'));
   assert.equal(mockUpdateAgent.mock.calls.length, 0);

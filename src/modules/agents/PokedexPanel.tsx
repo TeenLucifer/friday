@@ -1,7 +1,18 @@
 import { useMemo, useState } from 'react';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
+import {
+  getPokemonMegaForms,
+  hasPokemonShinyForm,
+  resolvePokemonShinyForm,
+  type PokemonMegaForm,
+} from '@shared/pokemonMega';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
+import {
+  HERO_MEGA_THEME_STYLES,
+  resolveHeroCardMegaTheme,
+  type HeroCardMegaTheme,
+} from '@/modules/agents/components/heroMegaTheme';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import type { AgentRecord } from '@/modules/agents/types';
 import {
@@ -28,6 +39,43 @@ type PokedexEntry = {
 };
 
 type PokedexFilterMode = 'all' | 'collected';
+
+function formatPokemonEnglishTitleCase(raw: string): string {
+  return raw.toLowerCase().replace(/(^|[\s-])[a-z]/g, (match) => match.toUpperCase());
+}
+
+function getMegaFormToggleLabel(form: PokemonMegaForm): string {
+  if (form.kind === 'primal') return '原始回归';
+  if (form.variant === 'x') return 'Mega X';
+  if (form.variant === 'y') return 'Mega Y';
+  return 'Mega';
+}
+
+function getMegaFormOptionTestId(form: PokemonMegaForm): string {
+  if (form.kind === 'primal') return 'pokedex-form-option-primal';
+  if (form.variant === 'x') return 'pokedex-form-option-mega-x';
+  if (form.variant === 'y') return 'pokedex-form-option-mega-y';
+  return 'pokedex-form-option-mega';
+}
+
+function getMegaFormActiveButtonClass(form: PokemonMegaForm): string {
+  if (form.kind === 'primal') {
+    return form.formId === 10077 ? 'bg-cyan-600 text-white' : 'bg-amber-600 text-white';
+  }
+  return form.variant === 'y' ? 'bg-rose-500 text-white' : 'bg-sky-600 text-white';
+}
+
+const DETAIL_PANEL_ACCENT_RING: Record<HeroCardMegaTheme, string> = {
+  normal: '',
+  'mega-x': 'ring-1 ring-sky-400/60 dark:ring-sky-400/50',
+  'mega-y': 'ring-1 ring-rose-400/60 dark:ring-rose-400/50',
+  'primal-groudon': 'ring-1 ring-amber-500/65 dark:ring-amber-400/55',
+  'primal-kyogre': 'ring-1 ring-cyan-400/65 dark:ring-cyan-400/55',
+  'shiny-obsidian': 'ring-1 ring-amber-500/65 dark:ring-amber-400/60',
+  'mega-shiny-obsidian': 'ring-1 ring-amber-400/80 dark:ring-amber-300/70',
+  'shiny-starlight': 'ring-1 ring-amber-400/65 dark:ring-amber-300/55',
+  'mega-shiny-starlight': 'ring-1 ring-fuchsia-400/65 dark:ring-amber-300/65',
+};
 
 let cachedPokedexEntries: readonly PokedexEntry[] | null = null;
 let cachedEntryById: ReadonlyMap<number, PokedexEntry> | null = null;
@@ -167,6 +215,9 @@ export default function PokedexPanel() {
   const [query, setQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedMegaFormId, setSelectedMegaFormId] = useState<number | null>(null);
+  const [gridShinyPreview, setGridShinyPreview] = useState(false);
+  const [detailShiny, setDetailShiny] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const collectedIds = useMemo(() => {
@@ -207,6 +258,7 @@ export default function PokedexPanel() {
       }
       const dexMeta = getPokemonDexMeta(entry.id);
       const easterEggTitle = getPokemonEasterEggTitle(entry.id);
+      const megaForms = getPokemonMegaForms(entry.id);
       const score = scoreAnyFuzzyField(
         [
           entry.zhName,
@@ -219,6 +271,7 @@ export default function PokedexPanel() {
           dexMeta?.genus,
           ...(dexMeta?.types ?? []),
           ...(dexMeta?.abilities ?? []),
+          ...megaForms.flatMap((form) => [form.chineseName, form.englishName]),
         ],
         trimmed,
       );
@@ -238,6 +291,78 @@ export default function PokedexPanel() {
   const selectedEasterEggTitle = selectedEntry ? getPokemonEasterEggTitle(selectedEntry.id) : null;
   const selectedChain = selectedEntry ? formatPokedexEvolutionChain(selectedEntry.id) : '';
   const selectedEvolutions = selectedEntry ? (POKEMON_EVOLUTIONS[selectedEntry.id] ?? []) : [];
+  const selectedMegaForms = selectedEntry ? getPokemonMegaForms(selectedEntry.id) : [];
+  const activeMegaForm =
+    selectedMegaFormId !== null
+      ? (selectedMegaForms.find((form) => form.formId === selectedMegaFormId) ?? null)
+      : null;
+  const selectedSupportsShiny = selectedEntry ? hasPokemonShinyForm(selectedEntry.id) : false;
+  const activeShinyForm =
+    selectedEntry && detailShiny && selectedSupportsShiny
+      ? resolvePokemonShinyForm(selectedEntry.id, activeMegaForm?.formId ?? null)
+      : null;
+  const isDetailShiny = Boolean(activeShinyForm);
+  const detailTheme = resolveHeroCardMegaTheme(
+    activeMegaForm,
+    isDetailShiny,
+    selectedEntry?.id ?? null,
+  );
+  const detailThemeStyles = HERO_MEGA_THEME_STYLES[detailTheme];
+  const detailSpriteSrc = activeShinyForm
+    ? `/avatars/pokemon/${activeShinyForm.spriteFile}`
+    : activeMegaForm
+      ? `/avatars/pokemon/${activeMegaForm.formId}.png`
+      : (selectedEntry?.src ?? '');
+  const detailZhName = activeShinyForm
+    ? activeShinyForm.chineseName
+    : activeMegaForm
+      ? activeMegaForm.chineseName
+      : (selectedEntry?.zhName ?? '');
+  const detailEnName = selectedEntry
+    ? activeMegaForm
+      ? isDetailShiny
+        ? `Shiny ${activeMegaForm.englishName}`
+        : activeMegaForm.englishName
+      : isDetailShiny
+        ? `Shiny ${formatPokemonEnglishTitleCase(selectedEntry.enName)}`
+        : formatPokemonEnglishTitleCase(selectedEntry.enName)
+    : '';
+  const detailTypes =
+    activeMegaForm && activeMegaForm.types.length > 0
+      ? activeMegaForm.types
+      : (selectedDexMeta?.types ?? []);
+  const detailAbilities =
+    activeMegaForm && activeMegaForm.ability.trim()
+      ? [activeMegaForm.ability.trim()]
+      : (selectedDexMeta?.abilities ?? []);
+  const detailShinyToggleLabel = selectedEntry?.id === 384 ? '黑色' : '闪光';
+  const detailFormBadgeLabel = activeMegaForm
+    ? activeMegaForm.kind === 'primal'
+      ? isDetailShiny
+        ? '原始回归 ★'
+        : '原始回归'
+      : activeMegaForm.variant === 'x'
+        ? isDetailShiny
+          ? 'MEGA X ★'
+          : 'MEGA X'
+        : activeMegaForm.variant === 'y'
+          ? isDetailShiny
+            ? 'MEGA Y ★'
+            : 'MEGA Y'
+          : isDetailShiny
+            ? 'MEGA ★'
+            : 'MEGA'
+    : isDetailShiny
+      ? selectedEntry?.id === 384
+        ? '黑色 ★'
+        : '闪光 ★'
+      : null;
+  const detailFormBadgeClassName =
+    isDetailShiny && activeMegaForm
+      ? 'font-pixel inline-flex shrink-0 items-center bg-gradient-to-r from-amber-400 via-yellow-300 to-rose-500 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-zinc-950 shadow-sm [clip-path:var(--gba-cut-sm)]'
+      : isDetailShiny
+        ? 'font-pixel inline-flex shrink-0 items-center bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-amber-200 ring-1 ring-amber-400/55 shadow-sm [clip-path:var(--gba-cut-sm)]'
+        : 'font-pixel inline-flex shrink-0 items-center bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none tracking-wider text-white shadow-sm [clip-path:var(--gba-cut-sm)]';
   const previewAgent: AgentRecord | null =
     selectedEntry && selectedEvolutions.length > 0
       ? {
@@ -264,13 +389,13 @@ export default function PokedexPanel() {
       >
         {/* Single-row 66px top toolbar aligned with 062-dex-dark.png */}
         <header className="flex h-[66px] shrink-0 items-center justify-between gap-4 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px]">
-          <h1 className="text-[18px] font-semibold tracking-tight text-foreground">精灵图鉴</h1>
+          <h1 className="shrink-0 text-[18px] font-semibold tracking-tight text-foreground">精灵图鉴</h1>
 
-          <div className="flex items-center gap-5">
+          <div className="flex min-w-0 items-center gap-3 sm:gap-5">
             <div
               role="tablist"
               aria-label="图鉴筛选"
-              className="inline-flex h-[66px] shrink-0 items-center gap-[26px]"
+              className="inline-flex h-[66px] shrink-0 items-center gap-4 sm:gap-[26px]"
             >
               <button
                 type="button"
@@ -308,7 +433,38 @@ export default function PokedexPanel() {
               </button>
             </div>
 
-            <div className="relative w-52 sm:w-[244px]">
+            <button
+              type="button"
+              data-testid="pokedex-grid-shiny-toggle"
+              aria-pressed={gridShinyPreview}
+              title={
+                gridShinyPreview
+                  ? '当前正在浏览全图鉴闪光形态，点击切回通常形态'
+                  : '一键切换全图鉴网格为闪光形态预览'
+              }
+              onClick={() => {
+                const next = !gridShinyPreview;
+                setGridShinyPreview(next);
+                setDetailShiny(next);
+              }}
+              className={`inline-flex h-9 shrink-0 items-center gap-1 px-3 text-[13px] transition-colors ${
+                gridShinyPreview
+                  ? 'friday-gba-card bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 font-semibold text-amber-200 shadow-sm ring-1 ring-amber-400/70'
+                  : 'friday-gba-btn-secondary font-medium text-foreground/80 hover:text-foreground'
+              }`}
+            >
+              <span>闪光</span>
+              <span
+                aria-hidden="true"
+                className={`text-[12px] leading-none ${
+                  gridShinyPreview ? 'text-amber-300' : 'text-amber-600 dark:text-amber-400'
+                }`}
+              >
+                ★
+              </span>
+            </button>
+
+            <div className="relative w-44 sm:w-[244px]">
               <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <input
                 type="text"
@@ -341,22 +497,31 @@ export default function PokedexPanel() {
               <>
                 <div
                   data-testid="pokedex-grid"
+                  data-shiny-preview={gridShinyPreview ? 'true' : 'false'}
                   className="grid grid-cols-3 gap-[11px] sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8"
                 >
                   {visibleEntries.map((entry) => {
                     const isCollected = collectedIds.has(entry.id);
                     const isSelected = selectedId === entry.id;
+                    const tileSpriteSrc = gridShinyPreview
+                      ? `/avatars/pokemon/${entry.id}-shiny.png`
+                      : entry.src;
                     return (
                       <button
                         key={entry.id}
                         type="button"
                         data-testid={`pokedex-entry-${entry.id}`}
                         data-collected={isCollected ? 'true' : 'false'}
+                        data-shiny-preview={gridShinyPreview ? 'true' : 'false'}
                         data-selected={isSelected ? 'true' : undefined}
                         aria-pressed={isSelected}
                         onClick={() => {
-                          setSelectedId(entry.id);
-                          setPreviewOpen(false);
+                          if (entry.id !== selectedId) {
+                            setSelectedId(entry.id);
+                            setSelectedMegaFormId(null);
+                            setDetailShiny(gridShinyPreview);
+                            setPreviewOpen(false);
+                          }
                         }}
                         className={`friday-gba-card flex min-h-[130px] flex-col items-center justify-center gap-1.5 px-2.5 py-3 text-center transition-colors ${
                           isSelected
@@ -370,15 +535,19 @@ export default function PokedexPanel() {
                           NO.{entry.paddedId}
                         </span>
                         <img
-                          src={entry.src}
+                          src={tileSpriteSrc}
                           alt={entry.zhName}
                           loading="lazy"
                           decoding="async"
                           style={{ imageRendering: 'pixelated' }}
                           className={`h-[60px] w-[60px] select-none object-contain [image-rendering:pixelated] ${
-                            isCollected
-                              ? 'drop-shadow-[0_1px_2px_rgba(0,0,0,0.22)]'
-                              : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
+                            gridShinyPreview
+                              ? isCollected
+                                ? 'drop-shadow-[0_1px_3px_rgba(251,191,36,0.45)]'
+                                : 'opacity-85 drop-shadow-[0_1px_2px_rgba(251,191,36,0.28)]'
+                              : isCollected
+                                ? 'drop-shadow-[0_1px_2px_rgba(0,0,0,0.22)]'
+                                : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
                           }`}
                         />
                         <span
@@ -410,34 +579,84 @@ export default function PokedexPanel() {
           </div>
         </div>
 
-        {/* Selected Entry Summary Card pinned outside scroll container (~1240×120px) */}
+        {/* Selected Entry Summary Card pinned outside scroll container with full-form + shiny GBA stage */}
         {selectedEntry && (
           <div className="shrink-0 px-6 pb-5 pt-3">
             <div className="mx-auto w-full max-w-[1240px]">
               <div
                 data-testid="pokedex-detail-panel"
-                className="friday-gba-card friday-gba-step-enter flex min-h-[120px] items-center gap-5 px-[22px] py-[18px]"
+                data-mega-theme={detailTheme}
+                data-mega-active={activeMegaForm ? 'true' : 'false'}
+                data-shiny-active={isDetailShiny ? 'true' : 'false'}
+                className={`friday-gba-card friday-gba-step-enter flex flex-col gap-4 px-5 py-4 transition-shadow sm:flex-row sm:items-center sm:gap-5 sm:px-[22px] sm:py-[18px] ${DETAIL_PANEL_ACCENT_RING[detailTheme]}`}
               >
-                <img
-                  src={selectedEntry.src}
-                  alt={selectedEntry.zhName}
-                  style={{ imageRendering: 'pixelated' }}
-                  className={`h-[66px] w-[66px] shrink-0 select-none object-contain [image-rendering:pixelated] ${
-                    selectedCollected
-                      ? 'drop-shadow-[0_2px_3px_rgba(0,0,0,0.25)]'
-                      : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
-                  }`}
-                />
+                {/* Themed GBA Scanline Form Preview Stage */}
+                <div
+                  className={`h-[116px] w-[116px] shrink-0 p-[2px] transition-colors [clip-path:var(--gba-cut-sm)] sm:h-[124px] sm:w-[124px] ${detailThemeStyles.outerShell}`}
+                >
+                  <div
+                    data-testid="pokedex-detail-stage"
+                    data-mega-theme={detailTheme}
+                    data-shiny-active={isDetailShiny ? 'true' : 'false'}
+                    className={`relative isolate flex h-full w-full items-center justify-center overflow-hidden [clip-path:var(--gba-cut-sm)] ${detailThemeStyles.stage}`}
+                    style={{
+                      backgroundImage:
+                        'repeating-linear-gradient(0deg, transparent 0px, transparent 3px, var(--hero-scan) 3px, var(--hero-scan) 5px), radial-gradient(ellipse at 50% 60%, var(--hero-s1) 25%, var(--hero-s2) 100%)',
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute -bottom-[36px] left-1/2 h-[56px] w-[170px] -translate-x-1/2 rounded-[50%] border-2 ${detailThemeStyles.platform}`}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-[8px] left-1/2 h-[10px] w-[72px] -translate-x-1/2 rounded-[50%] bg-[#152d53]/20 dark:bg-[#091224]/45"
+                    />
+                    <img
+                      data-testid="pokedex-detail-sprite"
+                      src={detailSpriteSrc}
+                      alt={detailZhName}
+                      draggable={false}
+                      style={{ imageRendering: 'pixelated' }}
+                      className={`relative z-[1] h-[90px] w-[90px] select-none object-contain [image-rendering:pixelated] sm:h-[96px] sm:w-[96px] ${
+                        isDetailShiny && activeMegaForm
+                          ? '[filter:drop-shadow(0_0_10px_rgba(251,191,36,0.52))_drop-shadow(0_3px_0_rgba(0,0,0,0.45))]'
+                          : isDetailShiny
+                            ? '[filter:drop-shadow(0_0_8px_rgba(251,191,36,0.38))_drop-shadow(0_3px_0_rgba(0,0,0,0.38))]'
+                            : 'drop-shadow-[0_3px_0_rgba(20,36,67,0.2)]'
+                      }`}
+                    />
+                  </div>
+                </div>
 
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  {/* First layer: NO + Name + C14 Easter-egg Gold Title + Collected + Types */}
+                <div className="min-w-0 flex-1 space-y-2">
+                  {/* First layer: NO + Form Name (zh/en) + Mega/Shiny Badge + Easter-egg Gold Title + Collected + Types + Genus + Abilities */}
                   <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
                     <span className="font-pixel text-[13px] text-muted-foreground">
                       NO.{selectedEntry.paddedId}
                     </span>
-                    <span className="text-[16px] font-semibold text-foreground">
-                      {selectedEntry.zhName}
+                    <span
+                      data-testid="pokedex-detail-name"
+                      className="text-[16px] font-semibold text-foreground"
+                    >
+                      {detailZhName}
                     </span>
+                    {detailEnName && (
+                      <span
+                        data-testid="pokedex-detail-en-name"
+                        className="text-[12px] font-medium text-muted-foreground"
+                      >
+                        {detailEnName}
+                      </span>
+                    )}
+                    {detailFormBadgeLabel && (
+                      <span
+                        data-testid="pokedex-detail-form-badge"
+                        className={detailFormBadgeClassName}
+                      >
+                        {detailFormBadgeLabel}
+                      </span>
+                    )}
                     {selectedEasterEggTitle && (
                       <span
                         data-testid="pokedex-detail-easter-egg"
@@ -451,12 +670,12 @@ export default function PokedexPanel() {
                         已收录
                       </span>
                     )}
-                    {selectedDexMeta && selectedDexMeta.types.length > 0 && (
+                    {detailTypes.length > 0 && (
                       <span
                         data-testid="pokedex-detail-types"
                         className="inline-flex items-center gap-1"
                       >
-                        {selectedDexMeta.types.map((type) => (
+                        {detailTypes.map((type) => (
                           <PokemonTypeBadge key={type} type={type} />
                         ))}
                       </span>
@@ -469,15 +688,110 @@ export default function PokedexPanel() {
                         {selectedDexMeta.genus}
                       </span>
                     )}
-                    {selectedDexMeta && selectedDexMeta.abilities.length > 0 && (
+                    {detailAbilities.length > 0 && (
                       <span
                         data-testid="pokedex-detail-abilities"
                         className="text-[13px] text-muted-foreground"
                       >
-                        特性：{selectedDexMeta.abilities.join(' / ')}
+                        特性：{detailAbilities.join(' / ')}
                       </span>
                     )}
                   </div>
+
+                  {/* Form & Shiny Switcher Controls */}
+                  {(selectedMegaForms.length > 0 || selectedSupportsShiny) && (
+                    <div
+                      data-testid="pokedex-detail-form-controls"
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      {selectedMegaForms.length > 0 && (
+                        <div
+                          role="group"
+                          aria-label="切换宝可梦形态"
+                          data-testid="pokedex-form-toggle"
+                          className="friday-gba-card inline-flex shrink-0 items-center gap-0.5 bg-[var(--surface-rail)] p-0.5 dark:bg-[var(--surface-sidebar)]"
+                        >
+                          <button
+                            type="button"
+                            data-testid="pokedex-form-option-normal"
+                            aria-pressed={activeMegaForm === null}
+                            onClick={() => setSelectedMegaFormId(null)}
+                            className={`inline-flex h-6 items-center justify-center px-2 text-[11px] font-bold leading-none transition-colors ${
+                              activeMegaForm === null
+                                ? 'bg-zinc-800 text-white dark:bg-zinc-200 dark:text-zinc-950'
+                                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                            }`}
+                          >
+                            普通
+                          </button>
+                          {selectedMegaForms.map((form) => {
+                            const active = activeMegaForm?.formId === form.formId;
+                            return (
+                              <button
+                                key={form.formId}
+                                type="button"
+                                data-testid={getMegaFormOptionTestId(form)}
+                                data-form-id={form.formId}
+                                aria-pressed={active}
+                                onClick={() => setSelectedMegaFormId(form.formId)}
+                                className={`inline-flex h-6 items-center justify-center px-2 text-[11px] font-bold leading-none transition-colors ${
+                                  active
+                                    ? getMegaFormActiveButtonClass(form)
+                                    : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                                }`}
+                              >
+                                {getMegaFormToggleLabel(form)}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {selectedSupportsShiny && (
+                        <div
+                          role="group"
+                          aria-label="切换闪光形态"
+                          data-testid="pokedex-shiny-toggle"
+                          className="friday-gba-card inline-flex shrink-0 items-center gap-0.5 bg-[var(--surface-rail)] p-0.5 dark:bg-[var(--surface-sidebar)]"
+                        >
+                          <button
+                            type="button"
+                            data-testid="pokedex-shiny-option-normal"
+                            aria-pressed={!isDetailShiny}
+                            onClick={() => setDetailShiny(false)}
+                            className={`inline-flex h-6 min-w-[38px] items-center justify-center px-2 text-[11px] font-bold leading-none transition-colors ${
+                              !isDetailShiny
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                            }`}
+                          >
+                            通常
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="pokedex-shiny-option-shiny"
+                            aria-pressed={isDetailShiny}
+                            onClick={() => setDetailShiny(true)}
+                            className={`inline-flex h-6 min-w-[46px] items-center justify-center gap-0.5 px-2 text-[11px] font-bold leading-none transition-colors ${
+                              isDetailShiny
+                                ? 'bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 text-amber-200'
+                                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                            }`}
+                          >
+                            <span>{detailShinyToggleLabel}</span>
+                            <span
+                              aria-hidden="true"
+                              className={`text-[10px] ${
+                                isDetailShiny ? 'text-amber-300' : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              ★
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Second layer: flavor description + evolution chain */}
                   {selectedDexMeta?.flavorText && (
@@ -498,7 +812,7 @@ export default function PokedexPanel() {
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2.5">
+                <div className="flex shrink-0 items-center gap-2.5 self-end sm:self-center">
                   {selectedEvolutions.length > 0 && (
                     <button
                       type="button"
@@ -515,6 +829,8 @@ export default function PokedexPanel() {
                     onClick={() => {
                       setPreviewOpen(false);
                       setSelectedId(null);
+                      setSelectedMegaFormId(null);
+                      setDetailShiny(gridShinyPreview);
                     }}
                     className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                   >
@@ -531,6 +847,7 @@ export default function PokedexPanel() {
         <PokemonEvolutionModal
           open
           previewOnly
+          isShiny={isDetailShiny}
           agent={previewAgent}
           evolutions={selectedEvolutions}
           onClose={() => setPreviewOpen(false)}

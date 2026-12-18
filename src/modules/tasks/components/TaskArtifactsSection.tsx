@@ -3,7 +3,7 @@ import { FileText, FolderGit2 } from 'lucide-react';
 
 import type {
   RepoGitSummary,
-  TaskRepoDrawerTarget,
+  TaskDirectoryTarget,
   TaskWorkspaceActions,
 } from '@/modules/tasks/context/TasksContext';
 import {
@@ -28,7 +28,6 @@ export type TaskArtifactsSectionProps = {
   isTopLevelProject: boolean;
   availableRepos: WorkbenchRepoInfo[];
   workbenchRoot: string;
-  activeRepoDrawer: TaskRepoDrawerTarget | null;
   repoGitSummaries: Record<string, RepoGitSummary>;
   editingRepos: boolean;
   savingRepos: boolean;
@@ -36,8 +35,8 @@ export type TaskArtifactsSectionProps = {
   workspaceActions: TaskWorkspaceActions;
   onToggleEditRepos: () => void;
   onToggleLinkedRepo: (repoName: string) => void;
-  onToggleRepoByName: (repoName: string) => void;
-  onToggleRepoDrawer: (target: TaskRepoDrawerTarget) => void;
+  onOpenRepoByName: (repoName: string) => void;
+  onOpenDirectory: (target: TaskDirectoryTarget) => void;
 };
 
 /** Linked code repositories, standard project docs, and artifact chips inside TaskDetailDrawer. */
@@ -48,7 +47,6 @@ export function TaskArtifactsSection({
   isTopLevelProject,
   availableRepos,
   workbenchRoot,
-  activeRepoDrawer,
   repoGitSummaries,
   editingRepos,
   savingRepos,
@@ -56,8 +54,8 @@ export function TaskArtifactsSection({
   workspaceActions,
   onToggleEditRepos,
   onToggleLinkedRepo,
-  onToggleRepoByName,
-  onToggleRepoDrawer,
+  onOpenRepoByName,
+  onOpenDirectory,
 }: TaskArtifactsSectionProps) {
   const dedupedArtifacts = useMemo(() => {
     const rootDocPathKeys = new Set(rootDocFiles.map((file) => normalizePathKey(file.path)));
@@ -116,23 +114,15 @@ export function TaskArtifactsSection({
         <div className="flex flex-wrap gap-1.5">
           {task.repos.map((repo) => {
             const repoPath = resolveRepoPath(repo, availableRepos, workbenchRoot);
-            const isActive = Boolean(
-              activeRepoDrawer
-              && repoPath
-              && normalizePathKey(activeRepoDrawer.path) === normalizePathKey(repoPath),
-            );
             const git = repoGitSummaries[repo.toLowerCase()];
             return (
               <button
                 key={repo}
                 type="button"
-                title={repoPath || repo}
-                onClick={() => onToggleRepoByName(repo)}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors ${
-                  isActive
-                    ? 'bg-primary/15 text-primary'
-                    : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-                }`}
+                disabled={readOnly}
+                title={readOnly ? '节点离线，暂不支持打开远端目录' : repoPath || repo}
+                onClick={() => onOpenRepoByName(repo)}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
               >
                 <FolderGit2 className="h-3 w-3 shrink-0" />
                 <span>{getRepoDisplayLabel(repo)}</span>
@@ -166,7 +156,7 @@ export function TaskArtifactsSection({
           type="button"
           disabled={readOnly || !task.taskDir}
           title={task.taskDir}
-          onClick={() => onToggleRepoDrawer({ name: `tasks/${task.id}`, path: task.taskDir })}
+          onClick={() => onOpenDirectory({ name: `tasks/${task.id}`, path: task.taskDir, nodeId: taskNodeId })}
           className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
         >
           <PixelFolderIcon className="h-3 w-3" />

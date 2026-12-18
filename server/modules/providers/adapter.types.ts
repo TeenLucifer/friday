@@ -54,6 +54,10 @@ export type ProviderModelProbeOptions = {
 export type ProviderDefaultsProbeResult = {
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  /** Active quota-pool account kind when known without triggering secrets/keychain prompts. */
+  quotaAccountKind?: 'official' | 'api' | null;
+  /** Model locked by an active third-party API quota account (e.g. Codex API account `model`). */
+  quotaLockedModel?: string | null;
 };
 
 export type ProviderInstallProbe = {
@@ -69,6 +73,10 @@ export type ProviderInstallProbe = {
   defaultModel?: string | null;
   /** Real default reasoning effort configured in this CLI on this node (`null` when unconfigured/unsupported). */
   defaultReasoningEffort?: string | null;
+  /** Active quota-pool account kind when known without triggering secrets/keychain prompts. */
+  quotaAccountKind?: 'official' | 'api' | null;
+  /** Model locked by an active third-party API quota account (e.g. Codex API account `model`). */
+  quotaLockedModel?: string | null;
   /** Optional UI guidance when missing or degraded (MUST NEVER contain secrets). */
   diagnostics?: string;
 };

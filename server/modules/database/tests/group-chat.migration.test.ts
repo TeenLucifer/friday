@@ -184,13 +184,21 @@ describe('group-chat SQLite migration from legacy schema', () => {
       });
       repo.setCursor('user:global', inserted.message.sortKey, 'project:local:adas-development');
       repo.setCursor('owner:_friday', inserted.message.sortKey, 'project:local:adas-development');
-      imRepo.createBinding({
-        fridayChannelId: 'project:local:adas-development',
-        fridayChannelTitle: 'ADAS 开发 · 项目群',
-        fridayChannelKind: 'project',
-        externalChatId: 'oc_feishu_adas',
-        externalChatName: 'ADAS 开发',
-      });
+      const nowIso = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO im_channel_bindings (
+          platform, friday_channel_id, friday_channel_title, friday_channel_kind,
+          external_chat_id, external_chat_name, sync_mode, enabled, created_at, updated_at
+        ) VALUES ('feishu', ?, ?, ?, ?, ?, 'all', 1, ?, ?)
+      `).run(
+        'project:local:adas-development',
+        'ADAS 开发 · 项目群',
+        'project',
+        'oc_feishu_adas',
+        'ADAS 开发',
+        nowIso,
+        nowIso,
+      );
       imRepo.updateSettings({ p2pTargetChannelId: 'project:local:adas-development' });
 
       // Atomically migrate legacy `project:local:adas-development` to deterministic `project:<uuidv5>` via v2.10 -> v3.0.0 migration.
@@ -214,7 +222,7 @@ describe('group-chat SQLite migration from legacy schema', () => {
       assert.equal(repo.getCursor('owner:_friday', uuidChannelId).lastReadSortKey, inserted.message.sortKey);
       assert.equal(repo.getCursor(USER_GLOBAL_ID, 'project:local:adas-development').lastReadSortKey, '');
 
-      const migratedBinding = imRepo.getBindingByExternalChatId('oc_feishu_adas');
+      const migratedBinding = imRepo.listBindings('feishu').find((b) => b.externalChatId === 'oc_feishu_adas');
       assert.equal(migratedBinding?.fridayChannelId, uuidChannelId);
       assert.equal(imRepo.getSettings('feishu').p2pTargetChannelId, uuidChannelId);
     } finally {
@@ -307,13 +315,13 @@ describe('group-chat SQLite migration from legacy schema', () => {
 
       // Seed IM channel binding & P2P setting referencing oldDm1
       const imRepo = createImBridgeRepository(() => db);
-      imRepo.createBinding({
-        fridayChannelId: oldDm1,
-        fridayChannelTitle: 'DM Legacy',
-        fridayChannelKind: 'dm',
-        externalChatId: 'oc_dm_legacy_1',
-        externalChatName: 'DM Legacy',
-      });
+      const legacyBindingTs = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO im_channel_bindings (
+          platform, friday_channel_id, friday_channel_title, friday_channel_kind,
+          external_chat_id, external_chat_name, sync_mode, enabled, created_at, updated_at
+        ) VALUES ('feishu', ?, ?, ?, ?, ?, 'all', 1, ?, ?)
+      `).run(oldDm1, 'DM Legacy', 'dm', 'oc_dm_legacy_1', 'DM Legacy', legacyBindingTs, legacyBindingTs);
       imRepo.updateSettings({ p2pTargetChannelId: oldDm1 });
 
       // Run migration!
@@ -353,7 +361,7 @@ describe('group-chat SQLite migration from legacy schema', () => {
       assert.equal(agentDmMsgs[0].msgUid, 'u-m3');
 
       // IM binding & P2P setting migrated cleanly
-      const binding = imRepo.getBindingByExternalChatId('oc_dm_legacy_1');
+      const binding = imRepo.listBindings('feishu').find((b) => b.externalChatId === 'oc_dm_legacy_1');
       assert.equal(binding?.fridayChannelId, canonicalUserDm);
       assert.equal(imRepo.getSettings('feishu').p2pTargetChannelId, canonicalUserDm);
 

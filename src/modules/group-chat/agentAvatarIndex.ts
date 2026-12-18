@@ -1,8 +1,10 @@
 import { isValidPokemonOrMegaId } from '@/modules/group-chat/pokemonAvatars';
 import {
   getMegaVariantMapSnapshot,
-  resolveActiveAgentMegaFormId,
+  getShinyVariantMapSnapshot,
+  resolveActiveAgentDisplayAvatarId,
   type MegaVariantMap,
+  type ShinyVariantMap,
 } from '@/shared/megaVariantStore';
 import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
 import { getNodeProviderProbes, type SharedProviderProbeInfo } from '@/shared/providerProbesStore';
@@ -72,12 +74,13 @@ function readValidPokemonId(value?: number | null): number | null {
 
 export type BuildAgentAvatarIndexOptions = {
   /**
-   * When true, substitutes active Mega Evolution / Primal Reversion `formId` for eligible non-archived
-   * agents currently running on their engine/model's highest reasoning tier.
+   * When true, substitutes active Mega Evolution / Primal Reversion / Shiny form IDs for eligible
+   * non-archived agents.
    */
   resolveMega?: boolean;
   providersByNode?: ReadonlyMap<string, readonly SharedProviderProbeInfo[]>;
   megaVariantMap?: MegaVariantMap;
+  shinyVariantMap?: ShinyVariantMap;
   selfPeerId?: string;
 };
 
@@ -115,6 +118,9 @@ export function buildAgentAvatarIndex(
   const megaVariantMap = shouldResolveMega
     ? (options?.megaVariantMap ?? getMegaVariantMapSnapshot())
     : undefined;
+  const shinyVariantMap = shouldResolveMega
+    ? (options?.shinyVariantMap ?? getShinyVariantMapSnapshot())
+    : undefined;
 
   for (const agent of agents) {
     const normNode = normalizeAvatarNodeId(agent.nodeId);
@@ -125,7 +131,7 @@ export function buildAgentAvatarIndex(
     let avatarId = baseAvatarId;
     if (shouldResolveMega && baseAvatarId !== null && agent.status !== 'archived') {
       const nodeProbes = options?.providersByNode?.get(normNode) ?? getNodeProviderProbes(normNode);
-      const activeMegaFormId = resolveActiveAgentMegaFormId(
+      const activeFormId = resolveActiveAgentDisplayAvatarId(
         {
           id: cleanId ?? null,
           nodeId: normNode,
@@ -138,11 +144,12 @@ export function buildAgentAvatarIndex(
         {
           availableProviders: nodeProbes,
           megaVariantMap,
+          shinyVariantMap,
           selfPeerId: options?.selfPeerId,
         },
       );
-      if (activeMegaFormId !== null) {
-        avatarId = activeMegaFormId;
+      if (activeFormId !== null) {
+        avatarId = activeFormId;
       }
     }
     const validLevel = readValidPokemonLevel(agent.level);

@@ -36,7 +36,7 @@ import {
   dispatchOpenWorkbenchDetail,
   type ChatConfirmActionSpec,
 } from '@/modules/group-chat/ChatContextActionModals';
-import { useTasksSafe } from '@/modules/group-chat/chatContextMenuHelpers';
+import { useTasksSafe } from '@/modules/group-chat/useTasksSafe';
 import {
   GroupChannelAvatar,
   PokemonAvatar,

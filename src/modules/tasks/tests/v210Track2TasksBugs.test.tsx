@@ -60,6 +60,7 @@ vi.mock('@/modules/group-chat', () => ({
   useGroupChatOptional: () => null,
   AGENT_POKEMON_POOL: [],
   FRIDAY_POKEMON: { id: 493, name: '阿尔宙斯', sprite: '/avatars/pokemon/493.png' },
+  getPokemonAvatarById: () => null,
 }));
 
 vi.mock('@/shared/api', async (importOriginal) => {
@@ -234,14 +235,13 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to canonical a
       availableRepos={[]}
       workbenchRoot="/remote/workbench"
       activeNodeId="node-e2e-beta"
-      activeRepoDrawer={null}
       repoGitSummaries={{}}
       busySessionIds={new Set()}
       workspaceActions={DEFAULT_WORKSPACE_ACTIONS}
       onClose={onClose}
       onSelectTask={vi.fn()}
-      onToggleRepoByName={vi.fn()}
-      onToggleRepoDrawer={vi.fn()}
+      onOpenRepoByName={vi.fn()}
+      onOpenDirectory={vi.fn()}
       onUpdateTask={mockUpdateTask}
       onUpdateTaskStatus={mockUpdateTaskStatus}
       onCreateSubtask={mockCreateSubtask}
@@ -329,14 +329,13 @@ test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer
       availableRepos={[]}
       workbenchRoot="/workbench"
       activeNodeId={PEER_ALPHA}
-      activeRepoDrawer={null}
       repoGitSummaries={{}}
       busySessionIds={new Set()}
       workspaceActions={DEFAULT_WORKSPACE_ACTIONS}
       onClose={vi.fn()}
       onSelectTask={vi.fn()}
-      onToggleRepoByName={vi.fn()}
-      onToggleRepoDrawer={vi.fn()}
+      onOpenRepoByName={vi.fn()}
+      onOpenDirectory={vi.fn()}
       onUpdateTask={mockUpdateTask}
       onUpdateTaskStatus={mockUpdateTaskStatus}
       onCreateSubtask={mockCreateSubtask}
@@ -579,14 +578,13 @@ test('remote project memory opens on the owner and ignores late same-id response
       availableRepos={[]}
       workbenchRoot=""
       activeNodeId={nodeId}
-      activeRepoDrawer={null}
       repoGitSummaries={{}}
       busySessionIds={new Set()}
       workspaceActions={{ ...DEFAULT_WORKSPACE_ACTIONS, openTaskFile }}
       onClose={vi.fn()}
       onSelectTask={vi.fn()}
-      onToggleRepoByName={vi.fn()}
-      onToggleRepoDrawer={vi.fn()}
+      onOpenRepoByName={vi.fn()}
+      onOpenDirectory={vi.fn()}
       onUpdateTask={mockUpdateTask}
       onUpdateTaskStatus={mockUpdateTaskStatus}
       onCreateSubtask={mockCreateSubtask}
@@ -646,14 +644,13 @@ test('v3 offline read-only: TaskDetailDrawer displays offline banner, disables m
       availableRepos={[]}
       workbenchRoot=""
       activeNodeId="node-e2e-beta"
-      activeRepoDrawer={null}
       repoGitSummaries={{}}
       busySessionIds={new Set()}
       workspaceActions={DEFAULT_WORKSPACE_ACTIONS}
       onClose={vi.fn()}
       onSelectTask={vi.fn()}
-      onToggleRepoByName={vi.fn()}
-      onToggleRepoDrawer={vi.fn()}
+      onOpenRepoByName={vi.fn()}
+      onOpenDirectory={vi.fn()}
       onUpdateTask={mockUpdateTask}
       onUpdateTaskStatus={mockUpdateTaskStatus}
       onCreateSubtask={mockCreateSubtask}

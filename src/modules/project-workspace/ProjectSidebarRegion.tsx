@@ -6,8 +6,13 @@ import type {
 import { useTranslation } from 'react-i18next';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
 import { useProjectSidebarState } from '@/modules/project-workspace/context/ProjectsStateContext';
-import { requestOpenFilesWorkspace } from '@/modules/project-workspace/filesWorkspaceNav';
+import {
+  FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT,
+  requestOpenFilesWorkspace,
+  type RevealWorkspaceDirectoryRequest,
+} from '@/modules/project-workspace/filesWorkspaceNav';
 import {
   normalizeSidebarMode,
   resolveSidebarSyncForDockPanel,
@@ -16,6 +21,7 @@ import {
   type SidebarMode,
 } from '@/modules/sidebar';
 import { useTasks } from '@/modules/tasks';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import { useThemeOptional } from '@/shared/context/ThemeContext';
 import { useSetUiPreference, useUiPreferences } from '@/shared/context/UiPreferencesContext';
 import {
@@ -105,7 +111,8 @@ function ProjectSidebarRegion({
 }: Pick<ProjectWorkspaceShellProps, 'isMobile'>) {
   const { t } = useTranslation('common');
   const { sidebarSharedProps, openSettings } = useProjectSidebarState();
-  const { activeRepoDrawer, openRepoDrawer, workspaceActions } = useTasks();
+  const { workspaceActions } = useTasks();
+  const { selfPeerId, setActiveNodeId } = useNodes();
   const { isDarkMode, toggleDarkMode } = useSidebarThemeState();
   const groupChat = useGroupChatOptional();
   const {
@@ -174,7 +181,6 @@ function ProjectSidebarRegion({
       // a drawer the user manually opened while already on Home.
       if (parsed.component === 'home') {
         if (!isHomeDockPanel(previousComponent)) {
-          openRepoDrawer(null);
           hasUserInteractedWithSidebarRef.current = false;
           setPreference('sidebarVisible', false);
         }
@@ -183,9 +189,6 @@ function ProjectSidebarRegion({
 
       const sync = resolveSidebarSyncForDockPanel(parsed.component, Boolean(groupChat));
       if (!sync) return;
-      if (sync.closeRepoDrawer) {
-        openRepoDrawer(null);
-      }
       setSidebarMode(sync.mode);
       if (sync.mode === 'files' && previousComponent !== 'files') {
         hasUserInteractedWithSidebarRef.current = true;
@@ -199,14 +202,30 @@ function ProjectSidebarRegion({
     };
     window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
     return () => window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
-  }, [groupChat, isMobile, openRepoDrawer, setPreference]);
+  }, [groupChat, isMobile, setPreference]);
+
+  // Switch desktop drawer to Files and expand it whenever any live view requests revealing a directory.
+  useEffect(() => {
+    if (isMobile) return undefined;
+    const handleRevealDirectory = (event: Event) => {
+      const detail = (event as CustomEvent<RevealWorkspaceDirectoryRequest | undefined>).detail;
+      if (!detail?.path) return;
+      hasUserInteractedWithSidebarRef.current = true;
+      if (detail.nodeId) {
+        setActiveNodeId(normalizePeerId(detail.nodeId, selfPeerId));
+      }
+      setSidebarMode('files');
+      setPreference('sidebarVisible', true);
+    };
+    window.addEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, handleRevealDirectory);
+    return () => window.removeEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, handleRevealDirectory);
+  }, [isMobile, selfPeerId, setActiveNodeId, setPreference]);
 
   // Switch desktop drawer mode to Chat when GroupChat opens programmatically (e.g. Toast, Home button, or deep link).
   useEffect(() => {
     if (isMobile) return;
     const isNowOpen = Boolean(groupChat?.isOpen);
     if (isNowOpen && !prevGroupChatOpenRef.current) {
-      openRepoDrawer(null);
       setSidebarMode('chat');
       if (!hasUserInteractedWithSidebarRef.current) {
         hasUserInteractedWithSidebarRef.current = true;
@@ -214,7 +233,7 @@ function ProjectSidebarRegion({
       }
     }
     prevGroupChatOpenRef.current = isNowOpen;
-  }, [groupChat?.isOpen, isMobile, openRepoDrawer, setPreference]);
+  }, [groupChat?.isOpen, isMobile, setPreference]);
 
   // Sidebar resizing (desktop only). Pointer capture keeps the drag alive when
   // the cursor leaves the 4px handle, and the width is only written to storage
@@ -359,7 +378,6 @@ function ProjectSidebarRegion({
     hasUserInteractedWithSidebarRef.current = true;
     const normalized = normalizeSidebarMode(nextMode);
     if (normalized === 'tasks') {
-      openRepoDrawer(null);
       setSidebarMode('tasks');
       workspaceActions?.openKanban?.();
       return;
@@ -369,7 +387,6 @@ function ProjectSidebarRegion({
         setPreference('sidebarVisible', false);
         return;
       }
-      openRepoDrawer(null);
       setSidebarMode('files');
       if (!sidebarVisible) {
         setPreference('sidebarVisible', true);
@@ -386,20 +403,17 @@ function ProjectSidebarRegion({
       setPreference('sidebarVisible', true);
     }
     if (groupChat) {
-      openRepoDrawer(null);
       groupChat.openGroupChat();
     }
-  }, [activeDockPanel, effectiveMode, groupChat, openRepoDrawer, setPreference, showLeftDrawer, sidebarVisible, workspaceActions]);
+  }, [activeDockPanel, effectiveMode, groupChat, setPreference, showLeftDrawer, sidebarVisible, workspaceActions]);
 
   const handleRailOpenQuotaBoard = useCallback(() => {
-    openRepoDrawer(null);
     workspaceActions?.openQuotaBoard?.();
-  }, [openRepoDrawer, workspaceActions]);
+  }, [workspaceActions]);
 
   const handleRailOpenPokedexBoard = useCallback(() => {
-    openRepoDrawer(null);
     workspaceActions?.openPokedexBoard?.();
-  }, [openRepoDrawer, workspaceActions]);
+  }, [workspaceActions]);
 
   useEffect(() => {
     const handleTerminalCount = (event: Event) => {

@@ -95,8 +95,11 @@ const {
   DISMISSED_AUTO_EVOLUTIONS_STORAGE_KEY,
 } = await import('@/modules/agents/GlobalAutoEvolutionWatcher');
 const { default: TeamBoard } = await import('@/modules/agents/TeamBoard');
-const { default: SidebarAgentsPanel } = await import('@/modules/agents/SidebarAgentsPanel');
 const { default: AgentDetailDrawer } = await import('@/modules/agents/AgentDetailDrawer');
+const {
+  __resetMegaVariantStoreForTests,
+  setPreferredShinyVariant,
+} = await import('@/shared/megaVariantStore');
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -146,6 +149,7 @@ beforeEach(() => {
   mockUpdateAgent.mockReset();
   mockToggleEverstone.mockReset();
   mockEvolveAgent.mockReset();
+  __resetMegaVariantStoreForTests();
   try {
     window.localStorage?.removeItem('friday.pokemonEvolutionMuted');
   } catch {
@@ -163,7 +167,7 @@ afterEach(() => {
   cleanup();
 });
 
-test('TeamBoard and SidebarAgentsPanel render Lv badges (including Lv.100 gold), EXP bars, and evolve trigger button', async () => {
+test('TeamBoard renders Lv badges (including Lv.100 gold), EXP bars, and evolve trigger button', async () => {
   const readySquirtle = makeAgent({
     id: 'eng-1',
     name: '工程 1 号',
@@ -225,19 +229,6 @@ test('TeamBoard and SidebarAgentsPanel render Lv badges (including Lv.100 gold),
   });
 
   unmount();
-
-  // 2) SidebarAgentsPanel compact rows
-  render(<SidebarAgentsPanel />);
-  assert.equal(screen.getByTestId('sidebar-agent-level-eng-1').textContent, 'LV.16');
-  assert.equal(screen.getByTestId('sidebar-agent-level-_friday').textContent, 'LV.100');
-  assert.equal(
-    screen.getByTestId('sidebar-agent-level-_friday').getAttribute('data-max-level'),
-    'true',
-  );
-  // Decluttered SidebarAgentsPanel removes the 2px per-row EXP bar.
-  assert.equal(screen.queryByTestId('sidebar-agent-exp-bar-eng-1'), null);
-  assert.ok(screen.getByTestId('sidebar-agent-evolve-eng-1'));
-  assert.equal(screen.queryByTestId('sidebar-agent-evolve-_friday'), null);
 });
 
 test('AgentDetailDrawer locks partner avatar, hides evolution previews when below threshold, and shows live evolve button only when eligible', async () => {
@@ -528,24 +519,11 @@ test('v3.4.4 4-state sprites: online dormant agents stay vivid full color (no gr
   assert.equal(archivedCard.querySelector('.grayscale'), null);
   assert.equal(archivedCard.querySelector('[data-offline-sprite="true"]') !== null, true);
   unmount();
-
-  render(<SidebarAgentsPanel />);
-  const row = screen.getByTestId('agent-row-offline-1');
-  assert.equal(row.getAttribute('data-agent-status'), 'offline');
-  assert.equal(row.querySelector('.grayscale'), null);
-  assert.equal(row.querySelector('[data-offline-sprite="false"]') !== null, true);
-
-  // Archived row in SidebarAgentsPanel uses gentle desaturation (status=null + opacity-75 saturate-[0.35]), never grayscale.
-  fireEvent.click(screen.getByTestId('agents-node-archived-toggle-local'));
-  const archivedRow = screen.getByTestId('agent-archived-row-archived-1');
-  assert.equal(archivedRow.querySelector('.grayscale'), null);
-  assert.equal(archivedRow.querySelector('[data-offline-sprite="true"]') !== null, true);
 });
 
-test('GlobalAutoEvolutionWatcher auto-pops modal, allows B-key cancel without calling evolveAgent, and writes sessionStorage dedup key', async () => {
+test('GlobalAutoEvolutionWatcher opens explicit confirmation without 4.3s auto-commit, supports B/cancel/Everstone/confirm, and writes sessionStorage dedup key', async () => {
   vi.useFakeTimers();
 
-  // Provide an in-memory sessionStorage mock if Node 26 jsdom omits it.
   const store = new Map<string, string>();
   const mockSessionStorage = {
     getItem: vi.fn((key: string) => store.get(key) ?? null),
@@ -591,26 +569,28 @@ test('GlobalAutoEvolutionWatcher auto-pops modal, allows B-key cancel without ca
     </div>,
   );
 
-  // Modal auto-opens in stage1 with autoTrigger="true", and does NOT call evolveAgent yet.
+  // Modal opens in explicit confirmation stage (never auto-runs stage1 or auto-commits on a timer).
   const modal = screen.getByTestId('pokemon-evolution-modal');
   assert.equal(modal.getAttribute('data-auto-trigger'), 'true');
-  assert.equal(modal.getAttribute('data-evolution-stage'), 'stage1');
+  assert.equal(modal.getAttribute('data-evolution-stage'), 'confirm');
+  assert.ok(screen.getByTestId('pokemon-evolution-start-btn'));
   assert.ok(screen.getByTestId('pokemon-evolution-cancel-btn'));
+  assert.ok(screen.getByTestId('pokemon-evolution-everstone-btn'));
   assert.equal(mockEvolveAgent.mock.calls.length, 0);
 
-  // Pressing 'b' while focused inside an input must NOT cancel evolution.
+  // Pressing 'b' while focused inside an input must NOT dismiss the prompt.
   const input = screen.getByTestId('typing-input');
   fireEvent.keyDown(input, { key: 'b' });
   assert.ok(screen.getByTestId('pokemon-evolution-modal'));
 
-  // Advance into Stage 2 (still cancellable, still zero API calls).
+  // Waiting well past the legacy 4.3s window MUST NOT auto-commit permanent evolution!
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage1End + 100);
+    await vi.advanceTimersByTimeAsync(15_000);
   });
-  assert.equal(modal.getAttribute('data-evolution-stage'), 'stage2');
+  assert.equal(modal.getAttribute('data-evolution-stage'), 'confirm');
   assert.equal(mockEvolveAgent.mock.calls.length, 0);
 
-  // Pressing 'B' on window cancels evolution cleanly without calling evolveAgent.
+  // Pressing 'B' on window dismisses cleanly without calling evolveAgent.
   fireEvent.keyDown(window, { key: 'B' });
   assert.equal(screen.queryByTestId('pokemon-evolution-modal'), null);
   assert.equal(mockEvolveAgent.mock.calls.length, 0);
@@ -621,7 +601,6 @@ test('GlobalAutoEvolutionWatcher auto-pops modal, allows B-key cancel without ca
   const saved = JSON.parse(store.get(DISMISSED_AUTO_EVOLUTIONS_STORAGE_KEY) ?? '[]') as string[];
   assert.ok(saved.includes(expectedKey));
 
-  // Re-rendering with the same agent at the same level stays dismissed.
   rerender(
     <div>
       <input data-testid="typing-input" />
@@ -631,7 +610,7 @@ test('GlobalAutoEvolutionWatcher auto-pops modal, allows B-key cancel without ca
   assert.equal(screen.queryByTestId('pokemon-evolution-modal'), null);
 });
 
-test('GlobalAutoEvolutionWatcher commits evolveAgent at Stage 3 flash when not cancelled', async () => {
+test('GlobalAutoEvolutionWatcher commits evolveAgent ONLY after explicit click on 立即进化, and supports shiny sprites & Everstone', async () => {
   vi.useFakeTimers();
 
   const store = new Map<string, string>();
@@ -651,12 +630,13 @@ test('GlobalAutoEvolutionWatcher commits evolveAgent at Stage 3 flash when not c
 
   const eligible = makeAgent({
     id: 'auto-commit-1',
-    name: '满血进化号',
+    name: '闪光进化号',
     avatarPokemonId: 7,
     level: 16,
     everstone: false,
     availableEvolutions: [{ to: 8, minLevel: 16, trigger: 'level-up' }],
   });
+  setPreferredShinyVariant('local', 'auto-commit-1', 'shiny');
   mockAgentsList = [eligible];
   mockEvolveAgent.mockResolvedValue({
     ok: true,
@@ -668,27 +648,32 @@ test('GlobalAutoEvolutionWatcher commits evolveAgent at Stage 3 flash when not c
   render(<GlobalAutoEvolutionWatcher />);
 
   const modal = screen.getByTestId('pokemon-evolution-modal');
+  assert.equal(modal.getAttribute('data-evolution-stage'), 'confirm');
+  assert.equal(modal.getAttribute('data-shiny'), 'true');
+  assert.ok(screen.getByTestId('pokemon-evolution-shiny-badge'));
+  assert.equal(
+    (screen.getByTestId('pokemon-evolution-confirm-from-sprite') as HTMLImageElement).getAttribute('src'),
+    '/avatars/pokemon/7-shiny.png',
+  );
+  assert.equal(
+    (screen.getByTestId('pokemon-evolution-confirm-to-sprite') as HTMLImageElement).getAttribute('src'),
+    '/avatars/pokemon/8-shiny.png',
+  );
+  assert.equal(mockEvolveAgent.mock.calls.length, 0);
+
+  // Explicit click on 立即进化 starts the 4-stage cutscene and commits evolveAgent once.
+  fireEvent.click(screen.getByTestId('pokemon-evolution-start-btn'));
   assert.equal(modal.getAttribute('data-evolution-stage'), 'stage1');
-  assert.equal(mockEvolveAgent.mock.calls.length, 0);
-
-  // Still 0 calls during Stage 2.
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage2End - 200);
-  });
-  assert.equal(modal.getAttribute('data-evolution-stage'), 'stage2');
-  assert.equal(mockEvolveAgent.mock.calls.length, 0);
-
-  // Entering Stage 3 (4.3s flash white) commits evolveAgent once!
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(250);
-  });
-  assert.equal(modal.getAttribute('data-evolution-stage'), 'stage3');
   assert.equal(mockEvolveAgent.mock.calls.length, 1);
   assert.deepEqual(mockEvolveAgent.mock.calls[0], ['auto-commit-1', 8, 'local']);
+  assert.equal(
+    (screen.getByTestId('pokemon-evolution-sprite') as HTMLImageElement).getAttribute('src'),
+    '/avatars/pokemon/7-shiny.png',
+  );
 
-  // Stage 4 reveals evolved sprite (#8 卡咪龟) with congratulatory message.
+  // Stage 4 reveals shiny evolved sprite (#8-shiny.png) with congratulatory message.
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage3End - 4350 + 50);
+    await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage3End + 50);
   });
   assert.equal(modal.getAttribute('data-evolution-stage'), 'stage4');
   await act(async () => {
@@ -696,9 +681,76 @@ test('GlobalAutoEvolutionWatcher commits evolveAgent at Stage 3 flash when not c
   });
   assert.equal(screen.getByTestId('pokemon-evolution-sprite').getAttribute('data-pokemon-id'), '8');
   assert.equal(
-    screen.getByTestId('pokemon-evolution-dialog-text').textContent,
-    '恭喜！满血进化号 的 杰尼龟 进化成了 卡咪龟！',
+    (screen.getByTestId('pokemon-evolution-sprite') as HTMLImageElement).getAttribute('src'),
+    '/avatars/pokemon/8-shiny.png',
   );
+  assert.equal(
+    screen.getByTestId('pokemon-evolution-dialog-text').textContent,
+    '恭喜！闪光进化号 的 杰尼龟 进化成了 卡咪龟！',
+  );
+});
+
+test('GlobalAutoEvolutionWatcher defers popup while document is hidden or a modal/Settings dialog is open, then pops once unblocked', async () => {
+  vi.useFakeTimers();
+
+  const store = new Map<string, string>();
+  Object.defineProperty(window, 'sessionStorage', {
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    },
+    configurable: true,
+  });
+
+  const eligible = makeAgent({
+    id: 'defer-1',
+    name: '延迟提示号',
+    avatarPokemonId: 7,
+    level: 16,
+    everstone: false,
+    availableEvolutions: [{ to: 8, minLevel: 16, trigger: 'level-up' }],
+  });
+  mockAgentsList = [eligible];
+
+  // 1) Deferred while document.hidden === true.
+  let hidden = true;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+
+  const blocker = document.createElement('div');
+  blocker.setAttribute('data-testid', 'settings-modal-dialog');
+  document.body.appendChild(blocker);
+
+  try {
+    render(<GlobalAutoEvolutionWatcher />);
+    assert.equal(screen.queryByTestId('pokemon-evolution-modal'), null);
+
+    // Tab becomes visible, but Settings dialog is still open -> still deferred.
+    hidden = false;
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    assert.equal(screen.queryByTestId('pokemon-evolution-modal'), null);
+
+    // Close Settings dialog -> watcher wakes up and opens the confirmation modal!
+    blocker.remove();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    assert.ok(screen.getByTestId('pokemon-evolution-modal'));
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'confirm');
+  } finally {
+    blocker.remove();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  }
 });
 
 test('v3.4.4 P1-1 & P1-2: PokemonEvolutionModal marks data-friday-scrim and jumps straight to static Stage 4 under reduced motion', async () => {
@@ -770,7 +822,8 @@ test('v3.4.4 P1-1 & P1-2: PokemonEvolutionModal marks data-friday-scrim and jump
     assert.equal(onPreviewConfirm.mock.calls.length, 0);
     cleanup();
 
-    // Auto-trigger under reduced motion MUST keep the 4.3s B-cancel window on a static Stage 1 frame (0 early commits).
+    // Auto-trigger under reduced motion opens explicit confirmation (0 auto-commits even after waiting),
+    // and clicking 立即进化 jumps straight to calm static Stage 4.
     vi.useFakeTimers();
     const onAutoCancelCommit = vi.fn(async (_targetId: number) => undefined);
     const onAutoCancel = vi.fn();
@@ -786,63 +839,47 @@ test('v3.4.4 P1-1 & P1-2: PokemonEvolutionModal marks data-friday-scrim and jump
         onClose={onAutoClose}
       />,
     );
-    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage1');
-    assert.equal(screen.getByTestId('pokemon-evolution-sprite').getAttribute('data-pokemon-id'), '7');
-    // Verify ZERO inline CSS animations (orbit rings, background stars, sprite hop, dialog caret) under reduced motion.
-    const animatedStage1Els = Array.from(
-      screen.getByTestId('pokemon-evolution-modal').querySelectorAll<HTMLElement>('*'),
-    ).filter((el) => Boolean(el.style.animation));
-    assert.equal(animatedStage1Els.length, 0);
-    assert.equal(
-      screen.getByTestId('pokemon-evolution-dialog-text').textContent,
-      '什么！？ 静帧测试号 的 杰尼龟 的样子……！',
-    );
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'confirm');
     assert.ok(screen.getByTestId('pokemon-evolution-cancel-btn'));
     assert.equal(onAutoCancelCommit.mock.calls.length, 0);
 
-    // Even after 4.0s inside the cancel window, stays calm static Stage 1 with 0 commits.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage2End - 300);
+      await vi.advanceTimersByTimeAsync(10_000);
     });
-    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage1');
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'confirm');
     assert.equal(onAutoCancelCommit.mock.calls.length, 0);
 
-    // Pressing B cancels cleanly with 0 commits even after timer would have expired.
+    // Pressing B dismisses cleanly with 0 commits.
     fireEvent.keyDown(window, { key: 'b' });
     assert.equal(onAutoCancel.mock.calls.length, 1);
     assert.equal(onAutoClose.mock.calls.length, 1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
     assert.equal(onAutoCancelCommit.mock.calls.length, 0);
     cleanup();
 
-    // Auto-trigger under reduced motion without cancel commits exactly once at 4.3s and reveals static Stage 4.
-    const onAutoTimeoutCommit = vi.fn(async (_targetId: number) => undefined);
+    // Auto-trigger under reduced motion commits immediately upon explicit 立即进化 click and shows calm static Stage 4.
+    const onAutoConfirmCommit = vi.fn(async (_targetId: number) => undefined);
     render(
       <PokemonEvolutionModal
         open
         autoTrigger
         agent={agent}
         evolutions={[{ to: 8, minLevel: 16, trigger: 'level-up' }]}
-        onConfirmEvolve={onAutoTimeoutCommit}
+        onConfirmEvolve={onAutoConfirmCommit}
         onClose={vi.fn()}
       />,
     );
-    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage1');
-    assert.equal(onAutoTimeoutCommit.mock.calls.length, 0);
+    assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'confirm');
+    assert.equal(onAutoConfirmCommit.mock.calls.length, 0);
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(EVOLUTION_STAGE_TIMINGS_MS.stage2End);
-    });
+    fireEvent.click(screen.getByTestId('pokemon-evolution-start-btn'));
     assert.equal(screen.getByTestId('pokemon-evolution-modal').getAttribute('data-evolution-stage'), 'stage4');
     assert.equal(screen.getByTestId('pokemon-evolution-sprite').getAttribute('data-pokemon-id'), '8');
     assert.equal(
       screen.getByTestId('pokemon-evolution-dialog-text').textContent,
       '恭喜！静帧测试号 的 杰尼龟 进化成了 卡咪龟！',
     );
-    assert.equal(onAutoTimeoutCommit.mock.calls.length, 1);
-    assert.equal(onAutoTimeoutCommit.mock.calls[0]?.[0], 8);
+    assert.equal(onAutoConfirmCommit.mock.calls.length, 1);
+    assert.equal(onAutoConfirmCommit.mock.calls[0]?.[0], 8);
   } finally {
     vi.useRealTimers();
     Object.defineProperty(window, 'matchMedia', {

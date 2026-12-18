@@ -80,11 +80,15 @@ type UseShellConnectionOptions = {
   onOutputRef?: MutableRefObject<(() => void) | null>;
 };
 
+export const RUNTIME_CONFIG_UPDATED_CLOSE_REASON = 'runtime_config_updated';
+const RUNTIME_NOTICE_DISMISS_MS = 3500;
+
 type UseShellConnectionResult = {
   isConnected: boolean;
   isConnecting: boolean;
   hasReceivedOutput: boolean;
   connectionError: string | null;
+  runtimeNotice: string | null;
   claudeLaunchColorScheme: 'light' | 'dark' | null;
   externalLock: ShellExternalLockInfo | null;
   closeSocket: () => void;
@@ -121,6 +125,8 @@ export function useShellConnection({
   const [isConnecting, setIsConnecting] = useState(false);
   const [hasReceivedOutput, setHasReceivedOutput] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [runtimeNotice, setRuntimeNotice] = useState<string | null>(null);
+  const [pendingRuntimeReconnect, setPendingRuntimeReconnect] = useState(false);
   // The theme the server says the Claude CLI in this pty was launched for. Only
   // the server knows it: a reconnect can reattach to a CLI started in another
   // theme. Null when the pty runs anything else or no socket is open.
@@ -133,6 +139,8 @@ export function useShellConnection({
   const suppressAutoConnectRef = useRef(false);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectingForRuntimeConfigRef = useRef(false);
+  const runtimeNoticeTimerRef = useRef<number | null>(null);
   // Only the newest replay may reveal the terminal and re-enable its input.
   const replayTokenRef = useRef<object | null>(null);
   const isActiveRef = useRef(isActive);
@@ -431,6 +439,18 @@ export function useShellConnection({
           setIsConnected(true);
           setIsConnecting(false);
           setConnectionError(null);
+          setPendingRuntimeReconnect(false);
+          if (reconnectingForRuntimeConfigRef.current) {
+            reconnectingForRuntimeConfigRef.current = false;
+            if (runtimeNoticeTimerRef.current !== null) {
+              window.clearTimeout(runtimeNoticeTimerRef.current);
+            }
+            setRuntimeNotice('已按新配置重新连接');
+            runtimeNoticeTimerRef.current = window.setTimeout(() => {
+              runtimeNoticeTimerRef.current = null;
+              setRuntimeNotice(null);
+            }, RUNTIME_NOTICE_DISMISS_MS);
+          }
           connectingRef.current = false;
 
           const currentTerminal = terminalRef.current;
@@ -480,17 +500,35 @@ export function useShellConnection({
           handleSocketMessage(rawPayload, socket);
         };
 
-        socket.onclose = () => {
+        socket.onclose = (event) => {
           if (wsRef.current !== socket) return;
           wsRef.current = null;
-          reconnectAttemptRef.current += 1;
           setIsConnected(false);
           setIsConnecting(false);
           setClaudeLaunchColorScheme(null);
+          connectingRef.current = false;
+          if (event?.reason === RUNTIME_CONFIG_UPDATED_CLOSE_REASON) {
+            if (runtimeNoticeTimerRef.current !== null) {
+              window.clearTimeout(runtimeNoticeTimerRef.current);
+              runtimeNoticeTimerRef.current = null;
+            }
+            clearPendingHiddenState();
+            clearTerminalScreen();
+            hasReceivedOutputRef.current = false;
+            setHasReceivedOutput(false);
+            setConnectionError(null);
+            setExternalLock(null);
+            suppressAutoConnectRef.current = false;
+            reconnectAttemptRef.current = 0;
+            reconnectingForRuntimeConfigRef.current = true;
+            setRuntimeNotice('配置已更新，正在按新配置重连…');
+            setPendingRuntimeReconnect(true);
+            return;
+          }
+          reconnectAttemptRef.current += 1;
           if (!suppressAutoConnectRef.current && !hasReceivedOutputRef.current) {
             setConnectionError((prev) => prev ?? '终端连接已断开，请重试连接。');
           }
-          connectingRef.current = false;
         };
 
         socket.onerror = () => {
@@ -515,6 +553,8 @@ export function useShellConnection({
     [
       agentIdRef,
       bypassPermissionsRef,
+      clearPendingHiddenState,
+      clearTerminalScreen,
       fitAddonRef,
       handleSocketMessage,
       initialCommandRef,
@@ -581,8 +621,15 @@ export function useShellConnection({
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    if (runtimeNoticeTimerRef.current !== null) {
+      window.clearTimeout(runtimeNoticeTimerRef.current);
+      runtimeNoticeTimerRef.current = null;
+    }
     suppressAutoConnectRef.current = Boolean(options?.suppressAutoConnect);
     reconnectAttemptRef.current = 0;
+    reconnectingForRuntimeConfigRef.current = false;
+    setPendingRuntimeReconnect(false);
+    setRuntimeNotice(null);
 
     clearPendingHiddenState();
     closeSocket();
@@ -631,8 +678,17 @@ export function useShellConnection({
   }, [applyReplayPayload, drainHiddenOutput, getSgrNormalizer, isActive, isInitialized, isTerminalHidden, onOutputRef, onSyncLayout, terminalRef, wsRef]);
 
   useEffect(() => {
+    return () => {
+      if (runtimeNoticeTimerRef.current !== null) {
+        window.clearTimeout(runtimeNoticeTimerRef.current);
+        runtimeNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (
-      !autoConnect ||
+      (!autoConnect && !pendingRuntimeReconnect) ||
       suppressAutoConnectRef.current ||
       !isInitialized ||
       isConnecting ||
@@ -659,13 +715,14 @@ export function useShellConnection({
         reconnectTimerRef.current = null;
       }
     };
-  }, [autoConnect, connectToShell, isConnected, isConnecting, isInitialized]);
+  }, [autoConnect, connectToShell, isConnected, isConnecting, isInitialized, pendingRuntimeReconnect]);
 
   return {
     isConnected,
     isConnecting,
     hasReceivedOutput,
     connectionError,
+    runtimeNotice,
     claudeLaunchColorScheme,
     externalLock,
     closeSocket,

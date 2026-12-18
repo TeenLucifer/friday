@@ -407,6 +407,7 @@ export type AgentsServiceOptions = {
     agentId: string;
     sessionId?: string | null;
     provider?: string | null;
+    closeReason?: string | null;
   }) => { stoppedCount: number; ptyKeys: string[] } | Promise<{ stoppedCount: number; ptyKeys: string[] }>;
   collectSessionTokens?: (input: CollectSessionNonCachedTokensInput) => Promise<number | null>;
   resolveSessionProjectPath?: (sessionId: string) => string | null;
@@ -1056,6 +1057,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     agentId: string;
     sessionId?: string | null;
     provider?: string | null;
+    closeReason?: string | null;
   }): Promise<void> => {
     const stopAllForAgent = options.stopManagedPtysForAgent ?? stopManagedPtysForAgent;
     try {
@@ -1063,6 +1065,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         agentId: input.agentId,
         sessionId: input.sessionId ?? null,
         provider: input.provider ?? null,
+        ...(input.closeReason ? { closeReason: input.closeReason } : {}),
       });
     } catch {
       // Best-effort agent PTY cleanup must not block lifecycle mutations.
@@ -2297,14 +2300,27 @@ export function createAgentsService(options: AgentsServiceOptions) {
       ? (patch.sessionId?.trim() || null)
       : existing.sessionId;
 
-    if (runtimeConfigChanged && existing.nodeId === nodeId) {
-      const livePtysBefore = findAgentLivePtys(safeId, existing.sessionId);
-      if (switchingAgentIds.has(safeId) || livePtysBefore.some((snap) => snap.busy)) {
-        throw new AppError('该员工正在处理任务，完成后再切换模型或档位', {
+    const buildRuntimeConfigBusyError = (isBusy: boolean, isUserTyping: boolean): AppError =>
+      new AppError(
+        isUserTyping && !isBusy
+          ? '终端存在未发送草稿，请先清空或发送后再切换模型或档位'
+          : '该员工正在处理任务，完成后再切换模型或档位',
+        {
           code: 'AGENT_BUSY',
           statusCode: 409,
-          details: { busy: true },
-        });
+          details: {
+            busy: isBusy,
+            userTypingActive: isUserTyping,
+          },
+        },
+      );
+
+    if (runtimeConfigChanged && existing.nodeId === nodeId) {
+      const livePtysBefore = findAgentLivePtys(safeId, existing.sessionId);
+      const isBusyBefore = switchingAgentIds.has(safeId) || livePtysBefore.some((snap) => snap.busy);
+      const isUserTypingBefore = livePtysBefore.some((snap) => snap.userTypingActive);
+      if (isBusyBefore || isUserTypingBefore) {
+        throw buildRuntimeConfigBusyError(isBusyBefore, isUserTypingBefore);
       }
     }
 
@@ -2350,6 +2366,62 @@ export function createAgentsService(options: AgentsServiceOptions) {
       updatedAt: new Date().toISOString(),
     });
 
+    let unboundActiveProjects = 0;
+    if (newlyArchived) {
+      await stopAgentPtys({
+        agentId: safeId,
+        sessionId: existing.sessionId,
+        provider: existing.provider,
+      });
+      await cleanupOldProviderMcpArtifacts(existing.provider, safeId);
+      const activeProjects = agentsRepository
+        .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
+        .get(safeId) ?? [];
+      for (const proj of activeProjects) {
+        const removed = agentsRepository.unbindProjectMember({
+          projectNodeId: proj.projectNodeId,
+          projectId: proj.projectId,
+          agentId: safeId,
+          agentNodeId: existing.nodeId,
+        });
+        if (removed) unboundActiveProjects += 1;
+      }
+    } else if (
+      !providerChanged
+      && (modelChanged || reasoningEffortChanged)
+      && existing.nodeId === nodeId
+    ) {
+      // Same-provider idle model/effort update: preserve sessionId and gracefully recycle
+      // any alive idle PTY. Re-check busy & userTypingActive right before stopping; if a
+      // race occurred, roll back the DB update and reject with 409 AGENT_BUSY (never silent 200).
+      const livePtysNow = findAgentLivePtys(safeId, existing.sessionId);
+      const hasAlivePty = livePtysNow.some((snap) => snap.alive);
+      const becameBusy = switchingAgentIds.has(safeId) || livePtysNow.some((snap) => snap.busy);
+      const becameUserTyping = livePtysNow.some((snap) => snap.userTypingActive);
+      if (becameBusy || becameUserTyping) {
+        agentsRepository.updateAgent(safeId, {
+          name: existing.name,
+          provider: existing.provider,
+          model: existing.model ?? null,
+          reasoningEffort: existing.reasoningEffort ?? null,
+          sessionId: existing.sessionId,
+          avatarPokemonId: existing.avatarPokemonId,
+          everstone: existing.everstone,
+          status: existing.status,
+          updatedAt: existing.updatedAt,
+        });
+        throw buildRuntimeConfigBusyError(becameBusy, becameUserTyping);
+      }
+      if (hasAlivePty) {
+        await stopAgentPtys({
+          agentId: safeId,
+          sessionId: existing.sessionId,
+          provider: existing.provider,
+          closeReason: 'runtime_config_updated',
+        });
+      }
+    }
+
     if (
       nextName !== existing.name
       || (pokemonChanged && effectivePokemonId != null)
@@ -2379,46 +2451,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
         }
       } catch {
         // Missing or unreadable workspace AGENTS.md must never block updateAgent.
-      }
-    }
-
-    let unboundActiveProjects = 0;
-    if (newlyArchived) {
-      await stopAgentPtys({
-        agentId: safeId,
-        sessionId: existing.sessionId,
-        provider: existing.provider,
-      });
-      await cleanupOldProviderMcpArtifacts(existing.provider, safeId);
-      const activeProjects = agentsRepository
-        .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
-        .get(safeId) ?? [];
-      for (const proj of activeProjects) {
-        const removed = agentsRepository.unbindProjectMember({
-          projectNodeId: proj.projectNodeId,
-          projectId: proj.projectId,
-          agentId: safeId,
-          agentNodeId: existing.nodeId,
-        });
-        if (removed) unboundActiveProjects += 1;
-      }
-    } else if (
-      !providerChanged
-      && (modelChanged || reasoningEffortChanged)
-      && existing.nodeId === nodeId
-    ) {
-      // Same-provider idle model/effort update: preserve sessionId and gracefully recycle
-      // any alive idle PTY (re-checking busy right before stop so a newly busy turn is never killed)
-      // so the next wake/open resumes the original session with the new --model / --effort flags.
-      const livePtysNow = findAgentLivePtys(safeId, existing.sessionId);
-      const hasAlivePty = livePtysNow.some((snap) => snap.alive);
-      const becameBusy = livePtysNow.some((snap) => snap.busy);
-      if (hasAlivePty && !becameBusy) {
-        await stopAgentPtys({
-          agentId: safeId,
-          sessionId: existing.sessionId,
-          provider: existing.provider,
-        });
       }
     }
 

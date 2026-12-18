@@ -137,6 +137,8 @@ export type DispatchManagedPtyTiming = {
   postSubmitNudgeDelayMs?: number;
 };
 
+export type PtyInjectionAbortReason = 'exited' | 'hibernating' | 'external_locked' | 'timeout' | 'aborted';
+
 export type DispatchManagedPtyInput = {
   taskId: string;
   agentId?: string;
@@ -159,7 +161,7 @@ export type DispatchManagedPtyInput = {
   /** Skips automatic lazy handoff consumption (used by explicit silent handoff turns). */
   skipPendingHandoff?: boolean;
   /** Optional callback invoked if a queued injection aborts before writing to the PTY (e.g. exit/hibernate/lock/restart). */
-  onInjectionAborted?: () => void;
+  onInjectionAborted?: (reason?: PtyInjectionAbortReason) => void;
 };
 
 export type DispatchManagedPtyResult = {
@@ -380,7 +382,7 @@ function injectBracketedPastePrompt(
   session: PtySessionEntry,
   prompt: string,
   timing?: DispatchManagedPtyTiming | number,
-  options?: { isColdStart?: boolean; onAbortedBeforeWrite?: () => void },
+  options?: { isColdStart?: boolean; onAbortedBeforeWrite?: (reason?: PtyInjectionAbortReason) => void },
 ): () => void {
   session.cancelPostSubmitNudge?.();
   const resolvedTiming = resolvePasteInjectionTiming(
@@ -402,11 +404,20 @@ function injectBracketedPastePrompt(
   let chunkTimer: ReturnType<typeof setTimeout> | null = null;
   let submitTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const notifyAbortedBeforeWrite = () => {
+  const notifyAbortedBeforeWrite = (explicitReason?: PtyInjectionAbortReason) => {
     if (wroteFirstChunk || abortedNotified) return;
     abortedNotified = true;
+    const reason: PtyInjectionAbortReason =
+      explicitReason
+      ?? (session.exited
+        ? 'exited'
+        : session.hibernating
+          ? 'hibernating'
+          : session.externalLockDetected
+            ? 'external_locked'
+            : 'aborted');
     try {
-      options?.onAbortedBeforeWrite?.();
+      options?.onAbortedBeforeWrite?.(reason);
     } catch {
       // Best-effort abort callback must never break cleanup.
     }
@@ -578,7 +589,7 @@ export function schedulePromptInjectionWhenReady(
   promptOrResolver: string | (() => string | null),
   timing?: DispatchManagedPtyTiming,
   options?: {
-    onAborted?: () => void;
+    onAborted?: (reason?: PtyInjectionAbortReason) => void;
     prepare?: () => Promise<void>;
     onPreparationFailed?: () => void;
   },
@@ -643,11 +654,22 @@ export function schedulePromptInjectionWhenReady(
   let claudeModalDismissing = false;
   let claudeWaitingForPostModalPrompt = false;
 
-  const notifyAborted = () => {
+  const resolveAbortReason = (explicitReason?: PtyInjectionAbortReason): PtyInjectionAbortReason =>
+    explicitReason
+    ?? (session.exited
+      ? 'exited'
+      : session.hibernating
+        ? 'hibernating'
+        : session.externalLockDetected
+          ? 'external_locked'
+          : 'aborted');
+
+  const notifyAborted = (explicitReason?: PtyInjectionAbortReason) => {
     if (abortedNotified) return;
     abortedNotified = true;
+    const reason = resolveAbortReason(explicitReason);
     try {
-      options?.onAborted?.();
+      options?.onAborted?.(reason);
     } catch {
       // Best-effort abort callback must never break PTY lifecycle.
     }
@@ -763,7 +785,7 @@ export function schedulePromptInjectionWhenReady(
 
   const onChunk = (chunk: string) => {
     if (done) return;
-    if (session.externalLockDetected) {
+    if (session.externalLockDetected || session.exited || session.hibernating) {
       cancel();
       return;
     }
@@ -1012,7 +1034,7 @@ export function schedulePromptInjectionWhenReady(
     }
   };
 
-  const cancel = () => {
+  const cancel = (explicitReason?: PtyInjectionAbortReason) => {
     if (done) {
       cancelSubmit?.();
       cancelSubmit = null;
@@ -1022,8 +1044,18 @@ export function schedulePromptInjectionWhenReady(
     cleanupTimersAndHook();
     session.pendingInjection = false;
     session.cancelPendingInjection = undefined;
-    notifyAborted();
+    notifyAborted(explicitReason);
   };
+
+  if (session.exited || session.hibernating || session.externalLockDetected) {
+    done = true;
+    session.pendingInjection = false;
+    if (session.cancelPendingInjection === cancel) {
+      session.cancelPendingInjection = undefined;
+    }
+    notifyAborted();
+    return;
+  }
 
   session.pendingInjection = true;
   session.cancelPendingInjection = cancel;
@@ -1032,13 +1064,13 @@ export function schedulePromptInjectionWhenReady(
   if (windowsCodex) {
     // Fail closed, including retries on the same PTY and the delivery Enter nudge.
     awaitingWindowsCodexSubmit.add(session);
-    if (maxWaitMs <= 0) return cancel();
+    if (maxWaitMs <= 0) return cancel('timeout');
     maxTimer = setTimeout(() => {
       const diag = codexReadiness?.getDiagnostics();
       console.warn(
         `[WARN] Windows Codex startup timed out before dispatch ptyKey=${session.ptyKey} composerSeen=${Boolean(diag?.composerSeen)} trustPromptSeen=${Boolean(diag?.trustPromptSeen)} bufferFrames=${session.buffer?.length ?? 0}`,
       );
-      cancel();
+      cancel('timeout');
     }, maxWaitMs);
     maxTimer.unref?.();
     // Preserve frame boundaries on a retry. Schedule only from the final state.
@@ -1065,7 +1097,7 @@ export function schedulePendingHandoff(
   repo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']>,
   timing?: DispatchManagedPtyTiming,
   basePrompt?: string,
-  onAborted?: () => void,
+  onAborted?: (reason?: PtyInjectionAbortReason) => void,
 ): boolean {
   const pending = repo.getPendingHandoff(agentId);
   const key = pending.pendingHandoffPath;
@@ -1105,11 +1137,11 @@ export function schedulePendingHandoff(
       sourceBody = await readHandoffSource(source.provider, source.sessionId, source.transcriptPath);
     },
     onPreparationFailed: reportFailure,
-    onAborted: () => {
+    onAborted: (reason) => {
       if (claimed && repo.getPendingHandoff(agentId).pendingHandoffAttempts === 1) {
         repo.setPendingHandoff?.(agentId, key, 0);
       }
-      onAborted?.();
+      onAborted?.(reason);
     },
   });
   return true;

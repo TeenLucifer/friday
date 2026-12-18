@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 
 import { isNodeOnline, useNodes } from '@/modules/nodes';
@@ -12,6 +12,8 @@ import {
   sortQuotaItems,
 } from '@/modules/sidebar/utils/quotaFormat';
 import { normalizePeerId } from '@/shared/nodeRouting';
+import { availableProvidersCacheByNode } from '@/shared/providerProbesStore';
+import type { ProviderQuotaSnapshot } from '@/shared/types';
 
 export default function QuotaBoardPanel() {
   const { selfPeerId, nodes, activeNodeId } = useNodes();
@@ -31,6 +33,13 @@ export default function QuotaBoardPanel() {
     commitProviderSnapshot,
     reloadAfterChange,
   } = useQuotaSnapshot();
+  const handleReloadAfterChange = useCallback(
+    async (snapshot?: ProviderQuotaSnapshot) => {
+      availableProvidersCacheByNode.delete(nodeId);
+      return reloadAfterChange(snapshot);
+    },
+    [nodeId, reloadAfterChange],
+  );
   // Refresh countdown labels without fetching accounts or their snapshots.
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -45,7 +54,7 @@ export default function QuotaBoardPanel() {
   return (
     <div data-testid="quota-board-panel" className="friday-gba-page-enter flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]">
       <header className="flex h-[66px] shrink-0 items-center gap-3 border-b border-[var(--surface-hairline)] px-[26px]">
-        <h1 className="shrink-0 text-[16px] font-semibold">额度</h1>
+        <h1 className="shrink-0 text-[18px] font-semibold">额度</h1>
         <span className="mr-auto truncate text-[13px] text-muted-foreground" data-testid="quota-machine">·　{name}</span>
         {Boolean(data?.stale && isBackgroundRefreshing && !offline && !error) && (
           <span data-testid="quota-stale-refreshing" className="shrink-0 text-xs text-muted-foreground">后台刷新中…</span>
@@ -83,7 +92,7 @@ export default function QuotaBoardPanel() {
                         machine={name}
                         unavailable={Boolean(error || isCardRefreshing)}
                         isProviderRefreshing={isCardRefreshing}
-                        onRefresh={reloadAfterChange}
+                        onRefresh={handleReloadAfterChange}
                         onRefreshProvider={refreshProvider}
                         onCommitSnapshot={commitProviderSnapshot}
                         nowMs={nowMs}
@@ -120,7 +129,7 @@ export default function QuotaBoardPanel() {
                           machine={name}
                           unavailable={Boolean(error || isRefreshing || refreshingProviders[item.provider])}
                           isProviderRefreshing={Boolean(isRefreshing || refreshingProviders[item.provider])}
-                          onRefresh={reloadAfterChange}
+                          onRefresh={handleReloadAfterChange}
                           onRefreshProvider={refreshProvider}
                           onCommitSnapshot={commitProviderSnapshot}
                           nowMs={nowMs}

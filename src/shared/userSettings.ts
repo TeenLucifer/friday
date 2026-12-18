@@ -1,5 +1,4 @@
 import { api } from '@/shared/api';
-import { CODE_EDITOR_STORAGE_KEYS } from '@/shared/constants';
 
 /**
  * The one reader and writer for the settings that used to live in browser
@@ -22,14 +21,13 @@ export type UserPreferences = {
   tasksEnabled: boolean;
   projectSortOrder: 'name' | 'date';
   claudePermissions: unknown;
-  cursorPermissions: unknown;
   codexPermissions: unknown;
-  opencodePermissions: unknown;
   agyPermissions: unknown;
-  codeEditorSettings: unknown;
   uiPreferences: unknown;
   selectedProvider: string;
   reducedMotion: boolean;
+  agentMegaVariants: Record<string, 'x' | 'y'>;
+  agentShinyVariants: Record<string, 'shiny'>;
 };
 
 export type UserPreferenceKey = keyof UserPreferences;
@@ -61,16 +59,13 @@ const LEGACY_STORAGE_KEYS: Record<UserPreferenceKey, string> = {
   tasksEnabled: 'tasks-enabled',
   projectSortOrder: 'claude-settings',
   claudePermissions: 'claude-settings',
-  cursorPermissions: 'cursor-tools-settings',
   codexPermissions: 'codex-settings',
-  opencodePermissions: 'opencode-settings',
   agyPermissions: 'agy-settings',
-  // Unused: the four code-editor settings never shared one key, so they are
-  // read by readLegacyCodeEditorSettings instead.
-  codeEditorSettings: '',
   uiPreferences: 'uiPreferences',
   selectedProvider: 'selected-provider',
   reducedMotion: '',
+  agentMegaVariants: 'friday.v3.agents.megaVariantByKey',
+  agentShinyVariants: 'friday.v3.agents.shinyVariantByKey',
 };
 
 const PREFERENCE_KEYS = Object.keys(LEGACY_STORAGE_KEYS) as UserPreferenceKey[];
@@ -243,35 +238,31 @@ function readLegacyPreference(key: UserPreferenceKey): unknown {
     return { allowedTools, disallowedTools, skipPermissions };
   }
 
-  return parsed;
-}
-
-/**
- * Reads the four code-editor settings, which never shared a single key.
- *
- * They were stored as four separate strings, so unlike every other legacy
- * value there is nothing to `JSON.parse` — hence the dedicated reader.
- */
-function readLegacyCodeEditorSettings(): unknown {
-  try {
-    const wordWrap = localStorage.getItem(CODE_EDITOR_STORAGE_KEYS.wordWrap);
-    const showMinimap = localStorage.getItem(CODE_EDITOR_STORAGE_KEYS.showMinimap);
-    const lineNumbers = localStorage.getItem(CODE_EDITOR_STORAGE_KEYS.lineNumbers);
-    const fontSize = localStorage.getItem(CODE_EDITOR_STORAGE_KEYS.fontSize);
-
-    if (wordWrap === null && showMinimap === null && lineNumbers === null && fontSize === null) {
-      return undefined;
+  if (key === 'agentMegaVariants') {
+    if (!isRecord(parsed)) return undefined;
+    const clean: Record<string, 'x' | 'y'> = {};
+    for (const [entryKey, entryVal] of Object.entries(parsed)) {
+      const trimmedKey = entryKey.trim();
+      if (trimmedKey && (entryVal === 'x' || entryVal === 'y')) {
+        clean[trimmedKey] = entryVal;
+      }
     }
-
-    const settings: Record<string, unknown> = {};
-    if (wordWrap !== null) settings.wordWrap = wordWrap !== 'false';
-    if (showMinimap !== null) settings.showMinimap = showMinimap !== 'false';
-    if (lineNumbers !== null) settings.lineNumbers = lineNumbers !== 'false';
-    if (fontSize !== null) settings.fontSize = fontSize;
-    return settings;
-  } catch {
-    return undefined;
+    return Object.keys(clean).length > 0 ? clean : undefined;
   }
+
+  if (key === 'agentShinyVariants') {
+    if (!isRecord(parsed)) return undefined;
+    const clean: Record<string, 'shiny'> = {};
+    for (const [entryKey, entryVal] of Object.entries(parsed)) {
+      const trimmedKey = entryKey.trim();
+      if (trimmedKey && entryVal === 'shiny') {
+        clean[trimmedKey] = 'shiny';
+      }
+    }
+    return Object.keys(clean).length > 0 ? clean : undefined;
+  }
+
+  return parsed;
 }
 
 /**
@@ -305,9 +296,7 @@ export async function hydrateUserPreferences(): Promise<void> {
       continue;
     }
 
-    const legacyValue = key === 'codeEditorSettings'
-      ? readLegacyCodeEditorSettings()
-      : readLegacyPreference(key);
+    const legacyValue = readLegacyPreference(key);
 
     if (legacyValue !== undefined) {
       migrated[key] = legacyValue;
@@ -355,6 +344,32 @@ export function resetUserPreferences(): void {
   } catch {
     // Nothing to do: the in-memory copy is already cleared.
   }
+  notifyListeners();
+}
+
+/** Test-only helper clearing one preference key from memory & mirror without queueing a server write. */
+export function __clearUserPreferenceForTests(key: UserPreferenceKey): void {
+  delete preferences[key];
+  delete pendingServerWrites[key];
+  if (Object.keys(pendingServerWrites).length === 0 && serverWriteTimer !== null) {
+    clearTimeout(serverWriteTimer);
+    serverWriteTimer = null;
+  }
+  if (Object.keys(preferences).length === 0) {
+    try {
+      localStorage.removeItem(MIRROR_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors in tests.
+    }
+  } else {
+    writeMirror();
+  }
+  notifyListeners();
+}
+
+/** Reloads the in-memory copy from the localStorage mirror (used for cross-tab storage events). */
+export function syncUserPreferencesFromMirror(): void {
+  preferences = readMirror();
   notifyListeners();
 }
 

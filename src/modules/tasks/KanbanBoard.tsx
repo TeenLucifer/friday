@@ -22,6 +22,7 @@ import {
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { isNodeOnline, NodePillSwitcher, useNodes } from '@/modules/nodes';
+import { requestRevealWorkspaceDirectory } from '@/shared/filesWorkspaceNav';
 import { useTasks, type TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import {
   buildProjectContextMenuItems,
@@ -32,13 +33,13 @@ import {
 } from '@/modules/tasks/projectContextMenu';
 import TaskDetailDrawer from '@/modules/tasks/TaskDetailDrawer';
 import TaskFormModal from '@/modules/tasks/TaskFormModal';
+import { resolveTaskAgentDisplaySpec } from '@/modules/tasks/utils/taskAgentAvatars';
 import {
   asExtendedTask,
   compareGroupedAgents,
   fetchAllAgents,
   formatAgentNodeGroup,
   normalizeBoardTaskStatus,
-  resolvePokemonSpecById,
   type BoardTaskStatus,
   type ExtendedWorkbenchTask,
   type ProjectBoardStatus,
@@ -47,6 +48,13 @@ import {
 import { subscribeAgentsSnapshot } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
+import {
+  useMegaVariantMap,
+  useShinyVariantMap,
+  type MegaVariantMap,
+  type ShinyVariantMap,
+} from '@/shared/megaVariantStore';
+import { useProviderProbesVersion } from '@/shared/providerProbesStore';
 import {
   COORDINATOR_TASK_ID,
   isLocalNode,
@@ -163,6 +171,10 @@ function ProjectCapsuleCard({
     }
   }
   const runningCount = busyIds.size;
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  useProviderProbesVersion();
+  const displayAvatarOptions = { megaVariantMap, shinyVariantMap, selfPeerId };
   const hasMembersRow = activeMembers.length > 0 || Boolean(assigneeAgent);
 
   return (
@@ -219,7 +231,7 @@ function ProjectCapsuleCard({
                   nodeId={member.agentNodeId}
                   sessionId={memberSessionId}
                   label={memberName}
-                  spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
+                  spec={resolveTaskAgentDisplaySpec(agent, displayAvatarOptions)}
                   size="md"
                   boxClassName="h-9 w-9 bg-transparent"
                   status={memberStatus}
@@ -300,7 +312,7 @@ function ProjectCapsuleCard({
                   nodeId={assigneeAgent.nodeId}
                   sessionId={assigneeSessionId}
                   label={assigneeAgent.name}
-                  spec={resolvePokemonSpecById(assigneeAgent.avatarPokemonId)}
+                  spec={resolveTaskAgentDisplaySpec(assigneeAgent, displayAvatarOptions)}
                   size="md"
                   boxClassName="h-9 w-9 bg-transparent"
                   status={assigneeStatus}
@@ -436,10 +448,7 @@ export default function KanbanBoard({
     workbenchRoot,
     setSelectedTaskId,
     setFocusedTask,
-    activeRepoDrawer,
-    openRepoDrawer,
-    toggleRepoDrawer,
-    toggleRepoByName,
+    openRepoByName,
     repoGitSummaries,
     isLoading,
     isLoadingArchived,
@@ -456,6 +465,9 @@ export default function KanbanBoard({
   const groupChat = useGroupChatOptional();
   const { selfPeerId, nodes, mirroredNodes = [], activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
   const busySessionIds = useBusySessionIdSet();
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  const providerProbesVersion = useProviderProbesVersion();
 
   // v3.0.0 + v3.1.0: Show ALL paired nodes plus synced 2-hop/mirrored nodes (local first, then remote sorted by displayName; offline peers stay visible & read-only).
   const orderedPairedNodes = useMemo(() => {
@@ -744,6 +756,10 @@ export default function KanbanBoard({
         isCoordinator: boolean;
         nodeId: string;
         nodeName?: string;
+        provider?: string | null;
+        model?: string | null;
+        reasoningEffort?: string | null;
+        status?: string | null;
         sessionId: string | null;
         avatarPokemonId: number | null;
       }
@@ -758,6 +774,10 @@ export default function KanbanBoard({
         isCoordinator: agent.isCoordinator,
         nodeId: agentNode,
         nodeName: agent.nodeName,
+        provider: agent.provider,
+        model: agent.model,
+        reasoningEffort: agent.reasoningEffort,
+        status: agent.status,
         sessionId: agent.sessionId,
         avatarPokemonId: agent.avatarPokemonId,
       });
@@ -772,12 +792,21 @@ export default function KanbanBoard({
           name: member.agent?.name ?? member.agentId,
           isCoordinator: member.agent?.isCoordinator ?? false,
           nodeId: memberNode,
+          provider: member.agent?.provider,
+          model: member.agent?.model,
+          reasoningEffort: member.agent?.reasoningEffort,
+          status: member.agent?.status,
           sessionId: member.agent?.sessionId ?? null,
           avatarPokemonId: member.agent?.avatarPokemonId ?? null,
         });
       }
     }
     const sorted = [...map.values()].sort(compareGroupedAgents);
+    const avatarOptions: { megaVariantMap: MegaVariantMap; shinyVariantMap: ShinyVariantMap; selfPeerId: string } = {
+      megaVariantMap,
+      shinyVariantMap,
+      selfPeerId,
+    };
     return [
       { value: 'all', label: '全部人员' },
       ...sorted.map((entry) => ({
@@ -789,7 +818,7 @@ export default function KanbanBoard({
             nodeId={entry.nodeId}
             sessionId={entry.sessionId}
             label={entry.name}
-            spec={resolvePokemonSpecById(entry.avatarPokemonId)}
+            spec={resolveTaskAgentDisplaySpec(entry, avatarOptions)}
             size="xs"
             boxClassName="h-4 w-4"
           />
@@ -802,7 +831,8 @@ export default function KanbanBoard({
         badge: entry.isCoordinator ? '总控' : undefined,
       })),
     ];
-  }, [availableAgents, extendedTasks, nodes, selfPeerId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [availableAgents, extendedTasks, megaVariantMap, nodes, providerProbesVersion, selfPeerId, shinyVariantMap]);
 
   // Flat sorted active project capsules (in_progress -> in_review -> todo).
   const filteredCards = useMemo(() => {
@@ -981,11 +1011,10 @@ export default function KanbanBoard({
       },
       onOpenDirectory: (task, nodeId) => {
         if (!task.taskDir) return;
-        const openDir = openRepoDrawer ?? toggleRepoDrawer;
-        openDir?.({
+        requestRevealWorkspaceDirectory({
           name: task.title,
           path: task.taskDir,
-          ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
+          nodeId: normalizePeerId(nodeId, selfPeerId),
         });
       },
       onEditProject: (task, nodeId) => {
@@ -1017,7 +1046,7 @@ export default function KanbanBoard({
       },
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contextMenu.state, getNodeSnapshot, groupChat, nodes, openRepoDrawer, toggleRepoDrawer, workspaceActions]);
+  }, [contextMenu.state, getNodeSnapshot, groupChat, nodes, selfPeerId, workspaceActions]);
 
   const hasFilterActive = effectiveQuery.trim().length > 0 || (!embedded && memberFilter !== 'all');
 
@@ -1324,7 +1353,6 @@ export default function KanbanBoard({
           availableRepos={drawerSnapshot?.availableRepos ?? availableRepos}
           workbenchRoot={drawerSnapshot?.workbenchRoot ?? workbenchRoot}
           activeNodeId={drawerTaskNodeId}
-          activeRepoDrawer={activeRepoDrawer}
           repoGitSummaries={drawerSnapshot?.repoGitSummaries ?? repoGitSummaries}
           busySessionIds={busySessionIds}
           workspaceActions={workspaceActions}
@@ -1350,8 +1378,20 @@ export default function KanbanBoard({
             }
             setDrawerTarget({ taskId: nextId, nodeId: drawerTaskNodeId });
           }}
-          onToggleRepoByName={(repo) => toggleRepoByName(repo, drawerTaskNodeId)}
-          onToggleRepoDrawer={(target) => toggleRepoDrawer({ ...target, nodeId: target.nodeId ?? drawerTaskNodeId })}
+          onOpenRepoByName={(repo) => {
+            openedViaExternalNavRef.current = false;
+            externalReturnToRef.current = null;
+            openRepoByName(repo, drawerTaskNodeId);
+          }}
+          onOpenDirectory={(target) => {
+            openedViaExternalNavRef.current = false;
+            externalReturnToRef.current = null;
+            requestRevealWorkspaceDirectory({
+              name: target.name,
+              path: target.path,
+              nodeId: target.nodeId ?? drawerTaskNodeId,
+            });
+          }}
           onUpdateTask={(taskId, patch) => updateTask(taskId, patch, drawerTaskNodeId)}
           onUpdateTaskStatus={(taskId, status) => applyStatusChange(taskId, status, drawerTaskNodeId)}
           onCreateSubtask={(input) => createTask(input, drawerTaskNodeId)}

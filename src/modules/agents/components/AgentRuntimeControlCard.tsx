@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, History, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Check, History, Lock, RefreshCw, X } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -10,7 +10,6 @@ import {
 import {
   AgentProviderSwitchError,
   isSupportedAgentProvider,
-  normalizeProviderProbeList,
   resolveDefaultEffortForModel,
   resolveDefaultModelForProvider,
   resolveEffectiveAgentRuntime,
@@ -24,12 +23,6 @@ import {
   type SwitchAgentProviderInput,
   type SwitchAgentProviderResult,
 } from '@/modules/agents/types';
-import {
-  availableProvidersCacheByNode,
-  getNodeProviderProbes,
-  setNodeProviderProbes,
-  useProviderProbesVersion,
-} from '@/modules/agents/utils/providerProbesCache';
 import {
   __resetAvailableProvidersCacheForTests,
   buildResumableHistoryOptions,
@@ -49,6 +42,13 @@ import { useNodes } from '@/modules/nodes';
 import { api } from '@/shared/api';
 import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
+  availableProvidersCacheByNode,
+  getNodeProviderProbes,
+  parseSharedProviderProbes,
+  setNodeProviderProbes,
+  useProviderProbesVersion,
+} from '@/shared/providerProbesStore';
+import {
   FridaySelect,
   getProviderDisplayLabel,
   LLMProviderLogo,
@@ -66,6 +66,8 @@ export type AgentRuntimeControlCardProps = {
   isNodeOffline?: boolean;
   /** Active Mega / Primal form descriptor used to synchronize the chamfered glow border and MEGA/PRIMAL pill. */
   megaForm?: AgentHeroMegaForm | null;
+  /** True when the agent's official shiny black-gold theme is active (e.g. Shiny / Shiny Mega Rayquaza). */
+  isShiny?: boolean;
   /** Prefix for data-testid attributes (defaults to `agent-drawer`). */
   testIdPrefix?: 'agent-drawer' | 'team-hero';
   /** Same-engine model / reasoning effort updater (`PATCH /api/agents/:id`, preserving sessionId). */
@@ -75,6 +77,10 @@ export type AgentRuntimeControlCardProps = {
   }) => void | Promise<void>;
   /** True while a same-engine runtime PATCH is in flight. */
   isUpdatingRuntime?: boolean;
+  /** External inline error surfaced from host same-engine runtime PATCH (e.g. 409 AGENT_BUSY / draft active). */
+  externalError?: string | null;
+  /** Optional callback to clear `externalError` when the user starts a new runtime interaction. */
+  onClearExternalError?: () => void;
   /** Callback invoked after a cross-engine switch succeeds. */
   onSwitched?: (result: SwitchAgentProviderResult) => void;
 };
@@ -97,9 +103,12 @@ export function AgentRuntimeControlCard({
   liveStatus,
   isNodeOffline: isNodeOfflineProp,
   megaForm = null,
+  isShiny = false,
   testIdPrefix = 'agent-drawer',
   onUpdateRuntime,
   isUpdatingRuntime = false,
+  externalError = null,
+  onClearExternalError,
   onSwitched,
 }: AgentRuntimeControlCardProps) {
   const agentsCtx = useAgentsOptional();
@@ -251,7 +260,7 @@ export function AgentRuntimeControlCard({
         }
         const payload = await response.json().catch(() => null);
         if (probeSeqRef.current !== seq) return;
-        const { probes: normalized } = normalizeProviderProbeList(payload);
+        const normalized = parseSharedProviderProbes(payload);
         if (normalized.length > 0 || (availableProvidersCacheByNode.get(targetNode)?.probes.length ?? 0) > 0) {
           setNodeProviderProbes(targetNode, normalized);
         }
@@ -261,23 +270,31 @@ export function AgentRuntimeControlCard({
         const activeTarget = preferredTarget ?? draftProviderRef.current;
         if (activeTarget && activeTarget !== currentProvider) {
           const matchedProbe = normalized.find((entry) => entry.provider === activeTarget);
-          const selectable = resolveProviderSelectableModels(matchedProbe);
-          const prevModel = draftModelRef.current;
-          const nextModel =
-            prevModel && selectable.some((entry) => entry.id === prevModel)
-              ? prevModel
-              : resolveDefaultModelForProvider(matchedProbe);
-          const nextModelOpt = selectable.find((entry) => entry.id === nextModel);
-          const supportedEfforts = nextModelOpt?.supportedReasoningEfforts ?? [];
-          const prevEffort = draftEffortRef.current;
-          const nextEffort =
-            prevEffort && supportedEfforts.includes(prevEffort)
-              ? prevEffort
-              : resolveDefaultEffortForModel(matchedProbe, nextModel);
-          draftModelRef.current = nextModel;
-          draftEffortRef.current = nextEffort;
-          setDraftModel(nextModel);
-          setDraftEffort(nextEffort);
+          if (matchedProbe?.quotaAccountKind === 'api') {
+            const locked = matchedProbe.quotaLockedModel?.trim() || matchedProbe.defaultModel?.trim() || '';
+            draftModelRef.current = locked;
+            draftEffortRef.current = '';
+            setDraftModel(locked);
+            setDraftEffort('');
+          } else {
+            const selectable = resolveProviderSelectableModels(matchedProbe);
+            const prevModel = draftModelRef.current;
+            const nextModel =
+              prevModel && selectable.some((entry) => entry.id === prevModel)
+                ? prevModel
+                : resolveDefaultModelForProvider(matchedProbe);
+            const nextModelOpt = selectable.find((entry) => entry.id === nextModel);
+            const supportedEfforts = nextModelOpt?.supportedReasoningEfforts ?? [];
+            const prevEffort = draftEffortRef.current;
+            const nextEffort =
+              prevEffort && supportedEfforts.includes(prevEffort)
+                ? prevEffort
+                : resolveDefaultEffortForModel(matchedProbe, nextModel);
+            draftModelRef.current = nextModel;
+            draftEffortRef.current = nextEffort;
+            setDraftModel(nextModel);
+            setDraftEffort(nextEffort);
+          }
         }
       } catch (err) {
         if (probeSeqRef.current !== seq) return;
@@ -482,6 +499,15 @@ export function AgentRuntimeControlCard({
   const resolvedCurrentRuntime = resolveEffectiveAgentRuntime(agent, currentProbe);
   const activeProvider: SupportedAgentProvider = isCrossEngine ? draftProvider : currentProvider;
   const activeProbe = probeById.get(activeProvider) ?? null;
+  const isQuotaApiLocked = activeProbe?.quotaAccountKind === 'api';
+  const quotaLockedModel = isQuotaApiLocked
+    ? (activeProbe.quotaLockedModel?.trim() || activeProbe.defaultModel?.trim() || null)
+    : null;
+  const quotaLockNotice = isQuotaApiLocked
+    ? quotaLockedModel
+      ? `由额度池 API 账号锁定为 ${quotaLockedModel}`
+      : '由额度池 API 账号锁定模型'
+    : null;
   const isActiveProviderUsable = Boolean(
     activeProbe && activeProbe.installed && activeProbe.supportsManagedAgent,
   );
@@ -512,15 +538,22 @@ export function AgentRuntimeControlCard({
 
   // Row 1 Segment 2: Model options for the active (same or draft) engine.
   const activeSelectableModels = useMemo(
-    () => resolveProviderSelectableModels(activeProbe),
-    [activeProbe],
+    () => (isQuotaApiLocked
+      ? (quotaLockedModel ? [{ id: quotaLockedModel, label: quotaLockedModel }] : [])
+      : resolveProviderSelectableModels(activeProbe)),
+    [activeProbe, isQuotaApiLocked, quotaLockedModel],
   );
 
-  const activeModelValue = isCrossEngine
-    ? (draftModel && activeSelectableModels.some((entry) => entry.id === draftModel) ? draftModel : '')
-    : (resolvedCurrentRuntime.model ?? '');
+  const activeModelValue = isQuotaApiLocked
+    ? (quotaLockedModel ?? '')
+    : isCrossEngine
+      ? (draftModel && activeSelectableModels.some((entry) => entry.id === draftModel) ? draftModel : '')
+      : (resolvedCurrentRuntime.model ?? '');
 
   const modelOptions = useMemo<FridaySelectOption[]>(() => {
+    if (isQuotaApiLocked) {
+      return quotaLockedModel ? [{ value: quotaLockedModel, label: quotaLockedModel }] : [];
+    }
     if (loadingProbes && activeSelectableModels.length === 0) {
       return [];
     }
@@ -533,23 +566,26 @@ export function AgentRuntimeControlCard({
       list.unshift({ value: current, label: current });
     }
     return list;
-  }, [activeModelValue, activeSelectableModels, isCrossEngine, loadingProbes]);
+  }, [activeModelValue, activeSelectableModels, isCrossEngine, isQuotaApiLocked, loadingProbes, quotaLockedModel]);
 
   const activeModelOption = useMemo(() => {
+    if (isQuotaApiLocked) return null;
     const clean = activeModelValue.trim();
     if (!clean) return null;
     return activeSelectableModels.find((entry) => entry.id === clean) ?? null;
-  }, [activeModelValue, activeSelectableModels]);
+  }, [activeModelValue, activeSelectableModels, isQuotaApiLocked]);
 
   // Row 1 Segment 3: Reasoning Effort options strictly scoped to the selected model.
   const activeSupportedEfforts = useMemo(
-    () => activeModelOption?.supportedReasoningEfforts ?? [],
-    [activeModelOption],
+    () => (isQuotaApiLocked ? [] : (activeModelOption?.supportedReasoningEfforts ?? [])),
+    [activeModelOption, isQuotaApiLocked],
   );
 
-  const activeEffortValue = isCrossEngine
-    ? (activeModelValue && draftEffort && activeSupportedEfforts.includes(draftEffort) ? draftEffort : '')
-    : (resolvedCurrentRuntime.reasoningEffort ?? '');
+  const activeEffortValue = isQuotaApiLocked
+    ? ''
+    : isCrossEngine
+      ? (activeModelValue && draftEffort && activeSupportedEfforts.includes(draftEffort) ? draftEffort : '')
+      : (resolvedCurrentRuntime.reasoningEffort ?? '');
 
   const effortOptions = useMemo<FridaySelectOption[]>(() => {
     if (activeSupportedEfforts.length === 0) return [];
@@ -632,6 +668,7 @@ export function AgentRuntimeControlCard({
   const canSelectEngine = !runtimeLockReason && !submitting && !isUpdatingRuntime;
   const canSelectModel =
     !runtimeLockReason
+    && !isQuotaApiLocked
     && !submitting
     && !isUpdatingRuntime
     && !loadingProbes
@@ -639,6 +676,7 @@ export function AgentRuntimeControlCard({
     && (isCrossEngine || Boolean(onUpdateRuntime));
   const canSelectEffort =
     !runtimeLockReason
+    && !isQuotaApiLocked
     && !submitting
     && !isUpdatingRuntime
     && !loadingProbes
@@ -667,6 +705,7 @@ export function AgentRuntimeControlCard({
     setSwitchError(null);
     setResumeFailedHint(false);
     setProbeError(null);
+    onClearExternalError?.();
 
     if (nextProvider === currentProvider) {
       // Returning to current engine cancels cross-engine draft cleanly.
@@ -688,8 +727,12 @@ export function AgentRuntimeControlCard({
     if (hasProbesLoaded && !(nextProbe && nextProbe.installed && nextProbe.supportsManagedAgent)) {
       return;
     }
-    const nextModel = resolveDefaultModelForProvider(nextProbe);
-    const nextEffort = resolveDefaultEffortForModel(nextProbe, nextModel);
+    const nextModel = nextProbe?.quotaAccountKind === 'api'
+      ? (nextProbe.quotaLockedModel?.trim() || nextProbe.defaultModel?.trim() || '')
+      : resolveDefaultModelForProvider(nextProbe);
+    const nextEffort = nextProbe?.quotaAccountKind === 'api'
+      ? ''
+      : resolveDefaultEffortForModel(nextProbe, nextModel);
     draftProviderRef.current = nextProvider;
     draftModelRef.current = nextModel;
     draftEffortRef.current = nextEffort;
@@ -712,6 +755,7 @@ export function AgentRuntimeControlCard({
     if (!trimmed) return;
     setSwitchError(null);
     setResumeFailedHint(false);
+    onClearExternalError?.();
 
     const nextModelOpt = activeSelectableModels.find((entry) => entry.id === trimmed);
     const nextSupported = nextModelOpt?.supportedReasoningEfforts ?? [];
@@ -751,6 +795,7 @@ export function AgentRuntimeControlCard({
     if (!trimmed) return;
     setSwitchError(null);
     setResumeFailedHint(false);
+    onClearExternalError?.();
 
     if (isCrossEngine) {
       draftEffortRef.current = trimmed;
@@ -796,6 +841,7 @@ export function AgentRuntimeControlCard({
     setSelectedHistoryChoice({ kind: 'auto' });
     setSwitchError(null);
     setResumeFailedHint(false);
+    onClearExternalError?.();
   };
 
   const handleManualRefresh = () => {
@@ -804,6 +850,7 @@ export function AgentRuntimeControlCard({
     setResumeFailedHint(false);
     setConfirmedNewOnHistoryError(false);
     setHistoryError(null);
+    onClearExternalError?.();
     const currentDraft = draftProviderRef.current;
     void loadAvailableProviders(true, currentDraft);
     if (currentDraft && currentDraft !== currentProvider) {
@@ -875,14 +922,20 @@ export function AgentRuntimeControlCard({
     }
   };
 
-  const megaTheme = isCrossEngine ? 'normal' : resolveHeroCardMegaTheme(megaForm);
+  const activeShiny = !isCrossEngine && !isArchived && isShiny;
+  const effectiveMegaForm = isQuotaApiLocked ? null : megaForm;
+  const megaTheme = isCrossEngine
+    ? 'normal'
+    : resolveHeroCardMegaTheme(effectiveMegaForm, activeShiny, agent.avatarPokemonId);
   const themeStyles = HERO_MEGA_THEME_STYLES[megaTheme];
-  const activeMegaBadge = !isCrossEngine && megaForm ? megaForm : null;
-  const modelSummary = [resolvedCurrentRuntime.model, resolvedCurrentRuntime.reasoningEffort]
-    .filter(Boolean)
-    .join(' · ');
+  const activeMegaBadge = !isCrossEngine && effectiveMegaForm ? effectiveMegaForm : null;
+  const modelSummary = isQuotaApiLocked
+    ? (quotaLockedModel ?? '')
+    : [resolvedCurrentRuntime.model, resolvedCurrentRuntime.reasoningEffort]
+        .filter(Boolean)
+        .join(' · ');
   const lockHintShort = nodeOffline ? '节点离线' : isArchived ? '已归档' : isBusy ? '执行中' : null;
-  const inlineErrorText = switchError || probeError;
+  const inlineErrorText = switchError || probeError || externalError || null;
 
   return (
     <div
@@ -890,7 +943,9 @@ export function AgentRuntimeControlCard({
       aria-label="引擎、模型、推理强度与历史会话控制"
       data-testid={`${testIdPrefix}-runtime-control-card`}
       data-mega-theme={megaTheme}
+      data-shiny-active={activeShiny ? 'true' : 'false'}
       data-runtime-locked={runtimeLockReason ? 'true' : 'false'}
+      data-quota-api-locked={isQuotaApiLocked ? 'true' : 'false'}
       data-switch-pending={isCrossEngine ? 'true' : 'false'}
       className={`w-full p-[1.5px] transition-colors [clip-path:var(--gba-cut)] ${
         isCrossEngine
@@ -948,6 +1003,7 @@ export function AgentRuntimeControlCard({
               ariaLabel="选择模型"
               title={
                 runtimeLockReason
+                  ?? quotaLockNotice
                   ?? (loadingProbes
                     ? '正在检测可用模型…'
                     : modelOptions.length === 0
@@ -976,6 +1032,7 @@ export function AgentRuntimeControlCard({
               ariaLabel="选择推理强度"
               title={
                 runtimeLockReason
+                  ?? quotaLockNotice
                   ?? (loadingProbes
                     ? '正在检测推理强度…'
                     : effortOptions.length === 0
@@ -990,25 +1047,44 @@ export function AgentRuntimeControlCard({
               disabled={!canSelectEffort}
               onChange={handleSelectEffort}
               className={`font-mono text-[11.5px] ${
-                activeMegaBadge
-                  ? 'font-semibold text-fuchsia-600 dark:text-fuchsia-400'
-                  : activeEffortValue
-                    ? 'font-medium text-foreground/85'
-                    : 'text-muted-foreground'
+                activeMegaBadge && activeShiny
+                  ? 'font-semibold text-amber-700 dark:text-amber-300'
+                  : activeMegaBadge
+                    ? 'font-semibold text-fuchsia-600 dark:text-fuchsia-400'
+                    : activeEffortValue
+                      ? 'font-medium text-foreground/85'
+                      : 'text-muted-foreground'
               }`}
             />
           </div>
 
-          {activeMegaBadge && (
+          {activeMegaBadge ? (
             <span
               data-testid={`${testIdPrefix}-mega-badge`}
               data-mega-kind={activeMegaBadge.kind}
               data-mega-variant={activeMegaBadge.variant}
-              className="font-pixel ml-0.5 inline-flex shrink-0 items-center bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 px-1.5 py-0.5 text-[9px] font-bold leading-none tracking-wider text-white shadow-sm [clip-path:var(--gba-cut-sm)]"
+              className={`font-pixel ml-0.5 inline-flex shrink-0 items-center px-1.5 py-0.5 text-[9px] font-bold leading-none tracking-wider shadow-sm [clip-path:var(--gba-cut-sm)] ${
+                activeShiny
+                  ? 'bg-gradient-to-r from-amber-400 via-yellow-300 to-rose-500 text-zinc-950'
+                  : 'bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 text-white'
+              }`}
             >
-              {activeMegaBadge.kind === 'primal' ? 'PRIMAL' : 'MEGA'}
+              {activeMegaBadge.kind === 'primal'
+                ? activeShiny
+                  ? 'PRIMAL ★'
+                  : 'PRIMAL'
+                : activeShiny
+                  ? 'MEGA ★'
+                  : 'MEGA'}
             </span>
-          )}
+          ) : activeShiny ? (
+            <span
+              data-testid={`${testIdPrefix}-shiny-badge`}
+              className="font-pixel ml-0.5 inline-flex shrink-0 items-center bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 px-1.5 py-0.5 text-[9px] font-bold leading-none tracking-wider text-amber-200 ring-1 ring-amber-400/50 shadow-sm [clip-path:var(--gba-cut-sm)]"
+            >
+              闪光 ★
+            </span>
+          ) : null}
 
           <button
             type="button"
@@ -1100,6 +1176,19 @@ export function AgentRuntimeControlCard({
             </span>
           ) : null}
         </div>
+
+        {/* Conditional Quota API Account Lock Strip */}
+        {quotaLockNotice && (
+          <div
+            data-testid={`${testIdPrefix}-runtime-quota-lock`}
+            className="flex items-center gap-1.5 border-t border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-2.5 py-1.5 text-[11px] text-muted-foreground"
+          >
+            <Lock aria-hidden="true" className="h-3 w-3 shrink-0" />
+            <span className="min-w-0 truncate" title={quotaLockNotice}>
+              {quotaLockNotice}
+            </span>
+          </div>
+        )}
 
         {/* Conditional History Load Failure Guard (never silently falls back to creating a new session) */}
         {activeHistoryError && (

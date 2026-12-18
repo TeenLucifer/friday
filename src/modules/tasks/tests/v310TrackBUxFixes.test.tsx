@@ -100,6 +100,7 @@ vi.mock('@/modules/group-chat', () => ({
   useGroupChatOptional: () => mockGroupChat,
   FRIDAY_POKEMON: { id: 493, name: '阿尔宙斯', sprite: '' },
   AGENT_POKEMON_POOL: [],
+  getPokemonAvatarById: () => null,
   POKEMON_AVATARS: [],
   PokemonAvatar: ({ label }: { label?: string }) => <span data-testid="pokemon-avatar">{label ?? 'poke'}</span>,
   PokemonAvatarPickerModal: () => null,
@@ -148,14 +149,13 @@ describe('v3.1.0 Gate 1 Track B Tasks UX Remediation', () => {
         availableRepos={mockTasksState.availableRepos}
         workbenchRoot={mockTasksState.workbenchRoot}
         activeNodeId="peer-mac-local"
-        activeRepoDrawer={null}
         repoGitSummaries={{}}
         busySessionIds={new Set()}
         workspaceActions={mockTasksState.workspaceActions}
         onClose={onClose}
         onSelectTask={vi.fn()}
-        onToggleRepoByName={onToggleRepoByName}
-        onToggleRepoDrawer={onToggleRepoDrawer}
+        onOpenRepoByName={onToggleRepoByName}
+        onOpenDirectory={onToggleRepoDrawer}
         onUpdateTask={vi.fn(async () => undefined)}
         onUpdateTaskStatus={vi.fn(async () => undefined)}
         onCreateSubtask={vi.fn(async () => undefined)}

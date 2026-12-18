@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, test, vi } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import type { AgentRecord } from '@/modules/agents/types';
@@ -327,4 +327,222 @@ test('PokedexPanel C12 + C14: renders 8-col NO.xxxx tiles, shows gold Easter-egg
   assert.equal(uncollectedTile.getAttribute('data-collected'), 'false');
   assert.ok(collectedTile.className.includes('bg-[var(--surface-card)]'));
   assert.ok(uncollectedTile.className.includes('bg-[var(--surface-rail)]'));
+});
+
+test('PokedexPanel full-form preview: Charizard 6 forms, Mewtwo 6 forms, Rayquaza 4 forms with 黑色 ★, Primal Groudon/Kyogre & Gardevoir, non-Mega Mew, and auto-reset on species switch', () => {
+  render(<PokedexPanel />);
+  const panel = screen.getByTestId('pokedex-board-panel');
+  const searchInput = within(panel).getByTestId('pokedex-search');
+
+  const getDetailSprite = (detail: HTMLElement) =>
+    within(detail).getByTestId('pokedex-detail-sprite') as HTMLImageElement;
+
+  // 1. Charizard (#6): full 6-form matrix (Normal / Shiny / Mega X / Shiny Mega X / Mega Y / Shiny Mega Y).
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-6'));
+  const detail = within(panel).getByTestId('pokedex-detail-panel');
+
+  // 1a. Normal base
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/6.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('喷火龙');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Charizard');
+  expect(within(detail).getByTestId('pokedex-detail-types').textContent).toBe('火飞行');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toContain('猛火');
+  expect(within(detail).queryByTestId('pokedex-detail-form-badge')).toBeNull();
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('normal');
+  expect(within(detail).getByTestId('pokedex-form-option-normal').getAttribute('aria-pressed')).toBe('true');
+  expect(within(detail).getByTestId('pokedex-form-option-mega-x').textContent).toBe('Mega X');
+  expect(within(detail).getByTestId('pokedex-form-option-mega-y').textContent).toBe('Mega Y');
+  expect(within(detail).getByTestId('pokedex-shiny-option-shiny').textContent).toContain('闪光');
+
+  // 1b. Shiny base (obsidian theme)
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/6-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('闪光喷火龙');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Charizard');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('闪光 ★');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('shiny-obsidian');
+
+  // 1c. Shiny Mega X (types -> 火龙, ability -> 硬爪, starlight mega shiny theme)
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-mega-x'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10034-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('闪光超级喷火龙 X');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Mega Charizard X');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('MEGA X ★');
+  expect(within(detail).getByTestId('pokedex-detail-types').textContent).toBe('火龙');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：硬爪');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-shiny-starlight');
+
+  // 1d. Normal Mega X
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-normal'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10034.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('超级喷火龙 X');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Mega Charizard X');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('MEGA X');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-x');
+
+  // 1e. Normal Mega Y (types -> 火飞行, ability -> 日照, mega-y theme)
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-mega-y'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10035.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('超级喷火龙 Y');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Mega Charizard Y');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('MEGA Y');
+  expect(within(detail).getByTestId('pokedex-detail-types').textContent).toBe('火飞行');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：日照');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-y');
+
+  // 1f. Shiny Mega Y (obsidian mega shiny theme)
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10035-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('闪光超级喷火龙 Y');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Mega Charizard Y');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('MEGA Y ★');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+
+  // 2. Switching to Mewtwo (#150) auto-resets Mega form & shiny state (no stale #6 form leak).
+  fireEvent.change(searchInput, { target: { value: '#0150' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-150'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/150.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('超梦');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Mewtwo');
+  expect(detail.getAttribute('data-mega-active')).toBe('false');
+  expect(detail.getAttribute('data-shiny-active')).toBe('false');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('normal');
+
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-mega-x'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10043.png');
+  expect(within(detail).getByTestId('pokedex-detail-types').textContent).toBe('超能力格斗');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：不屈之心');
+
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-mega-y'));
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10044-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('闪光超级超梦 Y');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Mega Mewtwo Y');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：不眠');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-shiny-starlight');
+
+  // 3. Rayquaza (#384): 4 forms with iconic 黑色 ★ label and Obsidian Black & Gold themes.
+  fireEvent.change(searchInput, { target: { value: '#0384' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-384'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/384.png');
+  expect(within(detail).getByTestId('pokedex-shiny-option-shiny').textContent).toContain('黑色');
+  expect(within(detail).queryByTestId('pokedex-form-option-mega-x')).toBeNull();
+  expect(within(detail).getByTestId('pokedex-form-option-mega').textContent).toBe('Mega');
+
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/384-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('黑色烈空坐');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Rayquaza');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('黑色 ★');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('shiny-obsidian');
+
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-mega'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10079-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('黑色超级烈空坐');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Mega Rayquaza');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('MEGA ★');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：德尔塔气流');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+
+  // 4. Primal Reversion: Groudon (#383) & Kyogre (#382), plus Mega Gardevoir (#282).
+  fireEvent.change(searchInput, { target: { value: '#0383' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-383'));
+  expect(within(detail).getByTestId('pokedex-form-option-primal').textContent).toBe('原始回归');
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-primal'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10078.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('原始固拉多');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Primal Groudon');
+  expect(within(detail).getByTestId('pokedex-detail-types').textContent).toBe('地面火');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：终结之地');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('原始回归');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('primal-groudon');
+
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10078-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('原始回归 ★');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+
+  fireEvent.change(searchInput, { target: { value: '#0382' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-382'));
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-primal'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10077.png');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：始源之海');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('primal-kyogre');
+
+  fireEvent.change(searchInput, { target: { value: '#0282' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-282'));
+  fireEvent.click(within(detail).getByTestId('pokedex-form-option-mega'));
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/10051-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('闪光超级沙奈朵');
+  expect(within(detail).getByTestId('pokedex-detail-abilities').textContent).toBe('特性：妖精皮肤');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
+
+  // 5. Non-Mega species (#151 梦幻): hides Mega toggle, supports Shiny toggle with starlight theme.
+  fireEvent.change(searchInput, { target: { value: '#0151' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-151'));
+  expect(within(detail).queryByTestId('pokedex-form-toggle')).toBeNull();
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/151.png');
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-shiny'));
+  expect(getDetailSprite(detail).getAttribute('src')).toBe('/avatars/pokemon/151-shiny.png');
+  expect(within(detail).getByTestId('pokedex-detail-name').textContent).toBe('闪光梦幻');
+  expect(within(detail).getByTestId('pokedex-detail-en-name').textContent).toBe('Shiny Mew');
+  expect(within(detail).getByTestId('pokedex-detail-form-badge').textContent).toBe('闪光 ★');
+  expect(within(detail).getByTestId('pokedex-detail-stage').getAttribute('data-mega-theme')).toBe('shiny-starlight');
+});
+
+test('PokedexPanel toolbar 闪光 ★ toggle switches full grid to shiny sprites without disrupting collected filter or search, and syncs newly selected detail previews', () => {
+  render(<PokedexPanel />);
+  const panel = screen.getByTestId('pokedex-board-panel');
+  const shinyToggle = within(panel).getByTestId('pokedex-grid-shiny-toggle');
+  const grid = within(panel).getByTestId('pokedex-grid');
+
+  const getTileImg = (id: number) =>
+    within(panel).getByTestId(`pokedex-entry-${id}`).querySelector('img') as HTMLImageElement;
+
+  // Baseline: normal mode keeps uncollected #1 silhouetted and uses normal sprites.
+  expect(shinyToggle.getAttribute('aria-pressed')).toBe('false');
+  expect(grid.getAttribute('data-shiny-preview')).toBe('false');
+  expect(getTileImg(7).getAttribute('src')).toBe('/avatars/pokemon/7.png');
+  expect(getTileImg(1).getAttribute('src')).toBe('/avatars/pokemon/1.png');
+  expect(getTileImg(1).className).toContain('brightness-0');
+
+  // Toggle toolbar 闪光 ★ ON: grid switches to shiny sprites and lifts uncollected silhouette so shiny colors are visible.
+  fireEvent.click(shinyToggle);
+  expect(shinyToggle.getAttribute('aria-pressed')).toBe('true');
+  expect(grid.getAttribute('data-shiny-preview')).toBe('true');
+  expect(getTileImg(7).getAttribute('src')).toBe('/avatars/pokemon/7-shiny.png');
+  expect(getTileImg(1).getAttribute('src')).toBe('/avatars/pokemon/1-shiny.png');
+  expect(getTileImg(1).className).not.toContain('brightness-0');
+  expect(within(panel).getByTestId('pokedex-entry-1').getAttribute('data-collected')).toBe('false');
+
+  // Collected filter still works accurately in shiny grid mode (6 collected entries, all rendered with shiny sprites).
+  fireEvent.click(within(panel).getByTestId('pokedex-filter-collected'));
+  expect(within(panel).getByTestId('pokedex-grid').children.length).toBe(6);
+  expect(getTileImg(493).getAttribute('src')).toBe('/avatars/pokemon/493-shiny.png');
+
+  // Clicking an entry while grid shiny preview is ON opens detail already in shiny mode.
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-493'));
+  const detail = within(panel).getByTestId('pokedex-detail-panel');
+  expect(detail.getAttribute('data-shiny-active')).toBe('true');
+  expect(within(detail).getByTestId('pokedex-detail-sprite').getAttribute('src')).toBe('/avatars/pokemon/493-shiny.png');
+
+  // Toggling detail back to 通常 does NOT turn off the global shiny grid preview.
+  fireEvent.click(within(detail).getByTestId('pokedex-shiny-option-normal'));
+  expect(detail.getAttribute('data-shiny-active')).toBe('false');
+  expect(within(detail).getByTestId('pokedex-detail-sprite').getAttribute('src')).toBe('/avatars/pokemon/493.png');
+  expect(shinyToggle.getAttribute('aria-pressed')).toBe('true');
+  expect(getTileImg(493).getAttribute('src')).toBe('/avatars/pokemon/493-shiny.png');
+
+  // Search works seamlessly in shiny grid mode (including searching Mega form names).
+  fireEvent.click(within(panel).getByTestId('pokedex-filter-all'));
+  const searchInput = within(panel).getByTestId('pokedex-search');
+  fireEvent.change(searchInput, { target: { value: '超级喷火龙' } });
+  expect(getTileImg(6).getAttribute('src')).toBe('/avatars/pokemon/6-shiny.png');
+
+  // Toggling toolbar 闪光 ★ OFF restores normal grid & detail sprites.
+  fireEvent.click(shinyToggle);
+  expect(shinyToggle.getAttribute('aria-pressed')).toBe('false');
+  expect(getTileImg(6).getAttribute('src')).toBe('/avatars/pokemon/6.png');
+  expect(detail.getAttribute('data-shiny-active')).toBe('false');
 });

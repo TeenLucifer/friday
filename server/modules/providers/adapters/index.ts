@@ -113,6 +113,8 @@ export async function probeAvailableProviders(
 
         let defaultModel: string | null = probe.defaultModel ?? null;
         let defaultReasoningEffort: string | null = probe.defaultReasoningEffort ?? null;
+        let quotaAccountKind = probe.quotaAccountKind;
+        let quotaLockedModel = probe.quotaLockedModel;
         const hasPrepopulatedDefaults =
           probe.defaultModel !== undefined || probe.defaultReasoningEffort !== undefined;
 
@@ -130,6 +132,12 @@ export async function probeAvailableProviders(
             if (discoveredDefaults && typeof discoveredDefaults === 'object') {
               defaultModel = discoveredDefaults.defaultModel ?? null;
               defaultReasoningEffort = discoveredDefaults.defaultReasoningEffort ?? null;
+              if (discoveredDefaults.quotaAccountKind !== undefined) {
+                quotaAccountKind = discoveredDefaults.quotaAccountKind;
+              }
+              if (discoveredDefaults.quotaLockedModel !== undefined) {
+                quotaLockedModel = discoveredDefaults.quotaLockedModel;
+              }
             }
           } catch {
             defaultModel = null;
@@ -142,6 +150,8 @@ export async function probeAvailableProviders(
           models,
           defaultModel,
           defaultReasoningEffort,
+          ...(quotaAccountKind !== undefined ? { quotaAccountKind } : {}),
+          ...(quotaLockedModel !== undefined ? { quotaLockedModel } : {}),
         };
       }),
     );

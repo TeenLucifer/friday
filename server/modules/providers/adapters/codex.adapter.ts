@@ -40,6 +40,131 @@ export const CODEX_DISPATCH_PROFILE = {
   maxWaitMs: 30_000,
 };
 
+type CodexTopLevelConfig = {
+  model: string | null;
+  reasoningEffort: string | null;
+  modelProvider: string | null;
+  hasOpenaiBaseUrl: boolean;
+};
+
+type CodexQuotaLockState = {
+  kind: 'official' | 'api' | null;
+  lockedModel: string | null;
+  config: CodexTopLevelConfig;
+};
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function readCodexTopLevelConfig(configPath: string): CodexTopLevelConfig {
+  const empty: CodexTopLevelConfig = {
+    model: null,
+    reasoningEffort: null,
+    modelProvider: null,
+    hasOpenaiBaseUrl: false,
+  };
+  try {
+    const stat = fs.statSync(configPath);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 256 * 1024) {
+      return empty;
+    }
+    const content = fs.readFileSync(configPath, 'utf8');
+    let parsedTopLevel: Record<string, unknown> | null = null;
+    try {
+      const parsed = TOML.parse(content);
+      if (parsed && typeof parsed === 'object') {
+        parsedTopLevel = parsed as Record<string, unknown>;
+      }
+    } catch {
+      parsedTopLevel = null;
+    }
+    if (parsedTopLevel) {
+      return {
+        model: sanitizeSafeModelId(parsedTopLevel.model),
+        reasoningEffort: sanitizeSafeReasoningEffort(parsedTopLevel.model_reasoning_effort),
+        modelProvider: hasNonEmptyString(parsedTopLevel.model_provider)
+          ? String(parsedTopLevel.model_provider).trim().toLowerCase()
+          : null,
+        hasOpenaiBaseUrl: hasNonEmptyString(parsedTopLevel.openai_base_url),
+      };
+    }
+
+    // Fallback: scan ONLY top-level lines before the first `[table]` header.
+    const rootLines: string[] = [];
+    for (const line of content.split(/\r?\n/)) {
+      if (/^\s*\[/.test(line)) break;
+      rootLines.push(line);
+    }
+    const rootSection = rootLines.join('\n');
+    const modelMatch = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+    const effortMatch = /^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+    const providerMatch = /^\s*model_provider\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+    const baseUrlMatch = /^\s*openai_base_url\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+    return {
+      model: sanitizeSafeModelId(modelMatch?.[1]),
+      reasoningEffort: sanitizeSafeReasoningEffort(effortMatch?.[1]),
+      modelProvider: providerMatch?.[1]?.trim().toLowerCase() || null,
+      hasOpenaiBaseUrl: Boolean(baseUrlMatch?.[1]?.trim()),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/**
+ * Inspects `$CODEX_HOME/config.toml` and `$CODEX_HOME/auth.json` strictly for account kind
+ * (`official` vs `api`) and locked API model without ever returning secrets or touching the OS keychain.
+ */
+function probeCodexQuotaLock(codexHome: string): CodexQuotaLockState {
+  const config = readCodexTopLevelConfig(path.join(codexHome, 'config.toml'));
+  // Custom non-openai model_provider is outside FRIDAY's managed quota API lock.
+  if (config.modelProvider && config.modelProvider !== 'openai') {
+    return { kind: null, lockedModel: null, config };
+  }
+
+  let hasApiKey = false;
+  let hasOAuthTokens = false;
+  let isApiKeyAuthMode = false;
+  const authPath = path.join(codexHome, 'auth.json');
+  try {
+    const stat = fs.statSync(authPath);
+    if (stat.isFile() && stat.size > 0 && stat.size <= 256 * 1024) {
+      const parsed = JSON.parse(fs.readFileSync(authPath, 'utf8').replace(/^\uFEFF/, '')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        hasApiKey = hasNonEmptyString(rec.OPENAI_API_KEY);
+        isApiKeyAuthMode =
+          typeof rec.auth_mode === 'string' && rec.auth_mode.trim().toLowerCase() === 'apikey';
+        const tokens = rec.tokens;
+        if (tokens && typeof tokens === 'object' && !Array.isArray(tokens)) {
+          const tokenRec = tokens as Record<string, unknown>;
+          hasOAuthTokens =
+            hasNonEmptyString(tokenRec.access_token) || hasNonEmptyString(tokenRec.refresh_token);
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable auth.json falls through to config.toml check below.
+  }
+
+  // Ambiguous dual credentials: refuse to guess.
+  if (hasApiKey && hasOAuthTokens) {
+    return { kind: null, lockedModel: null, config };
+  }
+  if ((hasApiKey || isApiKeyAuthMode) && !hasOAuthTokens) {
+    return { kind: 'api', lockedModel: config.model, config };
+  }
+  if (hasOAuthTokens && !hasApiKey) {
+    return { kind: 'official', lockedModel: null, config };
+  }
+  // Keyring-backed API accounts keep credentials out of auth.json while writing openai_base_url + model in config.toml.
+  if (config.hasOpenaiBaseUrl && config.model) {
+    return { kind: 'api', lockedModel: config.model, config };
+  }
+  return { kind: null, lockedModel: null, config };
+}
+
 export class CodexProviderAdapter implements AgentProviderAdapter {
   readonly id = 'codex' as const;
   readonly displayName = 'Codex';
@@ -101,6 +226,11 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
     const env = options?.env ?? process.env;
     const homeDir = options?.homeDir ?? os.homedir();
     const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, '.codex');
+    const lock = probeCodexQuotaLock(codexHome);
+    if (lock.kind === 'api') {
+      return lock.lockedModel ? [{ id: lock.lockedModel, label: lock.lockedModel }] : [];
+    }
+
     const cachePath = path.join(codexHome, 'models_cache.json');
     const models: ProviderModelOption[] = [];
     const seen = new Set<string>();
@@ -153,21 +283,8 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
       // Missing or unreadable models_cache.json falls through to config.toml fallback.
     }
 
-    if (models.length === 0) {
-      const configPath = path.join(codexHome, 'config.toml');
-      try {
-        const stat = fs.statSync(configPath);
-        if (stat.isFile() && stat.size > 0 && stat.size <= 256 * 1024) {
-          const content = fs.readFileSync(configPath, 'utf8');
-          const match = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(content);
-          const id = sanitizeSafeModelId(match?.[1]);
-          if (id) {
-            models.push({ id, label: id });
-          }
-        }
-      } catch {
-        // Best-effort fallback only.
-      }
+    if (models.length === 0 && lock.config.model) {
+      models.push({ id: lock.config.model, label: lock.config.model });
     }
 
     return models;
@@ -177,45 +294,19 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
     const env = options?.env ?? process.env;
     const homeDir = options?.homeDir ?? os.homedir();
     const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, '.codex');
-    const configPath = path.join(codexHome, 'config.toml');
+    const lock = probeCodexQuotaLock(codexHome);
 
-    let defaultModel: string | null = null;
-    let defaultReasoningEffort: string | null = null;
-
-    // Read ONLY top-level `model` and `model_reasoning_effort` from config.toml (never inspect secrets).
-    try {
-      const stat = fs.statSync(configPath);
-      if (stat.isFile() && stat.size > 0 && stat.size <= 256 * 1024) {
-        const content = fs.readFileSync(configPath, 'utf8');
-        let parsedTopLevel: Record<string, unknown> | null = null;
-        try {
-          const parsed = TOML.parse(content);
-          if (parsed && typeof parsed === 'object') {
-            parsedTopLevel = parsed as Record<string, unknown>;
-          }
-        } catch {
-          parsedTopLevel = null;
-        }
-        if (parsedTopLevel) {
-          defaultModel = sanitizeSafeModelId(parsedTopLevel.model);
-          defaultReasoningEffort = sanitizeSafeReasoningEffort(parsedTopLevel.model_reasoning_effort);
-        } else {
-          // Fallback: scan ONLY top-level lines before the first `[table]` header.
-          const rootLines: string[] = [];
-          for (const line of content.split(/\r?\n/)) {
-            if (/^\s*\[/.test(line)) break;
-            rootLines.push(line);
-          }
-          const rootSection = rootLines.join('\n');
-          const modelMatch = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
-          const effortMatch = /^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
-          defaultModel = sanitizeSafeModelId(modelMatch?.[1]);
-          defaultReasoningEffort = sanitizeSafeReasoningEffort(effortMatch?.[1]);
-        }
-      }
-    } catch {
-      // Missing or unreadable config.toml falls through to models_cache.json fallback below.
+    if (lock.kind === 'api') {
+      return {
+        defaultModel: lock.lockedModel ?? null,
+        defaultReasoningEffort: null,
+        quotaAccountKind: 'api',
+        quotaLockedModel: lock.lockedModel ?? null,
+      };
     }
+
+    let defaultModel: string | null = lock.config.model;
+    let defaultReasoningEffort: string | null = lock.config.reasoningEffort;
 
     if (!defaultModel || !defaultReasoningEffort) {
       const models = options?.discoveredModels ?? (await this.probeModels(options));
@@ -231,6 +322,7 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
     return {
       defaultModel: defaultModel ?? null,
       defaultReasoningEffort: defaultReasoningEffort ?? null,
+      ...(lock.kind ? { quotaAccountKind: lock.kind, quotaLockedModel: null } : {}),
     };
   }
 

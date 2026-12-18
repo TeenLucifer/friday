@@ -5,10 +5,14 @@ import { Folder, Loader2 } from 'lucide-react';
 import { canonicalFilePathKey, stripMacPrivateAlias } from '@/modules/file-tree';
 import { isNodeOnline, useNodes } from '@/modules/nodes';
 import {
+  consumePendingWorkspaceDirectoryRequest,
   FRIDAY_ACTIVE_FILE_CHANGED_EVENT,
+  FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT,
   getActiveWorkspaceFile,
+  peekPendingWorkspaceDirectoryRequest,
   type ActiveWorkspaceFileSnapshot,
-} from '@/modules/project-workspace';
+  type RevealWorkspaceDirectoryRequest,
+} from '@/shared/filesWorkspaceNav';
 import SidebarFileIcon from '@/modules/sidebar/SidebarFileIcon';
 import SidebarProjectItem from '@/modules/sidebar/SidebarProjectItem';
 import SidebarProjectTree from '@/modules/sidebar/SidebarProjectTree';
@@ -102,7 +106,7 @@ function NodeFilesTree({
   createFolderRequestNonce,
   t,
 }: SidebarFilesPanelProps) {
-  const { activeNodeId, selfPeerId } = useNodes();
+  const { activeNodeId, selfPeerId, setActiveNodeId } = useNodes();
   const {
     workbenchRoot: localWorkbenchRoot,
     workbenchProjectId: localWorkbenchProjectId,
@@ -114,6 +118,11 @@ function NodeFilesTree({
   const [activeFile, setActiveFile] = useState<ActiveWorkspaceFileSnapshot | null>(
     () => getActiveWorkspaceFile(),
   );
+  const [revealedDirectory, setRevealedDirectory] = useState<{
+    path: string;
+    name?: string;
+    nonce: number;
+  } | null>(null);
   const [localRefreshTick, setLocalRefreshTick] = useState(0);
 
   // Inline new-folder creation bar (triggered from SidebarHeader folder-plus icon).
@@ -143,6 +152,33 @@ function NodeFilesTree({
     window.addEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, handleActiveFileChanged);
     return () => window.removeEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, handleActiveFileChanged);
   }, []);
+
+  // Listen for explicit directory reveal requests (Kanban open dir, Task repo pill, Team workspace, terminal/chat dir click).
+  useEffect(() => {
+    const applyRevealRequest = (request: RevealWorkspaceDirectoryRequest | null) => {
+      if (!request?.path) return;
+      const targetNode = request.nodeId
+        ? normalizePeerId(request.nodeId, selfPeerId)
+        : normalizedActiveNode;
+      if (targetNode && targetNode !== normalizedActiveNode) {
+        setActiveNodeId(targetNode);
+        return;
+      }
+      consumePendingWorkspaceDirectoryRequest(request.requestId);
+      setRevealedDirectory((prev) => ({
+        path: request.path,
+        name: request.name,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    };
+    const handleRevealEvent = (event: Event) => {
+      const detail = (event as CustomEvent<RevealWorkspaceDirectoryRequest | undefined>).detail ?? null;
+      applyRevealRequest(detail);
+    };
+    window.addEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, handleRevealEvent);
+    applyRevealRequest(peekPendingWorkspaceDirectoryRequest());
+    return () => window.removeEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, handleRevealEvent);
+  }, [normalizedActiveNode, selfPeerId, setActiveNodeId]);
 
   const nodeSnapshot = getNodeSnapshot?.(normalizedActiveNode);
   const isRemoteTarget = isRemoteNode(normalizedActiveNode, selfPeerId);
@@ -180,6 +216,31 @@ function NodeFilesTree({
       nodeId: normalizedActiveNode,
     };
   }, [normalizedActiveNode, resolvedProjectId, resolvedRootPath]);
+
+  const treeProjects = useMemo<Project[]>(() => {
+    const list: Project[] = rootProject ? [rootProject] : [];
+    const targetPath = revealedDirectory?.path?.trim();
+    if (!targetPath) return list;
+    const targetKey = canonicalFilePathKey(targetPath);
+    const rootKey = resolvedRootPath ? canonicalFilePathKey(resolvedRootPath) : '';
+    const insideWorkbenchRoot = Boolean(
+      rootKey
+      && targetKey
+      && (targetKey === rootKey || targetKey.startsWith(rootKey === '/' ? '/' : `${rootKey}/`)),
+    );
+    if (!insideWorkbenchRoot && targetKey) {
+      const displayName = revealedDirectory?.name?.trim() || deriveRootDisplayName(targetPath);
+      list.push({
+        projectId: `dir:${normalizedActiveNode}:${targetKey}`,
+        name: displayName,
+        displayName,
+        path: targetPath,
+        fullPath: targetPath,
+        nodeId: normalizedActiveNode,
+      });
+    }
+    return list;
+  }, [normalizedActiveNode, resolvedRootPath, revealedDirectory?.name, revealedDirectory?.path, rootProject]);
 
   // Flat filename search index (only fetched when user types in search box).
   const trimmedSearch = searchQuery.trim().toLowerCase();
@@ -287,7 +348,7 @@ function NodeFilesTree({
     >
       {/* Inline new folder creator */}
       {creatingFolder && (
-        <div className="shrink-0 border-y border-[var(--surface-hairline)] bg-[var(--surface-bubble)]/60 px-2.5 py-1.5">
+        <div className="shrink-0 border-y border-[var(--surface-hairline)] bg-[color-mix(in_srgb,var(--surface-bubble)_60%,transparent)] px-2.5 py-1.5">
           <div className="flex items-center gap-1.5">
             <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             <input
@@ -353,7 +414,7 @@ function NodeFilesTree({
                         onClick={() => handleOpenFile(item.path)}
                         className={`flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs transition-colors ${
                           isActive
-                            ? 'bg-[var(--gba-blue)]/20 font-medium text-foreground'
+                            ? 'bg-[color-mix(in_srgb,var(--gba-blue)_20%,transparent)] font-medium text-foreground'
                             : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
                         }`}
                       >
@@ -371,7 +432,7 @@ function NodeFilesTree({
               </ul>
             )}
           </div>
-        ) : !rootProject ? (
+        ) : treeProjects.length === 0 ? (
           <div
             data-testid="sidebar-files-loading"
             className="flex h-full items-center justify-center gap-2 px-4 text-center text-xs text-muted-foreground"
@@ -382,11 +443,13 @@ function NodeFilesTree({
         ) : (
           <SidebarProjectTree
             key={normalizedActiveNode}
-            projects={[rootProject]}
-            selectedProject={rootProject}
+            projects={treeProjects}
+            selectedProject={treeProjects.length > 1 ? treeProjects[treeProjects.length - 1] ?? rootProject : rootProject ?? treeProjects[0] ?? null}
             revealMatches={false}
             expandRootsByDefault
             activeFilePath={matchingActiveFilePath}
+            revealDirectoryPath={revealedDirectory?.path ?? null}
+            revealDirectoryNonce={revealedDirectory?.nonce ?? 0}
             collapseAllNonce={collapseAllNonce}
             directoryRefreshVersion={directoryRefreshVersion + localRefreshTick}
             nodeId={normalizedActiveNode}

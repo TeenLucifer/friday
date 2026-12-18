@@ -1,5 +1,5 @@
 import { POKEMON_EASTER_EGG_TITLES } from '@shared/pokemonCatalog';
-import { getPokemonMegaFormById } from '@shared/pokemonMega';
+import { getPokemonMegaFormById, getPokemonShinyFormById } from '@shared/pokemonMega';
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
 import { getPokemonEnglishName } from '@/modules/group-chat/pokemonEnglishNames';
 import { normalizePeerId } from '@/shared/nodeRouting';
@@ -119,7 +119,7 @@ export const USER_RESERVED_POKEMON_ID = 25;
 export const FRIDAY_POKEMON_ID = 493;
 export const USER_AVATAR_SRC = '/avatars/user-pikachu.jpg';
 
-/** Returns true when `id` is a valid National Pokédex ID (#1-#1025) or a registered Mega / Primal form ID. */
+/** Returns true when `id` is a valid National Pokédex ID (#1-#1025), Mega/Primal form ID, or Shiny form ID. */
 export function isValidPokemonOrMegaId(id?: number | null): id is number {
   if (typeof id !== 'number' || !Number.isInteger(id)) {
     return false;
@@ -127,10 +127,10 @@ export function isValidPokemonOrMegaId(id?: number | null): id is number {
   if (id >= POKEDEX_MIN_ID && id <= POKEDEX_MAX_ID) {
     return true;
   }
-  return Boolean(getPokemonMegaFormById(id));
+  return Boolean(getPokemonMegaFormById(id) || getPokemonShinyFormById(id));
 }
 
-/** Returns the curated Easter-egg title for a Pokédex ID (#1-#1025) or Mega/Primal form ID, or null when none is configured. */
+/** Returns the curated Easter-egg title for a Pokédex ID (#1-#1025), Mega/Primal form ID, or Shiny form ID, or null when none is configured. */
 export function getPokemonEasterEggTitle(pokemonId?: number | null): string | null {
   if (typeof pokemonId !== 'number' || !Number.isInteger(pokemonId)) {
     return null;
@@ -138,7 +138,9 @@ export function getPokemonEasterEggTitle(pokemonId?: number | null): string | nu
   const direct = POKEMON_EASTER_EGG_TITLES[pokemonId];
   if (direct) return direct;
   const mega = getPokemonMegaFormById(pokemonId);
-  return mega ? (POKEMON_EASTER_EGG_TITLES[mega.basePokemonId] ?? null) : null;
+  if (mega) return POKEMON_EASTER_EGG_TITLES[mega.basePokemonId] ?? null;
+  const shiny = getPokemonShinyFormById(pokemonId);
+  return shiny ? (POKEMON_EASTER_EGG_TITLES[shiny.basePokemonId] ?? null) : null;
 }
 
 const RESERVED_POKEMON_IDS = new Set<number>([USER_RESERVED_POKEMON_ID, FRIDAY_POKEMON_ID]);
@@ -192,23 +194,42 @@ export function getPokemonAvatarById(id?: number | null): PokemonAvatarSpec | nu
     return cachedMega;
   }
   const mega = getPokemonMegaFormById(id);
-  if (!mega) {
+  if (mega) {
+    const baseSpec = POKEMON_SPEC_BY_ID.get(mega.basePokemonId);
+    const fallbackPalette =
+      POKEMON_BACKDROP_PALETTES[mega.basePokemonId % POKEMON_BACKDROP_PALETTES.length];
+    const megaSpec: PokemonAvatarSpec = {
+      id: mega.formId,
+      name: mega.chineseName,
+      englishName: mega.englishName,
+      src: `/avatars/pokemon/${mega.formId}.png`,
+      bgClass: baseSpec?.bgClass ?? fallbackPalette.bgClass,
+      ringClass: baseSpec?.ringClass ?? fallbackPalette.ringClass,
+      fallbackTextClass: baseSpec?.fallbackTextClass ?? fallbackPalette.fallbackTextClass,
+    };
+    MEGA_SPEC_BY_ID.set(id, megaSpec);
+    return megaSpec;
+  }
+  const shiny = getPokemonShinyFormById(id);
+  if (!shiny) {
     return null;
   }
-  const baseSpec = POKEMON_SPEC_BY_ID.get(mega.basePokemonId);
-  const fallbackPalette =
-    POKEMON_BACKDROP_PALETTES[mega.basePokemonId % POKEMON_BACKDROP_PALETTES.length];
-  const megaSpec: PokemonAvatarSpec = {
-    id: mega.formId,
-    name: mega.chineseName,
-    englishName: mega.englishName,
-    src: `/avatars/pokemon/${mega.formId}.png`,
-    bgClass: baseSpec?.bgClass ?? fallbackPalette.bgClass,
-    ringClass: baseSpec?.ringClass ?? fallbackPalette.ringClass,
-    fallbackTextClass: baseSpec?.fallbackTextClass ?? fallbackPalette.fallbackTextClass,
+  const baseSpec = POKEMON_SPEC_BY_ID.get(shiny.basePokemonId);
+  const shinyEnglishName =
+    shiny.megaFormId === null && baseSpec?.englishName
+      ? `Shiny ${baseSpec.englishName}`
+      : shiny.englishName;
+  const shinySpec: PokemonAvatarSpec = {
+    id: shiny.shinyId,
+    name: shiny.chineseName,
+    englishName: shinyEnglishName,
+    src: `/avatars/pokemon/${shiny.spriteFile}`,
+    bgClass: 'bg-amber-400/15 dark:bg-amber-400/20',
+    ringClass: 'ring-amber-400/55',
+    fallbackTextClass: 'text-amber-800 dark:text-amber-200',
   };
-  MEGA_SPEC_BY_ID.set(id, megaSpec);
-  return megaSpec;
+  MEGA_SPEC_BY_ID.set(id, shinySpec);
+  return shinySpec;
 }
 
 /** Full National Pokédex pool (#1–#1025 excluding boss Pikachu #25 and Friday Arceus #493) for deterministic agent avatars. */

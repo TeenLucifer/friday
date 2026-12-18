@@ -599,11 +599,12 @@ describe('structured mentions preserve case-sensitive identities', () => {
       const delivered: GroupMessageRecord[] = [];
       t.after(service.onMessageCreated((message) => delivered.push(message)));
       for (const channelId of [MAIN_GROUP_CHANNEL_ID, channel.id]) {
-        for (const order of [members, [...members].reverse()]) {
+        for (const [orderIdx, order] of [members, [...members].reverse()].entries()) {
           const expected = order.map((m) => buildCanonicalAgentKey(m.agentNodeId, m.agentId));
           const { message } = await service.sendMessage({
             channelId, senderType: 'user', senderName: 'Tester', content: '请各自确认',
             mentions: [...expected, ...expected],
+            msgUid: `mention-order-${channelId}-${orderIdx}`,
           });
           assert.deepEqual(message.mentions, expected);
           assert.deepEqual(env.groupRepo.getMessageByUid(message.msgUid)?.mentions, expected);

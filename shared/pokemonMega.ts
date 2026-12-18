@@ -5,6 +5,8 @@
  * Shared identically between server (`@shared/pokemonMega.js`) and client (`@shared/pokemonMega`).
  */
 
+import { POKEMON_CHINESE_NAMES } from './pokemonCatalog.js';
+
 export type PokemonMegaVariant = 'default' | 'x' | 'y';
 
 export type PokemonMegaKind = 'mega' | 'primal';
@@ -618,6 +620,180 @@ export function resolvePokemonMegaForm(
       ? preferredVariant
       : (DEFAULT_DUAL_MEGA_VARIANT[basePokemonId as number] ?? forms[0]!.variant);
   return forms.find((item) => item.variant === normalizedVariant) ?? forms[0]!;
+}
+
+/** Supported color/shiny variant states for Pokémon shiny form toggling. */
+export type PokemonShinyVariant = 'normal' | 'shiny';
+
+/** Official Shiny form descriptor (covers all #1–#1025 base species and all 50 Mega/Primal forms). */
+export type PokemonShinyForm = {
+  /** National Pokédex ID of the base species (e.g. `384` for Rayquaza, `6` for Charizard). */
+  basePokemonId: number;
+  /**
+   * Non-colliding synthetic avatar ID used across UI/avatar indices:
+   * - Base shiny: `20000 + basePokemonId` (`20001..21025`, e.g. `20384`)
+   * - Mega/Primal shiny: `20000 + megaFormId` (`30033..30090`, e.g. `30079`)
+   */
+  shinyId: number;
+  /** Associated Mega/Primal `formId` when representing a shiny Mega/Primal form, or `null` for base shiny form. */
+  megaFormId: number | null;
+  /** Sprite file basename under `public/avatars/pokemon/` (e.g. `384-shiny.png`, `10079-shiny.png`). */
+  spriteFile: string;
+  chineseName: string;
+  englishName: string;
+};
+
+/** Offset used to encode non-colliding synthetic shiny IDs (`20000 + baseOrMegaId`). */
+export const SHINY_FORM_ID_OFFSET = 20000;
+
+const SHINY_BASE_MIN_ID = 1;
+const SHINY_BASE_MAX_ID = POKEMON_CHINESE_NAMES.length;
+
+/** Special curated Chinese names for iconic shiny forms (defaults to `闪光${name}`). */
+const CURATED_SHINY_CHINESE_NAMES: Readonly<Record<number, string>> = {
+  384: '黑色烈空坐',
+  10079: '黑色超级烈空坐',
+};
+
+/** Iconic black/obsidian shiny species/forms rendered with the Obsidian Black & Imperial Gold Hero Card theme. */
+const OBSIDIAN_SHINY_BASE_IDS = new Set<number>([6, 197, 384, 658, 778, 823]);
+const OBSIDIAN_SHINY_MEGA_IDS = new Set<number>([10035, 10040, 10051, 10077, 10078, 10079]);
+
+/**
+ * Curated highlight list (Rayquaza base + Mega) retained for backwards-compatible inspection;
+ * full coverage spans all `#1–#1025` base species + all 50 Mega/Primal forms (`1,075` total).
+ */
+export const POKEMON_SHINY_FORMS: readonly PokemonShinyForm[] = [
+  {
+    basePokemonId: 384,
+    shinyId: SHINY_FORM_ID_OFFSET + 384,
+    megaFormId: null,
+    spriteFile: '384-shiny.png',
+    chineseName: '黑色烈空坐',
+    englishName: 'Shiny Rayquaza',
+  },
+  {
+    basePokemonId: 384,
+    shinyId: SHINY_FORM_ID_OFFSET + 10079,
+    megaFormId: 10079,
+    spriteFile: '10079-shiny.png',
+    chineseName: '黑色超级烈空坐',
+    englishName: 'Shiny Mega Rayquaza',
+  },
+];
+
+const SHINY_FORM_CACHE = new Map<number, PokemonShinyForm>();
+for (const form of POKEMON_SHINY_FORMS) {
+  SHINY_FORM_CACHE.set(form.shinyId, form);
+}
+
+/** Returns `true` when `basePokemonId` is a valid National Pokédex species (`#1–#1025`) with a shiny sprite. */
+export function hasPokemonShinyForm(basePokemonId: number | null | undefined): boolean {
+  if (typeof basePokemonId !== 'number' || !Number.isInteger(basePokemonId)) {
+    return false;
+  }
+  return basePokemonId >= SHINY_BASE_MIN_ID && basePokemonId <= SHINY_BASE_MAX_ID;
+}
+
+/** Returns `true` when the active shiny species/form should use the Obsidian Black & Imperial Gold theme. */
+export function isObsidianShinyForm(
+  basePokemonId: number | null | undefined,
+  megaFormId?: number | null,
+): boolean {
+  if (typeof megaFormId === 'number' && Number.isInteger(megaFormId)) {
+    return OBSIDIAN_SHINY_MEGA_IDS.has(megaFormId);
+  }
+  if (typeof basePokemonId === 'number' && Number.isInteger(basePokemonId)) {
+    return OBSIDIAN_SHINY_BASE_IDS.has(basePokemonId);
+  }
+  return false;
+}
+
+function buildBaseShinyForm(basePokemonId: number): PokemonShinyForm {
+  const shinyId = SHINY_FORM_ID_OFFSET + basePokemonId;
+  const cached = SHINY_FORM_CACHE.get(shinyId);
+  if (cached) return cached;
+  const baseZhName = POKEMON_CHINESE_NAMES[basePokemonId - 1] ?? `#${basePokemonId}`;
+  const form: PokemonShinyForm = {
+    basePokemonId,
+    shinyId,
+    megaFormId: null,
+    spriteFile: `${basePokemonId}-shiny.png`,
+    chineseName: CURATED_SHINY_CHINESE_NAMES[basePokemonId] ?? `闪光${baseZhName}`,
+    englishName: `Shiny #${basePokemonId}`,
+  };
+  SHINY_FORM_CACHE.set(shinyId, form);
+  return form;
+}
+
+function buildMegaShinyForm(mega: PokemonMegaForm): PokemonShinyForm {
+  const shinyId = SHINY_FORM_ID_OFFSET + mega.formId;
+  const cached = SHINY_FORM_CACHE.get(shinyId);
+  if (cached) return cached;
+  const form: PokemonShinyForm = {
+    basePokemonId: mega.basePokemonId,
+    shinyId,
+    megaFormId: mega.formId,
+    spriteFile: `${mega.formId}-shiny.png`,
+    chineseName: CURATED_SHINY_CHINESE_NAMES[mega.formId] ?? `闪光${mega.chineseName}`,
+    englishName: `Shiny ${mega.englishName}`,
+  };
+  SHINY_FORM_CACHE.set(shinyId, form);
+  return form;
+}
+
+/** Looks up any shiny form directly by its synthetic `shinyId` (`20001..21025` or `30033..30090`). */
+export function getPokemonShinyFormById(shinyId: number | null | undefined): PokemonShinyForm | null {
+  if (typeof shinyId !== 'number' || !Number.isInteger(shinyId) || shinyId <= SHINY_FORM_ID_OFFSET) {
+    return null;
+  }
+  const cached = SHINY_FORM_CACHE.get(shinyId);
+  if (cached) return cached;
+
+  const underlyingId = shinyId - SHINY_FORM_ID_OFFSET;
+  if (hasPokemonShinyForm(underlyingId)) {
+    return buildBaseShinyForm(underlyingId);
+  }
+  const mega = MEGA_FORM_BY_FORM_ID.get(underlyingId);
+  if (mega) {
+    return buildMegaShinyForm(mega);
+  }
+  return null;
+}
+
+/**
+ * Resolves the official shiny form for any `(basePokemonId, megaFormId)` pair:
+ * - When `megaFormId` is provided and belongs to `basePokemonId`, returns its shiny Mega/Primal form (`20000 + megaFormId`).
+ * - Otherwise returns the base shiny form (`20000 + basePokemonId`).
+ */
+export function resolvePokemonShinyForm(
+  basePokemonId: number | null | undefined,
+  megaFormId?: number | null,
+): PokemonShinyForm | null {
+  if (!hasPokemonShinyForm(basePokemonId)) {
+    return null;
+  }
+  const cleanBaseId = basePokemonId as number;
+  if (typeof megaFormId === 'number' && Number.isInteger(megaFormId)) {
+    const mega = MEGA_FORM_BY_FORM_ID.get(megaFormId);
+    if (mega && mega.basePokemonId === cleanBaseId) {
+      return buildMegaShinyForm(mega);
+    }
+    return null;
+  }
+  return buildBaseShinyForm(cleanBaseId);
+}
+
+/** Resolves any base Pokédex ID, Mega/Primal `formId`, or Shiny `shinyId` back to its base Pokédex ID. */
+export function getBasePokemonIdForFormId(id: number | null | undefined): number | null {
+  if (typeof id !== 'number' || !Number.isInteger(id)) {
+    return null;
+  }
+  const mega = MEGA_FORM_BY_FORM_ID.get(id);
+  if (mega) return mega.basePokemonId;
+  const shiny = getPokemonShinyFormById(id);
+  if (shiny) return shiny.basePokemonId;
+  return id;
 }
 
 /** Canonical ascending order of reasoning effort tiers. */

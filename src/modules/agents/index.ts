@@ -26,6 +26,7 @@ export {
   addDismissedAutoEvolutionKey,
   buildAutoEvolutionDismissKey,
   DISMISSED_AUTO_EVOLUTIONS_STORAGE_KEY,
+  isAutoEvolutionBlockedByUi,
   readDismissedAutoEvolutionKeys,
 } from '@/modules/agents/GlobalAutoEvolutionWatcher';
 export {
@@ -41,23 +42,24 @@ export type {
   EvolutionCutsceneStage,
   PokemonEvolutionModalProps,
 } from '@/modules/agents/PokemonEvolutionModal';
-export { default as ProjectMembersPopover } from '@/modules/agents/ProjectMembersPopover';
-export type { ProjectMembersPopoverProps } from '@/modules/agents/ProjectMembersPopover';
-export { default as SidebarAgentsPanel } from '@/modules/agents/SidebarAgentsPanel';
-export type { SidebarAgentsPanelProps } from '@/modules/agents/SidebarAgentsPanel';
 export { default as TeamBoard } from '@/modules/agents/TeamBoard';
 export type { TeamBoardProps } from '@/modules/agents/TeamBoard';
 export {
   __resetMegaVariantStoreForTests,
   getMegaVariantKey,
   MEGA_VARIANT_STORAGE_KEY,
+  resolveActiveAgentDisplayAvatarId,
   resolveActiveAgentMegaForm,
   resolveActiveAgentMegaFormId,
   setPreferredMegaVariant,
+  setPreferredShinyVariant,
+  SHINY_VARIANT_STORAGE_KEY,
   togglePreferredMegaVariant,
+  togglePreferredShinyVariant,
   useMegaVariantMap,
-} from '@/modules/agents/utils/megaVariantStore';
-export type { MegaVariantMap } from '@/modules/agents/utils/megaVariantStore';
+  useShinyVariantMap,
+} from '@/shared/megaVariantStore';
+export type { MegaVariantMap, ShinyVariantMap } from '@/shared/megaVariantStore';
 export {
   AgentProviderSwitchError,
   formatCompactTokens,

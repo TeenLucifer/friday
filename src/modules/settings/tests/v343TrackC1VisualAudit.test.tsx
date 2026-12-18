@@ -217,14 +217,18 @@ describe('v3.4.3 Track C1 Visual Audit (P0-1, C01, C02, C13)', () => {
     expect(componentsSlice).toContain("[data-friday-scrim='true'] [data-friday-scrim='true']");
     expect(componentsSlice).toContain('backdrop-filter: none !important;');
 
-    // Light Settings header/footer use #F6F9FC, body uses --surface-card (#FFFFFF), OFF toggle uses #B7C4D6 + white thumb.
+    // Settings header/footer use semantic --surface-sidebar token (no hardcoded #F6F9FC), OFF toggle uses #B7C4D6 + white thumb.
     render(
       <ThemeProvider>
         <Settings isOpen onClose={vi.fn()} initialTab="appearance" />
       </ThemeProvider>,
     );
     const footer = screen.getByTestId('settings-footer-version');
-    expect(footer.className).toContain('bg-[#F6F9FC]');
+    expect(footer.className).toContain('bg-[var(--surface-sidebar)]');
+    expect(footer.className).not.toContain('bg-[#F6F9FC]');
+    const tabBarLight = screen.getByTestId('settings-tab-bar');
+    expect(tabBarLight.className).toContain('bg-[var(--surface-sidebar)]');
+    expect(tabBarLight.className).not.toContain('bg-[#F6F9FC]');
     const motionToggle = screen.getByTestId('settings-reduced-motion-toggle');
     expect(motionToggle.className).toContain('bg-[#B7C4D6]');
     expect((motionToggle.querySelector('span') as HTMLElement).className).toContain('bg-white');
@@ -261,25 +265,24 @@ describe('v3.4.3 Track C1 Visual Audit (P0-1, C01, C02, C13)', () => {
     expect(screen.getByTestId('settings-tab-nodes')).toBeTruthy();
     expect(screen.getByTestId('settings-tab-im')).toBeTruthy();
 
-    // No raw native <select> inside Appearance tab; theme, language and font size all use FridaySelect.
+    // No raw native <select> inside Appearance tab; fake code-editor & unfinished language controls are removed.
     expect(dialog.querySelectorAll('select').length).toBe(0);
     expect(screen.getByTestId('settings-theme-select')).toBeTruthy();
-    expect(screen.getByTestId('settings-language-select')).toBeTruthy();
-    expect(screen.getByTestId('settings-font-size-select')).toBeTruthy();
+    expect(screen.queryByTestId('settings-language-select')).toBeNull();
+    expect(screen.queryByTestId('settings-font-size-select')).toBeNull();
 
-    // Opening Theme dropdown renders portal above Settings z-[9999] and commits via click.
+    // Opening Theme dropdown renders portal above Settings z-[9999] and pressing Escape closes menu first without closing Settings.
     fireEvent.click(screen.getByTestId('settings-theme-select'));
     const themeMenu = screen.getByTestId('settings-theme-select-menu');
     expect(Number(themeMenu.style.zIndex)).toBeGreaterThan(9999);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('settings-theme-select-menu')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Re-opening Theme dropdown commits selection via click.
+    fireEvent.click(screen.getByTestId('settings-theme-select'));
     fireEvent.click(screen.getByTestId('settings-theme-select-option-dark'));
     expect(document.documentElement.classList.contains('dark')).toBe(true);
-
-    // Opening FontSize dropdown and pressing Escape closes menu first without closing Settings.
-    fireEvent.click(screen.getByTestId('settings-font-size-select'));
-    expect(screen.getByTestId('settings-font-size-select-menu')).toBeTruthy();
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByTestId('settings-font-size-select-menu')).toBeNull();
-    expect(onClose).not.toHaveBeenCalled();
 
     // Reduced-motion toggle switches document class, data-reduced-motion, and persists preference.
     const motionToggle = screen.getByTestId('settings-reduced-motion-toggle');

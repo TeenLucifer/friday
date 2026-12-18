@@ -19,7 +19,18 @@ import { quoteShellArgument } from '@/modules/websocket/services/shell-command-b
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quota launch-'));
 const cwd = path.join(root, 'agents', 'qa');
 const readAgent = mock.method(workbenchAgentsDb, 'getAgent', () => ({
-  id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false, model: 'old-agent-model',
+  id: 'qa',
+  provider: 'codex',
+  nodeId: 'isolated',
+  isCoordinator: false,
+  model: 'old-agent-model',
+} as {
+  id: string;
+  provider: string;
+  nodeId: string;
+  isCoordinator: boolean;
+  model: string | null;
+  reasoningEffort?: string | null;
 }));
 const previousRoot = process.env.WORKBENCH_ROOT;
 process.env.WORKBENCH_ROOT = root;
@@ -36,7 +47,32 @@ const shim = path.join(root, 'codex wrapper.cjs');
 fs.writeFileSync(shim, `
 const args = process.argv.slice(2);
 if (args.join(' ') === 'debug models --bundled') {
-  console.log(JSON.stringify({ models: [{ slug: 'official-model', visibility: 'list' }] }));
+  console.log(JSON.stringify({
+    models: [
+      { slug: 'official-model', visibility: 'list' },
+      {
+        slug: 'gpt-6.3-astra',
+        visibility: 'list',
+        supported_reasoning_levels: [
+          { effort: 'low' }, { effort: 'medium' }, { effort: 'high' },
+          { effort: 'xhigh' }, { effort: 'max' }, { effort: 'ultra' }, { effort: 'persistent' },
+        ],
+      },
+      {
+        slug: 'gpt-6.1-sol',
+        visibility: 'list',
+        supported_reasoning_levels: [
+          { effort: 'low' }, { effort: 'medium' }, { effort: 'high' },
+          { effort: 'xhigh' }, { effort: 'max' }, { effort: 'ultra' },
+        ],
+      },
+      {
+        slug: 'gpt-reserve',
+        visibility: 'hide',
+        supported_reasoning_levels: [{ effort: 'high' }],
+      },
+    ],
+  }));
   process.exit(0);
 }
 if (!['--no-daemon --help', '--no-daemon resume --help'].includes(args.join(' '))) process.exit(2);
@@ -51,8 +87,12 @@ let spawns = 0;
 function launch(snapshot: QuotaLaunchEnvProvider, options: {
   interactive?: boolean; resume?: boolean; command?: string[] | null;
   provider?: string; login?: boolean; plain?: boolean; invalidId?: boolean;
+  codexHome?: string; homeDir?: string;
 } = {}) {
-  const { interactive, resume, command = [process.execPath, shim], provider = 'codex', login, plain } = options;
+  const {
+    interactive, resume, command = [process.execPath, shim], provider = 'codex',
+    login, plain, codexHome, homeDir = root,
+  } = options;
   const unregister = registerQuotaLaunchEnvProvider(snapshot);
   let cmd = '';
   try {
@@ -72,7 +112,7 @@ function launch(snapshot: QuotaLaunchEnvProvider, options: {
           id: 'qa', workspaceDir: cwd, nodeId: 'isolated', status: 'active', provider, model: 'old-agent-model',
         }),
         resolveProviderSessionId: (v) => v, resolveCodexCommandLine: () => command,
-        sessionDiscoveryHomeDir: root, sessionDiscoveryEnv: {},
+        codexHome, sessionDiscoveryHomeDir: homeDir, sessionDiscoveryEnv: {},
         spawnPty: (_shell, args, opts) => {
           spawns++;
           cmd = Array.isArray(args) ? args.join(' ') : String(args);
@@ -181,4 +221,124 @@ it('keeps unpooled Codex, plain shells, login and other engines independent', ()
   }
   assert.equal(reads, 0);
   assert.doesNotMatch(launch(() => managed, { provider: 'agy' }).cmd, /--no-daemon|target-B/);
+});
+
+it('prefers verified official agentModel + compatible reasoningEffort over config.toml default, and supports models_cache.json fallback', () => {
+  const cacheHome = fs.mkdtempSync(path.join(root, 'codex-cache-'));
+  const cacheOnlyShim = path.join(root, 'codex-no-bundled.cjs');
+  fs.writeFileSync(cacheOnlyShim, `
+const args = process.argv.slice(2);
+if (args.join(' ') === 'debug models --bundled') process.exit(1);
+if (!['--no-daemon --help', '--no-daemon resume --help'].includes(args.join(' '))) process.exit(2);
+console.log('  --no-daemon\\n  -m, --model <MODEL>');
+`);
+  fs.writeFileSync(
+    path.join(cacheHome, 'models_cache.json'),
+    JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.4-cache-only',
+          visibility: 'list',
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'persistent' }],
+        },
+        {
+          slug: 'gpt-hidden-cache',
+          visibility: 'hide',
+          supported_reasoning_levels: [{ effort: 'high' }],
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  const defaultMock = () => ({
+    id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false, model: 'old-agent-model',
+  });
+  try {
+    // 1. Official account with config default `gpt-6.1-sol`, agent explicitly selected `gpt-6.3-astra + persistent`
+    // MUST preserve `gpt-6.3-astra` and `persistent` instead of overwriting with `gpt-6.1-sol`!
+    readAgent.mock.mockImplementation(() => ({
+      id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false,
+      model: 'gpt-6.3-astra', reasoningEffort: 'persistent',
+    }));
+    const officialPreferred = launch(
+      () => ({ ...managed, kind: 'official', model: 'gpt-6.1-sol' }),
+      { resume: true },
+    );
+    assert.ok(officialPreferred.cmd.includes(' -m ' + quoteShellArgument('gpt-6.3-astra')));
+    assert.ok(officialPreferred.cmd.includes(" -c 'model_reasoning_effort=persistent'"));
+    assert.doesNotMatch(officialPreferred.cmd, /gpt-6\.1-sol/);
+
+    // 2. Switching to third-party API account pins `patch.model` and strips stale `persistent` effort
+    const apiPinned = launch(
+      () => ({ ...managed, kind: 'api', model: 'deepseek-chat' }),
+      { resume: true },
+    );
+    assert.ok(apiPinned.cmd.includes(' -m ' + quoteShellArgument('deepseek-chat')));
+    assert.doesNotMatch(apiPinned.cmd, /gpt-6\.3-astra|model_reasoning_effort|persistent/);
+
+    // 3. Official account with agent model `gpt-6.1-sol` + unsupported `persistent` strips illegal effort
+    readAgent.mock.mockImplementation(() => ({
+      id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false,
+      model: 'gpt-6.1-sol', reasoningEffort: 'persistent',
+    }));
+    const incompatibleEffort = launch(
+      () => ({ ...managed, kind: 'official', model: 'gpt-6.1-sol' }),
+      { resume: true },
+    );
+    assert.ok(incompatibleEffort.cmd.includes(' -m ' + quoteShellArgument('gpt-6.1-sol')));
+    assert.doesNotMatch(incompatibleEffort.cmd, /model_reasoning_effort|persistent/);
+
+    // 4. Official account falling back from non-official / hidden agent model to `config.toml` default clears stale effort
+    for (const staleModel of ['deepseek-chat', 'gpt-reserve', 'gpt-hidden-cache']) {
+      readAgent.mock.mockImplementation(() => ({
+        id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false,
+        model: staleModel, reasoningEffort: 'persistent',
+      }));
+      const fellBack = launch(
+        () => ({ ...managed, kind: 'official', model: 'gpt-6.1-sol' }),
+        { resume: true, codexHome: cacheHome },
+      );
+      assert.ok(fellBack.cmd.includes(' -m ' + quoteShellArgument('gpt-6.1-sol')), staleModel);
+      assert.doesNotMatch(fellBack.cmd, /model_reasoning_effort|persistent/, staleModel);
+    }
+
+    // 5. Official account with `agentModel = null`: keeps compatible effort for `config.toml` default, strips incompatible effort
+    readAgent.mock.mockImplementation(() => ({
+      id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false,
+      model: null, reasoningEffort: 'high',
+    }));
+    const defaultCompat = launch(
+      () => ({ ...managed, kind: 'official', model: 'gpt-6.1-sol' }),
+      { resume: true },
+    );
+    assert.ok(defaultCompat.cmd.includes(' -m ' + quoteShellArgument('gpt-6.1-sol')));
+    assert.ok(defaultCompat.cmd.includes(" -c 'model_reasoning_effort=high'"));
+
+    readAgent.mock.mockImplementation(() => ({
+      id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false,
+      model: null, reasoningEffort: 'persistent',
+    }));
+    const defaultIncompat = launch(
+      () => ({ ...managed, kind: 'official', model: 'gpt-6.1-sol' }),
+      { resume: true },
+    );
+    assert.ok(defaultIncompat.cmd.includes(' -m ' + quoteShellArgument('gpt-6.1-sol')));
+    assert.doesNotMatch(defaultIncompat.cmd, /model_reasoning_effort|persistent/);
+
+    // 6. Older CLI without `--bundled` falls back to `$CODEX_HOME/models_cache.json` (`visibility === 'list'`)
+    readAgent.mock.mockImplementation(() => ({
+      id: 'qa', provider: 'codex', nodeId: 'isolated', isCoordinator: false,
+      model: 'gpt-6.4-cache-only', reasoningEffort: 'persistent',
+    }));
+    const cacheConfirmed = launch(
+      () => ({ ...managed, kind: 'official', model: 'gpt-6.1-sol' }),
+      { resume: true, command: [process.execPath, cacheOnlyShim], codexHome: cacheHome },
+    );
+    assert.ok(cacheConfirmed.cmd.includes(' -m ' + quoteShellArgument('gpt-6.4-cache-only')));
+    assert.ok(cacheConfirmed.cmd.includes(" -c 'model_reasoning_effort=persistent'"));
+  } finally {
+    readAgent.mock.mockImplementation(defaultMock);
+    fs.rmSync(cacheHome, { recursive: true, force: true });
+  }
 });

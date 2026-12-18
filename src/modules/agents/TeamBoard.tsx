@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 
+import { getPokemonShinyFormById } from '@shared/pokemonMega';
 import {
   AgentActionConfirmModal,
   buildAgentContextMenuItems,
@@ -32,14 +33,16 @@ import {
 import type { AgentDocumentFilename } from '@/modules/agents/utils/agentTemplatesApi';
 import {
   getMegaVariantKey,
+  resolveActiveAgentDisplayAvatarId,
   resolveActiveAgentMegaForm,
   useMegaVariantMap,
-} from '@/modules/agents/utils/megaVariantStore';
+  useShinyVariantMap,
+} from '@/shared/megaVariantStore';
 import {
   fetchAndCacheNodeProviderProbes,
   getNodeProviderProbes,
   useProviderProbesVersion,
-} from '@/modules/agents/utils/providerProbesCache';
+} from '@/shared/providerProbesStore';
 import {
   getPokemonAvatarById,
   getPokemonEasterEggTitle,
@@ -48,6 +51,7 @@ import {
   useGroupChatOptional,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { requestRevealWorkspaceDirectory } from '@/shared/filesWorkspaceNav';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
@@ -123,7 +127,7 @@ function TeamBoard({
     },
     [contextIsNodeOffline, nodes, selfPeerId],
   );
-  const { availableRepos, getNodeSnapshot, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
+  const { availableRepos, getNodeSnapshot, setFocusedTask, workspaceActions } = useTasks();
 
   const [deptFilter, setDeptFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -186,6 +190,7 @@ function TeamBoard({
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const providerProbesVersion = useProviderProbesVersion();
   const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
 
   useEffect(() => {
     const seen = new Set<string>();
@@ -471,10 +476,10 @@ function TeamBoard({
     if (isNodeOffline(normalizedNode)) return;
     const dirPath = agent.workspaceDir;
     if (!dirPath) return;
-    openRepoDrawer({
+    requestRevealWorkspaceDirectory({
       name: `${agent.name} 工作空间`,
       path: dirPath,
-      ...(isRemoteNode(normalizedNode, selfPeerId) ? { nodeId: normalizedNode } : {}),
+      nodeId: normalizedNode,
     });
   };
 
@@ -557,26 +562,51 @@ function TeamBoard({
     const pokemon = resolveAgentPokemonSpec(agent);
     const normalizedNodeId = normalizePeerId(agent.nodeId, selfPeerId);
     const isAgentOffline = isNodeOffline(agent.nodeId);
-    const preferredMegaVariant = megaVariantMap[getMegaVariantKey(normalizedNodeId, agent.id, selfPeerId)];
+    const variantKey = getMegaVariantKey(normalizedNodeId, agent.id, selfPeerId);
+    const preferredMegaVariant = megaVariantMap[variantKey];
+    const nodeProbes = getNodeProviderProbes(normalizedNodeId);
     const activeMegaForm = isArchivedCard
       ? null
       : resolveActiveAgentMegaForm(
           agent,
-          getNodeProviderProbes(normalizedNodeId),
+          nodeProbes,
           preferredMegaVariant,
         );
-    const displayPokemon = activeMegaForm
-      ? (getPokemonAvatarById(activeMegaForm.formId) ?? pokemon)
+    const activeDisplayAvatarId = isArchivedCard
+      ? null
+      : resolveActiveAgentDisplayAvatarId(agent, {
+          availableProviders: nodeProbes,
+          megaVariantMap,
+          shinyVariantMap,
+          selfPeerId,
+        });
+    const isShinyCard = Boolean(
+      !isArchivedCard
+      && activeDisplayAvatarId != null
+      && getPokemonShinyFormById(activeDisplayAvatarId),
+    );
+    const displayPokemon = activeDisplayAvatarId != null
+      ? (getPokemonAvatarById(activeDisplayAvatarId) ?? pokemon)
       : pokemon;
     const megaPillLabel = activeMegaForm
       ? activeMegaForm.kind === 'primal'
-        ? '原始回归'
+        ? isShinyCard
+          ? '原始回归 ★'
+          : '原始回归'
         : activeMegaForm.variant === 'x'
-          ? 'MEGA X'
+          ? isShinyCard
+            ? 'MEGA X ★'
+            : 'MEGA X'
           : activeMegaForm.variant === 'y'
-            ? 'MEGA Y'
-            : 'MEGA'
-      : null;
+            ? isShinyCard
+              ? 'MEGA Y ★'
+              : 'MEGA Y'
+            : isShinyCard
+              ? 'MEGA ★'
+              : 'MEGA'
+      : isShinyCard
+        ? '闪光 ★'
+        : null;
     const liveStatus = isAgentOffline ? 'offline' : resolveAgentLiveStatus(agent, busySessionIds);
     const progression = resolveAgentProgression(agent);
     const canEvolve = !isArchivedCard && !isAgentOffline && progression.availableEvolutions.length > 0;
@@ -606,6 +636,7 @@ function TeamBoard({
         data-node-offline={isAgentOffline ? 'true' : 'false'}
         data-selected={isCardSelected ? 'true' : 'false'}
         data-mega-active={activeMegaForm ? 'true' : 'false'}
+        data-shiny-active={isShinyCard ? 'true' : 'false'}
         role="button"
         tabIndex={0}
         onClick={() => setDetailAgentKey(cardKey)}
@@ -683,11 +714,13 @@ function TeamBoard({
                 {megaPillLabel && (
                   <span
                     data-testid={`team-card-mega-${agent.id}`}
-                    title={activeMegaForm?.chineseName ?? megaPillLabel}
+                    title={isShinyCard ? displayPokemon.name : (activeMegaForm?.chineseName ?? megaPillLabel)}
                     className={`font-pixel shrink-0 rounded-[2px] px-1 py-0.5 text-[9px] leading-none ${
-                      activeMegaForm?.kind === 'primal'
-                        ? 'bg-orange-500/15 text-orange-600 dark:text-orange-300'
-                        : 'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-300'
+                      isShinyCard
+                        ? 'bg-zinc-900/90 text-amber-200 ring-1 ring-amber-400/55 dark:bg-amber-400/20 dark:text-amber-200'
+                        : activeMegaForm?.kind === 'primal'
+                          ? 'bg-orange-500/15 text-orange-600 dark:text-orange-300'
+                          : 'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-300'
                     }`}
                   >
                     {megaPillLabel}

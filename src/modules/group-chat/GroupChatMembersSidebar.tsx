@@ -31,8 +31,8 @@ import {
 import {
   findMatchingAgentRecord,
   usePublishedAgentsSnapshot,
-  useTasksSafe,
 } from '@/modules/group-chat/chatContextMenuHelpers';
+import { useTasksSafe } from '@/modules/group-chat/useTasksSafe';
 import {
   useGroupChatOptional,
   type StartDmTarget,

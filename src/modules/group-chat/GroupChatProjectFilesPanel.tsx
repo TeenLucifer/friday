@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 
-import { useTasksSafe } from '@/modules/group-chat/chatContextMenuHelpers';
+import { useTasksSafe } from '@/modules/group-chat/useTasksSafe';
 import {
   isImageArtifactPath,
   loadAuthenticatedChatImageUrl,

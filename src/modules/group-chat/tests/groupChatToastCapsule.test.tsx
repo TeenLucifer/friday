@@ -226,6 +226,7 @@ describe('v3.4.1 GroupChatToastContainer dynamic capsule & suppression', () => {
     assert.ok(container.className.includes('left-1/2'));
     assert.ok(container.className.includes('top-3'));
     assert.ok(container.className.includes('-translate-x-1/2'));
+    assert.ok(container.className.includes('z-[9960]'));
 
     const capsule = screen.getByTestId('group-chat-toast-notif-1');
     assert.ok(capsule.className.includes('friday-gba-card'));
@@ -460,5 +461,54 @@ describe('v3.4.1 GroupChatToastContainer dynamic capsule & suppression', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     assert.equal(screen.queryByTestId('group-chat-toast-notif-while-hidden'), null);
+  });
+
+  test('v3.5.19: prefers live agentAvatarIndex shiny avatar over stale notification.senderAvatarPokemonId and layers at z-[9960]', async () => {
+    const { setPreferredShinyVariant, __resetMegaVariantStoreForTests } = await import('@/shared/megaVariantStore');
+    __resetMegaVariantStoreForTests();
+    setPreferredShinyVariant('local', 'giratina', 'shiny');
+
+    try {
+      render(
+        <GroupChatProvider>
+          <Harness />
+        </GroupChatProvider>,
+      );
+
+      await waitFor(() => {
+        assert.equal(createdSockets.length, 1);
+      });
+      const ws = createdSockets[0]!;
+      act(() => {
+        ws.onopen?.(new Event('open'));
+      });
+
+      // Wait for agent list to hydrate into agentAvatarIndex with shiny form (#487 shiny).
+      await waitFor(() => {
+        act(() => {
+          ws.onmessage?.(
+            new MessageEvent('message', {
+              data: JSON.stringify({
+                type: 'group_chat.notification',
+                channelId: 'dm:user:global__agent:local:giratina',
+                notification: makeNotif({
+                  id: 'notif-shiny-override',
+                  msgUid: 'msg-shiny-override',
+                  senderAvatarPokemonId: 487, // stale non-shiny snapshot from server
+                }),
+              }),
+            }),
+          );
+        });
+        const avatarWrap = screen.getByTestId('group-chat-toast-avatar-notif-shiny-override');
+        const img = avatarWrap.querySelector('img');
+        assert.equal(img?.getAttribute('src'), '/avatars/pokemon/487-shiny.png');
+      });
+
+      const container = screen.getByTestId('group-chat-toast-container');
+      assert.ok(container.className.includes('z-[9960]'));
+    } finally {
+      __resetMegaVariantStoreForTests();
+    }
   });
 });

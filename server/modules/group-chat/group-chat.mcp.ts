@@ -160,6 +160,12 @@ export function createGroupChatMcpServer(
         sessionId: z.string().optional().describe('Optional sender agent session ID.'),
         provider: z.string().optional().describe('Optional sender provider name (agy, claude, codex, etc.).'),
         senderName: z.string().optional().describe('Optional display name of the sender.'),
+        clientMsgId: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('Optional caller-supplied deduplication ID; retrying with the same clientMsgId returns the existing message with deduplicated=true.'),
       },
     },
     async (args) => {
@@ -191,6 +197,7 @@ export function createGroupChatMcpServer(
           sessionId: args.sessionId,
           provider: args.provider,
           senderName: args.senderName,
+          clientMsgId: args.clientMsgId,
         });
 
         return {

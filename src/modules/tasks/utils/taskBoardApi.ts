@@ -1,4 +1,3 @@
-import { AGENT_POKEMON_POOL, FRIDAY_POKEMON, type PokemonAvatarSpec } from '@/modules/group-chat';
 import { api, authenticatedFetch, readApiJson } from '@/shared/api';
 import {
   formatPlatformBadge,
@@ -28,6 +27,8 @@ export type TaskAgentRecord = {
   name: string;
   isCoordinator: boolean;
   provider: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId: string | null;
   avatarPokemonId: number | null;
   workspaceDir: string;
@@ -55,6 +56,8 @@ export type TaskProjectMemberRecord = {
     name: string;
     isCoordinator: boolean;
     provider: string;
+    model?: string | null;
+    reasoningEffort?: string | null;
     sessionId: string | null;
     avatarPokemonId: number | null;
     workspaceDir: string;
@@ -159,29 +162,6 @@ export function getMemberRoleLabel(role: string): string {
   if (normalized === 'qa') return '测试';
   if (normalized === 'ops') return '运维';
   return role || '成员';
-}
-
-let cachedPokemonById: Map<number, PokemonAvatarSpec> | null = null;
-
-function getPokemonByIdMap(): Map<number, PokemonAvatarSpec> {
-  if (!cachedPokemonById) {
-    const map = new Map<number, PokemonAvatarSpec>();
-    if (FRIDAY_POKEMON?.id != null) {
-      map.set(FRIDAY_POKEMON.id, FRIDAY_POKEMON);
-    }
-    if (Array.isArray(AGENT_POKEMON_POOL)) {
-      for (const spec of AGENT_POKEMON_POOL) {
-        map.set(spec.id, spec);
-      }
-    }
-    cachedPokemonById = map;
-  }
-  return cachedPokemonById;
-}
-
-export function resolvePokemonSpecById(pokemonId: number | null | undefined): PokemonAvatarSpec | undefined {
-  if (typeof pokemonId !== 'number' || !Number.isFinite(pokemonId)) return undefined;
-  return getPokemonByIdMap().get(pokemonId);
 }
 
 export function isAbsoluteOrHomePath(raw: string): boolean {

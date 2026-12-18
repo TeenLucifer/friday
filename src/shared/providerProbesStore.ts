@@ -15,6 +15,8 @@ export type SharedProviderProbeInfo = ProviderInstallProbe & {
   models?: SharedProviderModelOption[];
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  quotaAccountKind?: 'official' | 'api' | null;
+  quotaLockedModel?: string | null;
 };
 
 export type CachedProviderProbes = {
@@ -117,12 +119,12 @@ export function findProviderProbe(
 }
 
 const VALID_SHARED_PROVIDERS: ReadonlySet<string> = new Set([
+  'agy',
   'claude',
   'codex',
-  'agy',
   'opencode',
+  'pi',
   'gemini',
-  'cursor',
 ]);
 
 function normalizeOptionalString(value: unknown): string | null | undefined {
@@ -132,7 +134,15 @@ function normalizeOptionalString(value: unknown): string | null | undefined {
   return trimmed || null;
 }
 
-function parseSharedProviderProbes(payload: unknown): SharedProviderProbeInfo[] {
+function normalizeQuotaAccountKind(value: unknown): 'official' | 'api' | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const clean = value.trim().toLowerCase();
+  if (clean === 'official' || clean === 'api') return clean;
+  return null;
+}
+
+export function parseSharedProviderProbes(payload: unknown): SharedProviderProbeInfo[] {
   const body =
     payload && typeof payload === 'object' && 'data' in payload && (payload as { data?: unknown }).data != null
       ? (payload as { data: unknown }).data
@@ -143,11 +153,13 @@ function parseSharedProviderProbes(payload: unknown): SharedProviderProbeInfo[] 
       ? (body as { providers: unknown[] }).providers
       : [];
   const probes: SharedProviderProbeInfo[] = [];
+  const seen = new Set<string>();
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
     const rawProvider = typeof rec.provider === 'string' ? rec.provider.trim().toLowerCase() : '';
-    if (!VALID_SHARED_PROVIDERS.has(rawProvider)) continue;
+    if (!VALID_SHARED_PROVIDERS.has(rawProvider) || seen.has(rawProvider)) continue;
+    seen.add(rawProvider);
     const rawModels = Array.isArray(rec.models) ? rec.models : [];
     const models: SharedProviderModelOption[] = [];
     for (const modelItem of rawModels) {
@@ -155,17 +167,30 @@ function parseSharedProviderProbes(payload: unknown): SharedProviderProbeInfo[] 
       const mRec = modelItem as Record<string, unknown>;
       const id = typeof mRec.id === 'string' ? mRec.id.trim() : '';
       if (!id) continue;
-      const label = typeof mRec.label === 'string' && mRec.label.trim() ? mRec.label.trim() : undefined;
+      const label =
+        typeof mRec.label === 'string' && mRec.label.trim()
+          ? mRec.label.trim()
+          : typeof mRec.displayName === 'string' && mRec.displayName.trim()
+            ? mRec.displayName.trim()
+            : undefined;
       const rawDefaultEffort =
         'defaultReasoningEffort' in mRec ? mRec.defaultReasoningEffort : mRec.default_reasoning_effort;
       const defaultReasoningEffort = normalizeOptionalString(rawDefaultEffort);
       const rawSupported = Array.isArray(mRec.supportedReasoningEfforts)
         ? mRec.supportedReasoningEfforts
-        : Array.isArray(mRec.supported_reasoning_efforts)
-          ? mRec.supported_reasoning_efforts
-          : [];
+        : Array.isArray(mRec.supported_reasoning_levels)
+          ? mRec.supported_reasoning_levels
+          : Array.isArray(mRec.supported_reasoning_efforts)
+            ? mRec.supported_reasoning_efforts
+            : [];
       const supportedReasoningEfforts = rawSupported
-        .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+        .map((entry) =>
+          typeof entry === 'string'
+            ? entry.trim()
+            : entry && typeof entry === 'object' && typeof (entry as { effort?: unknown }).effort === 'string'
+              ? (entry as { effort: string }).effort.trim()
+              : '',
+        )
         .filter(Boolean);
       models.push({
         id,
@@ -177,18 +202,29 @@ function parseSharedProviderProbes(payload: unknown): SharedProviderProbeInfo[] 
     const rawDefaultModel = 'defaultModel' in rec ? rec.defaultModel : rec.default_model;
     const rawDefaultEffort =
       'defaultReasoningEffort' in rec ? rec.defaultReasoningEffort : rec.default_reasoning_effort;
+    const rawQuotaAccountKind =
+      'quotaAccountKind' in rec ? rec.quotaAccountKind : rec.quota_account_kind;
+    const rawQuotaLockedModel =
+      'quotaLockedModel' in rec ? rec.quotaLockedModel : rec.quota_locked_model;
     const defaultModel = normalizeOptionalString(rawDefaultModel);
     const defaultReasoningEffort = normalizeOptionalString(rawDefaultEffort);
+    const quotaAccountKind = normalizeQuotaAccountKind(rawQuotaAccountKind);
+    const quotaLockedModel = normalizeOptionalString(rawQuotaLockedModel);
     probes.push({
       provider: rawProvider as SupportedAgentProvider,
       installed: Boolean(rec.installed),
-      binaryPath: typeof rec.binaryPath === 'string' ? rec.binaryPath : null,
-      version: typeof rec.version === 'string' ? rec.version : null,
+      binaryPath: typeof rec.binaryPath === 'string' && rec.binaryPath.trim() ? rec.binaryPath.trim() : null,
+      version: typeof rec.version === 'string' && rec.version.trim() ? rec.version.trim() : null,
       supportsManagedAgent:
         rec.supportsManagedAgent === undefined ? true : Boolean(rec.supportsManagedAgent),
+      ...(typeof rec.diagnostics === 'string' && rec.diagnostics.trim()
+        ? { diagnostics: rec.diagnostics.trim() }
+        : {}),
       ...(models.length > 0 ? { models } : {}),
       ...(defaultModel !== undefined ? { defaultModel } : {}),
       ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+      ...(quotaAccountKind !== undefined ? { quotaAccountKind } : {}),
+      ...(quotaLockedModel !== undefined ? { quotaLockedModel } : {}),
     });
   }
   return probes;
@@ -196,25 +232,39 @@ function parseSharedProviderProbes(payload: unknown): SharedProviderProbeInfo[] 
 
 /**
  * Deduplicated background fetcher for `GET /api/providers/available` for a given node.
+ * Pass `{ refresh: true }` to bypass warm client & server caches (e.g. after switching quota accounts).
  * Silently no-ops if `api.providers.available` is unavailable or the request fails.
  */
 export function fetchAndCacheNodeProviderProbes(
   nodeId: string,
   selfPeerId?: string,
+  options?: { refresh?: boolean },
 ): Promise<SharedProviderProbeInfo[] | null> {
   if (!nodeId || typeof api.providers?.available !== 'function') {
     return Promise.resolve(null);
   }
-  return ensureNodeProviderProbes(nodeId, async () => {
+  const runFetch = async (): Promise<SharedProviderProbeInfo[] | null> => {
     const response = await api.providers.available(
       isLocalNode(nodeId, selfPeerId) ? undefined : nodeId,
+      options?.refresh ? { refresh: true } : undefined,
     );
     if (!response?.ok) return null;
     const payload = await response.json().catch(() => null);
     if (!payload) return null;
     const probes = parseSharedProviderProbes(payload);
     return probes.length > 0 ? probes : null;
-  });
+  };
+  if (options?.refresh) {
+    return runFetch()
+      .then((probes) => {
+        if (probes && probes.length > 0) {
+          setNodeProviderProbes(nodeId, probes);
+        }
+        return probes;
+      })
+      .catch(() => null);
+  }
+  return ensureNodeProviderProbes(nodeId, runFetch);
 }
 
 export function clearAvailableProvidersCache(): void {

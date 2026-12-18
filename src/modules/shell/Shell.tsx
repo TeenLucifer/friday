@@ -84,6 +84,7 @@ export default function Shell({
     isConnecting,
     hasReceivedOutput,
     connectionError,
+    runtimeNotice,
     isScrolledUp,
     externalLock,
     connectToShell,
@@ -314,6 +315,19 @@ export default function Shell({
     />
   ) : null;
 
+  const runtimeNoticeNode = runtimeNotice && !externalLock ? (
+    <div
+      role="status"
+      data-testid="shell-runtime-notice"
+      className="pointer-events-none absolute right-3 top-2 z-20"
+    >
+      <div className="friday-gba-card inline-flex items-center gap-1.5 bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm">
+        <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+        <span>{runtimeNotice}</span>
+      </div>
+    </div>
+  ) : null;
+
   const startingIndicatorNode = isConnected && !hasReceivedOutput && !overlayMode && !externalLock ? (
     <div
       role="status"
@@ -322,7 +336,7 @@ export default function Shell({
     >
       <div className="friday-gba-card inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-muted-foreground shadow-sm">
         <PixelBusyMatrix className="h-3 w-3 shrink-0" />
-        <span>正在建立会话…</span>
+        <span>{runtimeNotice || '正在建立会话…'}</span>
       </div>
     </div>
   ) : null;
@@ -335,7 +349,7 @@ export default function Shell({
         <ShellMinimalView
           terminalContainerRef={terminalContainerRef}
           overlay={connectionOverlayNode}
-          startingIndicator={startingIndicatorNode}
+          startingIndicator={startingIndicatorNode ?? runtimeNoticeNode}
         />
         {isActive && (
           <ShellContextMenu
@@ -383,6 +397,8 @@ export default function Shell({
           className="h-full w-full overflow-hidden focus:outline-none"
           style={{ outline: 'none' }}
         />
+
+        {!startingIndicatorNode && runtimeNoticeNode}
 
         {isConnected && !overlayMode && (
           <div className="pointer-events-none absolute bottom-3 right-5 z-10 flex items-center gap-1.5">

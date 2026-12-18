@@ -22,8 +22,6 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
   const {
     activeTab,
     setActiveTab,
-    codeEditorSettings,
-    updateCodeEditorSetting,
     claudeSkipPermissions,
     setClaudeSkipPermissions,
   } = useSettingsController({
@@ -89,7 +87,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
         data-testid="settings-modal-dialog"
         className="friday-gba-modal friday-gba-step-enter flex h-full w-full flex-col overflow-hidden border border-[var(--surface-hairline)] border-t-[3px] border-t-primary bg-[var(--surface-card)] dark:bg-[var(--surface-sidebar)] dark:shadow-2xl md:h-[640px] md:max-h-[calc(100vh-32px)] md:w-[820px] md:max-w-[calc(100vw-32px)]"
       >
-        <div className="flex h-[58px] flex-shrink-0 items-center justify-between border-b border-[var(--surface-divider)] bg-[#F6F9FC] px-[26px] dark:border-[var(--surface-hairline)] dark:bg-[var(--surface-sidebar)]">
+        <div className="flex h-[58px] flex-shrink-0 items-center justify-between border-b border-[var(--surface-divider)] bg-[var(--surface-sidebar)] px-[26px] dark:border-[var(--surface-hairline)]">
           <h2 className="text-[18px] font-semibold text-foreground">{t('title')}</h2>
           <Button
             variant="ghost"
@@ -112,10 +110,6 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
           >
             {activeTab === 'appearance' && (
               <AppearanceSettingsTab
-                codeEditorSettings={codeEditorSettings}
-                onCodeEditorWordWrapChange={(value) => updateCodeEditorSetting('wordWrap', value)}
-                onCodeEditorLineNumbersChange={(value) => updateCodeEditorSetting('lineNumbers', value)}
-                onCodeEditorFontSizeChange={(value) => updateCodeEditorSetting('fontSize', value)}
                 claudeSkipPermissions={claudeSkipPermissions}
                 onClaudeSkipPermissionsChange={setClaudeSkipPermissions}
               />
@@ -149,7 +143,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
 
         <div
           data-testid="settings-footer-version"
-          className="flex-shrink-0 border-t border-[var(--surface-divider)] bg-[#F6F9FC] px-[26px] py-2.5 text-[12px] text-muted-foreground dark:border-[var(--surface-hairline)] dark:bg-[var(--surface-sidebar)] dark:text-muted-foreground/85"
+          className="flex-shrink-0 border-t border-[var(--surface-divider)] bg-[var(--surface-sidebar)] px-[26px] py-2.5 text-[12px] text-muted-foreground dark:border-[var(--surface-hairline)] dark:text-muted-foreground/85"
         >
           {APP_VERSION ? `FRIDAY ${APP_VERSION}` : 'FRIDAY'} · AGPL-3.0-or-later
         </div>

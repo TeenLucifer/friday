@@ -5,6 +5,7 @@ import { useGroupChatOptional } from '@/modules/group-chat';
 import { FRIDAY_RENAME_COMPANION_TERMINAL_EVENT } from '@/modules/project-workspace/CompanionTerminalDockHost';
 import {
   requestOpenWorkspaceFile,
+  requestRevealWorkspaceDirectory,
   type WorkspaceFileReturnTarget,
 } from '@/modules/project-workspace/filesWorkspaceNav';
 import { useNodes } from '@/modules/nodes';
@@ -226,7 +227,6 @@ export function useDockviewPanelManager({
     setFocusedTask,
     getNodeSnapshot,
     refreshTasks,
-    openRepoDrawer,
     registerWorkspaceActions,
   } = useTasks();
 
@@ -959,7 +959,7 @@ export function useDockviewPanelManager({
           try {
             const response = await cloudcliApi.browseFilesystem(cleanPath, false, normalizedNode);
             if (response.ok) {
-              openRepoDrawer({ name: basename, path: cleanPath, nodeId: normalizedNode });
+              requestRevealWorkspaceDirectory({ name: basename, path: cleanPath, nodeId: normalizedNode });
               return;
             }
           } catch {
@@ -976,7 +976,7 @@ export function useDockviewPanelManager({
         openFilePanel(cleanPath, null, target.line, ownerProject, normalizedNode);
       }
     },
-    [openFilePanel, openRepoDrawer, readNodeContext, resolveProjectForAbsolutePath],
+    [openFilePanel, readNodeContext, resolveProjectForAbsolutePath],
   );
 
   const openTaskFile = useCallback(

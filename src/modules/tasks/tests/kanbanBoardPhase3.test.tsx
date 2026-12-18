@@ -1432,14 +1432,13 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
       availableRepos={[]}
       workbenchRoot="/Users/dev/workbench"
       activeNodeId="local"
-      activeRepoDrawer={null}
       repoGitSummaries={{}}
       busySessionIds={new Set()}
       workspaceActions={mockTasksContext.workspaceActions}
       onClose={() => undefined}
       onSelectTask={() => undefined}
-      onToggleRepoByName={() => undefined}
-      onToggleRepoDrawer={() => undefined}
+      onOpenRepoByName={() => undefined}
+      onOpenDirectory={() => undefined}
       onUpdateTask={async () => undefined}
       onUpdateTaskStatus={async () => undefined}
       onCreateSubtask={async () => undefined}

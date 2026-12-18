@@ -4,13 +4,15 @@ import {
   PokemonAvatar,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
+import { resolveTaskAgentDisplaySpec } from '@/modules/tasks/utils/taskAgentAvatars';
 import {
   makeMemberCompositeKey,
-  resolvePokemonSpecById,
   type TaskAgentRecord,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
+import { useMegaVariantMap, useShinyVariantMap } from '@/shared/megaVariantStore';
 import { isLocalNode, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
+import { useProviderProbesVersion } from '@/shared/providerProbesStore';
 import {
   FridaySelect,
   PixelBusyMatrix,
@@ -79,6 +81,9 @@ export function TaskMembersSection({
   onStartMemberDm,
   onUnbindMember,
 }: TaskMembersSectionProps) {
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  useProviderProbesVersion();
   return (
     <section data-testid="drawer-members-section" className="space-y-2">
       <div className="flex items-center justify-between gap-2">
@@ -205,7 +210,7 @@ export function TaskMembersSection({
                       nodeId={member.agentNodeId}
                       sessionId={agent?.sessionId}
                       label={memberName}
-                      spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
+                      spec={resolveTaskAgentDisplaySpec(agent, { megaVariantMap, shinyVariantMap, selfPeerId })}
                       size="sm"
                       boxClassName="h-5 w-5"
                       status={

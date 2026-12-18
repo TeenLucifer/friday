@@ -2,9 +2,18 @@ import assert from 'node:assert/strict';
 
 import { useEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
+import {
+  __resetMegaVariantStoreForTests,
+  setPreferredMegaVariant,
+  setPreferredShinyVariant,
+} from '@/shared/megaVariantStore';
+import {
+  clearAvailableProvidersCache,
+  setNodeProviderProbes,
+} from '@/shared/providerProbesStore';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import { FridaySelect } from '@/shared/ui';
 
@@ -316,8 +325,6 @@ const {
   AgentsProvider,
   AgentCreateModal,
   AgentEditModal,
-  ProjectMembersPopover,
-  SidebarAgentsPanel,
   TeamBoard,
   useAgents,
 } = await import('@/modules/agents');
@@ -473,99 +480,6 @@ test('AgentsProvider tolerates 404 gracefully before backend restarts without th
   });
 });
 
-test('SidebarAgentsPanel groups employees by node and identifies the coordinator', async () => {
-  mockBusySessionIds = new Set(['sess-fe']);
-  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
-
-  render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-
-  await screen.findByTestId('agent-row-_friday');
-
-  // First level groups by machine node department (local Mac first, remote Win second).
-  const depts = screen.getAllByTestId(/^agents-dept-(?!toggle-)/);
-  assert.deepEqual(
-    depts.map((el) => el.getAttribute('data-testid')),
-    ['agents-dept-local', 'agents-dept-node-win'],
-  );
-
-  assert.equal(screen.queryByTestId(/^agents-role-group-/), null);
-  assert.ok(within(screen.getByTestId('agents-dept-local')).getByText('总控'));
-
-  // Live status overlay: sess-fe is in busySessionIds -> busy! _friday -> idle; agent-gpu -> offline.
-  assert.equal(screen.getByTestId('agent-row-agent-fe').getAttribute('data-agent-status'), 'busy');
-  assert.equal(screen.getByTestId('agent-row-_friday').getAttribute('data-agent-status'), 'idle');
-  assert.equal(screen.getByTestId('agent-row-agent-gpu').getAttribute('data-agent-status'), 'offline');
-
-  // Department headers can collapse and re-expand cleanly.
-  const winDeptToggle = screen.getByTestId('agents-dept-toggle-node-win');
-  assert.equal(winDeptToggle.getAttribute('aria-expanded'), 'true');
-  fireEvent.click(winDeptToggle);
-  assert.equal(winDeptToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
-  fireEvent.click(winDeptToggle);
-  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
-
-  // Project tags are omitted from compact single-line agent rows (bound projects stay in hover tooltip).
-  assert.equal(screen.queryByTestId('agent-project-tag-_friday-proj-alpha'), null);
-  assert.ok(
-    screen
-      .getByTestId('agent-row-open-_friday')
-      .getAttribute('title')
-      ?.includes('FRIDAY 2.0 升级 (PM)'),
-  );
-
-  // Row stays minimalist: zero inline hover action bars (all actions live inside AgentDetailDrawer).
-  assert.equal(screen.queryByTestId('agent-row-actions-agent-fe'), null);
-  assert.equal(screen.queryByTestId('agent-action-terminal-agent-fe'), null);
-  assert.equal(screen.queryByTestId('agent-action-dm-agent-fe'), null);
-  assert.equal(screen.queryByTestId('agent-action-edit-agent-fe'), null);
-
-  // Clicking an agent row opens AgentDetailDrawer (aligned with TeamBoard card click) without launching a terminal.
-  fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
-  assert.equal(mockOpenTaskSession.mock.calls.length, 0);
-  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 0);
-  const detailDrawer = screen.getByTestId('mock-agent-detail-drawer');
-  assert.equal(detailDrawer.getAttribute('data-agent-id'), 'agent-fe');
-
-  // Drawer callbacks open terminal, DM, docs, and workspace folder.
-  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
-  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
-  assert.equal(mockOpenTaskSession.mock.calls[0]?.[0]?.id, 'sess-fe');
-  assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], '/Users/dev/workbench/agents/agent-fe');
-
-  fireEvent.click(screen.getByTestId('mock-drawer-dm-btn'));
-  assert.equal(mockStartDmChannel.mock.calls.length, 1);
-  assert.equal(mockStartDmChannel.mock.calls[0]?.[0]?.toSessionId, 'sess-fe');
-
-  fireEvent.click(screen.getByTestId('mock-drawer-memory-md-btn'));
-  assert.equal(mockOpenTaskFile.mock.calls[0]?.[0], '/Users/dev/workbench/agents/agent-fe/memory.md');
-  assert.equal(mockOpenTaskFile.mock.calls[0]?.[1], 'local');
-
-  fireEvent.click(screen.getByTestId('mock-drawer-workspace-btn'));
-  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/dev/workbench/agents/agent-fe');
-
-  // Clicking a sessionless remote agent row opens its drawer and routes terminal / docs to the remote node.
-  fireEvent.click(screen.getByTestId('agent-row-open-agent-gpu'));
-  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
-  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
-  assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
-    taskId: 'agent-gpu',
-    provider: 'codex',
-    nodeId: 'node-win',
-    agentId: 'agent-gpu',
-    cwd: 'D:\\workbench\\agents\\agent-gpu',
-    label: '训练专家',
-  });
-
-  fireEvent.click(screen.getByTestId('mock-drawer-agents-md-btn'));
-  assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], 'D:\\workbench\\agents\\agent-gpu\\AGENTS.md');
-  assert.equal(mockOpenTaskFile.mock.calls[1]?.[1], 'node-win');
-});
-
 test('AgentCreateModal previews shared guidelines and submits personal instructions without a role', async () => {
   mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
   const createdAgent: AgentRecord = {
@@ -660,175 +574,16 @@ test('AgentCreateModal previews shared guidelines and submits personal instructi
   assert.equal(onClose.mock.calls.length, 1);
 });
 
-test('ProjectMembersPopover binds/unbinds team members, toggles PM role, and launches create callback', async () => {
-  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
-  const updatedMembersAfterAdd: ProjectMemberRecord[] = [
-    {
-      projectNodeId: 'local',
-      projectId: 'proj-alpha',
-      agentId: '_friday',
-      agentNodeId: 'local',
-      memberRole: 'pm',
-      joinedAt: '2026-12-05T00:00:00.000Z',
-      unboundAt: null,
-    },
-    {
-      projectNodeId: 'local',
-      projectId: 'proj-alpha',
-      agentId: 'agent-fe',
-      agentNodeId: 'local',
-      memberRole: 'member',
-      joinedAt: '2026-12-05T00:00:00.000Z',
-      unboundAt: null,
-    },
-    {
-      projectNodeId: 'local',
-      projectId: 'proj-alpha',
-      agentId: 'agent-gpu',
-      agentNodeId: 'node-win',
-      memberRole: 'member',
-      joinedAt: '2026-12-05T00:00:00.000Z',
-      unboundAt: null,
-    },
-  ];
-  mockTaskAddMember.mockResolvedValueOnce(makeJsonResponse({ members: updatedMembersAfterAdd }));
-  mockTaskRemoveMember.mockResolvedValueOnce(
-    makeJsonResponse({ members: updatedMembersAfterAdd.filter((m) => m.agentId !== 'agent-fe') }),
-  );
-  const onClose = vi.fn();
-  const onOpenCreateAgent = vi.fn();
-
-  render(
-    <AgentsProvider>
-      <ProjectMembersPopover
-        projectId="proj-alpha"
-        projectTitle="FRIDAY 2.0 升级"
-        projectNodeId="local"
-        open
-        onClose={onClose}
-        onOpenCreateAgent={onOpenCreateAgent}
-      />
-    </AgentsProvider>,
-  );
-
-  const popover = await screen.findByTestId('project-members-popover-proj-alpha');
-  const gpuRow = await within(popover).findByTestId('project-member-option-agent-gpu');
-  assert.equal(gpuRow.getAttribute('data-bound'), 'false');
-
-  // Bind agent-gpu into proj-alpha.
-  await act(async () => {
-    fireEvent.click(within(gpuRow).getByRole('button'));
-  });
-  assert.equal(mockTaskAddMember.mock.calls.length, 1);
-  assert.deepEqual(mockTaskAddMember.mock.calls[0]?.[1], {
-    agentId: 'agent-gpu',
-    agentNodeId: 'node-win',
-    memberRole: 'member',
-  });
-
-  // Unbind agent-fe from proj-alpha.
-  const feRow = within(popover).getByTestId('project-member-option-agent-fe');
-  await act(async () => {
-    fireEvent.click(within(feRow).getAllByRole('button')[0]!);
-  });
-  assert.equal(mockTaskRemoveMember.mock.calls.length, 1);
-  assert.equal(mockTaskRemoveMember.mock.calls[0]?.[1], 'agent-fe');
-
-  // Clicking "+ 新建人员" closes popover and invokes onOpenCreateAgent with projectId.
-  fireEvent.click(screen.getByTestId('project-members-create-agent-proj-alpha'));
-  assert.equal(onClose.mock.calls.length, 1);
-  assert.equal(onOpenCreateAgent.mock.calls[0]?.[0], 'proj-alpha');
-});
-
-test('ProjectMembersPopover renders safely standalone when closed', () => {
-  const { container } = render(
-    <ProjectMembersPopover
-      projectId="p1"
-      projectTitle="测试项目"
-      open={false}
-      onClose={vi.fn()}
-    />,
-  );
-  assert.equal(container.innerHTML, '');
-});
-
-test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) and collapsible archived restore', async () => {
-  const archivedInitial: AgentRecord = {
-    ...SAMPLE_AGENTS[2]!,
-    id: 'agent-old',
-    name: '历史顾问',
-    isCoordinator: false,
-    status: 'archived',
-  };
-  let currentAgents: AgentRecord[] = [...SAMPLE_AGENTS, archivedInitial];
-  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
-  mockAgentsUpdate.mockImplementation(async (agentId: string, patch: Partial<AgentRecord>) => {
-    currentAgents = currentAgents.map((item) => (item.id === agentId ? { ...item, ...patch } : item));
-    return makeJsonResponse({ agent: currentAgents.find((item) => item.id === agentId) });
-  });
-
-  render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-
-  await screen.findByTestId('agent-row-agent-fe');
-
-  // 1. Node-scoped archived section is collapsed by default inside its owning node (`node-win`, count 1) while `local` (0 archived) has none; expanding allows one-click restore.
-  assert.equal(Boolean(screen.queryByTestId('agents-archived-toggle')), false);
-  assert.equal(Boolean(screen.queryByTestId('agents-node-archived-toggle-local')), false);
-  const winDept = screen.getByTestId('agents-dept-node-win');
-  const archivedToggle = within(winDept).getByTestId('agents-node-archived-toggle-node-win');
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
-  assert.equal(Boolean(screen.queryByTestId('agent-archived-row-agent-old')), false);
-
-  fireEvent.click(archivedToggle);
-  assert.ok(screen.getByTestId('agent-archived-row-agent-old'));
-  await act(async () => {
-    fireEvent.click(screen.getByTestId('agent-restore-agent-old'));
-  });
-  await waitFor(() => {
-    assert.ok(screen.getByTestId('agent-row-agent-old'));
-  });
-
-  // 2. Clicking row opens AgentDetailDrawer -> clicking edit opens AgentEditModal -> change name, category, archive -> saves cleanly.
-  fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
-  fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
-  const modal = screen.getByTestId('agent-edit-modal');
-  fireEvent.change(within(modal).getByTestId('agent-edit-name-input'), { target: { value: '资深前端' } });
-  assert.equal(within(modal).queryByTestId('agent-edit-role-input'), null);
-  assert.equal(within(modal).queryByTestId('agent-edit-archive-toggle'), null);
-  fireEvent.click(within(modal).getByTestId('agent-edit-advanced-toggle'));
-  fireEvent.click(within(modal).getByTestId('agent-edit-archive-toggle'));
-
-  await act(async () => {
-    fireEvent.click(within(modal).getByTestId('agent-edit-submit'));
-  });
-
-  await waitFor(() => {
-    assert.equal(Boolean(screen.queryByTestId('agent-edit-modal')), false);
-    assert.ok(screen.getByTestId('agents-node-archived-section-local'));
-  });
-  const lastUpdateCall = mockAgentsUpdate.mock.calls.at(-1);
-  assert.equal(lastUpdateCall?.[0], 'agent-fe');
-  assert.deepEqual(lastUpdateCall?.[1], {
-    name: '资深前端',
-    status: 'archived',
-  });
-});
-
 test('AgentsProvider auto-refreshes when friday:agents-changed event fires', async () => {
   mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
 
   render(
     <AgentsProvider>
-      <SidebarAgentsPanel />
+      <TeamBoard />
     </AgentsProvider>,
   );
 
-  await screen.findByTestId('agent-row-_friday');
+  await screen.findByTestId('team-agent-card-_friday');
   const callsBefore = mockAgentsList.mock.calls.length;
 
   await act(async () => {
@@ -1213,12 +968,12 @@ test('AgentEditModal keeps partner Pokémon read-only (lifetime binding) and nev
 
   render(
     <AgentsProvider>
-      <SidebarAgentsPanel />
+      <TeamBoard />
     </AgentsProvider>,
   );
 
-  await screen.findByTestId('agent-row-agent-fe');
-  fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
+  await screen.findByTestId('team-agent-card-agent-fe');
+  fireEvent.click(screen.getByTestId('team-agent-card-agent-fe'));
   fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
 
   const modal = screen.getByTestId('agent-edit-modal');
@@ -1695,7 +1450,7 @@ test('resolveAgentPokemonSpec honors explicit avatarPokemonId and falls back to 
   assert.equal(regularWith493.id, 493);
 });
 
-test('SidebarAgentsPanel and TeamBoard route remote coordinator agents (role=总控) to taskId=_friday with remote nodeId for both terminal and DM', async () => {
+test('TeamBoard routes remote coordinator agents (role=总控) to taskId=_friday with remote nodeId for both terminal and DM', async () => {
   const remoteCoordinator: AgentRecord = {
     id: 'friday-win',
     nodeId: 'node-win',
@@ -1719,30 +1474,6 @@ test('SidebarAgentsPanel and TeamBoard route remote coordinator agents (role=总
   mockStartDmChannel.mockClear();
   mockLaunchTaskTerminal.mockClear();
 
-  // 1. SidebarAgentsPanel: click row -> AgentDetailDrawer -> remote coordinator terminal + DM
-  const sidebarRender = render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-
-  fireEvent.click(await screen.findByTestId('agent-row-open-friday-win'));
-  fireEvent.click(screen.getByTestId('mock-drawer-dm-btn'));
-  assert.deepEqual(mockStartDmChannel.mock.calls.at(-1)?.[0], {
-    toTaskId: '_friday',
-    toNodeId: 'node-win',
-    toAgentId: 'friday-win',
-  });
-
-  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
-  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.taskId, '_friday');
-  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.nodeId, 'node-win');
-  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.agentId, 'friday-win');
-  sidebarRender.unmount();
-
-  // 2. TeamBoard: remote coordinator terminal + DM
-  mockStartDmChannel.mockClear();
-  mockLaunchTaskTerminal.mockClear();
   render(
     <AgentsProvider>
       <TeamBoard />
@@ -2149,24 +1880,7 @@ test('AgentEditModal displays read-only 6-engine badge and never bypasses switch
 test('Clicking edit inside AgentDetailDrawer closes the drawer immediately and opens AgentEditModal above drawer z-index via portal', async () => {
   mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
 
-  // 1. SidebarAgentsPanel: open drawer -> click edit -> drawer closes, edit modal renders on document.body with z-[9900].
-  const sidebarRender = render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-
-  fireEvent.click(await screen.findByTestId('agent-row-open-agent-fe'));
-  assert.ok(screen.getByTestId('mock-agent-detail-drawer'));
-
-  fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
-  assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
-  const sidebarEditModal = await screen.findByTestId('agent-edit-modal');
-  assert.equal(sidebarEditModal.parentElement, document.body);
-  assert.ok(sidebarEditModal.className.includes('z-[9900]'));
-  sidebarRender.unmount();
-
-  // 2. TeamBoard: open drawer -> click edit -> drawer closes, edit modal opens above drawer.
+  // TeamBoard: open drawer -> click edit -> drawer closes, edit modal opens above drawer.
   render(
     <AgentsProvider>
       <TeamBoard />
@@ -2182,58 +1896,6 @@ test('Clicking edit inside AgentDetailDrawer closes the drawer immediately and o
   const boardEditModal = await screen.findByTestId('agent-edit-modal');
   assert.equal(boardEditModal.parentElement, document.body);
   assert.ok(boardEditModal.className.includes('z-[9900]'));
-});
-
-test('SidebarAgentsPanel supports embedded flow mode and shows 空闲 badge only for active non-coordinator agents with 0 active projects', async () => {
-  const idleCoordinator: AgentRecord = {
-    ...SAMPLE_AGENTS[0]!,
-    id: 'friday-win',
-    nodeId: 'node-win',
-    nodeName: 'Win工作机',
-    name: '星期五 · Win',
-    isCoordinator: true,
-    projects: [],
-  };
-  const archivedProjOnlyEngineer: AgentRecord = {
-    ...SAMPLE_AGENTS[1]!,
-    id: 'agent-idle-only-archived',
-    name: '空闲全栈',
-    projects: [
-      {
-        projectId: 'proj-old',
-        projectNodeId: 'local',
-        projectTitle: '旧项目',
-        projectStatus: 'archived',
-        memberRole: 'member',
-        joinedAt: '2026-11-01T00:00:00.000Z',
-      },
-    ],
-  };
-
-  mockAgentsList.mockImplementation(async () =>
-    makeJsonResponse({
-      agents: [SAMPLE_AGENTS[0]!, SAMPLE_AGENTS[1]!, SAMPLE_AGENTS[2]!, idleCoordinator, archivedProjOnlyEngineer],
-    }),
-  );
-
-  render(
-    <AgentsProvider>
-      <SidebarAgentsPanel embedded />
-    </AgentsProvider>,
-  );
-
-  const panel = await screen.findByTestId('sidebar-agents-panel');
-  assert.equal(panel.getAttribute('data-embedded'), 'true');
-  assert.equal(panel.className.includes('h-full'), false);
-  const innerList = panel.firstElementChild as HTMLElement;
-  assert.equal(innerList.className.includes('overflow-y-auto'), false);
-
-  // Decluttered SidebarAgentsPanel omits redundant '空闲' badges on all rows.
-  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-gpu'), null);
-  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-idle-only-archived'), null);
-  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-_friday'), null);
-  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-friday-win'), null);
-  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-fe'), null);
 });
 
 test('TeamBoard supports embedded workbench mode (external search & node filters) and displays 空闲 badge on unassigned non-coordinator cards', async () => {
@@ -2300,105 +1962,7 @@ test('TeamBoard supports embedded workbench mode (external search & node filters
   assert.equal(screen.queryByTestId('team-card-idle-badge-agent-fe'), null);
 });
 
-test('SidebarAgentsPanel persists node group expand/collapse state in localStorage and restores it on remount', async () => {
-  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
-
-  const firstRender = render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-
-  const winToggle = await screen.findByTestId('agents-dept-toggle-node-win');
-  assert.equal(winToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
-
-  // Collapse node-win and verify persistence in localStorage.
-  fireEvent.click(winToggle);
-  assert.equal(winToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday.v3.sidebar.agentNodeExpanded') ?? '{}'),
-    { 'node-win': false },
-  );
-  firstRender.unmount();
-
-  // Remounting restores node-win as collapsed while keeping local expanded.
-  const secondRender = render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-  const restoredWinToggle = await screen.findByTestId('agents-dept-toggle-node-win');
-  assert.equal(restoredWinToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
-  assert.equal(screen.getByTestId('agents-dept-toggle-local').getAttribute('aria-expanded'), 'true');
-
-  // Re-expanding updates localStorage back to true and persists across remount.
-  fireEvent.click(restoredWinToggle);
-  assert.equal(restoredWinToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday.v3.sidebar.agentNodeExpanded') ?? '{}'),
-    { 'node-win': true },
-  );
-  secondRender.unmount();
-
-  render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-  const finalWinToggle = await screen.findByTestId('agents-dept-toggle-node-win');
-  assert.equal(finalWinToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
-});
-
-test('SidebarAgentsPanel keeps paired offline remote nodes and their agents visible as offline read-only', async () => {
-  mockNodesState = [
-    ...DEFAULT_MOCK_NODES,
-    { id: 'node-linux-off', displayName: '小新离线机', isLocal: false, status: 'offline', platform: 'linux' },
-  ];
-  mockAgentsList.mockImplementation(async () =>
-    makeJsonResponse({
-      agents: [
-        ...SAMPLE_AGENTS,
-        {
-          ...SAMPLE_AGENTS[1],
-          id: 'agent-linux-offline',
-          name: '离线开发',
-          nodeId: 'node-linux-off',
-          sessionId: 'sess-linux-off',
-        },
-        {
-          ...SAMPLE_AGENTS[1],
-          id: 'agent-linux-archived',
-          name: '离线归档',
-          nodeId: 'node-linux-off',
-          status: 'archived',
-          sessionId: 'sess-linux-arch',
-        },
-      ],
-    }),
-  );
-
-  render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-
-  await screen.findByTestId('agent-row-agent-fe');
-  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
-  assert.ok(screen.getByTestId('agents-dept-toggle-node-linux-off'));
-  assert.ok(screen.getByTestId('agents-dept-offline-node-linux-off'));
-  assert.ok(screen.getByTestId('agent-row-agent-linux-offline'));
-  // Per-row 离线只读 badge is deduplicated in favor of the node-level 离线 badge + row data-node-offline="true".
-  assert.equal(screen.getByTestId('agent-row-agent-linux-offline').getAttribute('data-node-offline'), 'true');
-  assert.equal(screen.queryByTestId('sidebar-agent-offline-badge-agent-linux-offline'), null);
-});
-
-test('SidebarAgentsPanel and TeamBoard pass agent targetCwd to openTaskSession when workspaceDir is not a git repo', async () => {
+test('TeamBoard passes agent targetCwd to openTaskSession when workspaceDir is not a git repo', async () => {
   const deoxysAgent: AgentRecord = {
     ...SAMPLE_AGENTS[1],
     id: 'agent-e3b3ca',
@@ -2421,25 +1985,6 @@ test('SidebarAgentsPanel and TeamBoard pass agent targetCwd to openTaskSession w
   };
   mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: [deoxysAgent] }));
 
-  // 1. SidebarAgentsPanel passes targetCwd instead of undefined.
-  const sidebarRender = render(
-    <AgentsProvider>
-      <SidebarAgentsPanel />
-    </AgentsProvider>,
-  );
-  await screen.findByTestId('agent-row-agent-e3b3ca');
-  fireEvent.click(screen.getByTestId('agent-row-open-agent-e3b3ca'));
-  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
-  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
-  assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
-    { provider: 'codex', id: 'sess-deoxys-1', label: '代欧奇希斯' },
-    '/Users/wangjintao/workbench/agents/agent-e3b3ca',
-    'task-management',
-    'local',
-  ]);
-  sidebarRender.unmount();
-
-  // 2. TeamBoard passes targetCwd instead of undefined.
   mockOpenTaskSession.mockClear();
   render(
     <AgentsProvider>
@@ -2803,4 +2348,134 @@ test('AgentEditModal has no role input and keeps partner selection and compact f
   fireEvent.click(cancelBtn);
   assert.equal(onClose.mock.calls.length, 1);
   assert.equal(mockAgentsUpdate.mock.calls.length, 0);
+});
+
+test('TeamBoard and SidebarAgentsPanel reactively sync Shiny & Mega badges, titles, and sprites across local and remote nodes', async () => {
+  __resetMegaVariantStoreForTests();
+  clearAvailableProvidersCache();
+  const probes = [
+    {
+      provider: 'codex' as const,
+      installed: true,
+      binaryPath: '/usr/local/bin/codex',
+      version: '0.118.0',
+      supportsManagedAgent: true,
+      defaultModel: 'gpt-6.3-astra',
+      defaultReasoningEffort: 'high',
+      models: [
+        {
+          id: 'gpt-6.3-astra',
+          label: 'GPT-6.3 Astra',
+          defaultReasoningEffort: 'medium',
+          supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+        },
+      ],
+    },
+  ];
+  setNodeProviderProbes('local', probes);
+  setNodeProviderProbes('node-win', probes);
+
+  const shinyAgents: AgentRecord[] = [
+    {
+      ...SAMPLE_AGENTS[0]!,
+      id: 'agent-ray-normal',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      name: '裂空座',
+      isCoordinator: false,
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      avatarPokemonId: 384,
+      status: 'active',
+    },
+    {
+      ...SAMPLE_AGENTS[0]!,
+      id: 'agent-char-mega',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      name: '工程 2 号',
+      isCoordinator: false,
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'xhigh',
+      avatarPokemonId: 6,
+      status: 'active',
+    },
+    {
+      ...SAMPLE_AGENTS[0]!,
+      id: 'agent-groudon-win',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: '固拉多',
+      isCoordinator: true,
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'xhigh',
+      avatarPokemonId: 383,
+      status: 'active',
+    },
+  ];
+  mockAgentsList.mockResolvedValue(
+    makeJsonResponse({
+      agents: shinyAgents,
+      nodes: [
+        { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+        { nodeId: 'node-win', nodeName: 'Win工作机', reachable: true, isLocal: false },
+      ],
+    }),
+  );
+
+  try {
+    render(
+      <AgentsProvider>
+        <TeamBoard embedded />
+      </AgentsProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('team-agent-card-agent-ray-normal')).toBeTruthy();
+    });
+
+    // Baseline non-shiny state
+    expect(screen.getByTestId('team-agent-card-agent-ray-normal').getAttribute('data-shiny-active')).toBe('false');
+    expect(screen.queryByTestId('team-card-mega-agent-ray-normal')).toBeNull();
+
+    // Flip Shiny ON for all 3 + Mega Y for Charizard -> TeamBoard updates live!
+    act(() => {
+      setPreferredShinyVariant('local', 'agent-ray-normal', 'shiny');
+      setPreferredMegaVariant('local', 'agent-char-mega', 'y');
+      setPreferredShinyVariant('local', 'agent-char-mega', 'shiny');
+      setPreferredShinyVariant('node-win', 'agent-groudon-win', 'shiny');
+    });
+
+    // 1. Non-Mega Shiny Rayquaza: 闪光 ★ badge + 384-shiny.png
+    const teamRayCard = screen.getByTestId('team-agent-card-agent-ray-normal');
+    expect(teamRayCard.getAttribute('data-shiny-active')).toBe('true');
+    expect(screen.getByTestId('team-card-mega-agent-ray-normal').textContent).toBe('闪光 ★');
+    expect(screen.getByTestId('team-card-mega-agent-ray-normal').getAttribute('title')).toBe('黑色烈空坐');
+    expect(teamRayCard.querySelector('img[src="/avatars/pokemon/384-shiny.png"]')).not.toBeNull();
+
+    // 2. Dual-Mega Y + Shiny Charizard: MEGA Y ★ + 10035-shiny.png
+    const teamCharCard = screen.getByTestId('team-agent-card-agent-char-mega');
+    expect(teamCharCard.getAttribute('data-shiny-active')).toBe('true');
+    expect(screen.getByTestId('team-card-mega-agent-char-mega').textContent).toBe('MEGA Y ★');
+    expect(teamCharCard.querySelector('img[src="/avatars/pokemon/10035-shiny.png"]')).not.toBeNull();
+
+    // 3. Remote Windows Shiny Primal Groudon: 原始回归 ★ + 10078-shiny.png
+    const teamGroudonCard = screen.getByTestId('team-agent-card-agent-groudon-win');
+    expect(teamGroudonCard.getAttribute('data-shiny-active')).toBe('true');
+    expect(screen.getByTestId('team-card-mega-agent-groudon-win').textContent).toBe('原始回归 ★');
+    expect(teamGroudonCard.querySelector('img[src="/avatars/pokemon/10078-shiny.png"]')).not.toBeNull();
+
+    // 4. Turn Shiny OFF on Rayquaza -> reverts immediately
+    act(() => {
+      setPreferredShinyVariant('local', 'agent-ray-normal', 'normal');
+    });
+    expect(screen.getByTestId('team-agent-card-agent-ray-normal').getAttribute('data-shiny-active')).toBe('false');
+    expect(screen.queryByTestId('team-card-mega-agent-ray-normal')).toBeNull();
+  } finally {
+    __resetMegaVariantStoreForTests();
+    clearAvailableProvidersCache();
+  }
 });

@@ -154,19 +154,76 @@ test('hydrate splits the legacy claude-settings blob into permissions and sort o
   assert.equal(store.readUserPreference('projectSortOrder', 'name'), 'date');
 });
 
-test('hydrate reassembles the four separate code-editor keys into one preference', async () => {
-  localStorage.setItem('codeEditorWordWrap', 'true');
-  localStorage.setItem('codeEditorShowMinimap', 'false');
-  localStorage.setItem('codeEditorFontSize', '16');
+test('hydrate migrates legacy agent Mega/Shiny localStorage keys into userSettings and pushes sanitized entries', async () => {
+  localStorage.setItem(
+    'friday.v3.agents.megaVariantByKey',
+    JSON.stringify({ 'local:agent-charizard': 'y', 'local:bad': 'z' }),
+  );
+  localStorage.setItem(
+    'friday.v3.agents.shinyVariantByKey',
+    JSON.stringify({ 'local:agent-rayquaza': 'shiny', 'local:bad': 'normal' }),
+  );
 
   const store = await loadStore();
   await store.hydrateUserPreferences();
 
-  assert.deepEqual(store.readUserPreference('codeEditorSettings', null), {
-    wordWrap: true,
-    showMinimap: false,
-    fontSize: '16',
+  assert.deepEqual(store.readUserPreference('agentMegaVariants', {}), {
+    'local:agent-charizard': 'y',
   });
+  assert.deepEqual(store.readUserPreference('agentShinyVariants', {}), {
+    'local:agent-rayquaza': 'shiny',
+  });
+
+  await vi.advanceTimersByTimeAsync(500);
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0], {
+    agentMegaVariants: { 'local:agent-charizard': 'y' },
+    agentShinyVariants: { 'local:agent-rayquaza': 'shiny' },
+  });
+});
+
+test('megaVariantStore persists via userSettings (debounced auth.db sync) and reacts live to hydrate from another device', async () => {
+  const store = await loadStore();
+  const megaStore = await import('@/shared/megaVariantStore');
+
+  const megaNotified = vi.fn();
+  const shinyNotified = vi.fn();
+  const unsubMega = megaStore.subscribeMegaVariantMap(megaNotified);
+  const unsubShiny = megaStore.subscribeShinyVariantMap(shinyNotified);
+
+  megaStore.setPreferredMegaVariant('local', 'agent-charizard', 'y');
+  megaStore.setPreferredShinyVariant('local', 'agent-rayquaza', 'shiny');
+
+  assert.equal(megaStore.getMegaVariantMapSnapshot()['local:agent-charizard'], 'y');
+  assert.equal(megaStore.getShinyVariantMapSnapshot()['local:agent-rayquaza'], 'shiny');
+  // Legacy keys are read-only migration sources and must not be written by new edits.
+  assert.equal(localStorage.getItem(megaStore.MEGA_VARIANT_STORAGE_KEY), null);
+  assert.equal(localStorage.getItem(megaStore.SHINY_VARIANT_STORAGE_KEY), null);
+
+  await vi.advanceTimersByTimeAsync(500);
+  assert.deepEqual(saved, [
+    {
+      agentMegaVariants: { 'local:agent-charizard': 'y' },
+      agentShinyVariants: { 'local:agent-rayquaza': 'shiny' },
+    },
+  ]);
+
+  // Simulate another device (e.g. mobile PWA) hydrating authoritative server state.
+  serverPreferences = {
+    agentMegaVariants: { 'local:agent-charizard': 'x' },
+    agentShinyVariants: { 'local:agent-mewtwo': 'shiny' },
+  };
+  megaNotified.mockClear();
+  shinyNotified.mockClear();
+  await store.hydrateUserPreferences();
+
+  assert.deepEqual(megaStore.getMegaVariantMapSnapshot(), { 'local:agent-charizard': 'x' });
+  assert.deepEqual(megaStore.getShinyVariantMapSnapshot(), { 'local:agent-mewtwo': 'shiny' });
+  expect(megaNotified).toHaveBeenCalledTimes(1);
+  expect(shinyNotified).toHaveBeenCalledTimes(1);
+
+  unsubMega();
+  unsubShiny();
 });
 
 test('a legacy value is never allowed to overwrite what the server already holds', async () => {

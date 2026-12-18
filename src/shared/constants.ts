@@ -40,7 +40,7 @@ type SettingsMainTabMeta = {
  * the command palette turns each entry into an "open settings" command, so both stay in sync.
  */
 export const SETTINGS_MAIN_TABS: SettingsMainTabMeta[] = [
-  { id: 'appearance', label: 'Appearance', keywords: 'appearance theme dark light language editor terminal', icon: Palette },
+  { id: 'appearance', label: 'Appearance', keywords: 'appearance theme dark light terminal', icon: Palette },
   { id: 'im', label: 'Feishu IM', keywords: 'im feishu lark bridge sync chat 飞书 桥接 同步', icon: MessageSquare },
   { id: 'about', label: 'About', keywords: 'about version info', icon: Info },
 ];
@@ -62,25 +62,3 @@ export const MAX_FILE_UPLOAD_SIZE_LABEL = `${MAX_FILE_UPLOAD_SIZE_MB}MB`;
  * layout pass so the initial fit and the resize message sent to the backend use real dimensions.
  */
 export const TERMINAL_INIT_DELAY_MS = 100;
-
-//----------------- CODE EDITOR DISPLAY SETTINGS ------------
-
-/**
- * Legacy localStorage keys migrated onto the stored `codeEditorSettings` preference.
- */
-export const CODE_EDITOR_STORAGE_KEYS = {
-  wordWrap: 'codeEditorWordWrap',
-  showMinimap: 'codeEditorShowMinimap',
-  lineNumbers: 'codeEditorLineNumbers',
-  fontSize: 'codeEditorFontSize',
-} as const;
-
-/**
- * Default values applied when a code-editor setting has never been written.
- */
-export const CODE_EDITOR_DEFAULTS = {
-  wordWrap: false,
-  showMinimap: true,
-  lineNumbers: true,
-  fontSize: '12',
-} as const;

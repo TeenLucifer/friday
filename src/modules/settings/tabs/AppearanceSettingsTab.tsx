@@ -1,9 +1,7 @@
-import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { languages } from '@/modules/i18n';
 import { useTheme } from '@/shared/context/ThemeContext';
-import type { CodeEditorSettingsState, ThemeMode } from '@/shared/types';
+import type { ThemeMode } from '@/shared/types';
 import { FridaySelect } from '@/shared/ui';
 import SettingsCard from '@/modules/settings/SettingsCard';
 import SettingsRow from '@/modules/settings/SettingsRow';
@@ -11,35 +9,17 @@ import SettingsSection from '@/modules/settings/SettingsSection';
 import SettingsToggle from '@/modules/settings/SettingsToggle';
 
 type AppearanceSettingsTabProps = {
-  codeEditorSettings: CodeEditorSettingsState;
-  onCodeEditorWordWrapChange: (value: boolean) => void;
-  onCodeEditorLineNumbersChange: (value: boolean) => void;
-  onCodeEditorFontSizeChange: (value: string) => void;
   claudeSkipPermissions: boolean;
   onClaudeSkipPermissionsChange: (value: boolean) => void;
 };
 
-/** Rendered by Settings for the "appearance" tab, covering theme, reduced motion, language, code viewer and terminal preferences. */
+/** Rendered by Settings for the "appearance" tab, covering theme, reduced motion and terminal preferences. */
 export default function AppearanceSettingsTab({
-  codeEditorSettings,
-  onCodeEditorWordWrapChange,
-  onCodeEditorLineNumbersChange,
-  onCodeEditorFontSizeChange,
   claudeSkipPermissions,
   onClaudeSkipPermissionsChange,
 }: AppearanceSettingsTabProps) {
-  const { i18n, t } = useTranslation('settings');
+  const { t } = useTranslation('settings');
   const { themeMode, setThemeMode, reducedMotion, setReducedMotion } = useTheme();
-  const languageOptions = useMemo(
-    () => languages.map((lang) => ({ value: lang.value, label: lang.nativeName })),
-    [],
-  );
-  const resolvedLanguage = useMemo(() => {
-    const exact = languages.find((lang) => lang.value === i18n.language);
-    if (exact) return exact.value;
-    const prefix = (i18n.language || '').split('-')[0];
-    return languages.find((lang) => lang.value.startsWith(prefix))?.value ?? languages[0]?.value ?? 'zh-CN';
-  }, [i18n.language]);
 
   return (
     <div className="space-y-5">
@@ -72,65 +52,6 @@ export default function AppearanceSettingsTab({
               checked={reducedMotion}
               onChange={setReducedMotion}
               ariaLabel={t('appearanceSettings.reducedMotion.label', { defaultValue: '减少动态效果' })}
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            label={t('account.languageLabel', { defaultValue: '界面语言' })}
-            description={t('account.languageDescription', { defaultValue: '切换应用界面显示语言' })}
-          >
-            <FridaySelect
-              data-testid="settings-language-select"
-              value={resolvedLanguage}
-              onChange={(value) => {
-                void i18n.changeLanguage(value);
-              }}
-              ariaLabel={t('account.languageLabel', { defaultValue: '界面语言' })}
-              size="lg"
-              className="w-[245px]"
-              options={languageOptions}
-            />
-          </SettingsRow>
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title={t('appearanceSettings.codeEditor.title')}>
-        <SettingsCard divided>
-          <SettingsRow label={t('appearanceSettings.codeEditor.wordWrap.label')}>
-            <SettingsToggle
-              checked={codeEditorSettings.wordWrap}
-              onChange={onCodeEditorWordWrapChange}
-              ariaLabel={t('appearanceSettings.codeEditor.wordWrap.label')}
-            />
-          </SettingsRow>
-
-          <SettingsRow label={t('appearanceSettings.codeEditor.lineNumbers.label')}>
-            <SettingsToggle
-              checked={codeEditorSettings.lineNumbers}
-              onChange={onCodeEditorLineNumbersChange}
-              ariaLabel={t('appearanceSettings.codeEditor.lineNumbers.label')}
-            />
-          </SettingsRow>
-
-          <SettingsRow label={t('appearanceSettings.codeEditor.fontSize.label')}>
-            <FridaySelect
-              data-testid="settings-font-size-select"
-              value={codeEditorSettings.fontSize}
-              onChange={onCodeEditorFontSizeChange}
-              ariaLabel={t('appearanceSettings.codeEditor.fontSize.label')}
-              size="lg"
-              className="w-[245px]"
-              options={[
-                { value: '10', label: '10px' },
-                { value: '11', label: '11px' },
-                { value: '12', label: '12px' },
-                { value: '13', label: '13px' },
-                { value: '14', label: '14px' },
-                { value: '15', label: '15px' },
-                { value: '16', label: '16px' },
-                { value: '18', label: '18px' },
-                { value: '20', label: '20px' },
-              ]}
             />
           </SettingsRow>
         </SettingsCard>

@@ -17,7 +17,6 @@
  * importer and the reason it existed.
  */
 
-export { ActionMenu } from '@/shared/ui/ActionMenu';
 export { Button, buttonVariants } from '@/shared/ui/Button';
 export { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/shared/ui/Command';
 export {
@@ -62,7 +61,6 @@ export {
   MANAGED_AGENT_PROVIDER_ORDER,
   type LLMProviderDisplayMeta,
 } from '@/shared/ui/LLMProviderLogo';
-export { PillBar, Pill } from '@/shared/ui/PillBar';
 export {
   PixelDinoMark,
   PixelPokeBallBrandMark,

@@ -4,7 +4,7 @@ import {
   type AgentSessionHistoryEntry,
   type SupportedAgentProvider,
 } from '@/modules/agents/types';
-import { clearAvailableProvidersCache } from '@/modules/agents/utils/providerProbesCache';
+import { clearAvailableProvidersCache } from '@/shared/providerProbesStore';
 import { normalizePeerId } from '@/shared/nodeRouting';
 import type { FridaySelectOption } from '@/shared/ui';
 

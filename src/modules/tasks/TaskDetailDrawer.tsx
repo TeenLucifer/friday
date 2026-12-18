@@ -16,9 +16,10 @@ import { openProjectGroupChatChannel } from '@/modules/tasks/projectContextMenu'
 import {
   useTasks,
   type RepoGitSummary,
-  type TaskRepoDrawerTarget,
+  type TaskDirectoryTarget,
   type TaskWorkspaceActions,
 } from '@/modules/tasks/context/TasksContext';
+import { resolveTaskAgentDisplaySpec } from '@/modules/tasks/utils/taskAgentAvatars';
 import {
   BOARD_COLUMNS,
   PROJECT_BOARD_COLUMNS,
@@ -33,7 +34,6 @@ import {
   normalizeBoardTaskStatus,
   parseMemberCompositeKey,
   resolveAssigneeCompositeValue,
-  resolvePokemonSpecById,
   unbindTaskMember,
   type BoardTaskStatus,
   type CloseTaskResult,
@@ -43,6 +43,8 @@ import {
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { api, authenticatedFetch, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
+import { useMegaVariantMap, useShinyVariantMap } from '@/shared/megaVariantStore';
+import { useProviderProbesVersion } from '@/shared/providerProbesStore';
 import {
   COORDINATOR_TASK_ID,
   isCoordinatorTaskId,
@@ -71,14 +73,13 @@ type TaskDetailDrawerProps = {
   availableRepos: WorkbenchRepoInfo[];
   workbenchRoot: string;
   activeNodeId: string;
-  activeRepoDrawer: TaskRepoDrawerTarget | null;
   repoGitSummaries: Record<string, RepoGitSummary>;
   busySessionIds: ReadonlySet<string>;
   workspaceActions: TaskWorkspaceActions;
   onClose: () => void;
   onSelectTask: (taskId: string) => void;
-  onToggleRepoByName: (repoName: string) => void;
-  onToggleRepoDrawer: (target: TaskRepoDrawerTarget) => void;
+  onOpenRepoByName: (repoName: string) => void;
+  onOpenDirectory: (target: TaskDirectoryTarget) => void;
   onUpdateTask: (
     taskId: string,
     patch: {
@@ -127,14 +128,13 @@ export default function TaskDetailDrawer({
   availableRepos,
   workbenchRoot,
   activeNodeId,
-  activeRepoDrawer,
   repoGitSummaries,
   busySessionIds,
   workspaceActions,
   onClose,
   onSelectTask,
-  onToggleRepoByName,
-  onToggleRepoDrawer,
+  onOpenRepoByName,
+  onOpenDirectory,
   onUpdateTask,
   onUpdateTaskStatus,
   onCreateSubtask,
@@ -144,6 +144,13 @@ export default function TaskDetailDrawer({
   const groupChat = useGroupChatOptional();
   const { deleteTask } = useTasks();
   const { selfPeerId, nodes, isNodeOffline: checkNodeOffline } = useNodes();
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  const providerProbesVersion = useProviderProbesVersion();
+  const displayAvatarOptions = useMemo(
+    () => ({ megaVariantMap, shinyVariantMap, selfPeerId }),
+    [megaVariantMap, selfPeerId, shinyVariantMap],
+  );
   const safeStatus = normalizeBoardTaskStatus(task.status);
   const isTopLevelProject = !task.parentId;
   const isFriday = task.id === COORDINATOR_TASK_ID;
@@ -380,6 +387,10 @@ export default function TaskDetailDrawer({
       isCoordinator: boolean;
       nodeId: string;
       nodeName?: string;
+      provider?: string | null;
+      model?: string | null;
+      reasoningEffort?: string | null;
+      status?: string | null;
       sessionId: string | null;
       avatarPokemonId: number | null;
     }> = [];
@@ -399,6 +410,10 @@ export default function TaskDetailDrawer({
         isCoordinator: fromPool?.isCoordinator ?? sameNodeEmbedded?.isCoordinator ?? false,
         nodeId: normalizedMemberNode,
         nodeName: fromPool?.nodeName ?? nodeNameById.get(normalizedMemberNode),
+        provider: fromPool?.provider ?? sameNodeEmbedded?.provider ?? null,
+        model: fromPool?.model ?? sameNodeEmbedded?.model ?? null,
+        reasoningEffort: fromPool?.reasoningEffort ?? sameNodeEmbedded?.reasoningEffort ?? null,
+        status: fromPool?.status ?? sameNodeEmbedded?.status ?? null,
         sessionId: fromPool?.sessionId ?? sameNodeEmbedded?.sessionId ?? null,
         avatarPokemonId: fromPool?.avatarPokemonId ?? sameNodeEmbedded?.avatarPokemonId ?? null,
       });
@@ -477,7 +492,7 @@ export default function TaskDetailDrawer({
               nodeId={normalizedOptNode}
               sessionId={opt.sessionId}
               label={opt.name}
-              spec={resolvePokemonSpecById(opt.avatarPokemonId)}
+              spec={resolveTaskAgentDisplaySpec(opt, displayAvatarOptions)}
               size="xs"
               boxClassName="h-5 w-5"
             />
@@ -490,7 +505,8 @@ export default function TaskDetailDrawer({
           badge: opt.isCoordinator ? '总控' : undefined,
         };
       }),
-    [assigneeOptions, duplicateAssigneeNames, nodeNameById, platformByNodeId, resolveAgentNodeLabel, selfPeerId],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [assigneeOptions, displayAvatarOptions, duplicateAssigneeNames, nodeNameById, platformByNodeId, providerProbesVersion, resolveAgentNodeLabel, selfPeerId],
   );
 
   const taskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
@@ -517,7 +533,7 @@ export default function TaskDetailDrawer({
               nodeId={normalizedAgentNode}
               sessionId={agent.sessionId}
               label={agent.name}
-              spec={resolvePokemonSpecById(agent.avatarPokemonId)}
+              spec={resolveTaskAgentDisplaySpec(agent, displayAvatarOptions)}
               size="xs"
               boxClassName="h-4 w-4"
             />
@@ -530,7 +546,8 @@ export default function TaskDetailDrawer({
           badge: agent.isCoordinator ? '总控' : undefined,
         };
       }),
-    [formatAgentOptionLabel, nodeNameById, platformByNodeId, selfPeerId, unboundAgents],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [displayAvatarOptions, formatAgentOptionLabel, nodeNameById, platformByNodeId, providerProbesVersion, selfPeerId, unboundAgents],
   );
 
   const handleCommitTitle = async () => {
@@ -883,6 +900,7 @@ export default function TaskDetailDrawer({
       name: poolAgent?.name ?? chosen.agentId,
       sessionId: poolAgent?.sessionId ?? null,
       avatarPokemonId: poolAgent?.avatarPokemonId ?? null,
+      agent: poolAgent ?? null,
     };
   }, [activeMembers, agentByCompositeKey, resolveSameNodeEmbeddedAgent, selfPeerId]);
 
@@ -1195,7 +1213,7 @@ export default function TaskDetailDrawer({
                                 nodeId={member.agentNodeId}
                                 sessionId={mAgent?.sessionId}
                                 label={mAgent?.name ?? member.agentId}
-                                spec={resolvePokemonSpecById(mAgent?.avatarPokemonId)}
+                                spec={resolveTaskAgentDisplaySpec(mAgent, displayAvatarOptions)}
                                 size="xs"
                                 boxClassName="h-5 w-5"
                               />
@@ -1249,7 +1267,7 @@ export default function TaskDetailDrawer({
                             nodeId={leadMember.nodeId}
                             sessionId={leadMember.sessionId}
                             label={leadMember.name}
-                            spec={resolvePokemonSpecById(leadMember.avatarPokemonId)}
+                            spec={resolveTaskAgentDisplaySpec(leadMember.agent, displayAvatarOptions)}
                             size="xs"
                             boxClassName="h-6 w-6"
                           />
@@ -1688,7 +1706,6 @@ export default function TaskDetailDrawer({
                     isTopLevelProject={isTopLevelProject}
                     availableRepos={availableRepos}
                     workbenchRoot={workbenchRoot}
-                    activeRepoDrawer={activeRepoDrawer}
                     repoGitSummaries={repoGitSummaries}
                     editingRepos={editingRepos}
                     savingRepos={savingRepos}
@@ -1696,12 +1713,12 @@ export default function TaskDetailDrawer({
                     workspaceActions={workspaceActions}
                     onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
                     onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
-                    onToggleRepoByName={(repoName) => {
-                      onToggleRepoByName(repoName);
+                    onOpenRepoByName={(repoName) => {
+                      onOpenRepoByName(repoName);
                       onClose();
                     }}
-                    onToggleRepoDrawer={(target) => {
-                      onToggleRepoDrawer(target);
+                    onOpenDirectory={(target) => {
+                      onOpenDirectory(target);
                       onClose();
                     }}
                   />

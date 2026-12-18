@@ -252,7 +252,7 @@ afterEach(() => {
   window.localStorage.removeItem('friday.v3.sidebar-workbench-sections');
 });
 
-test('Desktop SidebarContent renders minimalist drawer header without horizontal mode switcher or bottom rail buttons', () => {
+test('Desktop SidebarContent renders minimalist Chat & Files drawers and returns null for full-width Workbench (tasks) mode', () => {
   const onCollapseSidebar = vi.fn();
   const { container } = render(
     <SidebarContent
@@ -270,69 +270,8 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
     />,
   );
 
-  // 1. Minimalist desktop Workbench drawer header: title "工作台" without single-node badge + compact inline search toggle,
-  //    no redundant header "+ 新建" (each collapsible section owns its own "+ 新建").
+  // 1. Default desktop mode is Chat ("消息"): minimalist header + frameless "+" icon + always-visible search capsule.
   assert.equal(Boolean(screen.queryByTestId('sidebar-mode-switcher')), false);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-tasks-section-header')), false);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-header-new-task-button')), false);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-new-terminal-button')), false);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-collapse-button')), false);
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
-  assert.equal(screen.queryByTestId('sidebar-drawer-node-badge'), null);
-  assert.ok(screen.getByTestId('sidebar-workbench-scroll'));
-  assert.ok(screen.getByTestId('workbench-projects-section'));
-  assert.ok(screen.getByTestId('workbench-team-section'));
-  assert.ok(screen.getByTestId('workbench-new-project-button'));
-  assert.ok(screen.getByTestId('workbench-new-agent-button'));
-  assert.ok(screen.getByTestId('sidebar-agents-panel'));
-  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
-  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
-  // v3.4.2 removed duplicate `<<` collapse button in drawer header.
-  assert.equal(screen.queryByTestId('sidebar-header-collapse-button'), null);
-
-  // Compact inline search toggle lives in the desktop drawer header and uses unified "搜索项目或人员…" placeholder.
-  const inlineSearchToggle = screen.getByTestId('sidebar-inline-search-toggle');
-  assert.equal(inlineSearchToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
-  fireEvent.click(inlineSearchToggle);
-  assert.equal(inlineSearchToggle.getAttribute('aria-expanded'), 'true');
-  const searchInput = within(screen.getByTestId('sidebar-search-bar')).getByRole('textbox');
-  assert.equal(searchInput.getAttribute('placeholder'), '搜索项目或人员…');
-  fireEvent.click(inlineSearchToggle);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
-  act(() => {
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
-  });
-  assert.ok(screen.getByTestId('sidebar-search-bar'));
-  fireEvent.click(inlineSearchToggle);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
-  assert.ok(screen.getByText('侧栏融合改造'));
-
-  // Collapsible Projects and Team sections toggle cleanly inside the unified Workbench drawer.
-  fireEvent.click(screen.getByTestId('workbench-projects-toggle'));
-  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByText('侧栏融合改造'), null);
-  fireEvent.click(screen.getByTestId('workbench-projects-toggle'));
-  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByText('侧栏融合改造'));
-
-  fireEvent.click(screen.getByTestId('workbench-team-toggle'));
-  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId('sidebar-agents-panel'), null);
-  fireEvent.click(screen.getByTestId('workbench-team-toggle'));
-  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('sidebar-agents-panel'));
-
-  // Legacy Inbox ("未归类") footer is completely removed, along with duplicate terminal/collapse buttons or legacy nested session rows.
-  assert.equal(screen.queryByTestId('sidebar-tasks-footer'), null);
-  assert.equal(screen.queryByText('未归类'), null);
-  assert.equal(Boolean(container.querySelector('button[title="tooltips.refresh"]')), false);
-  assert.equal(Boolean(screen.queryByTestId('sidebar-session-dm-sess-sidebar-1')), false);
-
-  // 2. Switching to Chat mode via Dockview sync shows minimalist "消息" header + frameless "+" icon + always-visible search capsule and no empty footer.
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
-  });
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.ok(screen.getByTestId('sidebar-search-bar'));
   assert.equal(screen.queryByTestId('sidebar-search-shortcut-hint'), null);
@@ -349,6 +288,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   // Pressing "/" focuses the permanent chat search capsule cleanly.
   act(() => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
   });
   assert.equal(document.activeElement, chatCapsuleInput);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
@@ -363,7 +303,6 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(Boolean(screen.queryByTestId('chat-new-dm-popover')), false);
 
   // Desktop SidebarContent must forward groupChat.agentAvatarIndex to GroupChatChannelSidebar so authoritative Pokémon avatars render.
-  // Under v3.1.0, 2-agent DMs live inside the default-collapsed 员工协作（旁观） section.
   fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   const dmItem = screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday');
   const dmAvatarImg = dmItem.querySelector('img[src="/avatars/pokemon/150.png"]');
@@ -383,11 +322,6 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   });
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
-  assert.equal(
-    screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday').getAttribute('data-active'),
-    'false',
-  );
-  // Clicking even the previously viewed channel ('group') immediately reopens GroupChat on that channel.
   fireEvent.click(screen.getByTestId('chat-channel-item-group'));
   assert.equal(mockOpenGroupChat.mock.calls.length, 2);
   assert.equal(mockOpenGroupChat.mock.calls[1]?.[0], 'group');
@@ -398,9 +332,6 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   });
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
-  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
-  assert.equal(mockOpenGroupChat.mock.calls.length, 3);
-  assert.equal(mockOpenGroupChat.mock.calls[2]?.[0], 'group');
 
   // Focusing a terminal tab keeps SidebarContent on its current mode ('chat') instead of jumping to 'tasks', and clears channel highlight.
   act(() => {
@@ -409,17 +340,15 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('消息'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
 
-  // Switching back to Kanban returns drawer to unified Workbench mode.
+  // Switching to Kanban (`tasks`) renders no dead left drawer (Workbench is full-width).
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
   });
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
-  assert.ok(screen.getByText('侧栏融合改造'));
-  assert.ok(screen.getByTestId('sidebar-agents-panel'));
+  assert.equal(container.innerHTML, '');
 });
 
-test('Desktop SidebarContent normalizes legacy "agents" mode onto unified "工作台" with both Projects and Team sections', () => {
-  render(
+test('Desktop SidebarContent normalizes legacy "agents" mode onto empty full-width tasks drawer (no dead SidebarTaskList/SidebarAgentsPanel)', () => {
+  const { container } = render(
     <SidebarContent
       isPWA={false}
       isMobile={false}
@@ -437,15 +366,10 @@ test('Desktop SidebarContent normalizes legacy "agents" mode onto unified "工�
     />,
   );
 
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
-  assert.ok(screen.getByTestId('workbench-new-project-button'));
-  assert.ok(screen.getByTestId('workbench-new-agent-button'));
-  assert.equal(screen.queryByTestId('sidebar-header-collapse-button'), null);
-  assert.ok(screen.getByTestId('sidebar-agents-panel'));
-  assert.ok(screen.getByText('侧栏融合改造'));
+  assert.equal(container.innerHTML, '');
 });
 
-test('Mobile SidebarContent renders compact 2-tab [ 聊天 | 工作台 ] switcher, node switcher, and unified search toggle', () => {
+test('Mobile SidebarContent renders compact 2-tab [ 聊天 | 文件 ] switcher and unified search toggle', () => {
   render(
     <SidebarContent
       isPWA={false}
@@ -465,23 +389,13 @@ test('Mobile SidebarContent renders compact 2-tab [ 聊天 | 工作台 ] switche
   const switcher = screen.getByTestId('sidebar-mode-switcher');
   const switcherTabs = within(switcher).getAllByRole('tab');
   assert.equal(switcherTabs[0]?.getAttribute('data-testid'), 'sidebar-mode-chat');
-  assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
-  assert.equal(switcherTabs[2]?.getAttribute('data-testid'), 'sidebar-mode-files');
-  assert.equal(switcherTabs.length, 3);
-  assert.equal(screen.queryByTestId('sidebar-mode-agents'), null);
+  assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-files');
+  assert.equal(switcherTabs.length, 2);
+  assert.equal(screen.queryByTestId('sidebar-mode-tasks'), null);
   assert.equal(screen.getByTestId('sidebar-chat-unread-badge').textContent, '5');
-  assert.ok(screen.getByTestId('node-switcher-trigger'));
   assert.ok(screen.getByTestId('sidebar-inline-search-toggle'));
   assert.equal(Boolean(screen.queryByTestId('sidebar-header-collapse-button')), false);
-  // Unified Workbench renders both Projects and Team sections on mobile too.
-  assert.ok(screen.getByTestId('workbench-projects-section'));
-  assert.ok(screen.getByTestId('workbench-team-section'));
-  assert.ok(screen.getByTestId('sidebar-agents-panel'));
 
-  // Toggle search bar open and filter embedded Chat channels after switching to Chat tab.
-  fireEvent.click(screen.getByTestId('sidebar-mode-chat'));
-  assert.equal(mockOpenGroupChat.mock.calls.length, 1);
-  assert.equal(Boolean(screen.queryByTestId('node-switcher-trigger')), false);
   const channelSidebar = screen.getByTestId('group-chat-channel-sidebar');
   assert.ok(within(channelSidebar).getByTestId('chat-new-dm-button'));
 
@@ -580,159 +494,6 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
     />,
   );
   assert.equal(screen.queryByTestId('rail-toggle-sidebar'), null);
-});
-
-test('SidebarContent persists Projects and Team collapsible section states across remounts and handles corrupt storage safely', () => {
-  const { unmount } = render(
-    <SidebarContent
-      isPWA={false}
-      isMobile={false}
-      isLoading={false}
-      projects={[]}
-      selectedSession={null}
-      searchFilter=""
-      onSearchFilterChange={vi.fn()}
-      onClearSearchFilter={vi.fn()}
-      onDeleteSession={vi.fn()}
-      onCollapseSidebar={vi.fn()}
-      t={fakeT}
-    />,
-  );
-
-  const projectsToggle = screen.getByTestId('workbench-projects-toggle');
-  const teamToggle = screen.getByTestId('workbench-team-toggle');
-  assert.equal(projectsToggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(teamToggle.getAttribute('aria-expanded'), 'true');
-
-  // Collapse Projects section -> persisted to localStorage.
-  fireEvent.click(projectsToggle);
-  assert.equal(projectsToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByText('侧栏融合改造'), null);
-  assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday.v3.sidebar-workbench-sections') ?? '{}'),
-    { projects: false, team: true },
-  );
-
-  // Remounting restores collapsed Projects and expanded Team.
-  unmount();
-  const remounted = render(
-    <SidebarContent
-      isPWA={false}
-      isMobile={false}
-      isLoading={false}
-      projects={[]}
-      selectedSession={null}
-      searchFilter=""
-      onSearchFilterChange={vi.fn()}
-      onClearSearchFilter={vi.fn()}
-      onDeleteSession={vi.fn()}
-      onCollapseSidebar={vi.fn()}
-      t={fakeT}
-    />,
-  );
-  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
-  assert.equal(screen.queryByText('侧栏融合改造'), null);
-  assert.ok(screen.getByTestId('sidebar-agents-panel'));
-
-  // Corrupt JSON falls back gracefully to both expanded.
-  remounted.unmount();
-  window.localStorage.setItem('friday.v3.sidebar-workbench-sections', '{broken-json');
-  render(
-    <SidebarContent
-      isPWA={false}
-      isMobile={false}
-      isLoading={false}
-      projects={[]}
-      selectedSession={null}
-      searchFilter=""
-      onSearchFilterChange={vi.fn()}
-      onClearSearchFilter={vi.fn()}
-      onDeleteSession={vi.fn()}
-      onCollapseSidebar={vi.fn()}
-      t={fakeT}
-    />,
-  );
-  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
-  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
-});
-
-test('Desktop SidebarContent suppresses left floating SidebarRepoFilesPanel in chat mode while preserving it in non-chat tasks mode', () => {
-  mockActiveRepoDrawer = { name: 'friday', path: '/Users/dev/workbench/friday', nodeId: 'local' };
-
-  const { rerender } = render(
-    <SidebarContent
-      isPWA={false}
-      isMobile={false}
-      isLoading={false}
-      projects={[]}
-      selectedSession={null}
-      searchFilter=""
-      onSearchFilterChange={vi.fn()}
-      onClearSearchFilter={vi.fn()}
-      onDeleteSession={vi.fn()}
-      onCollapseSidebar={vi.fn()}
-      sidebarMode="chat"
-      t={fakeT}
-    />,
-  );
-  assert.equal(screen.queryByTestId('floating-repo-files-panel'), null);
-
-  rerender(
-    <SidebarContent
-      isPWA={false}
-      isMobile={false}
-      isLoading={false}
-      projects={[]}
-      selectedSession={null}
-      searchFilter=""
-      onSearchFilterChange={vi.fn()}
-      onClearSearchFilter={vi.fn()}
-      onDeleteSession={vi.fn()}
-      onCollapseSidebar={vi.fn()}
-      sidebarMode="tasks"
-      t={fakeT}
-    />,
-  );
-  assert.ok(screen.getByTestId('floating-repo-files-panel'));
-});
-
-test('v3.4.1 Desktop Workbench preserves node groups while unifying visual tokens with Messages sidebar', () => {
-  render(
-    <SidebarContent
-      isPWA={false}
-      isMobile={false}
-      isLoading={false}
-      projects={[]}
-      selectedSession={null}
-      activeDockPanel={{ component: 'kanban' }}
-      searchFilter=""
-      onSearchFilterChange={vi.fn()}
-      onClearSearchFilter={vi.fn()}
-      onDeleteSession={vi.fn()}
-      onCollapseSidebar={vi.fn()}
-      sidebarMode="tasks"
-      t={fakeT}
-    />,
-  );
-
-  // Node collapsible groups stay intact for both Projects and Team, with soft borderless platform tags (no bright bordered boxes).
-  const projectPlatform = screen.getByTestId('projects-node-platform-local');
-  const teamPlatform = screen.getByTestId('agents-platform-badge-local');
-  assert.equal(projectPlatform.textContent?.trim(), 'MAC');
-  assert.equal(teamPlatform.textContent?.trim(), 'MAC');
-  assert.equal(projectPlatform.className.includes('border'), false);
-  assert.equal(teamPlatform.className.includes('border'), false);
-
-  // Selected project row uses soft rounded-[10px] + --surface-active matching Messages sidebar.
-  const selectedTaskCard = screen.getByTestId('sidebar-task-card-task-1');
-  assert.equal(selectedTaskCard.getAttribute('data-selected'), 'true');
-  assert.ok(selectedTaskCard.className.includes('rounded-[10px]'));
-  assert.ok(selectedTaskCard.className.includes('bg-[var(--surface-active)]'));
-
-  // Desktop Workbench header omits hard bottom divider just like Messages drawer.
-  const brandBar = screen.getByTestId('sidebar-brand-bar');
-  assert.equal(brandBar.className.includes('border-b'), false);
 });
 
 test('v3.4.3 C01: SidebarActivityRail aligns first item to y=70 (pt-[29px]) with 51px vertical pitch (gap-[11px])', () => {

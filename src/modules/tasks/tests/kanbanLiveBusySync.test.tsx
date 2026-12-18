@@ -113,6 +113,7 @@ vi.mock('@/modules/group-chat', () => ({
   useGroupChatOptional: () => null,
   FRIDAY_POKEMON: { id: 493, name: '阿尔宙斯', sprite: '' },
   AGENT_POKEMON_POOL: [],
+  getPokemonAvatarById: () => null,
   POKEMON_AVATARS: [],
   PixelBusyMatrix: () => <span data-pixel-busy-matrix="true">busy-spinner</span>,
   PokemonAvatar: ({ label, status }: { label?: string; status?: string | null }) => (
@@ -206,14 +207,13 @@ describe('KanbanBoard & TaskDetailDrawer prefer live Agents state over stale tas
         availableRepos={mockTasksContext.availableRepos}
         workbenchRoot={mockTasksContext.workbenchRoot}
         activeNodeId="peer-mac-local"
-        activeRepoDrawer={null}
         repoGitSummaries={{}}
         busySessionIds={new Set()}
         workspaceActions={mockTasksContext.workspaceActions}
         onClose={vi.fn()}
         onSelectTask={vi.fn()}
-        onToggleRepoByName={vi.fn()}
-        onToggleRepoDrawer={vi.fn()}
+        onOpenRepoByName={vi.fn()}
+        onOpenDirectory={vi.fn()}
         onUpdateTask={vi.fn(async () => undefined)}
         onUpdateTaskStatus={vi.fn(async () => undefined)}
         onCreateSubtask={vi.fn(async () => undefined)}

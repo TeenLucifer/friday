@@ -155,9 +155,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
   };
 });
 
-const { SessionInlineRenameControl, TaskContextQuickActions } = await import(
-  '@/modules/tasks/TaskContextQuickTools'
-);
+const { SessionInlineRenameControl } = await import('@/modules/tasks/TaskContextQuickTools');
 const { default: KanbanBoard } = await import('@/modules/tasks/KanbanBoard');
 const { default: TaskDetailDrawer } = await import('@/modules/tasks/TaskDetailDrawer');
 
@@ -255,36 +253,6 @@ describe('v3.0.0 offline read-only guards across tasks module', () => {
     cleanup();
   });
 
-  test('TaskContextQuickActions disables repo binding, repo removal, repo pills, project dir, and README when owning node is offline', () => {
-    render(<TaskContextQuickActions taskId="win-proj-members" nodeId={PEER_WIN_OFFLINE} mode="project" />);
-
-    const root = screen.getByTestId('task-context-quick-actions');
-    assert.equal(root.getAttribute('data-node-offline'), 'true');
-
-    const bindDirBtn = screen.getByRole('button', { name: '关联目录' }) as HTMLButtonElement;
-    const repoBtn = screen.getByRole('button', { name: 'win-repo' }) as HTMLButtonElement;
-    const removeBtn = screen.getByTestId('task-repo-remove-win-repo') as HTMLButtonElement;
-    const dirBtn = screen.getByRole('button', { name: '项目目录' }) as HTMLButtonElement;
-    const readmeBtn = screen.getByRole('button', { name: 'README' }) as HTMLButtonElement;
-
-    assert.equal(bindDirBtn.disabled, true);
-    assert.equal(repoBtn.disabled, true);
-    assert.equal(removeBtn.disabled, true);
-    assert.equal(dirBtn.disabled, true);
-    assert.equal(readmeBtn.disabled, true);
-
-    fireEvent.click(bindDirBtn);
-    fireEvent.click(repoBtn);
-    fireEvent.click(removeBtn);
-    fireEvent.click(dirBtn);
-    fireEvent.click(readmeBtn);
-
-    assert.equal(mocks.updateTask.mock.calls.length, 0);
-    assert.equal(mocks.toggleRepoByName.mock.calls.length, 0);
-    assert.equal(mocks.toggleRepoDrawer.mock.calls.length, 0);
-    assert.equal(mocks.openTaskFile.mock.calls.length, 0);
-  });
-
   test('SessionInlineRenameControl blocks renaming when disabled prop is true or owning node is offline', () => {
     render(
       <>
@@ -348,7 +316,6 @@ describe('v3.0.0 offline read-only guards across tasks module', () => {
         availableRepos={[]}
         workbenchRoot="/workbench"
         activeNodeId={PEER_RELAYED_UNKNOWN}
-        activeRepoDrawer={null}
         repoGitSummaries={{}}
         busySessionIds={new Set()}
         workspaceActions={{
@@ -359,8 +326,8 @@ describe('v3.0.0 offline read-only guards across tasks module', () => {
         }}
         onClose={vi.fn()}
         onSelectTask={vi.fn()}
-        onToggleRepoByName={mocks.toggleRepoByName}
-        onToggleRepoDrawer={mocks.toggleRepoDrawer}
+        onOpenRepoByName={mocks.toggleRepoByName}
+        onOpenDirectory={mocks.toggleRepoDrawer}
         onUpdateTask={mocks.updateTask}
         onUpdateTaskStatus={vi.fn()}
         onCreateSubtask={vi.fn()}

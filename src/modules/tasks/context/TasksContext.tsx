@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react';
 
 import { isNodeOnline, useNodes } from '@/modules/nodes';
+import { requestRevealWorkspaceDirectory } from '@/shared/filesWorkspaceNav';
 import {
   getRepoDisplayLabel,
   normalizeBoardTaskStatus,
@@ -18,7 +19,6 @@ import {
   FRIDAY_SYNC_DELTA_EVENT,
   isLocalNode,
   isRemoteNode,
-  normalizePathKey,
   normalizePeerId,
 } from '@/shared/nodeRouting';
 import type {
@@ -34,7 +34,7 @@ import type {
   WorkbenchTasksPayload,
 } from '@/shared/types';
 
-export type TaskRepoDrawerTarget = {
+export type TaskDirectoryTarget = {
   name: string;
   path: string;
   nodeId?: string;
@@ -103,10 +103,7 @@ export type TasksContextValue = {
   setFocusedTask: (taskId: string | null, nodeId?: string) => void;
   snapshotsByNode: Record<string, NodeTaskSnapshot>;
   getNodeSnapshot: (nodeId?: string | null) => NodeTaskSnapshot;
-  activeRepoDrawer: TaskRepoDrawerTarget | null;
-  openRepoDrawer: (target: TaskRepoDrawerTarget | null) => void;
-  toggleRepoDrawer: (target: TaskRepoDrawerTarget) => void;
-  toggleRepoByName: (repoName: string, nodeId?: string) => void;
+  openRepoByName: (repoName: string, nodeId?: string) => void;
   repoGitSummaries: Record<string, RepoGitSummary>;
   isLoading: boolean;
   isLoadingArchived: boolean;
@@ -265,7 +262,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const [snapshotsByNode, setSnapshotsByNode] = useState<Record<string, NodeTaskSnapshot>>({});
   const [selectedTaskId, setSelectedTaskIdState] = useState<string | null>(readStoredTaskId);
   const [focusedNodeId, setFocusedNodeId] = useState<string>(activeNodeId);
-  const [activeRepoDrawer, setActiveRepoDrawer] = useState<TaskRepoDrawerTarget | null>(null);
   const [includeArchived, setIncludeArchived] = useState(true);
   const [isLoadingArchived, setIsLoadingArchived] = useState(false);
 
@@ -326,38 +322,19 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     return snapshotsByNode[key] ?? EMPTY_SNAPSHOT;
   }, [resolveSelfPeerId, snapshotsByNode]);
 
-  const openRepoDrawer = useCallback((target: TaskRepoDrawerTarget | null) => {
-    setActiveRepoDrawer(
-      target ? { ...target, nodeId: normalizePeerId(target.nodeId, resolveSelfPeerId()) } : null,
-    );
-  }, [resolveSelfPeerId]);
-
-  const toggleRepoDrawer = useCallback((target: TaskRepoDrawerTarget) => {
-    const normalizedTarget: TaskRepoDrawerTarget = {
-      ...target,
-      nodeId: normalizePeerId(target.nodeId, resolveSelfPeerId()),
-    };
-    setActiveRepoDrawer((current) => (
-      current
-        && normalizePeerId(current.nodeId, resolveSelfPeerId()) === normalizedTarget.nodeId
-        && normalizePathKey(current.path) === normalizePathKey(normalizedTarget.path)
-        ? null
-        : normalizedTarget
-    ));
-  }, [resolveSelfPeerId]);
-
-  // Lazily fetches an online remote peer's workbenchRoot/availableRepos when needed for repo drawer / editing.
-  const hydrateRemoteWorkbenchMetadata = useCallback(async (remotePeerId: string) => {
+  // Lazily fetches an online remote peer's workbenchRoot/availableRepos when needed for Files navigation / editing.
+  const hydrateRemoteWorkbenchMetadata = useCallback(async (remotePeerId: string): Promise<NodeTaskSnapshot | null> => {
     const selfId = resolveSelfPeerId();
     const targetPeerId = normalizePeerId(remotePeerId, selfId);
-    if (!targetPeerId || isLocalNode(targetPeerId, selfId)) return;
+    if (!targetPeerId || isLocalNode(targetPeerId, selfId)) return snapshotsRef.current[targetPeerId] ?? null;
     const peerNode = nodesRef.current.find((n) => n.id === targetPeerId);
-    if (peerNode && !isNodeOnline(peerNode)) return;
-    if (remoteMetaFetchedRef.current.has(targetPeerId)) return;
+    if (peerNode && !isNodeOnline(peerNode)) return null;
+    if (remoteMetaFetchedRef.current.has(targetPeerId)) return snapshotsRef.current[targetPeerId] ?? null;
     remoteMetaFetchedRef.current.add(targetPeerId);
     try {
       const response = await api.tasks.listForNode(targetPeerId);
       const payload = await readApiJson<WorkbenchTasksPayload>(response);
+      let hydrated: NodeTaskSnapshot | null = null;
       setSnapshotsByNode((previous) => {
         const existing = previous[targetPeerId] ?? { ...EMPTY_SNAPSHOT, isLoading: false };
         const nextSnap: NodeTaskSnapshot = {
@@ -366,33 +343,42 @@ export function TasksProvider({ children }: { children: ReactNode }) {
           workbenchRoot: payload.workbenchRoot || existing.workbenchRoot,
           workbenchProjectId: payload.workbenchProjectId ?? existing.workbenchProjectId,
         };
+        hydrated = nextSnap;
         snapshotsRef.current = { ...snapshotsRef.current, [targetPeerId]: nextSnap };
         return { ...previous, [targetPeerId]: nextSnap };
       });
+      return hydrated ?? snapshotsRef.current[targetPeerId] ?? null;
     } catch {
       remoteMetaFetchedRef.current.delete(targetPeerId);
+      return null;
     }
   }, [resolveSelfPeerId]);
 
-  const toggleRepoByName = useCallback((repoName: string, nodeId?: string) => {
+  const openRepoByName = useCallback((repoName: string, nodeId?: string) => {
     const trimmed = repoName.trim();
     if (!trimmed) return;
     const selfId = resolveSelfPeerId();
     const targetNodeId = normalizePeerId(nodeId ?? activeNodeIdRef.current, selfId);
     const peerNode = nodesRef.current.find((n) => n.id === targetNodeId);
     if (peerNode && !isNodeOnline(peerNode)) return;
+    const revealFromSnapshot = (snapshot: NodeTaskSnapshot): boolean => {
+      const targetPath = resolveRepoPath(trimmed, snapshot.availableRepos, snapshot.workbenchRoot);
+      if (!targetPath) return false;
+      const matched = snapshot.availableRepos.find((repo) => repo.name.toLowerCase() === trimmed.toLowerCase());
+      const displayName = matched?.name ?? getRepoDisplayLabel(trimmed);
+      requestRevealWorkspaceDirectory({ name: displayName, path: targetPath, nodeId: targetNodeId });
+      return true;
+    };
     const snapshot = snapshotsRef.current[targetNodeId] ?? EMPTY_SNAPSHOT;
-    const targetPath = resolveRepoPath(trimmed, snapshot.availableRepos, snapshot.workbenchRoot);
-    if (!targetPath) {
-      if (isRemoteNode(targetNodeId, selfId)) {
-        void hydrateRemoteWorkbenchMetadata(targetNodeId);
-      }
-      return;
+    if (revealFromSnapshot(snapshot)) return;
+    if (isRemoteNode(targetNodeId, selfId)) {
+      void hydrateRemoteWorkbenchMetadata(targetNodeId).then((hydrated) => {
+        if (hydrated) {
+          revealFromSnapshot(hydrated);
+        }
+      });
     }
-    const matched = snapshot.availableRepos.find((repo) => repo.name.toLowerCase() === trimmed.toLowerCase());
-    const displayName = matched?.name ?? getRepoDisplayLabel(trimmed);
-    toggleRepoDrawer({ name: displayName, path: targetPath, nodeId: targetNodeId });
-  }, [hydrateRemoteWorkbenchMetadata, resolveSelfPeerId, toggleRepoDrawer]);
+  }, [hydrateRemoteWorkbenchMetadata, resolveSelfPeerId]);
 
   const setFocusedTask = useCallback((taskId: string | null, nodeId?: string) => {
     const resolvedNodeId = normalizePeerId(nodeId ?? activeNodeIdRef.current, resolveSelfPeerId());
@@ -576,16 +562,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         mergedNodes.push(mirrored);
       }
     }
-    const offlinePeerIds = new Set(
-      mergedNodes.filter((node) => !node.isLocal && !isNodeOnline(node)).map((node) => node.id),
-    );
-
-    if (offlinePeerIds.size > 0) {
-      setActiveRepoDrawer((current) =>
-        current && offlinePeerIds.has(normalizePeerId(current.nodeId, selfPeerId)) ? null : current,
-      );
-    }
-
     setSnapshotsByNode((previous) => {
       let changed = false;
       const next: Record<string, NodeTaskSnapshot> = { ...previous };
@@ -719,9 +695,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       const peerId = (event as CustomEvent<{ peerId?: string } | undefined>).detail?.peerId?.trim();
       if (peerId) {
         remoteMetaFetchedRef.current.delete(peerId);
-        setActiveRepoDrawer((current) =>
-          current && normalizePeerId(current.nodeId, resolveSelfPeerId()) === peerId ? null : current,
-        );
       }
       void fetchAllTasks({ silent: true });
     };
@@ -1140,10 +1113,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     setFocusedTask,
     snapshotsByNode,
     getNodeSnapshot,
-    activeRepoDrawer,
-    openRepoDrawer,
-    toggleRepoDrawer,
-    toggleRepoByName,
+    openRepoByName,
     repoGitSummaries: activeSnapshot.repoGitSummaries,
     isLoading: activeSnapshot.isLoading,
     isLoadingArchived,
@@ -1175,10 +1145,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     setFocusedTask,
     snapshotsByNode,
     getNodeSnapshot,
-    activeRepoDrawer,
-    openRepoDrawer,
-    toggleRepoDrawer,
-    toggleRepoByName,
+    openRepoByName,
     isLoadingArchived,
     includeArchived,
     isActiveNodeOffline,

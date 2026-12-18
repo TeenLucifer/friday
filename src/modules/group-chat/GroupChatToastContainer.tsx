@@ -39,15 +39,14 @@ export function GroupChatToastContainer() {
     <div
       data-testid="group-chat-toast-container"
       aria-live="polite"
-      className="pointer-events-none fixed left-1/2 top-3 z-50 flex w-max max-w-[min(560px,calc(100vw-2rem))] -translate-x-1/2 flex-col items-center gap-2"
+      className="pointer-events-none fixed left-1/2 top-3 z-[9960] flex w-max max-w-[min(560px,calc(100vw-2rem))] -translate-x-1/2 flex-col items-center gap-2"
     >
       {notifications.map((notification) => {
         const isError = notification.reason === 'member_error';
         const isOwner = notification.senderType === 'owner';
         const resolvedTaskId = isOwner ? COORDINATOR_TASK_ID : notification.taskId;
         const avatarPokemonId =
-          notification.senderAvatarPokemonId
-          ?? lookupAuthoritativeAvatarPokemonId(
+          lookupAuthoritativeAvatarPokemonId(
             {
               nodeId: notification.nodeId,
               agentId: notification.agentId,
@@ -55,7 +54,8 @@ export function GroupChatToastContainer() {
               sessionId: notification.sessionId,
             },
             agentAvatarIndex,
-          );
+          )
+          ?? notification.senderAvatarPokemonId;
         const rawPreview = formatStructuredMentionPreview(notification.body, {
           members,
           nodes: memberNodes,

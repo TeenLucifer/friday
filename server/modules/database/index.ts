@@ -88,7 +88,6 @@ export {
   imBridgeDb,
 } from '@/modules/database/repositories/im-bridge.db.js';
 export type {
-  CreateImChannelBindingInput,
   FeishuBridgeMode,
   ImBridgePlatform,
   ImBridgeRepository,
@@ -99,5 +98,4 @@ export type {
   ImMessageMapRecord,
   ImSyncMode,
   UpdateImBridgeSettingsPatch,
-  UpdateImChannelBindingPatch,
 } from '@/modules/database/repositories/im-bridge.db.js';

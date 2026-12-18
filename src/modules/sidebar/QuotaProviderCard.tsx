@@ -356,7 +356,7 @@ export default function QuotaProviderCard({
 
       {showPendingBanner && sessions && (
         <div
-          className="bg-[var(--surface-hover)]/70 flex flex-wrap items-center gap-2 rounded-sm border border-[var(--surface-hairline)] px-2.5 py-2 text-xs text-muted-foreground"
+          className="flex flex-wrap items-center gap-2 rounded-sm border border-[var(--surface-hairline)] bg-[color-mix(in_srgb,var(--surface-hover)_70%,transparent)] px-2.5 py-2 text-xs text-muted-foreground"
           data-testid={`quota-pending-${key}`}
         >
           <span className="min-w-0 flex-1 break-words leading-5">{pendingBannerSummary}</span>
@@ -405,7 +405,7 @@ export default function QuotaProviderCard({
               <li
                 key={account.id}
                 data-testid={`quota-standby-item-${account.id}`}
-                className="bg-[var(--surface-hover)]/35 space-y-2.5 rounded-sm border border-[var(--surface-hairline)] px-3 py-2.5"
+                className="space-y-2.5 rounded-sm border border-[var(--surface-hairline)] bg-[color-mix(in_srgb,var(--surface-hover)_35%,transparent)] px-3 py-2.5"
               >
                 <div className="space-y-0.5">
                   <div className="flex min-w-0 items-center gap-2">

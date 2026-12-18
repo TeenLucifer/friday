@@ -6,12 +6,12 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { computeHeroSpriteLayout } from '@/modules/agents/components/AgentHeroCard';
 import type { AgentRecord, AgentTemplateRecord } from '@/modules/agents/types';
+import type { AgentFullProfileRecord } from '@/modules/agents/utils/agentTemplatesApi';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import {
   clearAvailableProvidersCache,
   setNodeProviderProbes,
-} from '@/modules/agents/utils/providerProbesCache';
-import type { AgentFullProfileRecord } from '@/modules/agents/utils/agentTemplatesApi';
-import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
+} from '@/shared/providerProbesStore';
 
 const mockAuthenticatedFetch = vi.fn();
 const mockRefreshAgents = vi.fn();
@@ -1393,7 +1393,7 @@ test('AgentDetailDrawer bottom inline effort dropdown patches runtime (0ms Mega 
     const stageImg = screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement;
     assert.equal(stageImg.getAttribute('src'), '/avatars/pokemon/10034.png');
 
-    // Simulate backend 409 AGENT_BUSY race during model switch -> surfaces gentle alert without crashing.
+    // Simulate backend 409 AGENT_BUSY race during model switch -> surfaces inline inside AgentRuntimeControlCard (NOT drawer top bar).
     const busyErr = Object.assign(new Error('该员工正在处理任务，完成后再切换模型或档位'), {
       status: 409,
       code: 'AGENT_BUSY',
@@ -1403,8 +1403,9 @@ test('AgentDetailDrawer bottom inline effort dropdown patches runtime (0ms Mega 
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('GPT-5.4'));
 
-    const alertEl = await screen.findByTestId('agent-drawer-action-error');
+    const alertEl = await screen.findByTestId('agent-drawer-runtime-error');
     assert.ok(alertEl.textContent?.includes('正在处理任务'));
+    assert.equal(screen.queryByTestId('agent-drawer-action-error'), null);
   } finally {
     clearAvailableProvidersCache();
   }
@@ -1566,6 +1567,124 @@ test('AgentDetailDrawer preserves remote Primal Groudon model/reasoningEffort wh
       '/avatars/pokemon/383.png',
     );
   } finally {
+    clearAvailableProvidersCache();
+  }
+});
+
+test('v3.5.19: AgentDetailDrawer dynamically shrinks hero card height budget on short viewports when runtime card expands with inline error', async () => {
+  const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+  const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+  let mockRuntimeHeight = 82;
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() {
+      return 560;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+    configurable: true,
+    get() {
+      if ((this as HTMLElement).querySelector?.('[data-testid="agent-drawer-runtime-control-card"]')) {
+        return mockRuntimeHeight;
+      }
+      return 0;
+    },
+  });
+
+  try {
+    setNodeProviderProbes('local', [
+      {
+        provider: 'codex',
+        installed: true,
+        binaryPath: '/usr/local/bin/codex',
+        version: '0.177.4',
+        supportsManagedAgent: true,
+        defaultModel: 'gpt-6.3-astra',
+        defaultReasoningEffort: 'high',
+        models: [
+          {
+            id: 'gpt-6.3-astra',
+            label: 'GPT-6.3-Astra',
+            defaultReasoningEffort: 'high',
+            supportedReasoningEfforts: ['medium', 'high', 'xhigh'],
+          },
+          {
+            id: 'gpt-5.4',
+            label: 'GPT-5.4',
+            defaultReasoningEffort: 'medium',
+            supportedReasoningEfforts: ['medium', 'high'],
+          },
+        ],
+      },
+    ]);
+
+    const charizard = makeAgent({
+      id: 'agent-short-viewport',
+      name: '短屏测试',
+      sessionId: 'sess-short-idle',
+      provider: 'codex',
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      avatarPokemonId: 6,
+      expTokens: 20_000_000,
+      busy: false,
+    });
+    mockAgentsList = [charizard];
+    mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/agents/agent-short-viewport') {
+        return jsonResponse({ agent: charizard });
+      }
+      return jsonResponse({ content: '' });
+    });
+
+    render(
+      <AgentDetailDrawer
+        open
+        agent={charizard}
+        onClose={vi.fn()}
+        onOpenTerminal={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+      />,
+    );
+
+    const heroCard = screen.getByTestId('agent-drawer-progression');
+    const initialMaxHeight = Number.parseInt(heroCard.style.height || heroCard.style.maxHeight || '0', 10);
+    // 560 - 24 (compact pad) - (82 + 10) = 444 (strictly below old hardcoded 490 floor).
+    assert.ok(initialMaxHeight > 0 && initialMaxHeight <= 450, `expected compact height <= 450, got ${initialMaxHeight}`);
+
+    // Trigger inline 409 error -> card expands to 122px, hero height budget shrinks further without overflowing.
+    mockRuntimeHeight = 122;
+    const busyErr = Object.assign(new Error('该员工正在输入草稿，完成后再切换'), {
+      status: 409,
+      code: 'AGENT_BUSY',
+    });
+    mockUpdateAgent.mockRejectedValueOnce(busyErr);
+
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
+    fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('GPT-5.4'));
+
+    const inlineErr = await screen.findByTestId('agent-drawer-runtime-error');
+    assert.ok(inlineErr.textContent?.includes('草稿'));
+    assert.equal(screen.queryByTestId('agent-drawer-action-error'), null);
+
+    await waitFor(() => {
+      const expandedMaxHeight = Number.parseInt(heroCard.style.height || heroCard.style.maxHeight || '0', 10);
+      assert.ok(
+        expandedMaxHeight < initialMaxHeight && expandedMaxHeight >= 420,
+        `expected shrunk height < ${initialMaxHeight} and >= 420, got ${expandedMaxHeight}`,
+      );
+    });
+  } finally {
+    if (originalClientHeight) {
+      Object.defineProperty(HTMLElement.prototype, 'clientHeight', originalClientHeight);
+    } else {
+      delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+    if (originalOffsetHeight) {
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
+    } else {
+      delete (HTMLElement.prototype as { offsetHeight?: number }).offsetHeight;
+    }
     clearAvailableProvidersCache();
   }
 });

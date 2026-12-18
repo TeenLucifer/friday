@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
-import { hasDualMegaForms } from '@shared/pokemonMega';
+import { hasDualMegaForms, hasPokemonShinyForm } from '@shared/pokemonMega';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import { AgentHeroCard, MAX_HERO_CARD_HEIGHT } from '@/modules/agents/components/AgentHeroCard';
 import { AgentRuntimeControlCard } from '@/modules/agents/components/AgentRuntimeControlCard';
@@ -26,17 +26,6 @@ import {
   type PokemonEvolutionEdge,
   type ProjectMemberRole,
 } from '@/modules/agents/types';
-import {
-  getMegaVariantKey,
-  resolveActiveAgentMegaForm,
-  setPreferredMegaVariant,
-  useMegaVariantMap,
-} from '@/modules/agents/utils/megaVariantStore';
-import {
-  fetchAndCacheNodeProviderProbes,
-  getNodeProviderProbes,
-  useProviderProbesVersion,
-} from '@/modules/agents/utils/providerProbesCache';
 import {
   asFullAgentProfile,
   fetchAgentProfile,
@@ -58,6 +47,14 @@ import {
   parseActiveDockPanelEvent,
 } from '@/shared/hooks/useActiveDockPanel';
 import {
+  getMegaVariantKey,
+  resolveActiveAgentMegaForm,
+  setPreferredMegaVariant,
+  setPreferredShinyVariant,
+  useMegaVariantMap,
+  useShinyVariantMap,
+} from '@/shared/megaVariantStore';
+import {
   formatPlatformBadge,
   FRIDAY_SYNC_DELTA_EVENT,
   isLocalNode,
@@ -67,6 +64,11 @@ import {
   withNodeApiPrefix,
   type PlatformBadge,
 } from '@/shared/nodeRouting';
+import {
+  fetchAndCacheNodeProviderProbes,
+  getNodeProviderProbes,
+  useProviderProbesVersion,
+} from '@/shared/providerProbesStore';
 import type { SyncDeltaEvent } from '@shared/sync-contract';
 import {
   getProviderDisplayLabel,
@@ -268,11 +270,13 @@ function AgentDetailDrawerContent({
   const [sessionHistoryError, setSessionHistoryError] = useState<string | null>(null);
   const [sessionHistoryVersion, setSessionHistoryVersion] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [agentsMdResponsibility, setAgentsMdResponsibility] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const runtimeCardWrapRef = useRef<HTMLDivElement | null>(null);
   const lastOpenedDocRef = useRef<AgentDocumentFilename | null>(null);
   const wasHiddenRef = useRef<boolean>(hidden);
   const [heroMaxCardHeight, setHeroMaxCardHeight] = useState<number>(MAX_HERO_CARD_HEIGHT);
@@ -287,10 +291,13 @@ function AgentDetailDrawerContent({
       if (viewportH <= 0) return;
       const compact = viewportH < 640;
       const verticalPad = compact ? 24 : 56; // py-3 on short windows; py-7 on standard desktop
-      const runtimeCardReserve = 92; // two-row AgentRuntimeControlCard (~82px) + 10px vertical gap
+      const measuredRuntimeH = runtimeCardWrapRef.current?.offsetHeight ?? 0;
+      const fallbackRuntimeH = 82 + (runtimeError ? 36 : 0);
+      const runtimeCardReserve = (measuredRuntimeH > 0 ? measuredRuntimeH : fallbackRuntimeH) + 10;
+      const minHeroCardH = compact ? 420 : 490;
       const nextCap = Math.min(
         MAX_HERO_CARD_HEIGHT,
-        Math.max(490, Math.floor(viewportH - verticalPad - runtimeCardReserve)),
+        Math.max(minHeroCardH, Math.floor(viewportH - verticalPad - runtimeCardReserve)),
       );
       setIsCompactScrollViewport((prev) => (prev === compact ? prev : compact));
       setHeroMaxCardHeight((prev) => (prev === nextCap ? prev : nextCap));
@@ -299,8 +306,12 @@ function AgentDetailDrawerContent({
     if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(syncMaxHeight);
     observer.observe(el);
+    const runtimeCardEl = runtimeCardWrapRef.current;
+    if (runtimeCardEl) {
+      observer.observe(runtimeCardEl);
+    }
     return () => observer.disconnect();
-  }, [hidden]);
+  }, [hidden, runtimeError]);
 
   const [evolutionModal, setEvolutionModal] = useState<{
     evolutions: readonly PokemonEvolutionEdge[];
@@ -311,11 +322,16 @@ function AgentDetailDrawerContent({
   const agentNodeOffline = isNodeOffline(nodeId);
   const providerProbesVersion = useProviderProbesVersion();
   const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
   const nodeProviderProbes = useMemo(
     () => (agentNodeOffline ? [] : getNodeProviderProbes(nodeId)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [agentNodeOffline, nodeId, providerProbesVersion],
   );
+
+  useEffect(() => {
+    setRuntimeError(null);
+  }, [agent.id, nodeId]);
 
   useEffect(() => {
     if (hidden || agentNodeOffline || nodeProviderProbes.length > 0) return;
@@ -653,6 +669,11 @@ function AgentDetailDrawerContent({
     [displayAgent, nodeProviderProbes, preferredMegaVariant],
   );
   const hasDualMega = displayAgent.avatarPokemonId != null && hasDualMegaForms(displayAgent.avatarPokemonId);
+  const hasShinyVariant =
+    displayAgent.status !== 'archived'
+    && displayAgent.avatarPokemonId != null
+    && hasPokemonShinyForm(displayAgent.avatarPokemonId);
+  const isShinyActive = hasShinyVariant && shinyVariantMap[megaVariantKey] === 'shiny';
   const liveStatus: ParticipantLiveStatus = agentNodeOffline
     ? 'offline'
     : resolveAgentLiveStatus(displayAgent, busySessionIds);
@@ -685,11 +706,11 @@ function AgentDetailDrawerContent({
     async (patch: { model?: string | null; reasoningEffort?: string | null }) => {
       if (!agentsCtx || agentNodeOffline || displayAgent.status === 'archived') return;
       if (liveStatus === 'busy') {
-        setActionError('正在处理任务，完成后可切换');
+        setRuntimeError('正在处理任务，完成后可切换');
         return;
       }
       setUpdatingRuntime(true);
-      setActionError(null);
+      setRuntimeError(null);
       try {
         const updated = await agentsCtx.updateAgent(displayAgent.id, patch, nodeId);
         setFetchedProfile((prev) => ({
@@ -709,9 +730,9 @@ function AgentDetailDrawerContent({
       } catch (err: unknown) {
         const maybeApiErr = err as { status?: number; code?: string; message?: string } | null;
         if (maybeApiErr?.status === 409 || maybeApiErr?.code === 'AGENT_BUSY') {
-          setActionError(maybeApiErr.message || '该员工正在处理任务，完成后可切换');
+          setRuntimeError(maybeApiErr.message || '该员工正在处理任务，完成后可切换');
         } else {
-          setActionError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
+          setRuntimeError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
         }
       } finally {
         setUpdatingRuntime(false);
@@ -882,6 +903,11 @@ function AgentDetailDrawerContent({
                 onToggleMegaVariant={(variant) =>
                   setPreferredMegaVariant(nodeId, displayAgent.id, variant, selfPeerId)
                 }
+                isShiny={isShinyActive}
+                hasShinyVariant={hasShinyVariant}
+                onToggleShinyVariant={(variant) =>
+                  setPreferredShinyVariant(nodeId, displayAgent.id, variant, selfPeerId)
+                }
                 maxCardHeight={heroMaxCardHeight}
                 testIdPrefix="agent-drawer"
                 canPickInitialPokemon={canPickInitialPokemon && Boolean(agentsCtx)}
@@ -901,34 +927,40 @@ function AgentDetailDrawerContent({
                 onEditAgent={onEditAgent ? () => onEditAgent(displayAgent) : undefined}
               />
 
-              <AgentRuntimeControlCard
-                agent={displayAgent}
-                availableProviders={nodeProviderProbes}
-                liveStatus={liveStatus}
-                isNodeOffline={agentNodeOffline}
-                megaForm={activeMegaForm}
-                testIdPrefix="agent-drawer"
-                onUpdateRuntime={
-                  displayAgent.status !== 'archived' && Boolean(agentsCtx)
-                    ? handleUpdateRuntime
-                    : undefined
-                }
-                isUpdatingRuntime={updatingRuntime}
-                onSwitched={(result) => {
-                  setFetchedProfile((prev) => ({
-                    ...(prev ?? asFullAgentProfile(displayAgent)),
-                    ...result.agent,
-                    provider: result.agent.provider,
-                    model: result.agent.model ?? null,
-                    reasoningEffort: result.agent.reasoningEffort ?? null,
-                    sessionId: result.agent.sessionId ?? null,
-                    alive: result.agent.alive ?? false,
-                    busy: result.agent.busy ?? false,
-                  }));
-                  setSessionHistoryVersion((v) => v + 1);
-                  setActionError(null);
-                }}
-              />
+              <div ref={runtimeCardWrapRef} className="w-full">
+                <AgentRuntimeControlCard
+                  agent={displayAgent}
+                  availableProviders={nodeProviderProbes}
+                  liveStatus={liveStatus}
+                  isNodeOffline={agentNodeOffline}
+                  megaForm={activeMegaForm}
+                  isShiny={isShinyActive}
+                  testIdPrefix="agent-drawer"
+                  onUpdateRuntime={
+                    displayAgent.status !== 'archived' && Boolean(agentsCtx)
+                      ? handleUpdateRuntime
+                      : undefined
+                  }
+                  isUpdatingRuntime={updatingRuntime}
+                  externalError={runtimeError}
+                  onClearExternalError={() => setRuntimeError(null)}
+                  onSwitched={(result) => {
+                    setFetchedProfile((prev) => ({
+                      ...(prev ?? asFullAgentProfile(displayAgent)),
+                      ...result.agent,
+                      provider: result.agent.provider,
+                      model: result.agent.model ?? null,
+                      reasoningEffort: result.agent.reasoningEffort ?? null,
+                      sessionId: result.agent.sessionId ?? null,
+                      alive: result.agent.alive ?? false,
+                      busy: result.agent.busy ?? false,
+                    }));
+                    setSessionHistoryVersion((v) => v + 1);
+                    setActionError(null);
+                    setRuntimeError(null);
+                  }}
+                />
+              </div>
             </div>
 
             {/* Right 3-Tab Summary Content: 档案 | 项目 | 记录 */}

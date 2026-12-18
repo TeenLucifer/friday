@@ -48,24 +48,6 @@ export type ImChannelBindingRecord = {
   updatedAt: string;
 };
 
-export type CreateImChannelBindingInput = {
-  platform?: ImBridgePlatform;
-  fridayChannelId: string;
-  fridayChannelTitle: string;
-  fridayChannelKind: ImChannelKind;
-  externalChatId: string;
-  externalChatName: string;
-  syncMode?: ImSyncMode;
-  enabled?: boolean;
-};
-
-export type UpdateImChannelBindingPatch = {
-  fridayChannelTitle?: string;
-  externalChatName?: string;
-  syncMode?: ImSyncMode;
-  enabled?: boolean;
-};
-
 export type ImMessageMapRecord = {
   id: number;
   platform: ImBridgePlatform;
@@ -348,99 +330,6 @@ export function createImBridgeRepository(resolveDb: () => Database = getConnecti
     return rows.map(mapBindingRow);
   };
 
-  const getBindingById = (id: number): ImChannelBindingRecord | null => {
-    const db = resolveDb();
-    const row = db
-      .prepare('SELECT * FROM im_channel_bindings WHERE id = ?')
-      .get(id) as BindingRow | undefined;
-    return row ? mapBindingRow(row) : null;
-  };
-
-  const getBindingByFridayChannelId = (
-    fridayChannelId: string,
-    platform: ImBridgePlatform = 'feishu',
-  ): ImChannelBindingRecord | null => {
-    const db = resolveDb();
-    const row = db
-      .prepare('SELECT * FROM im_channel_bindings WHERE platform = ? AND friday_channel_id = ?')
-      .get(platform, fridayChannelId.trim()) as BindingRow | undefined;
-    return row ? mapBindingRow(row) : null;
-  };
-
-  const getBindingByExternalChatId = (
-    externalChatId: string,
-    platform: ImBridgePlatform = 'feishu',
-  ): ImChannelBindingRecord | null => {
-    const db = resolveDb();
-    const row = db
-      .prepare('SELECT * FROM im_channel_bindings WHERE platform = ? AND external_chat_id = ?')
-      .get(platform, externalChatId.trim()) as BindingRow | undefined;
-    return row ? mapBindingRow(row) : null;
-  };
-
-  const createBinding = (input: CreateImChannelBindingInput): ImChannelBindingRecord => {
-    const db = resolveDb();
-    const platform = input.platform ?? 'feishu';
-    const nowIso = new Date().toISOString();
-    const result = db.prepare(`
-      INSERT INTO im_channel_bindings (
-        platform, friday_channel_id, friday_channel_title, friday_channel_kind,
-        external_chat_id, external_chat_name, sync_mode, enabled, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      platform,
-      input.fridayChannelId.trim(),
-      input.fridayChannelTitle.trim(),
-      input.fridayChannelKind,
-      input.externalChatId.trim(),
-      input.externalChatName.trim(),
-      input.syncMode ?? 'all',
-      input.enabled === false ? 0 : 1,
-      nowIso,
-      nowIso,
-    );
-    const created = getBindingById(Number(result.lastInsertRowid));
-    if (!created) {
-      throw new Error('Failed to read newly inserted IM channel binding');
-    }
-    return created;
-  };
-
-  const updateBinding = (
-    id: number,
-    patch: UpdateImChannelBindingPatch,
-  ): ImChannelBindingRecord | null => {
-    const db = resolveDb();
-    const current = getBindingById(id);
-    if (!current) return null;
-
-    const nowIso = new Date().toISOString();
-    db.prepare(`
-      UPDATE im_channel_bindings
-      SET friday_channel_title = ?,
-          external_chat_name = ?,
-          sync_mode = ?,
-          enabled = ?,
-          updated_at = ?
-      WHERE id = ?
-    `).run(
-      patch.fridayChannelTitle !== undefined ? patch.fridayChannelTitle.trim() : current.fridayChannelTitle,
-      patch.externalChatName !== undefined ? patch.externalChatName.trim() : current.externalChatName,
-      patch.syncMode ?? current.syncMode,
-      patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (current.enabled ? 1 : 0),
-      nowIso,
-      id,
-    );
-
-    return getBindingById(id);
-  };
-
-  const deleteBinding = (id: number): boolean => {
-    const db = resolveDb();
-    const result = db.prepare('DELETE FROM im_channel_bindings WHERE id = ?').run(id);
-    return result.changes > 0;
-  };
-
   const recordMessageMap = (input: {
     platform?: ImBridgePlatform;
     fridayMsgUid: string;
@@ -508,12 +397,6 @@ export function createImBridgeRepository(resolveDb: () => Database = getConnecti
     resetOwner,
     migrateLegacyV320CoordinatorOnly,
     listBindings,
-    getBindingById,
-    getBindingByFridayChannelId,
-    getBindingByExternalChatId,
-    createBinding,
-    updateBinding,
-    deleteBinding,
     recordMessageMap,
     hasExternalMessage,
     hasFridayMessage,

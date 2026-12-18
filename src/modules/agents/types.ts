@@ -2,6 +2,7 @@ import { resolveEffectiveAgentModelAndEffort } from '@shared/pokemonMega';
 import {
   AGENT_POKEMON_POOL,
   FRIDAY_POKEMON,
+  getPokemonAvatarById,
   getPokemonAvatarForTask,
   getPokemonChineseName,
   getPokemonEnglishName,
@@ -387,7 +388,11 @@ export function resolveAgentPokemonSpec(agent: {
   avatarPokemonId?: number | null;
 }): PokemonAvatarSpec {
   if (typeof agent.avatarPokemonId === 'number' && Number.isInteger(agent.avatarPokemonId) && agent.avatarPokemonId > 0) {
-    const matched = getAgentPoolById().get(agent.avatarPokemonId);
+    const matched =
+      getAgentPoolById().get(agent.avatarPokemonId)
+      ?? (agent.avatarPokemonId !== FRIDAY_POKEMON.id || agent.isCoordinator
+        ? getPokemonAvatarById(agent.avatarPokemonId)
+        : null);
     if (matched) return matched;
     return {
       id: agent.avatarPokemonId,

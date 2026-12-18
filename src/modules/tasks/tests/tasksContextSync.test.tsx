@@ -176,7 +176,6 @@ afterEach(() => {
 });
 
 const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksContext');
-const { TaskContextQuickActions } = await import('@/modules/tasks/TaskContextQuickTools');
 const { default: TaskFormModal } = await import('@/modules/tasks/TaskFormModal');
 
 function TasksProbe({ onValue }: { onValue: (val: ReturnType<typeof useTasks>) => void }) {
@@ -325,7 +324,7 @@ test('resolveRepoPath normalizes Windows backslash repo paths to forward slashes
   );
 });
 
-test('TasksProvider lazily hydrates remote Win workbench metadata on cross-node focus, sends normalized repo path to git status, and renders Git badge', async () => {
+test('TasksProvider lazily hydrates remote Win workbench metadata on cross-node focus and sends normalized repo path to git status', async () => {
   const winTask: WorkbenchTask = {
     ...ACTIVE_TASK,
     id: 'ai-image-gen',
@@ -385,7 +384,6 @@ test('TasksProvider lazily hydrates remote Win workbench metadata on cross-node 
           box.ctx = val;
         }}
       />
-      <TaskContextQuickActions taskId="ai-image-gen" nodeId="node-win" mode="project" />
     </TasksProvider>,
   );
 
@@ -414,10 +412,6 @@ test('TasksProvider lazily hydrates remote Win workbench metadata on cross-node 
   );
   assert.ok(winGitCall, 'expected api.git.status to be called for node-win');
   assert.equal(winGitCall[2], 'D:/workbench/maas-workflow');
-
-  const quickActions = await screen.findByTestId('task-context-quick-actions');
-  assert.ok(quickActions.textContent?.includes('maas-workflow'));
-  assert.ok(quickActions.textContent?.includes('3'));
 });
 
 test('TasksProvider preserves remote node _friday task and routes _friday mutations to the target remote node', async () => {

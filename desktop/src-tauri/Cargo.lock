@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "friday-desktop"
-version = "3.5.13"
+version = "3.5.19"
 dependencies = [
  "cc",
  "chrono",

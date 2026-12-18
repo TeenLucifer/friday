@@ -656,6 +656,7 @@ export function createGroupChatRouter(
       mentions: readStringArray(body.mentions),
       needsUserAttention: body.needsUserAttention === true,
       msgUid: readOptionalString(body.msgUid),
+      clientMsgId: readOptionalString(body.clientMsgId),
     });
 
     response.status(result.deduplicated ? 200 : 201).json(result);

@@ -55,21 +55,21 @@ export function resolveActiveRailItem({
 }
 
 /**
- * Resolves the target sidebar drawer mode (and whether to close the repo drawer)
- * when the right Dockview switches to a primary singleton panel.
+ * Resolves the target sidebar drawer mode when the right Dockview switches
+ * to a primary singleton panel.
  */
 export function resolveSidebarSyncForDockPanel(
   component: string | null | undefined,
   hasGroupChat: boolean,
-): { mode: SidebarMode; closeRepoDrawer: boolean } | null {
+): { mode: SidebarMode } | null {
   if (component === 'groupChat') {
-    return hasGroupChat ? { mode: 'chat', closeRepoDrawer: true } : null;
+    return hasGroupChat ? { mode: 'chat' } : null;
   }
   if (component === 'kanban') {
-    return { mode: 'tasks', closeRepoDrawer: false };
+    return { mode: 'tasks' };
   }
   if (component === 'files') {
-    return { mode: 'files', closeRepoDrawer: true };
+    return { mode: 'files' };
   }
   return null;
 }

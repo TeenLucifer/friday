@@ -7,6 +7,7 @@ import {
   isArchivedAgentTarget,
   isRemoteNodeOffline,
   lookupAuthoritativeAgentMeta,
+  lookupAuthoritativeAvatarPokemonId,
   PokemonAvatar,
   useGroupChat,
   type StartDmTarget,
@@ -15,7 +16,13 @@ import {
 import { MobileBottomSheet } from '@/modules/mobile-chat/MobileBottomSheet';
 import { useNodes } from '@/modules/nodes';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
+import {
+  resolveActiveAgentDisplayAvatarId,
+  useMegaVariantMap,
+  useShinyVariantMap,
+} from '@/shared/megaVariantStore';
 import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
+import { useProviderProbesVersion } from '@/shared/providerProbesStore';
 
 export type MobileNewDmDrawerProps = {
   open: boolean;
@@ -42,6 +49,9 @@ export function MobileNewDmDrawer({
   const { members, memberNodes, agentAvatarIndex, startDmChannel } = useGroupChat();
   const agentsCtx = useAgentsOptional();
   const { nodes: workbenchNodes, selfPeerId } = useNodes();
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  const probesVersion = useProviderProbesVersion();
   const [query, setQuery] = useState('');
   const [startingKey, setStartingKey] = useState<string | null>(null);
 
@@ -51,6 +61,7 @@ export function MobileNewDmDrawer({
   );
 
   const candidates = useMemo<NewDmCandidate[]>(() => {
+    void probesVersion;
     const list: NewDmCandidate[] = [];
     const seen = new Set<string>();
 
@@ -62,12 +73,26 @@ export function MobileNewDmDrawer({
       const dedupeKey = `agent:${nodeId}:${agent.id}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
+      const taskId = agent.isCoordinator ? COORDINATOR_TASK_ID : agent.id;
+      const liveAvatarId =
+        lookupAuthoritativeAvatarPokemonId(
+          {
+            nodeId,
+            agentId: agent.id,
+            taskId,
+            sessionId: agent.sessionId,
+          },
+          agentAvatarIndex,
+        )
+        ?? resolveActiveAgentDisplayAvatarId(agent, { megaVariantMap, shinyVariantMap, selfPeerId })
+        ?? agent.avatarPokemonId
+        ?? null;
       list.push({
         key: dedupeKey,
         name: agent.name?.trim() || agent.id,
-        avatarPokemonId: agent.avatarPokemonId ?? null,
+        avatarPokemonId: liveAvatarId,
         nodeId,
-        taskId: agent.isCoordinator ? COORDINATOR_TASK_ID : agent.id,
+        taskId,
         sessionId: agent.sessionId ?? null,
         target: {
           toAgentId: agent.id,
@@ -133,7 +158,7 @@ export function MobileNewDmDrawer({
     }
 
     return list;
-  }, [agentAvatarIndex, agentsCtx?.agents, members, offlineNodeIds, selfPeerId]);
+  }, [agentAvatarIndex, agentsCtx?.agents, megaVariantMap, members, offlineNodeIds, probesVersion, selfPeerId, shinyVariantMap]);
 
   const filteredCandidates = useMemo(() => {
     const trimmed = query.trim();

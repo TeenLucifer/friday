@@ -2,6 +2,12 @@ import { useEffect } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
+import {
+  FRIDAY_OPEN_FILES_WORKSPACE_EVENT,
+  FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT,
+  __resetFilesWorkspaceNavForTests,
+  type RevealWorkspaceDirectoryRequest,
+} from '@/shared/filesWorkspaceNav';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 const TEST_SELF_PEER_ID = 'peer-mac-local';
@@ -35,11 +41,13 @@ const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksC
 
 beforeEach(() => {
   setCurrentSelfPeerId(TEST_SELF_PEER_ID);
+  __resetFilesWorkspaceNavForTests();
 });
 
 afterEach(() => {
   cleanup();
   setCurrentSelfPeerId('');
+  __resetFilesWorkspaceNavForTests();
 });
 
 test('TasksProvider forwards registered openKanban and openNewTerminal through workspaceActions', () => {
@@ -92,7 +100,7 @@ test('TasksProvider forwards registered openKanban and openNewTerminal through w
   }
 });
 
-test('TasksProvider toggleRepoByName resolves both workbench repos and arbitrary absolute paths', async () => {
+test('TasksProvider openRepoByName resolves both workbench repos and arbitrary absolute paths into Files workspace reveal requests', async () => {
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => (
     new Response(
       JSON.stringify({
@@ -105,21 +113,30 @@ test('TasksProvider toggleRepoByName resolves both workbench repos and arbitrary
     )
   ));
 
+  const revealed: RevealWorkspaceDirectoryRequest[] = [];
+  let openWorkspaceCount = 0;
+  const onReveal = (event: Event) => {
+    const detail = (event as CustomEvent<RevealWorkspaceDirectoryRequest>).detail;
+    if (detail) revealed.push(detail);
+  };
+  const onOpenWorkspace = () => {
+    openWorkspaceCount += 1;
+  };
+  window.addEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, onReveal);
+  window.addEventListener(FRIDAY_OPEN_FILES_WORKSPACE_EVENT, onOpenWorkspace);
+
   function RepoHarness() {
-    const { activeRepoDrawer, toggleRepoByName } = useTasks();
+    const { openRepoByName } = useTasks();
 
     return (
       <div>
-        <div data-testid="active-drawer">
-          {activeRepoDrawer ? `${activeRepoDrawer.name}|${activeRepoDrawer.path}|${activeRepoDrawer.nodeId}` : 'none'}
-        </div>
-        <button type="button" data-testid="open-abs-unix" onClick={() => toggleRepoByName('/Users/dev/external/demo-app')}>
+        <button type="button" data-testid="open-abs-unix" onClick={() => openRepoByName('/Users/dev/external/demo-app')}>
           open-abs-unix
         </button>
-        <button type="button" data-testid="open-abs-win" onClick={() => toggleRepoByName('D:/projects/win-tool', 'node-win')}>
+        <button type="button" data-testid="open-abs-win" onClick={() => openRepoByName('D:/projects/win-tool', 'node-win')}>
           open-abs-win
         </button>
-        <button type="button" data-testid="open-rel" onClick={() => toggleRepoByName('friday')}>
+        <button type="button" data-testid="open-rel" onClick={() => openRepoByName('friday')}>
           open-rel
         </button>
       </div>
@@ -134,22 +151,33 @@ test('TasksProvider toggleRepoByName resolves both workbench repos and arbitrary
     );
 
     fireEvent.click(screen.getByTestId('open-abs-unix'));
-    expect(screen.getByTestId('active-drawer').textContent).toBe(`demo-app|/Users/dev/external/demo-app|${TEST_SELF_PEER_ID}`);
-
-    // Clicking the same absolute path again toggles the drawer closed.
-    fireEvent.click(screen.getByTestId('open-abs-unix'));
-    expect(screen.getByTestId('active-drawer').textContent).toBe('none');
+    expect(revealed.at(-1)).toMatchObject({
+      name: 'demo-app',
+      path: '/Users/dev/external/demo-app',
+      nodeId: TEST_SELF_PEER_ID,
+    });
+    expect(openWorkspaceCount).toBe(1);
 
     // Remote Windows absolute path resolves directly without prepending workbenchRoot.
     fireEvent.click(screen.getByTestId('open-abs-win'));
-    expect(screen.getByTestId('active-drawer').textContent).toBe('win-tool|D:/projects/win-tool|node-win');
+    expect(revealed.at(-1)).toMatchObject({
+      name: 'win-tool',
+      path: 'D:/projects/win-tool',
+      nodeId: 'node-win',
+    });
 
     // Relative workbench repo continues to resolve against workbenchRoot / availableRepos.
     await vi.waitFor(() => {
       fireEvent.click(screen.getByTestId('open-rel'));
-      expect(screen.getByTestId('active-drawer').textContent).toBe(`friday|/Users/dev/workbench/friday|${TEST_SELF_PEER_ID}`);
+      expect(revealed.at(-1)).toMatchObject({
+        name: 'friday',
+        path: '/Users/dev/workbench/friday',
+        nodeId: TEST_SELF_PEER_ID,
+      });
     });
   } finally {
+    window.removeEventListener(FRIDAY_REVEAL_DIRECTORY_IN_WORKSPACE_EVENT, onReveal);
+    window.removeEventListener(FRIDAY_OPEN_FILES_WORKSPACE_EVENT, onOpenWorkspace);
     fetchSpy.mockRestore();
   }
 });

@@ -24,6 +24,8 @@ import {
 } from '@/modules/project-workspace/home/lakesidePalette';
 import { FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT } from '@/modules/project-workspace/workbenchDetailNav';
 import { useTheme } from '@/shared/context/ThemeContext';
+import { useMegaVariantMap, useShinyVariantMap } from '@/shared/megaVariantStore';
+import { useProviderProbesVersion } from '@/shared/providerProbesStore';
 import { FridayPokemonLogo, PixelBusyMatrix } from '@/shared/ui';
 
 export type LakesideHomeActions = {
@@ -108,11 +110,14 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
   const theme = useThemeSafe();
   const isDarkMode = theme ? theme.isDarkMode : true;
   const reducedMotion = Boolean(theme?.reducedMotion);
-  const { nodes } = useNodes();
+  const { nodes, selfPeerId } = useNodes();
   const groupChat = useGroupChatOptional();
   const tasksCtx = useTasksSafe();
   const dockActions = useContext(LakesideHomeActionsContext);
   const publishedAgents = usePublishedAgentsSnapshot();
+  const megaVariantMap = useMegaVariantMap();
+  const shinyVariantMap = useShinyVariantMap();
+  const providerProbesVersion = useProviderProbesVersion();
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const crewContainerRef = useRef<HTMLDivElement | null>(null);
@@ -180,8 +185,20 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
         members: groupChat?.members ?? [],
         agents: publishedAgents,
         agentAvatarIndex: groupChat?.agentAvatarIndex,
+        megaVariantMap,
+        shinyVariantMap,
+        selfPeerId,
       }),
-    [groupChat?.agentAvatarIndex, groupChat?.members, publishedAgents],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      groupChat?.agentAvatarIndex,
+      groupChat?.members,
+      megaVariantMap,
+      providerProbesVersion,
+      publishedAgents,
+      selfPeerId,
+      shinyVariantMap,
+    ],
   );
 
   const prevStableKeysByScopeRef = useRef<Map<string, string[]>>(new Map());
@@ -516,6 +533,7 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
                 data-testid={`lakeside-crew-slot-${member.key}`}
                 data-member-busy={member.busy ? 'true' : 'false'}
                 data-pokemon-id={String(member.pokemonId)}
+                data-shiny-active={member.isShiny ? 'true' : 'false'}
                 className="relative flex w-[68px] flex-col items-center sm:w-[82px]"
               >
                 {/* Hover / focus pixel nameplate (zero visual clutter at rest) */}
@@ -523,9 +541,9 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
                   <div
                     role="tooltip"
                     data-testid={`lakeside-crew-nameplate-${member.key}`}
-                    className="friday-gba-card pointer-events-none absolute bottom-full z-20 mb-2 flex w-max max-w-[180px] flex-col items-center gap-0.5 bg-[var(--surface-card,var(--surface-bubble))] px-2.5 py-1.5 text-center shadow-sm"
+                    className="friday-gba-card pointer-events-none absolute bottom-full z-20 mb-2 flex w-max max-w-[220px] flex-col items-center gap-0.5 bg-[var(--surface-card,var(--surface-bubble))] px-2.5 py-1.5 text-center shadow-sm"
                   >
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex max-w-full items-center gap-1.5">
                       <span className="truncate text-[12px] font-semibold leading-tight text-foreground">
                         {member.displayName}
                       </span>
@@ -535,6 +553,19 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
                         </span>
                       )}
                     </div>
+                    {member.formName && (
+                      <div
+                        data-testid={`lakeside-crew-form-${member.key}`}
+                        className={`flex max-w-full items-center gap-0.5 text-[10px] leading-tight ${
+                          member.isShiny
+                            ? 'font-semibold text-amber-700 dark:text-amber-300'
+                            : 'font-medium text-fuchsia-700 dark:text-fuchsia-300'
+                        }`}
+                      >
+                        {member.isShiny && <span aria-hidden="true">★</span>}
+                        <span className="truncate">{member.formName}</span>
+                      </div>
+                    )}
                     <div className="flex items-center gap-1 text-[10px] leading-none text-muted-foreground">
                       <span
                         className={
@@ -554,7 +585,7 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
                 <button
                   type="button"
                   data-testid={`lakeside-crew-btn-${member.key}`}
-                  aria-label={`${member.displayName}${member.easterEggTitle ? ` ${member.easterEggTitle}` : ''} · ${statusText} · ${actionHint}`}
+                  aria-label={`${member.displayName}${member.easterEggTitle ? ` ${member.easterEggTitle}` : ''}${member.formName ? ` ${member.isShiny ? `★${member.formName}` : member.formName}` : ''} · ${statusText} · ${actionHint}`}
                   onMouseEnter={() => setHoveredMemberKey(member.key)}
                   onMouseLeave={() => setHoveredMemberKey((cur) => (cur === member.key ? null : cur))}
                   onFocus={() => setHoveredMemberKey(member.key)}
@@ -581,7 +612,9 @@ export const LakesideHomeStage = memo(function LakesideHomeStage(_props: IWaterm
                     }`}
                     style={{
                       imageRendering: 'pixelated',
-                      filter: 'drop-shadow(0 2px 0 rgba(17, 27, 39, 0.22))',
+                      filter: member.isShiny
+                        ? 'drop-shadow(0 0 6px rgba(251, 191, 36, 0.48)) drop-shadow(0 2px 0 rgba(17, 27, 39, 0.28))'
+                        : 'drop-shadow(0 2px 0 rgba(17, 27, 39, 0.22))',
                     }}
                   />
                 </button>

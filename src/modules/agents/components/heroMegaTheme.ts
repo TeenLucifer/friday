@@ -1,8 +1,32 @@
+import { isObsidianShinyForm } from '@shared/pokemonMega';
 import type { AgentHeroMegaForm } from '@/modules/agents/types';
 
-export type HeroCardMegaTheme = 'normal' | 'mega-x' | 'mega-y' | 'primal-groudon' | 'primal-kyogre';
+export type HeroCardMegaTheme =
+  | 'normal'
+  | 'mega-x'
+  | 'mega-y'
+  | 'primal-groudon'
+  | 'primal-kyogre'
+  | 'shiny-obsidian'
+  | 'mega-shiny-obsidian'
+  | 'shiny-starlight'
+  | 'mega-shiny-starlight';
 
-export function resolveHeroCardMegaTheme(megaForm: AgentHeroMegaForm | null | undefined): HeroCardMegaTheme {
+export function resolveHeroCardMegaTheme(
+  megaForm: AgentHeroMegaForm | null | undefined,
+  isShiny = false,
+  basePokemonId?: number | null,
+): HeroCardMegaTheme {
+  if (isShiny) {
+    const effectiveBaseId = basePokemonId ?? megaForm?.basePokemonId ?? null;
+    const useObsidian =
+      effectiveBaseId == null
+      || isObsidianShinyForm(effectiveBaseId, megaForm?.formId ?? null);
+    if (useObsidian) {
+      return megaForm ? 'mega-shiny-obsidian' : 'shiny-obsidian';
+    }
+    return megaForm ? 'mega-shiny-starlight' : 'shiny-starlight';
+  }
   if (!megaForm) return 'normal';
   if (megaForm.kind === 'primal') {
     return megaForm.formId === 10077 ? 'primal-kyogre' : 'primal-groudon';
@@ -64,6 +88,48 @@ export const HERO_MEGA_THEME_STYLES: Record<
     platform:
       'border-cyan-200/70 bg-[#8ed0e8]/25 shadow-[inset_0_6px_#67b7d8,inset_0_12px_rgba(230,250,255,0.55)] dark:border-cyan-400/30 dark:bg-[#11324d] dark:shadow-[inset_0_6px_#164e63,inset_0_12px_rgba(34,211,238,0.22)]',
     stageHeader: 'text-[#0E7490] dark:text-[#67E8F9]',
+  },
+  'shiny-obsidian': {
+    outerShell:
+      'bg-gradient-to-br from-zinc-800 via-amber-500/85 to-zinc-900 dark:from-amber-400/85 dark:via-zinc-700 dark:to-rose-500/75',
+    barShell:
+      'bg-gradient-to-r from-zinc-700/90 via-amber-500/85 to-zinc-800/90 dark:from-amber-400/80 dark:via-zinc-600 dark:to-amber-500/80',
+    stage:
+      '[--hero-s1:#3D3A37] [--hero-s2:#15161D] [--hero-scan:rgba(251,191,36,0.11)] dark:[--hero-s1:#2F2C2A] dark:[--hero-s2:#0A0B10] dark:[--hero-scan:rgba(251,191,36,0.10)]',
+    platform:
+      'border-amber-300/45 bg-[#23201c]/70 shadow-[inset_0_6px_#4b3d22,inset_0_12px_rgba(251,191,36,0.24)] dark:border-amber-400/40 dark:bg-[#191715] dark:shadow-[inset_0_6px_#44351b,inset_0_12px_rgba(251,191,36,0.24)]',
+    stageHeader: 'text-[#FCD34D] dark:text-[#FDE68A]',
+  },
+  'mega-shiny-obsidian': {
+    outerShell:
+      'bg-gradient-to-br from-amber-300 via-yellow-400 to-rose-500 dark:from-amber-300 dark:via-yellow-400 dark:to-rose-500',
+    barShell: 'bg-gradient-to-r from-amber-400/95 via-yellow-300/95 to-rose-500/90',
+    stage:
+      '[--hero-s1:#4A3B24] [--hero-s2:#120F17] [--hero-scan:rgba(251,191,36,0.16)] dark:[--hero-s1:#3F301B] dark:[--hero-s2:#09080E] dark:[--hero-scan:rgba(251,191,36,0.14)]',
+    platform:
+      'border-amber-300/65 bg-[#2a2117]/75 shadow-[inset_0_6px_#78521c,inset_0_12px_rgba(253,224,71,0.34)] dark:border-amber-300/55 dark:bg-[#221912] dark:shadow-[inset_0_6px_#6b4516,inset_0_12px_rgba(253,224,71,0.32)]',
+    stageHeader: 'text-[#FDE047] dark:text-[#FEF08A]',
+  },
+  'shiny-starlight': {
+    outerShell:
+      'bg-gradient-to-br from-amber-400 via-yellow-300 to-amber-500 dark:from-amber-300/90 dark:via-yellow-400/85 dark:to-amber-500/85',
+    barShell:
+      'bg-gradient-to-r from-amber-400/90 via-yellow-300/90 to-amber-500/90 dark:from-amber-300/85 dark:via-yellow-400/85 dark:to-amber-500/85',
+    stage:
+      '[--hero-s1:#FFF8E2] [--hero-s2:#F4DC9A] [--hero-scan:rgba(217,119,6,0.12)] dark:[--hero-s1:#2D273E] dark:[--hero-s2:#131325] dark:[--hero-scan:rgba(251,191,36,0.10)]',
+    platform:
+      'border-amber-200/80 bg-[#e8cf8e]/30 shadow-[inset_0_6px_#dfb962,inset_0_12px_rgba(255,250,235,0.65)] dark:border-amber-300/35 dark:bg-[#232035] dark:shadow-[inset_0_6px_#4a3c22,inset_0_12px_rgba(251,191,36,0.22)]',
+    stageHeader: 'text-[#9A5B00] dark:text-[#FDE68A]',
+  },
+  'mega-shiny-starlight': {
+    outerShell:
+      'bg-gradient-to-br from-amber-300 via-fuchsia-400 to-cyan-400 dark:from-amber-300 dark:via-fuchsia-400 dark:to-cyan-400',
+    barShell: 'bg-gradient-to-r from-amber-400/95 via-fuchsia-400/90 to-cyan-400/90',
+    stage:
+      '[--hero-s1:#FFF1D6] [--hero-s2:#E6CEFF] [--hero-scan:rgba(217,119,6,0.14)] dark:[--hero-s1:#332347] dark:[--hero-s2:#110D1F] dark:[--hero-scan:rgba(251,191,36,0.13)]',
+    platform:
+      'border-amber-200/80 bg-[#dfc6e8]/30 shadow-[inset_0_6px_#cfa5df,inset_0_12px_rgba(255,248,235,0.65)] dark:border-amber-300/45 dark:bg-[#281c3a] dark:shadow-[inset_0_6px_#5e3b6b,inset_0_12px_rgba(253,224,71,0.26)]',
+    stageHeader: 'text-[#92400E] dark:text-[#FDE047]',
   },
 };
 

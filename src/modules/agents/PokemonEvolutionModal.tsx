@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { FastForward, Volume2, VolumeX } from 'lucide-react';
+import { ArrowRight, FastForward, Shield, Sparkles, Volume2, VolumeX } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -11,13 +11,15 @@ import {
   type EvolveAgentResult,
   type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
-import { getPokemonChineseName } from '@/modules/group-chat';
+import { getPokemonAvatarById, getPokemonChineseName } from '@/modules/group-chat';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
+import { getMegaVariantKey, useShinyVariantMap } from '@/shared/megaVariantStore';
 import { isLocalNode, normalizePeerId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import { resolvePokemonShinyForm } from '@shared/pokemonMega';
 import { readEffectiveReducedMotion } from '@/shared/reducedMotion';
 import { PixelCloseIcon } from '@/shared/ui';
 
-export type EvolutionCutsceneStage = 'select' | 'stage1' | 'stage2' | 'stage3' | 'stage4' | 'error';
+export type EvolutionCutsceneStage = 'confirm' | 'select' | 'stage1' | 'stage2' | 'stage3' | 'stage4' | 'error';
 
 export type PokemonEvolutionModalProps = {
   open: boolean;
@@ -26,15 +28,19 @@ export type PokemonEvolutionModalProps = {
   /** When true, plays the full 4-stage GBA animation without calling the backend evolve API. */
   previewOnly?: boolean;
   /**
-   * When true (global auto-evolution popup), allows pressing B or clicking "暂不进化" during
-   * Stage 1/2 to cancel evolution, and commits the real evolution API only upon entering Stage 3.
+   * When true (global auto-evolution popup), opens in an explicit confirmation/branch-selection screen
+   * without auto-committing evolution on a timer; the user must explicitly confirm or dismiss/equip Everstone.
    */
   autoTrigger?: boolean;
+  /** Optional shiny flag override (defaults to the agent's live shiny preference when not previewing). */
+  isShiny?: boolean;
   /** Optional target Pokédex ID to start immediately without showing the branch selector. */
   initialTargetPokemonId?: number | null;
   /** Optional override for the evolve mutation (defaults to `AgentsContext.evolveAgent`). */
   onConfirmEvolve?: (targetPokemonId: number) => Promise<EvolveAgentResult | void>;
-  /** Called when the user cancels evolution (via "暂不进化" button or B key) before Stage 3. */
+  /** Optional override for equipping Everstone from the auto-evolution confirmation screen. */
+  onToggleEverstone?: () => Promise<void> | void;
+  /** Called when the user dismisses auto-evolution (via "暂不进化", Everstone, Escape, or B key). */
   onCancel?: () => void;
   onClose: () => void;
   onEvolved?: (result: { fromPokemonId: number; toPokemonId: number }) => void;
@@ -282,6 +288,17 @@ function getPokemonDisplayName(pokemonId: number): string {
   return getPokemonChineseName(pokemonId) || `#${String(pokemonId).padStart(4, '0')}`;
 }
 
+function resolveEvolutionSpriteSrc(pokemonId: number, isShiny: boolean): string {
+  if (isShiny) {
+    const shinyForm = resolvePokemonShinyForm(pokemonId);
+    if (shinyForm) {
+      return `/avatars/pokemon/${shinyForm.spriteFile}`;
+    }
+  }
+  const avatar = getPokemonAvatarById(pokemonId);
+  return avatar?.src ?? `/avatars/pokemon/${pokemonId}.png`;
+}
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!target || !(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -295,17 +312,25 @@ function PokemonEvolutionModalInner({
   evolutions,
   previewOnly = false,
   autoTrigger = false,
+  isShiny,
   initialTargetPokemonId = null,
   onConfirmEvolve,
+  onToggleEverstone,
   onCancel,
   onClose,
   onEvolved,
 }: Omit<PokemonEvolutionModalProps, 'open'>) {
   const agentsCtx = useAgentsOptional();
+  const shinyVariantMap = useShinyVariantMap();
 
   // Snapshot the starting partner so mid-animation context refreshes do not reset the cutscene.
   const initialSpec = useMemo(() => resolveAgentPokemonSpec(agent), [agent]);
   const initialFromId = agent.avatarPokemonId ?? initialSpec.id;
+  const effectiveShiny = useMemo(() => {
+    if (typeof isShiny === 'boolean') return isShiny;
+    if (previewOnly) return false;
+    return shinyVariantMap[getMegaVariantKey(agent.nodeId, agent.id)] === 'shiny';
+  }, [agent.id, agent.nodeId, isShiny, previewOnly, shinyVariantMap]);
 
   const [snapshot] = useState(() => ({
     agentId: agent.id,
@@ -313,6 +338,7 @@ function PokemonEvolutionModalInner({
     agentName: agent.name,
     fromPokemonId: initialFromId,
     fromName: getPokemonDisplayName(initialFromId),
+    isShiny: effectiveShiny,
   }));
 
   const resolvedInitialTarget = useMemo(() => {
@@ -325,10 +351,21 @@ function PokemonEvolutionModalInner({
     return null;
   }, [evolutions, initialTargetPokemonId]);
 
-  const [stage, setStage] = useState<EvolutionCutsceneStage>(
-    resolvedInitialTarget !== null ? 'stage1' : 'select',
+  // Auto-triggered popups never auto-commit on a timer: wait for explicit user confirmation first.
+  const requiresAutoConfirmation = autoTrigger && !previewOnly;
+  const initialStage: EvolutionCutsceneStage = requiresAutoConfirmation
+    ? evolutions.length > 1
+      ? 'select'
+      : 'confirm'
+    : resolvedInitialTarget !== null
+      ? 'stage1'
+      : 'select';
+
+  const [stage, setStage] = useState<EvolutionCutsceneStage>(initialStage);
+  const [activeRunTargetId, setActiveRunTargetId] = useState<number | null>(
+    requiresAutoConfirmation ? null : resolvedInitialTarget,
   );
-  const [activeRunTargetId, setActiveRunTargetId] = useState<number | null>(resolvedInitialTarget);
+  const [everstoneBusy, setEverstoneBusy] = useState(false);
   const [showingTargetSilhouette, setShowingTargetSilhouette] = useState(false);
   const [typedLength, setTypedLength] = useState(0);
   const [muted, setMuted] = useState<boolean>(() => readStoredMutePreference());
@@ -432,7 +469,7 @@ function PokemonEvolutionModalInner({
     dispatchEvolveRef.current = dispatchEvolveRequest;
   }, [dispatchEvolveRequest]);
 
-  // Run the full 4-stage cutscene timeline once per chosen target (never cancelled by stage transitions).
+  // Run the full 4-stage cutscene timeline once per explicitly chosen/confirmed target.
   // Under reduced motion, bypass the ~28Hz silhouette strobe, white flash, and typewriter completely.
   useEffect(() => {
     if (activeRunTargetId === null) return undefined;
@@ -440,22 +477,7 @@ function PokemonEvolutionModalInner({
     clearScheduledTimers();
     if (readEffectiveReducedMotion()) {
       const staticStage4Message = `恭喜！${snapshot.agentName} 的 ${snapshot.fromName} 进化成了 ${getPokemonDisplayName(activeRunTargetId)}！`;
-      if (autoTrigger && !previewOnly) {
-        // Auto-triggered evolution under reduced motion preserves the full 4.3s B-cancel window
-        // on a calm static Stage 1 frame with full text, then commits once on timeout (no strobe/white flash).
-        setShowingTargetSilhouette(false);
-        setStage('stage1');
-        setTypedLength(stage1Message.length);
-        scheduleTimeout(() => {
-          setShowingTargetSilhouette(true);
-          setStage('stage4');
-          setTypedLength(staticStage4Message.length);
-          void dispatchEvolveRef.current(activeRunTargetId);
-        }, EVOLUTION_STAGE_TIMINGS_MS.stage2End);
-        return clearScheduledTimers;
-      }
-
-      // Manual evolution / preview under reduced motion jumps straight to a calm static Stage 4 reveal.
+      // Confirmed evolution or preview under reduced motion jumps straight to a calm static Stage 4 reveal.
       setShowingTargetSilhouette(true);
       setStage('stage4');
       setTypedLength(staticStage4Message.length);
@@ -470,9 +492,8 @@ function PokemonEvolutionModalInner({
     setTypedLength(0);
     synthRef.current?.playStage1Cue();
 
-    // In manual mode, fire the backend evolution mutation immediately;
-    // in autoTrigger mode, hold off until Stage 3 flash so the user can cancel with B during Stage 1/2.
-    if (!autoTrigger) {
+    // User has explicitly initiated evolution (direct trigger or confirmation click); commit now.
+    if (!previewOnly) {
       void dispatchEvolveRef.current(activeRunTargetId);
     }
 
@@ -501,14 +522,11 @@ function PokemonEvolutionModalInner({
       tickSilhouette();
     }, EVOLUTION_STAGE_TIMINGS_MS.stage1End);
 
-    // Stage 3 (4.3s ~ 4.9s): full-stage flash white + pixel starburst explosion (autoTrigger commits here).
+    // Stage 3 (4.3s ~ 4.9s): full-stage flash white + pixel starburst explosion.
     scheduleTimeout(() => {
       setShowingTargetSilhouette(true);
       setStage('stage3');
       synthRef.current?.playStage3Flash();
-      if (autoTrigger) {
-        void dispatchEvolveRef.current(activeRunTargetId);
-      }
     }, EVOLUTION_STAGE_TIMINGS_MS.stage2End);
 
     // Stage 4 (4.9s+): glorious reveal + victory jingle + congratulatory dialog.
@@ -522,13 +540,11 @@ function PokemonEvolutionModalInner({
     return clearScheduledTimers;
   }, [
     activeRunTargetId,
-    autoTrigger,
     clearScheduledTimers,
     previewOnly,
     scheduleTimeout,
     snapshot.agentName,
     snapshot.fromName,
-    stage1Message.length,
   ]);
 
   // Typewriter progression for Stage 1 and Stage 4 RPG dialog text (instant full copy in reduced motion).
@@ -558,9 +574,6 @@ function PokemonEvolutionModalInner({
   const handleSkipAnimation = () => {
     if (stage !== 'stage1' && stage !== 'stage2' && stage !== 'stage3') return;
     clearScheduledTimers();
-    if (autoTrigger && !previewOnly && activeRunTargetId !== null) {
-      void dispatchEvolveRef.current(activeRunTargetId);
-    }
     setShowingTargetSilhouette(true);
     setStage('stage4');
     setTypedLength(stage4Message.length);
@@ -568,7 +581,7 @@ function PokemonEvolutionModalInner({
   };
 
   const canCancelAutoEvolution =
-    autoTrigger && !previewOnly && (stage === 'select' || stage === 'stage1' || stage === 'stage2');
+    autoTrigger && !previewOnly && (stage === 'confirm' || stage === 'select');
 
   const handleCancelEvolution = useCallback(() => {
     if (!canCancelAutoEvolution) return;
@@ -576,6 +589,34 @@ function PokemonEvolutionModalInner({
     onCancel?.();
     onClose();
   }, [canCancelAutoEvolution, clearScheduledTimers, onCancel, onClose]);
+
+  const canEquipEverstone =
+    canCancelAutoEvolution && Boolean(onToggleEverstone || agentsCtx?.toggleEverstone);
+
+  const handleEquipEverstone = useCallback(async () => {
+    if (!canEquipEverstone || everstoneBusy) return;
+    setEverstoneBusy(true);
+    try {
+      if (onToggleEverstone) {
+        await onToggleEverstone();
+      } else if (agentsCtx?.toggleEverstone) {
+        await agentsCtx.toggleEverstone(snapshot.agentId, true, snapshot.nodeId);
+      }
+      handleCancelEvolution();
+    } catch {
+      // Keep confirmation open if equipping Everstone failed so the user can retry or dismiss.
+    } finally {
+      setEverstoneBusy(false);
+    }
+  }, [
+    agentsCtx,
+    canEquipEverstone,
+    everstoneBusy,
+    handleCancelEvolution,
+    onToggleEverstone,
+    snapshot.agentId,
+    snapshot.nodeId,
+  ]);
 
   const handleToggleMute = () => {
     setMuted((prev) => {
@@ -585,16 +626,16 @@ function PokemonEvolutionModalInner({
     });
   };
 
-  // Handle Escape (close when safe) and authentic GBA B-button cancel during Stage 1/2 in autoTrigger mode.
+  // Handle Escape (close when safe) and authentic GBA B-button dismiss on the autoTrigger confirmation/select screens.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (stage === 'select' && canCancelAutoEvolution) {
+        if ((stage === 'confirm' || stage === 'select') && canCancelAutoEvolution) {
           event.stopPropagation();
           handleCancelEvolution();
           return;
         }
-        if (stage === 'select' || stage === 'stage4' || stage === 'error' || previewOnly) {
+        if (stage === 'confirm' || stage === 'select' || stage === 'stage4' || stage === 'error' || previewOnly) {
           event.stopPropagation();
           onClose();
         }
@@ -602,9 +643,7 @@ function PokemonEvolutionModalInner({
       }
 
       if (
-        autoTrigger
-        && !previewOnly
-        && (stage === 'stage1' || stage === 'stage2')
+        canCancelAutoEvolution
         && (event.key === 'b' || event.key === 'B')
         && !event.ctrlKey
         && !event.metaKey
@@ -618,7 +657,7 @@ function PokemonEvolutionModalInner({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [autoTrigger, canCancelAutoEvolution, handleCancelEvolution, onClose, previewOnly, stage]);
+  }, [canCancelAutoEvolution, handleCancelEvolution, onClose, previewOnly, stage]);
 
   const displayedSpriteId =
     stage === 'stage1'
@@ -639,6 +678,7 @@ function PokemonEvolutionModalInner({
   const isAnimating = stage === 'stage1' || stage === 'stage2' || stage === 'stage3';
 
   const reducedMotion = readEffectiveReducedMotion();
+  const singleConfirmEdge = evolutions[0] ?? null;
 
   const modalContent = (
     <div
@@ -649,7 +689,11 @@ function PokemonEvolutionModalInner({
       className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[2px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !isAnimating) {
-          onClose();
+          if (canCancelAutoEvolution) {
+            handleCancelEvolution();
+          } else {
+            onClose();
+          }
         }
       }}
     >
@@ -659,22 +703,34 @@ function PokemonEvolutionModalInner({
         role="dialog"
         aria-modal="true"
         aria-label={
-          stage === 'select'
-            ? `选择「${snapshot.agentName}」的进化路线`
-            : `宝可梦进化演出：${snapshot.agentName}`
+          stage === 'confirm'
+            ? `确认「${snapshot.agentName}」进化`
+            : stage === 'select'
+              ? `选择「${snapshot.agentName}」的进化路线`
+              : `宝可梦进化演出：${snapshot.agentName}`
         }
         data-testid="pokemon-evolution-modal"
         data-evolution-stage={stage}
         data-preview-only={previewOnly ? 'true' : 'false'}
         data-auto-trigger={autoTrigger ? 'true' : 'false'}
+        data-shiny={snapshot.isShiny ? 'true' : 'false'}
         className="friday-gba-modal friday-gba-step-enter w-full max-w-[460px] overflow-hidden bg-[var(--surface-card)] text-foreground"
       >
         {/* GBA Top Cartridge Header (light-adaptive shell + standard foreground title) */}
         <div className="flex items-center justify-between gap-2 border-b border-[var(--surface-divider)] bg-[var(--surface-sidebar)] px-4 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-xs font-semibold text-foreground">
-              {stage === 'select' ? '进化分支' : '伙伴进化'}
+              {stage === 'confirm' ? '伙伴进化提醒' : stage === 'select' ? '进化分支' : '伙伴进化'}
             </span>
+            {snapshot.isShiny && (
+              <span
+                data-testid="pokemon-evolution-shiny-badge"
+                className="inline-flex items-center gap-0.5 rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>异色</span>
+              </span>
+            )}
             {previewOnly && (
               <span
                 data-testid="pokemon-evolution-preview-badge"
@@ -686,7 +742,7 @@ function PokemonEvolutionModalInner({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {stage !== 'select' && (
+            {stage !== 'confirm' && stage !== 'select' && (
               <button
                 type="button"
                 data-testid="pokemon-evolution-mute-btn"
@@ -716,7 +772,7 @@ function PokemonEvolutionModalInner({
                 type="button"
                 data-testid="pokemon-evolution-close-btn"
                 aria-label="关闭进化窗口"
-                onClick={stage === 'select' && canCancelAutoEvolution ? handleCancelEvolution : onClose}
+                onClick={canCancelAutoEvolution ? handleCancelEvolution : onClose}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-sm bg-[var(--surface-active)] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelCloseIcon className="h-3.5 w-3.5" />
@@ -725,12 +781,99 @@ function PokemonEvolutionModalInner({
           </div>
         </div>
 
-        {/* Branch Selector Screen (multi-branch evolutions like Eevee) */}
-        {stage === 'select' ? (
+        {/* Explicit Confirmation Screen for autoTrigger single-branch evolutions (never auto-commits on timeout) */}
+        {stage === 'confirm' && singleConfirmEdge ? (
+          <div data-testid="pokemon-evolution-confirm-screen" className="space-y-4 bg-[var(--surface-card)] p-4">
+            <div className="flex items-center justify-center gap-4 rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-4">
+              <div className="flex flex-col items-center gap-1 text-center">
+                <img
+                  data-testid="pokemon-evolution-confirm-from-sprite"
+                  src={resolveEvolutionSpriteSrc(snapshot.fromPokemonId, snapshot.isShiny)}
+                  alt={snapshot.fromName}
+                  className="h-16 w-16 object-contain [image-rendering:pixelated]"
+                  style={{ imageRendering: 'pixelated' }}
+                />
+                <span className="text-xs font-semibold text-foreground">{snapshot.fromName}</span>
+                <span className="font-pixel text-[10px] text-muted-foreground">
+                  NO.{String(snapshot.fromPokemonId).padStart(4, '0')}
+                </span>
+              </div>
+
+              <div className="flex flex-col items-center gap-1 text-muted-foreground">
+                <ArrowRight className="h-5 w-5 text-[var(--gba-gold-text)]" />
+                <span className="rounded-sm border border-[#E8D5A8] bg-[#FFF4D8] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gba-gold-text)] dark:border-[var(--surface-hairline)] dark:bg-[var(--gba-warm)]">
+                  LV.{singleConfirmEdge.minLevel}
+                </span>
+              </div>
+
+              <div className="flex flex-col items-center gap-1 text-center">
+                <img
+                  data-testid="pokemon-evolution-confirm-to-sprite"
+                  src={resolveEvolutionSpriteSrc(singleConfirmEdge.to, snapshot.isShiny)}
+                  alt={getPokemonDisplayName(singleConfirmEdge.to)}
+                  className="h-16 w-16 object-contain [image-rendering:pixelated]"
+                  style={{ imageRendering: 'pixelated' }}
+                />
+                <span className="text-xs font-semibold text-primary">
+                  {getPokemonDisplayName(singleConfirmEdge.to)}
+                </span>
+                <span className="font-pixel text-[10px] text-muted-foreground">
+                  NO.{String(singleConfirmEdge.to).padStart(4, '0')}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-1 text-center">
+              <p className="text-sm font-semibold text-foreground">
+                什么！？ {snapshot.agentName} 的 {snapshot.fromName} 准备进化成 {getPokemonDisplayName(singleConfirmEdge.to)}！
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                确认后将播放进化演出并永久进入新形态；未确认前不会自动进化。
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {canEquipEverstone ? (
+                <button
+                  type="button"
+                  data-testid="pokemon-evolution-everstone-btn"
+                  disabled={everstoneBusy}
+                  onClick={() => void handleEquipEverstone()}
+                  className="inline-flex h-8 items-center gap-1 rounded-sm px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  <span>{everstoneBusy ? '佩戴中…' : '佩戴不变之石'}</span>
+                </button>
+              ) : (
+                <span />
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="pokemon-evolution-cancel-btn"
+                  onClick={handleCancelEvolution}
+                  className="friday-gba-btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
+                >
+                  暂不进化 (B)
+                </button>
+                <button
+                  type="button"
+                  data-testid="pokemon-evolution-start-btn"
+                  onClick={() => handleSelectBranch(singleConfirmEdge)}
+                  className="friday-gba-btn-primary inline-flex h-8 items-center gap-1 px-3.5 text-xs font-semibold"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>立即进化</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : stage === 'select' ? (
           <div data-testid="pokemon-evolution-branch-selector" className="space-y-3.5 bg-[var(--surface-card)] p-4">
             <div className="flex items-center gap-3 rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-3.5 py-2.5">
               <img
-                src={`/avatars/pokemon/${snapshot.fromPokemonId}.png`}
+                src={resolveEvolutionSpriteSrc(snapshot.fromPokemonId, snapshot.isShiny)}
                 alt={snapshot.fromName}
                 className="h-14 w-14 shrink-0 object-contain [image-rendering:pixelated]"
                 style={{ imageRendering: 'pixelated' }}
@@ -777,7 +920,7 @@ function PokemonEvolutionModalInner({
                       className="pointer-events-none absolute bottom-1 right-1 h-1 w-1 bg-[var(--gba-gold-fill)] opacity-0 transition-opacity group-focus-visible:opacity-100 group-hover:opacity-100"
                     />
                     <img
-                      src={`/avatars/pokemon/${edge.to}.png`}
+                      src={resolveEvolutionSpriteSrc(edge.to, snapshot.isShiny)}
                       alt={targetName}
                       className="h-16 w-16 object-contain transition-transform group-hover:scale-110 [image-rendering:pixelated]"
                       style={{ imageRendering: 'pixelated' }}
@@ -799,7 +942,21 @@ function PokemonEvolutionModalInner({
             </div>
 
             {canCancelAutoEvolution && (
-              <div className="flex justify-end pt-1">
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {canEquipEverstone ? (
+                  <button
+                    type="button"
+                    data-testid="pokemon-evolution-everstone-btn"
+                    disabled={everstoneBusy}
+                    onClick={() => void handleEquipEverstone()}
+                    className="inline-flex h-7 items-center gap-1 rounded-sm px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
+                  >
+                    <Shield className="h-3 w-3" />
+                    <span>{everstoneBusy ? '佩戴中…' : '佩戴不变之石'}</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
                 <button
                   type="button"
                   data-testid="pokemon-evolution-cancel-btn"
@@ -814,7 +971,7 @@ function PokemonEvolutionModalInner({
         ) : stage === 'error' ? (
           <div data-testid="pokemon-evolution-error" className="space-y-4 bg-[var(--surface-card)] p-5 text-center">
             <img
-              src={`/avatars/pokemon/${snapshot.fromPokemonId}.png`}
+              src={resolveEvolutionSpriteSrc(snapshot.fromPokemonId, snapshot.isShiny)}
               alt={snapshot.fromName}
               className="mx-auto h-20 w-20 object-contain opacity-85 [image-rendering:pixelated]"
               style={{ imageRendering: 'pixelated' }}
@@ -964,7 +1121,8 @@ function PokemonEvolutionModalInner({
               <img
                 data-testid="pokemon-evolution-sprite"
                 data-pokemon-id={displayedSpriteId}
-                src={`/avatars/pokemon/${displayedSpriteId}.png`}
+                data-shiny={snapshot.isShiny ? 'true' : 'false'}
+                src={resolveEvolutionSpriteSrc(displayedSpriteId, snapshot.isShiny)}
                 alt={getPokemonDisplayName(displayedSpriteId)}
                 className="relative z-10 h-32 w-32 select-none object-contain [image-rendering:pixelated]"
                 style={{
@@ -1030,20 +1188,6 @@ function PokemonEvolutionModalInner({
               )}
             </div>
 
-            {/* Authentic Handheld B-Button Cancel Footer during Stage 1 & Stage 2 in autoTrigger mode */}
-            {autoTrigger && !previewOnly && (stage === 'stage1' || stage === 'stage2') && (
-              <div className="mt-3 flex items-center justify-end">
-                <button
-                  type="button"
-                  data-testid="pokemon-evolution-cancel-btn"
-                  onClick={handleCancelEvolution}
-                  className="friday-gba-btn-secondary inline-flex h-7 items-center px-2.5 text-[11px] font-medium transition-colors hover:text-destructive"
-                >
-                  暂不进化 (B)
-                </button>
-              </div>
-            )}
-
             {/* Stage 4 Action Footer */}
             {stage === 'stage4' && (
               <div className="mt-3 flex items-center justify-end">
@@ -1077,8 +1221,10 @@ export default function PokemonEvolutionModal(props: PokemonEvolutionModalProps)
       evolutions={props.evolutions}
       previewOnly={props.previewOnly}
       autoTrigger={props.autoTrigger}
+      isShiny={props.isShiny}
       initialTargetPokemonId={props.initialTargetPokemonId}
       onConfirmEvolve={props.onConfirmEvolve}
+      onToggleEverstone={props.onToggleEverstone}
       onCancel={props.onCancel}
       onClose={props.onClose}
       onEvolved={props.onEvolved}

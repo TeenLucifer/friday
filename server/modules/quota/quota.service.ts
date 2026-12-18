@@ -6,6 +6,7 @@ import {
   type NodesService,
   type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
+import { clearAvailableProvidersCache } from '@/modules/providers/index.js';
 import {
   collectAgyQuota,
   collectClaudeQuota,
@@ -382,6 +383,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     providerEpochs[provider] += 1;
     lastKnownLocalItems.delete(provider);
     cache.clear();
+    clearAvailableProvidersCache();
     return providerEpochs[provider];
   }
 

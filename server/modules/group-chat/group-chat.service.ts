@@ -150,6 +150,52 @@ export type {
 };
 
 const ACTIVE_PROJECT_TASK_STATUSES = new Set(['todo', 'in_progress', 'in_review']);
+const DEFAULT_RECENT_CONTENT_DEDUP_WINDOW_MS = 12_000;
+const RECENT_CONTENT_DEDUP_MAX_ENTRIES = 256;
+
+function buildContentDedupFingerprint(params: {
+  channelId: string;
+  senderActorKey: string;
+  content: string;
+  mentions: ReadonlyArray<string>;
+  attachments: ReadonlyArray<GroupArtifactInput>;
+  defaultNodeId: string;
+}): string {
+  const sortedMentions = [...params.mentions].sort();
+  const sortedAttachments = params.attachments
+    .map((item) => {
+      if (typeof item === 'string') {
+        return JSON.stringify({ path: item.trim(), nodeId: params.defaultNodeId, name: '' });
+      }
+      return JSON.stringify({
+        path: item.path.trim(),
+        nodeId: item.nodeId?.trim() || params.defaultNodeId,
+        name: item.name?.trim() || '',
+      });
+    })
+    .sort();
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        channelId: params.channelId,
+        senderActorKey: params.senderActorKey,
+        content: params.content,
+        mentions: sortedMentions,
+        attachments: sortedAttachments,
+      }),
+    )
+    .digest('hex');
+}
+
+function buildScopedClientMsgUid(channelId: string, senderActorKey: string, clientMsgId: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${channelId}\0${senderActorKey}\0${clientMsgId}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `cmsg:${digest}`;
+}
 
 function normalizeValidPokemonId(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1025
@@ -213,6 +259,8 @@ export type SendGroupMessageInput = DmTargetInput & {
   mentions?: string[];
   needsUserAttention?: boolean;
   msgUid?: string;
+  /** Optional caller-supplied idempotency key (scoped per channel + sender). */
+  clientMsgId?: string;
   /** Authoritative caller actor key (`user:global` or `agent:<peerId>:<agentId>`) for v3.1.0 ACL & DM routing. */
   callerActorKey?: string;
 };
@@ -258,6 +306,18 @@ export type PostSystemFallbackInput = {
   content: string;
   mentions?: string[];
   needsUserAttention?: boolean;
+};
+
+export type EmitMemberErrorNotificationInput = {
+  channelId?: string;
+  taskId?: string | null;
+  taskTitle?: string | null;
+  agentId?: string | null;
+  sessionId?: string | null;
+  provider?: string | null;
+  senderName?: string | null;
+  title: string;
+  body: string;
 };
 
 export type ReadGroupMessagesInput = {
@@ -344,6 +404,10 @@ export type GroupChatServiceDependencies = {
   listTaskPtySnapshots?: typeof listManagedPtySnapshotsForTask;
   listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
   remoteMembersQuerier?: RemoteMembersQuerier | null;
+  /** Short-window content fingerprint dedup window in ms (default 12_000; 0 disables). */
+  recentContentDedupWindowMs?: number;
+  /** Clock provider for deterministic testing (default Date.now). */
+  now?: () => number;
 };
 
 type AgentDisplayMeta = {
@@ -387,6 +451,26 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const getUserDisplayName = dependencies.getUserDisplayName ?? readUserDisplayNameFromPreferences;
   const listTaskPtySnapshots = dependencies.listTaskPtySnapshots ?? listManagedPtySnapshotsForTask;
   const listAllPtySnapshots = dependencies.listAllPtySnapshots ?? listAllManagedPtySnapshots;
+  const now = dependencies.now ?? Date.now;
+  const recentContentDedupWindowMs = Math.max(
+    0,
+    dependencies.recentContentDedupWindowMs ?? DEFAULT_RECENT_CONTENT_DEDUP_WINDOW_MS,
+  );
+  const recentSentByFingerprint = new Map<string, { msgUid: string; expiresAt: number }>();
+  const inFlightContentSends = new Map<string, Promise<GroupMessageRecord | null>>();
+
+  const pruneExpiredContentDedupEntries = (nowMs: number): void => {
+    for (const [key, entry] of recentSentByFingerprint.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        recentSentByFingerprint.delete(key);
+      }
+    }
+    while (recentSentByFingerprint.size >= RECENT_CONTENT_DEDUP_MAX_ENTRIES) {
+      const oldestKey = recentSentByFingerprint.keys().next().value;
+      if (oldestKey === undefined) break;
+      recentSentByFingerprint.delete(oldestKey);
+    }
+  };
 
   const isSelfNodeId = (candidate?: string | null): boolean => {
     const trimmed = candidate?.trim() || '';
@@ -1095,6 +1179,79 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     if (target === 'browser') {
       broadcastWsFrame({
         type: 'group_chat.notification',
+        notification: event,
+        totalUnreadCount: getUserUnreadCount(),
+      });
+    } else {
+      for (const listener of [...desktopNotificationListeners]) {
+        try {
+          listener(event);
+        } catch {
+          // Non-fatal SSE listener error.
+        }
+      }
+    }
+    return event;
+  };
+
+  /**
+   * Emits a lightweight ephemeral `member_error` toast/desktop notification without persisting
+   * a chat message or creating a new member error state machine (e.g. wakeup early-exit / turn error).
+   */
+  const emitMemberErrorNotification = (
+    input: EmitMemberErrorNotificationInput,
+  ): GroupNotificationEvent => {
+    const channelId = input.channelId?.trim() || MAIN_GROUP_CHANNEL_ID;
+    const channel = repository.getChannelById(channelId);
+    const channelTitle = channel?.title?.trim() || null;
+    const selfId = getNodeId();
+    const selfName = getNodeName();
+    const cleanAgentId = input.agentId?.trim() || null;
+    const cleanTaskId = input.taskId?.trim() || null;
+    const cleanSessionId = input.sessionId?.trim() || null;
+    const lookup = buildAgentMetaIndex();
+    const senderMeta = resolveAgentMeta(lookup, selfId, cleanAgentId ?? cleanTaskId, cleanSessionId);
+    const isOwnerSender = Boolean(
+      cleanTaskId === OWNER_TASK_ID
+      || isCoordinatorAgentId(cleanAgentId, { isCoordinator: senderMeta?.isCoordinator }),
+    );
+    const senderType: GroupMessageSenderType = isOwnerSender ? 'owner' : 'member';
+    const senderName =
+      input.senderName?.trim()
+      || senderMeta?.name
+      || input.taskTitle?.trim()
+      || (isOwnerSender ? OWNER_DISPLAY_NAME : cleanTaskId || cleanAgentId || 'Agent');
+    const senderAvatarPokemonId =
+      senderMeta?.avatarPokemonId
+      ?? (isOwnerSender ? OWNER_DEFAULT_AVATAR_POKEMON_ID : null);
+    const target: 'browser' | 'desktop' = hasVisibleWebSocketClient() ? 'browser' : 'desktop';
+    const event: GroupNotificationEvent = {
+      id: `notif-wakeup-err-${crypto.randomUUID()}`,
+      msgUid: '',
+      sortKey: '',
+      channelId,
+      channelTitle,
+      title: input.title.trim(),
+      body: input.body.trim(),
+      reason: 'member_error',
+      target,
+      taskId: cleanTaskId,
+      taskTitle: input.taskTitle?.trim() || null,
+      agentId: cleanAgentId ?? senderMeta?.id ?? null,
+      sessionId: cleanSessionId,
+      provider: input.provider?.trim() || null,
+      nodeId: selfId,
+      nodeName: selfName,
+      senderType,
+      senderName,
+      senderAvatarPokemonId,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (target === 'browser') {
+      broadcastWsFrame({
+        type: 'group_chat.notification',
+        channelId,
         notification: event,
         totalUnreadCount: getUserUnreadCount(),
       });
@@ -2365,37 +2522,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       ...(input.artifacts ?? []),
       ...(input.attachments ?? []),
     ];
-    let resolvedAttachments: GroupMessageAttachment[] = [];
-    let artifactPaths: string[] = [];
-    if (rawArtifactInputs.length > 0) {
-      const resolved = await resolveGroupMessageAttachments({
-        items: rawArtifactInputs,
-        defaultNodeId: senderNodeId,
-        workbenchRoot,
-        homeDir,
-        assetsDir,
-        getRemoteNodeById: dependencies.getRemoteNodeById,
-      });
-      artifactPaths = resolved.legacyArtifacts;
-      resolvedAttachments = resolved.attachments.map((att) => {
-        if (att.kind !== 'image') return att;
-        const localFile = path.join(assetsDir, att.filename);
-        const blob = syncService?.blobStore.registerLocalFile(localFile);
-        if (blob) {
-          return {
-            ...att,
-            sha256: blob.sha256,
-            mimeType: blob.mimeType,
-            blobUrl: `/api/sync/blobs/${blob.sha256}`,
-          };
-        }
-        return att;
-      });
-    }
 
-    const msgUid = input.msgUid?.trim() || crypto.randomUUID();
-    const existingMsg = repository.getMessageByUid(msgUid);
-    if (existingMsg) {
+    const buildDeduplicatedResponse = (existingMsg: GroupMessageRecord) => {
       const hydrated = hydrateMessage(existingMsg, lookup);
       const isAgentCaller = Boolean(explicitCallerActorKey && explicitCallerActorKey !== USER_GLOBAL_ID);
       const readerForCaller = isAgentCaller ? explicitCallerActorKey : USER_GLOBAL_ID;
@@ -2415,19 +2543,150 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         notification: null,
         skippedOfflineMentions,
       };
+    };
+
+    const senderActorKeyForDedup =
+      effectiveWriteActorKey
+      || (isSystemSender ? `system:${senderNodeId}:${input.taskId?.trim() || ''}` : USER_GLOBAL_ID);
+    const explicitMsgUid = input.msgUid?.trim() || '';
+    const explicitClientMsgId = input.clientMsgId?.trim() || '';
+    const scopedClientMsgUid = explicitClientMsgId
+      ? buildScopedClientMsgUid(channelId, senderActorKeyForDedup, explicitClientMsgId)
+      : '';
+    const hasExplicitDedupKey = Boolean(explicitMsgUid || scopedClientMsgUid);
+    const msgUid = explicitMsgUid || scopedClientMsgUid || crypto.randomUUID();
+
+    if (hasExplicitDedupKey) {
+      const existingByUid = repository.getMessageByUid(msgUid);
+      if (existingByUid && existingByUid.channelId === channelId) {
+        return buildDeduplicatedResponse(existingByUid);
+      }
     }
 
-    const createdAt = new Date().toISOString();
+    const contentFingerprint = recentContentDedupWindowMs > 0
+      ? buildContentDedupFingerprint({
+          channelId,
+          senderActorKey: senderActorKeyForDedup,
+          content,
+          mentions: normalizedMentions,
+          attachments: rawArtifactInputs,
+          defaultNodeId: senderNodeId,
+        })
+      : '';
+
+    if (!hasExplicitDedupKey && contentFingerprint) {
+      const nowMs = now();
+      const recentEntry = recentSentByFingerprint.get(contentFingerprint);
+      if (recentEntry) {
+        if (recentEntry.expiresAt > nowMs) {
+          const existingRecent = repository.getMessageByUid(recentEntry.msgUid);
+          if (existingRecent && existingRecent.channelId === channelId) {
+            return buildDeduplicatedResponse(existingRecent);
+          }
+        }
+        recentSentByFingerprint.delete(contentFingerprint);
+      }
+      const inFlight = inFlightContentSends.get(contentFingerprint);
+      if (inFlight) {
+        const resolvedInFlight = await inFlight;
+        if (resolvedInFlight && resolvedInFlight.channelId === channelId) {
+          return buildDeduplicatedResponse(resolvedInFlight);
+        }
+      }
+    }
+
+    const inFlightDeferred: { resolve?: (record: GroupMessageRecord | null) => void } = {};
+    if (!hasExplicitDedupKey && contentFingerprint && rawArtifactInputs.length > 0) {
+      const inFlightPromise = new Promise<GroupMessageRecord | null>((resolve) => {
+        inFlightDeferred.resolve = resolve;
+      });
+      inFlightContentSends.set(contentFingerprint, inFlightPromise);
+    }
+
+    let resolvedAttachments: GroupMessageAttachment[] = [];
+    let artifactPaths: string[] = [];
     let syncOp: SyncOpRecord | undefined;
     let stored: GroupMessageRecord;
+    try {
+      if (rawArtifactInputs.length > 0) {
+        const resolved = await resolveGroupMessageAttachments({
+          items: rawArtifactInputs,
+          defaultNodeId: senderNodeId,
+          workbenchRoot,
+          homeDir,
+          assetsDir,
+          getRemoteNodeById: dependencies.getRemoteNodeById,
+        });
+        artifactPaths = resolved.legacyArtifacts;
+        resolvedAttachments = resolved.attachments.map((att) => {
+          if (att.kind !== 'image') return att;
+          const localFile = path.join(assetsDir, att.filename);
+          const blob = syncService?.blobStore.registerLocalFile(localFile);
+          if (blob) {
+            return {
+              ...att,
+              sha256: blob.sha256,
+              mimeType: blob.mimeType,
+              blobUrl: `/api/sync/blobs/${blob.sha256}`,
+            };
+          }
+          return att;
+        });
+      }
 
-    if (syncService) {
-      const emitted = syncService.emitLocalOp({
-        domain: 'message',
-        entityKey: msgUid,
-        opType: 'append',
-        payload: {
+      const existingMsg = repository.getMessageByUid(msgUid);
+      if (existingMsg && existingMsg.channelId === channelId) {
+        inFlightDeferred.resolve?.(existingMsg);
+        return buildDeduplicatedResponse(existingMsg);
+      }
+
+      const createdAt = new Date().toISOString();
+
+      if (syncService) {
+        const emitted = syncService.emitLocalOp({
+          domain: 'message',
+          entityKey: msgUid,
+          opType: 'append',
+          payload: {
+            msgUid,
+            channelId,
+            senderType,
+            senderName,
+            nodeId: senderNodeId,
+            nodeName: senderNodeName,
+            taskId: input.taskId?.trim() || null,
+            taskTitle: input.taskTitle?.trim() || null,
+            agentId: input.agentId?.trim() || senderMeta?.id || null,
+            sessionId: input.sessionId?.trim() || null,
+            provider: input.provider?.trim() || null,
+            avatarPokemonId,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content,
+            artifacts: artifactPaths,
+            attachments: resolvedAttachments,
+            mentions: normalizedMentions,
+            needsUserAttention: Boolean(input.needsUserAttention),
+            createdAt,
+            channel: {
+              id: channel.id,
+              kind: channel.kind,
+              title: channel.title,
+              avatar: channel.avatar ?? null,
+              projectNodeId: channel.projectNodeId ?? null,
+              projectId: channel.projectId ?? null,
+              projectStatus: channel.projectStatus ?? null,
+              participants: channel.participants,
+            },
+          },
+        });
+        syncOp = emitted.op;
+        stored = repository.getMessageByUid(msgUid)!;
+      } else {
+        const inserted = repository.insertMessage({
           msgUid,
+          sortKey: buildLegacyMessageSortKey(createdAt, msgUid),
           channelId,
           senderType,
           senderName,
@@ -2440,52 +2699,34 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           provider: input.provider?.trim() || null,
           avatarPokemonId,
           kind: 'chat',
-          background: null,
-          conclusion: null,
           content,
           artifacts: artifactPaths,
           attachments: resolvedAttachments,
           mentions: normalizedMentions,
           needsUserAttention: Boolean(input.needsUserAttention),
           createdAt,
-          channel: {
-            id: channel.id,
-            kind: channel.kind,
-            title: channel.title,
-            avatar: channel.avatar ?? null,
-            projectNodeId: channel.projectNodeId ?? null,
-            projectId: channel.projectId ?? null,
-            projectStatus: channel.projectStatus ?? null,
-            participants: channel.participants,
-          },
-        },
-      });
-      syncOp = emitted.op;
-      stored = repository.getMessageByUid(msgUid)!;
-    } else {
-      const inserted = repository.insertMessage({
-        msgUid,
-        sortKey: buildLegacyMessageSortKey(createdAt, msgUid),
-        channelId,
-        senderType,
-        senderName,
-        nodeId: senderNodeId,
-        nodeName: senderNodeName,
-        taskId: input.taskId?.trim() || null,
-        taskTitle: input.taskTitle?.trim() || null,
-        agentId: input.agentId?.trim() || senderMeta?.id || null,
-        sessionId: input.sessionId?.trim() || null,
-        provider: input.provider?.trim() || null,
-        avatarPokemonId,
-        kind: 'chat',
-        content,
-        artifacts: artifactPaths,
-        attachments: resolvedAttachments,
-        mentions: normalizedMentions,
-        needsUserAttention: Boolean(input.needsUserAttention),
-        createdAt,
-      });
-      stored = inserted.message;
+        });
+        stored = inserted.message;
+      }
+
+      if (contentFingerprint) {
+        const recordedAt = now();
+        if (recentSentByFingerprint.size >= RECENT_CONTENT_DEDUP_MAX_ENTRIES) {
+          pruneExpiredContentDedupEntries(recordedAt);
+        }
+        recentSentByFingerprint.set(contentFingerprint, {
+          msgUid: stored.msgUid,
+          expiresAt: recordedAt + recentContentDedupWindowMs,
+        });
+      }
+      inFlightDeferred.resolve?.(stored);
+    } catch (error) {
+      inFlightDeferred.resolve?.(null);
+      throw error;
+    } finally {
+      if (inFlightDeferred.resolve) {
+        inFlightContentSends.delete(contentFingerprint);
+      }
     }
 
     // Advance sender's own read cursor when sending a message (boss or authenticated agent).
@@ -2920,6 +3161,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     deleteMessage,
     markRead,
     postSystemFallback,
+    emitMemberErrorNotification,
     getUserUnreadCount,
     collectLocalMembersSnapshot: (opts?: { includeDone?: boolean }) => membersService.listLocalMembers(opts),
     listMembers: (opts?: ListGroupMembersOptions) => membersService.listMembers(opts),

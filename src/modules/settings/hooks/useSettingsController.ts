@@ -1,17 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import {
-  readCodeEditorSettings,
-  writeCodeEditorSettings,
-} from '@/shared/codeEditorSettings';
-import {
   readUserPreference,
   writeUserPreferences,
 } from '@/shared/userSettings';
-import type {
-  CodeEditorSettingsState,
-  SettingsMainTab,
-} from '@/shared/types';
+import type { SettingsMainTab } from '@/shared/types';
 
 type UseSettingsControllerArgs = {
   isOpen: boolean;
@@ -37,33 +30,18 @@ function readSkipPermissions(): boolean {
   return Boolean(stored.skipPermissions);
 }
 
-/** Used by Settings to manage active tab, editor preferences and Claude CLI permission mode. */
+/** Used by Settings to manage active tab and Claude CLI permission mode. */
 export function useSettingsController({ isOpen, initialTab }: UseSettingsControllerArgs) {
   // Tracks which section is shown inside the settings dialog.
   const [activeTab, setActiveTab] = useState<SettingsTabId>(() => normalizeMainTab(initialTab));
-  // Tracks live editor preferences synced to localStorage and the active editor instances.
-  const [codeEditorSettings, setCodeEditorSettings] = useState<CodeEditorSettingsState>(() => readCodeEditorSettings());
   // Tracks whether new Claude CLI terminals launch with --dangerously-skip-permissions.
   const [claudeSkipPermissions, setClaudeSkipPermissionsState] = useState<boolean>(readSkipPermissions);
 
   useEffect(() => {
     if (!isOpen) return;
     setActiveTab(normalizeMainTab(initialTab));
-    setCodeEditorSettings(readCodeEditorSettings());
     setClaudeSkipPermissionsState(readSkipPermissions());
   }, [isOpen, initialTab]);
-
-  const updateCodeEditorSetting = useCallback(
-    <K extends keyof CodeEditorSettingsState>(key: K, value: CodeEditorSettingsState[K]) => {
-      const next: CodeEditorSettingsState = {
-        ...readCodeEditorSettings(),
-        [key]: value,
-      };
-      writeCodeEditorSettings(next);
-      setCodeEditorSettings(next);
-    },
-    [],
-  );
 
   const setClaudeSkipPermissions = useCallback((value: boolean) => {
     setClaudeSkipPermissionsState(value);
@@ -80,8 +58,6 @@ export function useSettingsController({ isOpen, initialTab }: UseSettingsControl
   return {
     activeTab,
     setActiveTab,
-    codeEditorSettings,
-    updateCodeEditorSetting,
     claudeSkipPermissions,
     setClaudeSkipPermissions,
   };
