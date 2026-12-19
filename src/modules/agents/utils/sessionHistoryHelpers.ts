@@ -4,9 +4,10 @@ import {
   type AgentSessionHistoryEntry,
   type SupportedAgentProvider,
 } from '@/modules/agents/types';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { clearAvailableProvidersCache } from '@/shared/providerProbesStore';
 import { normalizePeerId } from '@/shared/nodeRouting';
-import type { FridaySelectOption } from '@/shared/ui';
+import { getProviderDisplayLabel, type FridaySelectOption } from '@/shared/ui';
 
 /** Error state blocking silent new-session fallback when history lookup fails or a selected cached session disappears mid-flow. */
 export type HistoryErrorState = {
@@ -38,7 +39,7 @@ const sessionHistoryCacheByAgentProvider = new Map<string, CachedSessionHistory>
 export function getHistoryCacheKey(
   nodeId: string,
   agentId: string,
-  targetProvider: SupportedAgentProvider,
+  targetProvider: SupportedAgentProvider | '__all__',
 ): string {
   return `${nodeId}:${agentId}:${targetProvider}`;
 }
@@ -83,6 +84,9 @@ export function getSwitchErrorMessage(err: unknown): string {
     }
     if (err.code === 'SAME_PROVIDER') {
       return '目标引擎与当前引擎一致，无需切换';
+    }
+    if (err.code === 'SAME_SESSION') {
+      return err.message || '目标历史会话与当前会话一致，无需切换';
     }
     if (err.code === 'INVALID_RESUME_HISTORY_ID') {
       return err.message || '无效的历史会话记录，请重新选择';
@@ -174,6 +178,89 @@ export function filterResumableEntries(
     result.push(entry);
   }
   return result;
+}
+
+/**
+ * Normalizes all-engine (or single-engine) history entries for the interactive history panel:
+ * preserves both resumable (`canResume === true`) and non-resumable (`canResume === false`)
+ * items for `(node, agent)`, deduplicated by history ID and `(provider, sessionId)`, while
+ * excluding the currently active `(currentProvider, currentSessionId)` which is shown separately.
+ */
+export function filterPanelHistoryEntries(
+  entries: readonly AgentSessionHistoryEntry[],
+  options: {
+    agentId: string;
+    targetNode: string;
+    selfPeerId?: string;
+    currentProvider?: string | null;
+    currentSessionId?: string | null;
+    providerFilter?: SupportedAgentProvider | null;
+  },
+): AgentSessionHistoryEntry[] {
+  const {
+    agentId,
+    targetNode,
+    selfPeerId,
+    currentProvider,
+    currentSessionId,
+    providerFilter = null,
+  } = options;
+  const normCurrentProvider = (currentProvider ?? '').trim().toLowerCase();
+  const normCurrentSession = (currentSessionId ?? '').trim().toLowerCase();
+  const result: AgentSessionHistoryEntry[] = [];
+  const seenIds = new Set<string>();
+  const seenProviderSessions = new Set<string>();
+
+  for (const entry of entries) {
+    const entryProvider = entry.provider.trim().toLowerCase();
+    if (providerFilter && entryProvider !== providerFilter) continue;
+    if (entry.agentId && entry.agentId !== agentId) continue;
+    if (entry.nodeId && normalizePeerId(entry.nodeId, selfPeerId) !== targetNode) continue;
+    const cleanId = entry.id.trim();
+    if (!cleanId || seenIds.has(cleanId)) continue;
+    const cleanSessionId = entry.sessionId?.trim() || '';
+    const normSession = cleanSessionId.toLowerCase();
+    if (normCurrentSession && normSession === normCurrentSession && entryProvider === normCurrentProvider) {
+      continue;
+    }
+    if (normSession) {
+      const pairKey = `${entryProvider}:${normSession}`;
+      if (seenProviderSessions.has(pairKey)) continue;
+      seenProviderSessions.add(pairKey);
+    }
+    seenIds.add(cleanId);
+    result.push(entry);
+  }
+  return result;
+}
+
+export function formatHistoryPreviewTitle(entry: Pick<AgentSessionHistoryEntry, 'preview'>): string {
+  return sanitizeHistoryPreviewText(entry.preview) || '未命名会话';
+}
+
+export function formatHistoryShortTime(iso: string): string {
+  return formatHistoryDateParts(iso).base;
+}
+
+export function matchesHistoryEntrySearch(
+  entry: Pick<AgentSessionHistoryEntry, 'id' | 'provider' | 'sessionId' | 'preview' | 'unavailableReason'>,
+  rawQuery: string,
+): boolean {
+  const q = rawQuery.trim();
+  if (!q) return true;
+  const shortId = shortSessionCode(entry.sessionId, entry.id);
+  return matchesAnyFuzzyField(
+    [
+      entry.preview,
+      entry.sessionId,
+      shortId,
+      entry.id,
+      entry.provider,
+      getProviderDisplayLabel(entry.provider),
+      entry.unavailableReason,
+    ],
+    q,
+  );
 }
 
 function sanitizeHistoryPreviewText(raw: string | null | undefined): string {

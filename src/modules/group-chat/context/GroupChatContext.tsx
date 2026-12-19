@@ -112,6 +112,7 @@ const SYNC_DELTA_REFRESH_DEBOUNCE_MS = 180;
 const OPEN_CHAT_MEMBER_POLL_INTERVAL_MS = 10_000;
 const MIN_MEMBER_POLL_COOLDOWN_MS = 3_000;
 const EMPTY_MESSAGES: GroupMessage[] = [];
+const EMPTY_PENDING_OUTGOING: PendingOutgoingMessage[] = [];
 
 type GroupSocketStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -296,6 +297,8 @@ export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
 
 export type GroupChatDraftsContextValue = {
   draftsByChannel: Record<string, ChannelComposerDraft>;
+  /** Monotonic per-channel version bumped when a draft is externally restored (e.g. 403 rollback) so mounted Tiptap editors sync visibly. */
+  draftSyncVersionByChannel?: Record<string, number>;
   setChannelDraftDocument: (
     channelId: string,
     payload: {
@@ -317,6 +320,27 @@ export type GroupChatDraftsContextValue = {
   clearChannelDraft: (channelId: string, options?: { revokeObjectUrls?: boolean }) => void;
 };
 
+export type PendingOutgoingMessage = {
+  clientMsgId: string;
+  channelId: string;
+  content: string;
+  mentions: string[];
+  artifacts: string[];
+  status: 'sending' | 'failed';
+  errorMessage?: string | null;
+  createdAt: string;
+  /** Optional one-shot cleanup callback to revoke staged image object URLs once delivered or dismissed. */
+  revokePreviewUrls?: () => void;
+};
+
+export type SendMessageOptions = {
+  clientMsgId?: string;
+  /** Frozen draft restored ONLY on `OWNER_NODE_OFFLINE` (403) when the channel composer is still empty. */
+  offlineDraftFallback?: ChannelComposerDraft | null;
+  /** One-shot callback invoked when the pending entry is delivered or dismissed. */
+  revokePreviewUrls?: () => void;
+};
+
 export type GroupChatContextValue = {
   isOpen: boolean;
   channels: GroupChannelSummary[];
@@ -324,11 +348,14 @@ export type GroupChatContextValue = {
   activeChannel: GroupChannelSummary;
   messagesByChannel: Record<string, GroupMessage[]>;
   messages: GroupMessage[];
+  /** Per-channel in-flight / failed optimistic outgoing messages keyed by channelId. */
+  pendingOutgoingByChannel?: Record<string, PendingOutgoingMessage[]>;
   hasMore: boolean;
   isLoading: boolean;
   isLoadingChannels: boolean;
   isLoadingMembers: boolean;
   isLoadingOlder: boolean;
+  /** True only when the active channel has an outgoing message currently in flight (isolated per channel). */
   isSending: boolean;
   error: string | null;
   unreadCount: number;
@@ -361,7 +388,10 @@ export type GroupChatContextValue = {
     mentions?: string[],
     channelId?: string,
     artifacts?: string[],
+    options?: SendMessageOptions,
   ) => Promise<GroupMessage | null>;
+  retryPendingMessage?: (channelId: string, clientMsgId: string) => Promise<GroupMessage | null>;
+  dismissPendingMessage?: (channelId: string, clientMsgId: string) => void;
   deleteMessage?: (msgUid: string, channelId?: string) => Promise<DeleteGroupMessageResult>;
   markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
   resumeAutoWakeup: (channelId: string) => Promise<GroupChannelSummary | null>;
@@ -567,19 +597,32 @@ function extractReadCursorChannelId(
 function GroupChatDraftsProvider({
   children,
   clearDraftRef,
+  restoreDraftIfEmptyRef,
 }: {
   children: ReactNode;
   clearDraftRef: MutableRefObject<((channelId: string, options?: { revokeObjectUrls?: boolean }) => void) | null>;
+  restoreDraftIfEmptyRef: MutableRefObject<((channelId: string, snapshot: ChannelComposerDraft) => boolean) | null>;
 }) {
   // Persists unsent per-channel drafts across page refreshes so typed text/mentions/quotes are never silently lost.
   const [draftsByChannel, setDraftsByChannel] = useState<Record<string, ChannelComposerDraft>>(
     readPersistedDraftsByChannel,
   );
+  const [draftSyncVersionByChannel, setDraftSyncVersionByChannel] = useState<Record<string, number>>({});
   const draftsByChannelRef = useRef<Record<string, ChannelComposerDraft>>(draftsByChannel);
   useEffect(() => {
     draftsByChannelRef.current = draftsByChannel;
     writePersistedDraftsByChannel(draftsByChannel);
   }, [draftsByChannel]);
+
+  const updateDraftsByChannel = useCallback(
+    (updater: (prev: Record<string, ChannelComposerDraft>) => Record<string, ChannelComposerDraft>) => {
+      const next = updater(draftsByChannelRef.current);
+      if (next === draftsByChannelRef.current) return;
+      draftsByChannelRef.current = next;
+      setDraftsByChannel(next);
+    },
+    [],
+  );
 
   const setChannelDraftDocument = useCallback(
     (
@@ -594,7 +637,7 @@ function GroupChatDraftsProvider({
       if (payload.text === '' && payload.mentions.length === 0) {
         clearComposerDraftSelection(normalizedId);
       }
-      setDraftsByChannel((prev) => {
+      updateDraftsByChannel((prev) => {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const isEmptyText = payload.text === '';
         const isEmptyMentions = payload.mentions.length === 0;
@@ -615,13 +658,13 @@ function GroupChatDraftsProvider({
         };
       });
     },
-    [],
+    [updateDraftsByChannel],
   );
 
   const setChannelDraftText = useCallback(
     (channelId: string, updater: string | ((prev: string) => string)) => {
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      setDraftsByChannel((prev) => {
+      updateDraftsByChannel((prev) => {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextText = typeof updater === 'function' ? updater(current.text) : updater;
         if (nextText === current.text) return prev;
@@ -640,7 +683,7 @@ function GroupChatDraftsProvider({
         };
       });
     },
-    [],
+    [updateDraftsByChannel],
   );
 
   const setChannelDraftImages = useCallback(
@@ -649,7 +692,7 @@ function GroupChatDraftsProvider({
       updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
     ) => {
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      setDraftsByChannel((prev) => {
+      updateDraftsByChannel((prev) => {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextImages = typeof updater === 'function' ? updater(current.pendingImages) : updater;
         if (nextImages === current.pendingImages) return prev;
@@ -668,7 +711,7 @@ function GroupChatDraftsProvider({
         };
       });
     },
-    [],
+    [updateDraftsByChannel],
   );
 
   const setChannelDraftMentions = useCallback(
@@ -677,7 +720,7 @@ function GroupChatDraftsProvider({
       updater: SelectedComposerMention[] | ((prev: SelectedComposerMention[]) => SelectedComposerMention[]),
     ) => {
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      setDraftsByChannel((prev) => {
+      updateDraftsByChannel((prev) => {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextMentions = typeof updater === 'function' ? updater(current.mentions) : updater;
         if (nextMentions === current.mentions) return prev;
@@ -696,13 +739,13 @@ function GroupChatDraftsProvider({
         };
       });
     },
-    [],
+    [updateDraftsByChannel],
   );
 
   const setChannelDraftReplyQuote = useCallback(
     (channelId: string, quote: ComposerReplyQuote | null) => {
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      setDraftsByChannel((prev) => {
+      updateDraftsByChannel((prev) => {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         if (!quote) {
           if (!current.replyQuote) return prev;
@@ -729,7 +772,7 @@ function GroupChatDraftsProvider({
         };
       });
     },
-    [],
+    [updateDraftsByChannel],
   );
 
   const clearChannelDraft = useCallback(
@@ -737,7 +780,7 @@ function GroupChatDraftsProvider({
       const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
       clearComposerDraftSelection(normalizedId);
       const shouldRevoke = options?.revokeObjectUrls ?? false;
-      setDraftsByChannel((prev) => {
+      updateDraftsByChannel((prev) => {
         const existing = prev[normalizedId];
         if (!existing) return prev;
         if (shouldRevoke && typeof URL.revokeObjectURL === 'function') {
@@ -752,17 +795,53 @@ function GroupChatDraftsProvider({
         return rest;
       });
     },
-    [],
+    [updateDraftsByChannel],
+  );
+
+  const restoreChannelDraftIfEmpty = useCallback(
+    (channelId: string, snapshot: ChannelComposerDraft): boolean => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      const existing = draftsByChannelRef.current[normalizedId];
+      const existingHasContent = Boolean(
+        existing
+        && (existing.text.trim().length > 0
+          || existing.mentions.length > 0
+          || existing.pendingImages.length > 0
+          || Boolean(existing.replyQuote)),
+      );
+      if (existingHasContent) return false;
+      const snapshotHasContent = Boolean(
+        snapshot.text.trim().length > 0
+        || snapshot.mentions.length > 0
+        || snapshot.pendingImages.length > 0
+        || Boolean(snapshot.replyQuote),
+      );
+      if (!snapshotHasContent) return false;
+      updateDraftsByChannel((prev) => ({
+        ...prev,
+        [normalizedId]: snapshot,
+      }));
+      setDraftSyncVersionByChannel((prev) => ({
+        ...prev,
+        [normalizedId]: (prev[normalizedId] ?? 0) + 1,
+      }));
+      return true;
+    },
+    [updateDraftsByChannel],
   );
 
   useEffect(() => {
     clearDraftRef.current = clearChannelDraft;
+    restoreDraftIfEmptyRef.current = restoreChannelDraftIfEmpty;
     return () => {
       if (clearDraftRef.current === clearChannelDraft) {
         clearDraftRef.current = null;
       }
+      if (restoreDraftIfEmptyRef.current === restoreChannelDraftIfEmpty) {
+        restoreDraftIfEmptyRef.current = null;
+      }
     };
-  }, [clearChannelDraft, clearDraftRef]);
+  }, [clearChannelDraft, clearDraftRef, restoreChannelDraftIfEmpty, restoreDraftIfEmptyRef]);
 
   // Release all remaining blob: object URLs when the workspace provider unmounts.
   useEffect(
@@ -782,6 +861,7 @@ function GroupChatDraftsProvider({
   const value = useMemo<GroupChatDraftsContextValue>(
     () => ({
       draftsByChannel,
+      draftSyncVersionByChannel,
       setChannelDraftDocument,
       setChannelDraftText,
       setChannelDraftImages,
@@ -791,6 +871,7 @@ function GroupChatDraftsProvider({
     }),
     [
       clearChannelDraft,
+      draftSyncVersionByChannel,
       draftsByChannel,
       setChannelDraftDocument,
       setChannelDraftImages,
@@ -1047,9 +1128,49 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const [isLoadingMembers, setIsLoadingMembers] = useState<boolean>(false);
   // Indicates an older-page pagination request is currently in flight.
   const [isLoadingOlder, setIsLoadingOlder] = useState<boolean>(false);
-  // Prevents duplicate sends while a user-authored message POST is in flight.
-  const [isSending, setIsSending] = useState<boolean>(false);
-  // Surfaces transient network or send failures inside the chat panel.
+  // Per-channel in-flight / failed optimistic outgoing messages (isolated per channelId + clientMsgId).
+  const [pendingOutgoingByChannel, setPendingOutgoingByChannel] = useState<
+    Record<string, PendingOutgoingMessage[]>
+  >({});
+  const pendingOutgoingByChannelRef = useRef<Record<string, PendingOutgoingMessage[]>>({});
+  const pendingOutgoingSeqRef = useRef(0);
+
+  const updatePendingOutgoingByChannel = useCallback(
+    (
+      updater: (
+        prev: Record<string, PendingOutgoingMessage[]>,
+      ) => Record<string, PendingOutgoingMessage[]>,
+    ) => {
+      const next = updater(pendingOutgoingByChannelRef.current);
+      pendingOutgoingByChannelRef.current = next;
+      setPendingOutgoingByChannel(next);
+    },
+    [],
+  );
+
+  const removePendingOutgoingEntry = useCallback(
+    (channelId: string, clientMsgId: string, options?: { revokeUrls?: boolean }) => {
+      let removed: PendingOutgoingMessage | undefined;
+      updatePendingOutgoingByChannel((prev) => {
+        const list = prev[channelId];
+        if (!list || list.length === 0) return prev;
+        removed = list.find((item) => item.clientMsgId === clientMsgId);
+        const filtered = list.filter((item) => item.clientMsgId !== clientMsgId);
+        if (filtered.length === list.length) return prev;
+        if (filtered.length === 0) {
+          const rest = { ...prev };
+          delete rest[channelId];
+          return rest;
+        }
+        return { ...prev, [channelId]: filtered };
+      });
+      if (options?.revokeUrls && removed?.revokePreviewUrls) {
+        removed.revokePreviewUrls();
+      }
+    },
+    [updatePendingOutgoingByChannel],
+  );
+  // Surfaces transient network or load failures inside the chat panel.
   const [error, setError] = useState<string | null>(null);
   // Server-reported fallback total unread count used only before initial channels load completes.
   const [serverTotalUnreadCount, setServerTotalUnreadCount] = useState<number>(0);
@@ -1076,6 +1197,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const syncCatchupInFlightRef = useRef<boolean>(false);
   const pendingCatchupTargetSeqRef = useRef<number | null>(null);
   const clearDraftRef = useRef<((channelId: string, options?: { revokeObjectUrls?: boolean }) => void) | null>(null);
+  const restoreDraftIfEmptyRef = useRef<((channelId: string, snapshot: ChannelComposerDraft) => boolean) | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wsMessageMemberRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduledSyncRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1563,12 +1685,28 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           ? mergeMessagesOrdered(existingMessages, combinedNewWindow)
           : combinedNewWindow;
 
-        setMessagesByChannel((prev) => ({
-          ...prev,
-          [resolvedChannelId]: mergedWithExisting
+        setMessagesByChannel((prev) => {
+          const merged = mergedWithExisting
             ? mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, combinedNewWindow)
-            : nextMessages,
-        }));
+            : nextMessages;
+          messagesByChannelRef.current = {
+            ...messagesByChannelRef.current,
+            [resolvedChannelId]: merged,
+          };
+          return {
+            ...prev,
+            [resolvedChannelId]: merged,
+          };
+        });
+        const pendingForChannel = pendingOutgoingByChannelRef.current[resolvedChannelId];
+        if (pendingForChannel && pendingForChannel.length > 0) {
+          const deliveredUids = new Set(nextMessages.map((msg) => msg.msgUid));
+          for (const pending of pendingForChannel) {
+            if (deliveredUids.has(pending.clientMsgId)) {
+              removePendingOutgoingEntry(resolvedChannelId, pending.clientMsgId, { revokeUrls: true });
+            }
+          }
+        }
         hasMoreByChannelRef.current = {
           ...hasMoreByChannelRef.current,
           [resolvedChannelId]: nextHasMore,
@@ -1596,7 +1734,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [hasAuthenticatedUser, isAuthLoading],
+    [hasAuthenticatedUser, isAuthLoading, removePendingOutgoingEntry],
   );
 
   const trimOversizedChannelCache = useCallback((channelId: string) => {
@@ -1843,30 +1981,38 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const sendMessage = useCallback(
+  const executePendingSend = useCallback(
     async (
-      content: string,
-      mentions?: string[],
-      targetChannelId?: string,
-      artifacts?: string[],
+      entry: PendingOutgoingMessage,
+      offlineDraftFallback?: ChannelComposerDraft | null,
     ): Promise<GroupMessage | null> => {
-      const trimmed = content.trim();
-      const validArtifacts = Array.isArray(artifacts)
-        ? artifacts.map((item) => item.trim()).filter(Boolean)
-        : [];
-      const finalContent = trimmed || (validArtifacts.length > 0 ? '[图片]' : '');
-      if (!finalContent) return null;
-      const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
-      setIsSending(true);
-      setError(null);
+      const channelId = entry.channelId;
+      updatePendingOutgoingByChannel((prev) => {
+        const list = prev[channelId] ?? [];
+        const exists = list.some((item) => item.clientMsgId === entry.clientMsgId);
+        const nextEntry: PendingOutgoingMessage = {
+          ...entry,
+          status: 'sending',
+          errorMessage: null,
+        };
+        return {
+          ...prev,
+          [channelId]: exists
+            ? list.map((item) => (item.clientMsgId === entry.clientMsgId ? nextEntry : item))
+            : [...list, nextEntry],
+        };
+      });
+
       try {
         const response = await api.groupChat.sendMessage({
           channelId,
-          content: finalContent,
+          content: entry.content,
           senderType: 'user',
-          mentions: Array.isArray(mentions) ? mentions : [],
-          ...(validArtifacts.length > 0 ? { artifacts: validArtifacts } : {}),
-        });
+          mentions: entry.mentions,
+          msgUid: entry.clientMsgId,
+          clientMsgId: entry.clientMsgId,
+          ...(entry.artifacts.length > 0 ? { artifacts: entry.artifacts } : {}),
+        } as Parameters<typeof api.groupChat.sendMessage>[0]);
         if (!response.ok) {
           let errorPayload: unknown = null;
           try {
@@ -1887,11 +2033,31 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               kind: 'warning',
               message: friendlyMsg,
             });
-            setError(friendlyMsg);
             if (rawCode === OWNER_NODE_OFFLINE_CODE) {
               setChannels((prev) =>
                 prev.map((ch) => (ch.id === channelId ? { ...ch, ownerOffline: true } : ch)),
               );
+            }
+            const restoredToComposer = offlineDraftFallback
+              ? Boolean(restoreDraftIfEmptyRef.current?.(channelId, offlineDraftFallback))
+              : false;
+            if (restoredToComposer) {
+              removePendingOutgoingEntry(channelId, entry.clientMsgId, { revokeUrls: false });
+            } else {
+              // Composer already holds an independent new draft (or retry had no fallback):
+              // keep the rejected message recoverable as a failed bubble without clobbering the new draft.
+              updatePendingOutgoingByChannel((prev) => {
+                const list = prev[channelId];
+                if (!list || list.length === 0) return prev;
+                return {
+                  ...prev,
+                  [channelId]: list.map((item) =>
+                    item.clientMsgId === entry.clientMsgId
+                      ? { ...item, status: 'failed', errorMessage: friendlyMsg }
+                      : item,
+                  ),
+                };
+              });
             }
             return null;
           }
@@ -1899,11 +2065,19 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         }
         const data = await readApiJson<GroupPostMessagePayload>(response);
         const resolvedChannelId = data.channelId?.trim() || data.message.channelId?.trim() || channelId;
+        removePendingOutgoingEntry(channelId, entry.clientMsgId, { revokeUrls: true });
         loadedChannelsRef.current.add(resolvedChannelId);
-        setMessagesByChannel((prev) => ({
-          ...prev,
-          [resolvedChannelId]: mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, [data.message]),
-        }));
+        setMessagesByChannel((prev) => {
+          const merged = mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, [data.message]);
+          messagesByChannelRef.current = {
+            ...messagesByChannelRef.current,
+            [resolvedChannelId]: merged,
+          };
+          return {
+            ...prev,
+            [resolvedChannelId]: merged,
+          };
+        });
         if (data.channel) {
           setChannels((prev) => upsertChannel(prev, data.channel!));
         }
@@ -1931,10 +2105,97 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         setServerTotalUnreadCount(nextTotal);
         return data.message;
       } catch (err) {
-        setError(err instanceof Error ? err.message : '发送消息失败');
+        // If WS / sync already delivered this exact idempotent msgUid before the HTTP error settled,
+        // clear the pending bubble instead of resurrecting a phantom failed duplicate.
+        const alreadyDelivered = (messagesByChannelRef.current[channelId] ?? []).some(
+          (item) => item.msgUid === entry.clientMsgId,
+        );
+        if (alreadyDelivered) {
+          removePendingOutgoingEntry(channelId, entry.clientMsgId, { revokeUrls: true });
+          return null;
+        }
+        const message = err instanceof Error ? err.message : '发送消息失败';
+        updatePendingOutgoingByChannel((prev) => {
+          const list = prev[channelId];
+          if (!list || list.length === 0) return prev;
+          return {
+            ...prev,
+            [channelId]: list.map((item) =>
+              item.clientMsgId === entry.clientMsgId
+                ? { ...item, status: 'failed', errorMessage: message }
+                : item,
+            ),
+          };
+        });
         return null;
-      } finally {
-        setIsSending(false);
+      }
+    },
+    [removePendingOutgoingEntry, updatePendingOutgoingByChannel],
+  );
+
+  const sendMessage = useCallback(
+    async (
+      content: string,
+      mentions?: string[],
+      targetChannelId?: string,
+      artifacts?: string[],
+      options?: SendMessageOptions,
+    ): Promise<GroupMessage | null> => {
+      const trimmed = content.trim();
+      const validArtifacts = Array.isArray(artifacts)
+        ? artifacts.map((item) => item.trim()).filter(Boolean)
+        : [];
+      const finalContent = trimmed || (validArtifacts.length > 0 ? '[图片]' : '');
+      if (!finalContent) return null;
+      const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      pendingOutgoingSeqRef.current += 1;
+      const generatedClientMsgId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `pending-${Date.now()}-${pendingOutgoingSeqRef.current}-${Math.random().toString(36).slice(2, 10)}`;
+      const clientMsgId = options?.clientMsgId?.trim() || generatedClientMsgId;
+      const entry: PendingOutgoingMessage = {
+        clientMsgId,
+        channelId,
+        content: finalContent,
+        mentions: Array.isArray(mentions) ? [...mentions] : [],
+        artifacts: validArtifacts,
+        status: 'sending',
+        errorMessage: null,
+        createdAt: new Date().toISOString(),
+        revokePreviewUrls: options?.revokePreviewUrls,
+      };
+      return executePendingSend(entry, options?.offlineDraftFallback ?? null);
+    },
+    [executePendingSend],
+  );
+
+  const retryPendingMessage = useCallback(
+    async (channelId: string, clientMsgId: string): Promise<GroupMessage | null> => {
+      const normalizedChannel = channelId.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      const existing = (pendingOutgoingByChannelRef.current[normalizedChannel] ?? []).find(
+        (item) => item.clientMsgId === clientMsgId,
+      );
+      if (!existing || existing.status === 'sending') return null;
+      return executePendingSend(existing);
+    },
+    [executePendingSend],
+  );
+
+  const dismissPendingMessage = useCallback(
+    (channelId: string, clientMsgId: string) => {
+      const normalizedChannel = channelId.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      removePendingOutgoingEntry(normalizedChannel, clientMsgId, { revokeUrls: true });
+    },
+    [removePendingOutgoingEntry],
+  );
+
+  useEffect(
+    () => () => {
+      for (const list of Object.values(pendingOutgoingByChannelRef.current)) {
+        for (const item of list) {
+          item.revokePreviewUrls?.();
+        }
       }
     },
     [],
@@ -2830,10 +3091,23 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           if (frame.type === 'group_chat.message' && frame.message) {
             const incomingMsg = frame.message;
             const targetChannelId = frame.channelId?.trim() || incomingMsg.channelId?.trim() || GROUP_MAIN_CHANNEL_ID;
-            setMessagesByChannel((prev) => ({
-              ...prev,
-              [targetChannelId]: mergeMessagesOrdered(prev[targetChannelId] ?? EMPTY_MESSAGES, [incomingMsg]),
-            }));
+            setMessagesByChannel((prev) => {
+              const merged = mergeMessagesOrdered(prev[targetChannelId] ?? EMPTY_MESSAGES, [incomingMsg]);
+              messagesByChannelRef.current = {
+                ...messagesByChannelRef.current,
+                [targetChannelId]: merged,
+              };
+              return {
+                ...prev,
+                [targetChannelId]: merged,
+              };
+            });
+            const hasMatchingPending = (pendingOutgoingByChannelRef.current[targetChannelId] ?? []).some(
+              (item) => item.clientMsgId === incomingMsg.msgUid,
+            );
+            if (hasMatchingPending) {
+              removePendingOutgoingEntry(targetChannelId, incomingMsg.msgUid, { revokeUrls: true });
+            }
             const shouldRefreshProjectChannels =
               !frame.channel
               && (isProjectGroupChannel({ id: targetChannelId }) || incomingMsg.senderType === 'system');
@@ -3030,7 +3304,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeToastTimers.clear();
       setConnectionStatus('connecting');
     };
-  }, [applySyncedDomains, catchUpSyncChanges, clearChannelNotifications, hasAuthenticatedUser, isAuthLoading, pushNotification, refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, reportVisibility, scheduleSilentSyncRefresh, token]);
+  }, [applySyncedDomains, catchUpSyncChanges, clearChannelNotifications, hasAuthenticatedUser, isAuthLoading, pushNotification, refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, removePendingOutgoingEntry, reportVisibility, scheduleSilentSyncRefresh, token]);
 
   const effectiveMemberNodes = useMemo(
     () => mergeChatNodeStatuses(memberNodes, nodesContext?.nodes),
@@ -3294,6 +3568,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   }, [activeChannelId, resolvedChannels]);
   const messages = messagesByChannel[activeChannelId] ?? EMPTY_MESSAGES;
   const hasMore = hasMoreByChannel[activeChannelId] ?? false;
+  const activePendingOutgoing = pendingOutgoingByChannel[activeChannelId] ?? EMPTY_PENDING_OUTGOING;
+  const isSending = activePendingOutgoing.some((entry) => entry.status === 'sending');
 
   const value = useMemo<GroupChatContextValue>(
     () => ({
@@ -3303,6 +3579,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeChannel,
       messagesByChannel,
       messages,
+      pendingOutgoingByChannel,
       hasMore,
       isLoading,
       isLoadingChannels,
@@ -3333,6 +3610,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       refreshMessages,
       loadOlderMessages,
       sendMessage,
+      retryPendingMessage,
+      dismissPendingMessage,
       deleteMessage,
       markRead,
       resumeAutoWakeup,
@@ -3362,6 +3641,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       connectionStatus,
       deleteMessage,
       dismissNotification,
+      dismissPendingMessage,
       pauseNotificationTimer,
       resumeNotificationTimer,
       error,
@@ -3386,6 +3666,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       notifications,
       openGroupChat,
       pendingFilesDrawerRequest,
+      pendingOutgoingByChannel,
       pendingSearchRequest,
       refreshAgentAvatars,
       refreshChannels,
@@ -3396,6 +3677,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       requestChatMessageSearch,
       resolvedChannels,
       resumeAutoWakeup,
+      retryPendingMessage,
       selectChannel,
       sendMessage,
       sendNotice,
@@ -3409,7 +3691,12 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
   return (
     <GroupChatContext.Provider value={value}>
-      <GroupChatDraftsProvider clearDraftRef={clearDraftRef}>{children}</GroupChatDraftsProvider>
+      <GroupChatDraftsProvider
+        clearDraftRef={clearDraftRef}
+        restoreDraftIfEmptyRef={restoreDraftIfEmptyRef}
+      >
+        {children}
+      </GroupChatDraftsProvider>
     </GroupChatContext.Provider>
   );
 }

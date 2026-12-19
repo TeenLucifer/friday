@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 
 import ignore from 'ignore';
 
@@ -50,6 +52,98 @@ const COMMON_WORKSPACE_DIRECTORY_NAMES = [
 // broad workspace (for example, a user's home directory) cannot exhaust the
 // server heap before the browser has a chance to switch to a narrower project.
 const MAXIMUM_FILE_TREE_ENTRIES = 10_000;
+
+export type FileTreeRevealCommand = {
+  command: string;
+  args: string[];
+  platform: NodeJS.Platform;
+  targetPath: string;
+  type: 'file' | 'directory';
+};
+
+export type FileTreeRevealExecutor = (cmd: FileTreeRevealCommand) => Promise<void> | void;
+
+export type FileTreeServiceExtendedDependencies = FileTreeServiceDependencies & {
+  listProjectRoots?: () => string[];
+  revealPlatform?: NodeJS.Platform;
+  revealExecutor?: FileTreeRevealExecutor;
+};
+
+export type FileTreeExtendedServices = FileTreeServices & {
+  revealInFileManager(input: {
+    path: string;
+    type: 'file' | 'directory';
+    projectId?: string | null;
+  }): Promise<{ success: true; path: string; type: 'file' | 'directory'; command: string }>;
+  openHtmlPreview(projectId: string, filePath: string): Promise<{
+    contentType: 'text/html; charset=utf-8';
+    stream: Readable;
+  }>;
+};
+
+const HTML_PREVIEW_EXTENSION_REGEX = /\.html?$/i;
+
+export function buildRevealInFileManagerCommand(
+  targetPath: string,
+  type: 'file' | 'directory',
+  platform: NodeJS.Platform = process.platform,
+): FileTreeRevealCommand {
+  if (platform === 'darwin') {
+    return {
+      command: 'open',
+      args: type === 'file' ? ['-R', targetPath] : [targetPath],
+      platform,
+      targetPath,
+      type,
+    };
+  }
+  if (platform === 'win32') {
+    const winTarget = targetPath.replace(/\//g, '\\');
+    return {
+      command: 'explorer',
+      args: type === 'file' ? [`/select,${winTarget}`] : [winTarget],
+      platform,
+      targetPath: winTarget,
+      type,
+    };
+  }
+  const posixTarget = type === 'file' ? path.posix.dirname(targetPath) : targetPath;
+  return {
+    command: 'xdg-open',
+    args: [posixTarget],
+    platform,
+    targetPath,
+    type,
+  };
+}
+
+async function defaultRevealExecutor(cmd: FileTreeRevealCommand): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let child;
+    try {
+      child = spawn(cmd.command, cmd.args, {
+        stdio: 'ignore',
+        detached: true,
+        shell: false,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve();
+    });
+  });
+}
 
 type FileTreeEntryFilter = (entryPath: string, isDirectory: boolean) => boolean;
 
@@ -356,7 +450,9 @@ function createGitignoreEntryFilter(
  * Every filesystem, project, workspace, environment, and logging dependency is
  * required explicitly so this service has no machine-wide production defaults.
  */
-export function createFileTreeService(dependencies: FileTreeServiceDependencies): FileTreeServices {
+export function createFileTreeService(
+  dependencies: FileTreeServiceExtendedDependencies,
+): FileTreeExtendedServices {
   const fileSystem = dependencies.fileSystem;
   const concurrencyLimit = Number.isFinite(dependencies.fileSystemConcurrency)
     && dependencies.fileSystemConcurrency > 0
@@ -805,6 +901,152 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
       return {
         contentType: dependencies.resolveMimeType(resolvedPath),
         stream: fileSystem.createReadStream(resolvedPath),
+      };
+    },
+
+    async openHtmlPreview(projectId, filePath) {
+      const cleanName = filePath.trim().split(/[?#]/)[0] ?? '';
+      if (!HTML_PREVIEW_EXTENSION_REGEX.test(cleanName)) {
+        throw createFileTreeError(
+          'Only .html and .htm files can be opened in HTML preview',
+          400,
+          'INVALID_HTML_PREVIEW_FILE',
+        );
+      }
+
+      const projectRoot = await resolveProjectRoot(projectId);
+      const resolvedPath = await resolveReadablePath(projectRoot, filePath);
+      if (!HTML_PREVIEW_EXTENSION_REGEX.test(resolvedPath)) {
+        throw createFileTreeError(
+          'Only .html and .htm files can be opened in HTML preview',
+          400,
+          'INVALID_HTML_PREVIEW_FILE',
+        );
+      }
+
+      let stats;
+      try {
+        await fileSystem.access(resolvedPath);
+        stats = await fileSystem.stat(resolvedPath);
+      } catch (error) {
+        const errorCode = readErrorCode(error);
+        if (errorCode === 'EACCES') {
+          throw createFileTreeError('Permission denied', 403, 'EACCES');
+        }
+        throw createFileTreeError('File not found', 404, 'FILE_NOT_FOUND');
+      }
+
+      if (stats.isDirectory()) {
+        throw createFileTreeError('Path is a directory, not a file', 400, 'EISDIR');
+      }
+
+      return {
+        contentType: 'text/html; charset=utf-8',
+        stream: fileSystem.createReadStream(resolvedPath),
+      };
+    },
+
+    async revealInFileManager(input) {
+      const rawPath = input.path;
+      if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+        throw createFileTreeError('Invalid path', 400, 'INVALID_FILE_PATH');
+      }
+      if (hasParentTraversalSegment(rawPath)) {
+        throw createFileTreeError('Path traversal is not allowed', 403, 'PATH_OUTSIDE_PROJECT');
+      }
+
+      const expandedPath = expandHomePath(rawPath.trim());
+      if (!path.isAbsolute(expandedPath)) {
+        throw createFileTreeError('Path must be absolute', 400, 'INVALID_FILE_PATH');
+      }
+
+      const lexicalPath = path.resolve(expandedPath);
+      const canonicalPath = await resolveCanonicalReadPath(lexicalPath);
+      const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+      if (
+        isSensitiveReadPath(lexicalPath, safeAssetRoots)
+        || isSensitiveReadPath(canonicalPath, safeAssetRoots)
+      ) {
+        throw createFileTreeError('Access to sensitive path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
+      }
+
+      let explicitProjectRoot: string | null = null;
+      if (input.projectId?.trim()) {
+        try {
+          explicitProjectRoot = await resolveProjectRoot(input.projectId.trim());
+        } catch {
+          explicitProjectRoot = null;
+        }
+      }
+
+      const registeredProjectRoots = (() => {
+        try {
+          return dependencies.listProjectRoots?.() ?? [];
+        } catch {
+          return [];
+        }
+      })();
+
+      const allowedRoots = await expandCanonicalRoots([
+        dependencies.workspace.rootPath,
+        ...(explicitProjectRoot ? [explicitProjectRoot] : []),
+        ...registeredProjectRoots,
+        ...safeAssetRoots,
+        path.join(resolveAgyDataDir(), 'brain'),
+      ]);
+
+      const insideAllowedRoot = allowedRoots.some((root) =>
+        isPathInsideRoot(root, canonicalPath, { allowEqual: true }),
+      );
+      if (!insideAllowedRoot) {
+        throw createFileTreeError('Path is outside allowed workspace directories', 403, 'PATH_OUTSIDE_PROJECT');
+      }
+
+      let stats;
+      try {
+        await fileSystem.access(canonicalPath);
+        stats = await fileSystem.stat(canonicalPath);
+      } catch (error) {
+        const errorCode = readErrorCode(error);
+        if (errorCode === 'EACCES' || errorCode === 'EPERM') {
+          throw createFileTreeError('Permission denied', 403, errorCode);
+        }
+        throw createFileTreeError('File or directory not found', 404, 'FILE_TREE_ENTRY_NOT_FOUND');
+      }
+
+      if (input.type === 'directory' && !stats.isDirectory()) {
+        throw createFileTreeError('Path is not a directory', 400, 'NOT_A_DIRECTORY');
+      }
+      if (input.type === 'file' && stats.isDirectory()) {
+        throw createFileTreeError('Path is a directory, not a file', 400, 'EISDIR');
+      }
+
+      const platform = dependencies.revealPlatform ?? process.platform;
+      const revealCmd = buildRevealInFileManagerCommand(canonicalPath, input.type, platform);
+      const executor = dependencies.revealExecutor ?? defaultRevealExecutor;
+      try {
+        await executor(revealCmd);
+      } catch (error) {
+        const errorCode = readErrorCode(error);
+        if (errorCode === 'ENOENT') {
+          throw createFileTreeError(
+            `系统文件管理器命令不可用（${revealCmd.command}）`,
+            500,
+            'REVEAL_COMMAND_UNAVAILABLE',
+          );
+        }
+        throw createFileTreeError(
+          `无法打开系统文件管理器：${readErrorMessage(error)}`,
+          500,
+          'REVEAL_FAILED',
+        );
+      }
+
+      return {
+        success: true,
+        path: canonicalPath,
+        type: input.type,
+        command: revealCmd.command,
       };
     },
 

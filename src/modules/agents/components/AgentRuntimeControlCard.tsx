@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, History, Lock, RefreshCw, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AlertTriangle, Check, ChevronDown, History, Lock, Plus, RefreshCw, Search, X } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
-  HERO_MEGA_THEME_STYLES,
   resolveHeroCardMegaTheme,
   RUNTIME_BUSY_LOCK_TITLE,
 } from '@/modules/agents/components/heroMegaTheme';
@@ -25,22 +25,26 @@ import {
 } from '@/modules/agents/types';
 import {
   __resetAvailableProvidersCacheForTests,
-  buildResumableHistoryOptions,
+  filterPanelHistoryEntries,
   filterResumableEntries,
   formatCurrentSessionLabel,
+  formatHistoryPreviewTitle,
+  formatHistoryShortTime,
   getCachedSessionHistory,
   getHistoryCacheKey,
   getSwitchErrorMessage,
   invalidateAgentHistoryCache,
+  matchesHistoryEntrySearch,
   parseSessionHistoryForSwitch,
   setCachedSessionHistory,
+  shortSessionCode,
   type HistoryErrorState,
   type SelectedHistoryChoice,
 } from '@/modules/agents/utils/sessionHistoryHelpers';
 import { submitSwitchAgentProvider } from '@/modules/agents/utils/switchProviderApi';
 import { useNodes } from '@/modules/nodes';
 import { api } from '@/shared/api';
-import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
+import { isLocalNode, isRemoteNode, normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
 import {
   availableProvidersCacheByNode,
   getNodeProviderProbes,
@@ -58,18 +62,29 @@ import {
 
 export { __resetAvailableProvidersCacheForTests };
 
+type PendingSwitchIntent = 'none' | 'engine' | 'history' | 'new';
+
+type PopoverGeometry = {
+  left: number;
+  width: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+  placement: 'top' | 'bottom';
+};
+
 export type AgentRuntimeControlCardProps = {
   agent: AgentRecord;
   /** Optional node provider probes preloaded by the host drawer; falls back to shared per-node cache & live probe. */
   availableProviders?: readonly AvailableProviderInfo[] | null;
   liveStatus: 'busy' | 'idle' | 'offline';
   isNodeOffline?: boolean;
-  /** Active Mega / Primal form descriptor used to synchronize the chamfered glow border and MEGA/PRIMAL pill. */
+  /** Active Mega / Primal form descriptor (metadata only; badge lives on AgentHeroCard portrait). */
   megaForm?: AgentHeroMegaForm | null;
-  /** True when the agent's official shiny black-gold theme is active (e.g. Shiny / Shiny Mega Rayquaza). */
+  /** True when the agent's official shiny theme is active (metadata only). */
   isShiny?: boolean;
   /** Prefix for data-testid attributes (defaults to `agent-drawer`). */
-  testIdPrefix?: 'agent-drawer' | 'team-hero';
+  testIdPrefix?: 'agent-drawer' | 'team-hero' | 'chat-quick-card' | (string & {});
   /** Same-engine model / reasoning effort updater (`PATCH /api/agents/:id`, preserving sessionId). */
   onUpdateRuntime?: (patch: {
     model?: string | null;
@@ -81,7 +96,7 @@ export type AgentRuntimeControlCardProps = {
   externalError?: string | null;
   /** Optional callback to clear `externalError` when the user starts a new runtime interaction. */
   onClearExternalError?: () => void;
-  /** Callback invoked after a cross-engine switch succeeds. */
+  /** Callback invoked after an engine/session switch succeeds. */
   onSwitched?: (result: SwitchAgentProviderResult) => void;
 };
 
@@ -90,12 +105,37 @@ function toManagedProvider(raw?: string | null): SupportedAgentProvider {
   return isSupportedAgentProvider(clean) ? clean : 'agy';
 }
 
+/** Fail-closed guard: only backend-verified `canResume === true` records with a non-empty native session ID may be resumed. */
+function isHistoryEntryResumable(
+  entry: Pick<AgentSessionHistoryEntry, 'canResume' | 'sessionId'>,
+): boolean {
+  return entry.canResume === true && Boolean(entry.sessionId?.trim());
+}
+
+function buildEntryDisplayTitle(
+  entry: AgentSessionHistoryEntry,
+  duplicateTitleSet: ReadonlySet<string>,
+): string {
+  const topic = formatHistoryPreviewTitle(entry);
+  const shortTag = shortSessionCode(entry.sessionId, entry.id);
+  const hasTopic = Boolean(entry.preview && entry.preview.trim());
+  if (!hasTopic) {
+    return shortTag ? `(${shortTag}) · 未命名会话` : '未命名会话';
+  }
+  if (duplicateTitleSet.has(topic) && shortTag) {
+    return `(${shortTag}) · ${topic}`;
+  }
+  return topic;
+}
+
 /**
- * Two-row GBA Runtime Control Card positioned directly below `AgentHeroCard` (`468px` width).
- * - Row 1 (strict left-to-right): Engine → Model → Reasoning Effort (+ optional MEGA/PRIMAL pill + probe refresh).
- * - Row 2: History Session dropdown (+ inline `[取消]` / `[确认切换]` when switching to a different engine).
- * - Same-engine model/effort changes apply immediately via `PATCH /api/agents/:id` (preserving `sessionId`);
- *   cross-engine changes enter an inline pending state with resumable session selection before confirming.
+ * Clean two-row Runtime Control Card shared by `AgentDetailDrawer` and `ChatAgentQuickCard`.
+ * - Row 1 (compact left-to-right): Engine · Model [· Effort] + trailing Refresh.
+ * - Row 2: Current / Pending session readout + always-accessible `历史会话 ▾` trigger (or clear lock copy when busy/offline/archived).
+ * - Expanding `历史会话 ▾` opens a searchable all-engine history popover (current session `使用中 ✓`,
+ *   resumable cross-engine & same-engine entries, unresumable `已失效 🔒`, and `+ 用 <引擎> 新建会话`).
+ * - Selecting any history entry, new session, or different engine previews the linked Row 1/Row 2
+ *   change and reveals an inline Confirmation Strip (`[取消]` / `[确认切换]`) before mutating.
  */
 export function AgentRuntimeControlCard({
   agent,
@@ -123,6 +163,13 @@ export function AgentRuntimeControlCard({
     return Boolean(matched && !matched.isLocal && matched.status !== 'online');
   }, [contextIsNodeOffline, isNodeOfflineProp, nodes, selfPeerId, targetNode]);
 
+  const matchedNode = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === targetNode);
+  const nodeDisplayLabel =
+    agent.nodeName?.trim()
+    || matchedNode?.displayName?.trim()
+    || matchedNode?.name?.trim()
+    || (isRemoteNode(targetNode, selfPeerId) ? targetNode : '本机');
+
   const isArchived = agent.status === 'archived';
   const isBusy = liveStatus === 'busy' && !nodeOffline;
   const runtimeLockReason = nodeOffline
@@ -131,6 +178,13 @@ export function AgentRuntimeControlCard({
       ? '已归档成员不可切换'
       : isBusy
         ? RUNTIME_BUSY_LOCK_TITLE
+        : null;
+  const lockInlineCopy = nodeOffline
+    ? '节点离线不可切换'
+    : isArchived
+      ? '已归档不可切换'
+      : isBusy
+        ? '本轮结束后可切换'
         : null;
 
   const currentProvider = toManagedProvider(agent.provider);
@@ -153,8 +207,13 @@ export function AgentRuntimeControlCard({
   const [loadingProbes, setLoadingProbes] = useState(false);
   const [silentRefreshing, setSilentRefreshing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [internalUpdatingRuntime, setInternalUpdatingRuntime] = useState(false);
+  const [internalRuntimeError, setInternalRuntimeError] = useState<string | null>(null);
 
-  // Cross-engine draft state (`null` = same-engine immediate mode).
+  // Pending switch preview state (cross-engine, same-engine history, or explicit new session).
+  const [pendingIntent, setPendingIntent] = useState<PendingSwitchIntent>('none');
+  const pendingIntentRef = useRef<PendingSwitchIntent>('none');
+  pendingIntentRef.current = pendingIntent;
   const [draftProvider, setDraftProvider] = useState<SupportedAgentProvider | null>(null);
   const draftProviderRef = useRef<SupportedAgentProvider | null>(null);
   draftProviderRef.current = draftProvider;
@@ -165,7 +224,7 @@ export function AgentRuntimeControlCard({
   const draftEffortRef = useRef<string>('');
   draftEffortRef.current = draftEffort;
 
-  // Cross-engine session history state.
+  // Target-engine history state (used when switching engine directly in Row 1).
   const [sessionHistory, setSessionHistory] = useState<AgentSessionHistoryEntry[]>([]);
   const sessionHistoryRef = useRef<AgentSessionHistoryEntry[]>([]);
   const [loadedHistoryKey, setLoadedHistoryKey] = useState<string | null>(null);
@@ -175,56 +234,151 @@ export function AgentRuntimeControlCard({
   const [confirmedNewOnHistoryError, setConfirmedNewOnHistoryError] = useState(false);
   const [selectedHistoryChoice, setSelectedHistoryChoice] = useState<SelectedHistoryChoice>({ kind: 'auto' });
   const selectedHistoryChoiceRef = useRef<SelectedHistoryChoice>({ kind: 'auto' });
+  const [pickedHistoryEntry, setPickedHistoryEntry] = useState<AgentSessionHistoryEntry | null>(null);
+
+  // All-engine history popover state (opened by clicking `历史会话 ▾`).
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [allHistoryEntries, setAllHistoryEntries] = useState<AgentSessionHistoryEntry[]>([]);
+  const [loadingAllHistory, setLoadingAllHistory] = useState(false);
+  const [allHistoryError, setAllHistoryError] = useState<string | null>(null);
+  const [popoverGeom, setPopoverGeom] = useState<PopoverGeometry | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [resumeFailedHint, setResumeFailedHint] = useState(false);
 
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
   const probeSeqRef = useRef(0);
   const historySeqRef = useRef(0);
+  const allHistorySeqRef = useRef(0);
   const submitSeqRef = useRef(0);
 
-  const isCrossEngine = draftProvider !== null && draftProvider !== currentProvider;
+  const isSwitchPending = pendingIntent !== 'none' && draftProvider !== null;
+  const isCrossEngine = isSwitchPending && draftProvider !== currentProvider;
+  const isEngineInitiatedPending = pendingIntent === 'engine' && isCrossEngine;
+  const effectiveUpdatingRuntime = isUpdatingRuntime || internalUpdatingRuntime;
 
-  // Reset cross-engine draft whenever agent identity, host node, or live provider changes.
-  useEffect(() => {
+  const resetPendingSwitch = useCallback(() => {
     historySeqRef.current += 1;
-    submitSeqRef.current += 1;
+    pendingIntentRef.current = 'none';
     draftProviderRef.current = null;
     draftModelRef.current = '';
     draftEffortRef.current = '';
+    selectedHistoryChoiceRef.current = { kind: 'auto' };
+    setPendingIntent('none');
     setDraftProvider(null);
     setDraftModel('');
     setDraftEffort('');
+    setPickedHistoryEntry(null);
+    setHistoryError(null);
+    setConfirmedNewOnHistoryError(false);
+    setSelectedHistoryChoice({ kind: 'auto' });
+    setSwitchError(null);
+    setResumeFailedHint(false);
+  }, []);
+
+  // Reset pending state whenever agent identity, host node, provider, or live session changes.
+  useEffect(() => {
+    historySeqRef.current += 1;
+    allHistorySeqRef.current += 1;
+    submitSeqRef.current += 1;
+    pendingIntentRef.current = 'none';
+    draftProviderRef.current = null;
+    draftModelRef.current = '';
+    draftEffortRef.current = '';
+    selectedHistoryChoiceRef.current = { kind: 'auto' };
     sessionHistoryRef.current = [];
+    setPendingIntent('none');
+    setDraftProvider(null);
+    setDraftModel('');
+    setDraftEffort('');
+    setPickedHistoryEntry(null);
     setSessionHistory([]);
+    setAllHistoryEntries([]);
     setLoadedHistoryKey(null);
     setLoadingHistory(false);
     setSilentRefreshingHistory(false);
+    setLoadingAllHistory(false);
     setHistoryError(null);
+    setAllHistoryError(null);
     setConfirmedNewOnHistoryError(false);
-    selectedHistoryChoiceRef.current = { kind: 'auto' };
     setSelectedHistoryChoice({ kind: 'auto' });
+    setHistoryOpen(false);
+    setHistorySearch('');
     setSubmitting(false);
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
-  }, [agent.id, currentProvider, targetNode]);
+  }, [agent.id, agent.sessionId, currentProvider, targetNode]);
 
-  // Clear cross-engine draft if node goes offline or agent becomes busy/archived.
+  // Clear pending state & close popover if node goes offline or agent becomes busy/archived.
   useEffect(() => {
     if (!runtimeLockReason) return;
-    if (draftProviderRef.current !== null) {
-      historySeqRef.current += 1;
-      draftProviderRef.current = null;
-      setDraftProvider(null);
-      setDraftModel('');
-      setDraftEffort('');
-      setHistoryError(null);
-      setConfirmedNewOnHistoryError(false);
-      setSwitchError(null);
-      setResumeFailedHint(false);
+    setHistoryOpen(false);
+    if (pendingIntentRef.current !== 'none') {
+      resetPendingSwitch();
     }
-  }, [runtimeLockReason]);
+  }, [resetPendingSwitch, runtimeLockReason]);
+
+  const probeById = useMemo(() => {
+    const map = new Map<SupportedAgentProvider, AgentProviderProbeWithModels>();
+    for (const entry of effectiveProbes) {
+      map.set(entry.provider, entry);
+    }
+    return map;
+  }, [effectiveProbes]);
+
+  const currentProbe = probeById.get(currentProvider) ?? null;
+  const resolvedCurrentRuntime = resolveEffectiveAgentRuntime(agent, currentProbe);
+  const activeProvider: SupportedAgentProvider = isSwitchPending && draftProvider ? draftProvider : currentProvider;
+  const activeProbe = probeById.get(activeProvider) ?? null;
+  const isQuotaApiLocked = activeProbe?.quotaAccountKind === 'api';
+  const quotaLockedModel = isQuotaApiLocked
+    ? (activeProbe.quotaLockedModel?.trim() || activeProbe.defaultModel?.trim() || null)
+    : null;
+  const quotaLockNotice = isQuotaApiLocked
+    ? quotaLockedModel
+      ? `由额度池 API 账号锁定为 ${quotaLockedModel}`
+      : '由额度池 API 账号锁定模型'
+    : null;
+  const isActiveProviderUsable = Boolean(
+    activeProbe && activeProbe.installed && activeProbe.supportsManagedAgent,
+  );
+  const hasProbesLoaded = effectiveProbes.length > 0;
+
+  const resolveDraftModelAndEffortForProvider = useCallback(
+    (provider: SupportedAgentProvider, probesList: readonly AgentProviderProbeWithModels[]) => {
+      if (provider === currentProvider) {
+        const currentProvProbe = probesList.find((entry) => entry.provider === currentProvider) ?? null;
+        if (currentProvProbe?.quotaAccountKind === 'api') {
+          return {
+            model: currentProvProbe.quotaLockedModel?.trim() || currentProvProbe.defaultModel?.trim() || '',
+            effort: '',
+          };
+        }
+        const resolved = resolveEffectiveAgentRuntime(agent, currentProvProbe);
+        return {
+          model: resolved.model ?? '',
+          effort: resolved.reasoningEffort ?? '',
+        };
+      }
+      const matchedProbe = probesList.find((entry) => entry.provider === provider) ?? null;
+      if (matchedProbe?.quotaAccountKind === 'api') {
+        return {
+          model: matchedProbe.quotaLockedModel?.trim() || matchedProbe.defaultModel?.trim() || '',
+          effort: '',
+        };
+      }
+      const nextModel = resolveDefaultModelForProvider(matchedProbe);
+      const nextEffort = resolveDefaultEffortForModel(matchedProbe, nextModel);
+      return { model: nextModel, effort: nextEffort };
+    },
+    [agent, currentProvider],
+  );
 
   const loadAvailableProviders = useCallback(
     async (
@@ -315,7 +469,6 @@ export function AgentRuntimeControlCard({
   );
 
   const hasParentProvidedProbes = Boolean(availableProviders && availableProviders.length > 0);
-  // Initial probe hydration (reuses warm per-node cache; only hits network when uncached or refreshing).
   useEffect(() => {
     if (nodeOffline || hasParentProvidedProbes) return;
     const cached = availableProvidersCacheByNode.get(targetNode);
@@ -326,6 +479,7 @@ export function AgentRuntimeControlCard({
     }
   }, [hasParentProvidedProbes, loadAvailableProviders, nodeOffline, targetNode]);
 
+  // Scoped single-provider history fetch (used when user switches Engine directly in Row 1).
   const loadSessionHistory = useCallback(
     async (forProvider: SupportedAgentProvider, options?: { silent?: boolean }) => {
       const silent = Boolean(options?.silent);
@@ -377,22 +531,30 @@ export function AgentRuntimeControlCard({
           failHistoryLoad('历史会话返回格式异常，无法确认是否有可续接记录。');
           return;
         }
+        const panelEntries = filterPanelHistoryEntries(parsed, {
+          agentId: expectedAgentId,
+          targetNode: expectedNode,
+          selfPeerId,
+          currentProvider: expectedProvider,
+          currentSessionId: expectedSessionId,
+          providerFilter: forProvider,
+        });
         const nextEntries = filterResumableEntries(
-          parsed,
+          panelEntries,
           forProvider,
           expectedAgentId,
           expectedNode,
           selfPeerId,
         );
         setCachedSessionHistory(cacheKey, {
-          entries: nextEntries,
+          entries: panelEntries,
           provider: expectedProvider,
           sessionId: expectedSessionId,
           updatedAt: expectedUpdatedAt,
           cachedAt: Date.now(),
         });
-        sessionHistoryRef.current = nextEntries;
-        setSessionHistory(nextEntries);
+        sessionHistoryRef.current = panelEntries;
+        setSessionHistory(panelEntries);
         setLoadedHistoryKey(cacheKey);
 
         const prevChoice = selectedHistoryChoiceRef.current;
@@ -487,33 +649,166 @@ export function AgentRuntimeControlCard({
     [agent.id, agent.sessionId, agent.updatedAt, currentProvider, loadSessionHistory, nodeOffline, selfPeerId, targetNode],
   );
 
-  const probeById = useMemo(() => {
-    const map = new Map<SupportedAgentProvider, AgentProviderProbeWithModels>();
-    for (const entry of effectiveProbes) {
-      map.set(entry.provider, entry);
-    }
-    return map;
-  }, [effectiveProbes]);
+  // All-engine history fetch (no `provider` filter) when opening the `历史会话 ▾` panel directly.
+  const loadAllSessionHistory = useCallback(
+    async (options?: { forceFresh?: boolean; silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      if (nodeOffline) {
+        if (!silent) setLoadingAllHistory(false);
+        return;
+      }
+      const seq = ++allHistorySeqRef.current;
+      const expectedAgentId = agent.id;
+      const expectedNode = targetNode;
+      const expectedProvider = currentProvider;
+      const expectedSessionId = agent.sessionId ?? null;
+      const expectedUpdatedAt = agent.updatedAt ?? '';
+      const cacheKey = getHistoryCacheKey(expectedNode, expectedAgentId, '__all__');
+      const cached = !options?.forceFresh ? getCachedSessionHistory(cacheKey) : undefined;
+      const hasFreshCache = Boolean(
+        cached
+        && cached.provider === expectedProvider
+        && cached.sessionId === expectedSessionId
+        && cached.updatedAt === expectedUpdatedAt,
+      );
 
-  const currentProbe = probeById.get(currentProvider) ?? null;
-  const resolvedCurrentRuntime = resolveEffectiveAgentRuntime(agent, currentProbe);
-  const activeProvider: SupportedAgentProvider = isCrossEngine ? draftProvider : currentProvider;
-  const activeProbe = probeById.get(activeProvider) ?? null;
-  const isQuotaApiLocked = activeProbe?.quotaAccountKind === 'api';
-  const quotaLockedModel = isQuotaApiLocked
-    ? (activeProbe.quotaLockedModel?.trim() || activeProbe.defaultModel?.trim() || null)
-    : null;
-  const quotaLockNotice = isQuotaApiLocked
-    ? quotaLockedModel
-      ? `由额度池 API 账号锁定为 ${quotaLockedModel}`
-      : '由额度池 API 账号锁定模型'
-    : null;
-  const isActiveProviderUsable = Boolean(
-    activeProbe && activeProbe.installed && activeProbe.supportsManagedAgent,
+      if (hasFreshCache && cached) {
+        setAllHistoryEntries(cached.entries);
+        if (!silent) {
+          setAllHistoryError(null);
+          setLoadingAllHistory(false);
+        }
+      } else if (!silent) {
+        setLoadingAllHistory(true);
+        setAllHistoryError(null);
+      }
+
+      try {
+        const response = await api.agents.sessionHistory(
+          expectedAgentId,
+          isLocalNode(expectedNode, selfPeerId) ? undefined : expectedNode,
+        );
+        if (allHistorySeqRef.current !== seq) return;
+        if (!response?.ok) {
+          if (!silent && !hasFreshCache) {
+            setAllHistoryEntries([]);
+            setAllHistoryError(`读取历史会话失败（HTTP ${response?.status ?? 'ERR'}）`);
+          }
+          return;
+        }
+        const payload = await response.json().catch(() => null);
+        if (allHistorySeqRef.current !== seq) return;
+        const parsed = parseSessionHistoryForSwitch(payload);
+        if (parsed === null) {
+          if (!silent && !hasFreshCache) {
+            setAllHistoryEntries([]);
+            setAllHistoryError('历史会话返回格式异常');
+          }
+          return;
+        }
+        const filtered = filterPanelHistoryEntries(parsed, {
+          agentId: expectedAgentId,
+          targetNode: expectedNode,
+          selfPeerId,
+          currentProvider: expectedProvider,
+          currentSessionId: expectedSessionId,
+        });
+        setCachedSessionHistory(cacheKey, {
+          entries: filtered,
+          provider: expectedProvider,
+          sessionId: expectedSessionId,
+          updatedAt: expectedUpdatedAt,
+          cachedAt: Date.now(),
+        });
+        setAllHistoryEntries(filtered);
+        if (!silent) setAllHistoryError(null);
+      } catch (err) {
+        if (allHistorySeqRef.current !== seq) return;
+        if (!silent && !hasFreshCache) {
+          setAllHistoryEntries([]);
+          setAllHistoryError(err instanceof Error ? err.message : '读取历史会话失败');
+        }
+      } finally {
+        if (!silent && allHistorySeqRef.current === seq) {
+          setLoadingAllHistory(false);
+        }
+      }
+    },
+    [agent.id, agent.sessionId, agent.updatedAt, currentProvider, nodeOffline, selfPeerId, targetNode],
   );
-  const hasProbesLoaded = effectiveProbes.length > 0;
 
-  // Row 1 Segment 1: Engine options (logo + display label + disabled badge for uninstalled engines).
+  // Measure & clamp floating History Popover geometry inside viewport.
+  const syncPopoverGeometry = useCallback(() => {
+    const anchor = cardRef.current;
+    if (!anchor || typeof window === 'undefined') return;
+    const rect = anchor.getBoundingClientRect();
+    const viewportW = window.innerWidth || 1280;
+    const viewportH = window.innerHeight || 720;
+    const width = Math.min(Math.max(rect.width || 380, 320), viewportW - 16);
+    const left = Math.max(8, Math.min(rect.left || 8, viewportW - width - 8));
+    const spaceBelow = Math.max(0, viewportH - rect.bottom - 14);
+    const spaceAbove = Math.max(0, rect.top - 14);
+    const openBelow = spaceBelow >= 260 || spaceBelow >= spaceAbove;
+    if (openBelow) {
+      setPopoverGeom({
+        left,
+        width,
+        top: Math.max(8, rect.bottom + 6),
+        maxHeight: Math.max(180, Math.min(360, spaceBelow || 320)),
+        placement: 'bottom',
+      });
+    } else {
+      setPopoverGeom({
+        left,
+        width,
+        bottom: Math.max(8, viewportH - rect.top + 6),
+        maxHeight: Math.max(180, Math.min(360, spaceAbove || 320)),
+        placement: 'top',
+      });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!historyOpen) {
+      setPopoverGeom(null);
+      return undefined;
+    }
+    syncPopoverGeometry();
+    const handleViewportChange = () => syncPopoverGeometry();
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('scroll', handleViewportChange, true);
+    return () => {
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('scroll', handleViewportChange, true);
+    };
+  }, [historyOpen, syncPopoverGeometry]);
+
+  // Escape & outside-click handling for History Popover (yields before closing parent drawer/modal).
+  useEffect(() => {
+    if (!historyOpen) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setHistoryOpen(false);
+    };
+    const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (cardRef.current?.contains(target)) return;
+      setHistoryOpen(false);
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    document.addEventListener('mousedown', handleMouseDown);
+    searchInputRef.current?.focus();
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      document.removeEventListener('mousedown', handleMouseDown);
+    };
+  }, [historyOpen]);
+
+  // Row 1 Segment 1: Engine options.
   const engineOptions = useMemo<FridaySelectOption[]>(() => {
     return MANAGED_AGENT_PROVIDER_ORDER.map((providerId) => {
       const probe = probeById.get(providerId) ?? null;
@@ -536,7 +831,7 @@ export function AgentRuntimeControlCard({
     });
   }, [currentProvider, hasProbesLoaded, loadingProbes, probeById]);
 
-  // Row 1 Segment 2: Model options for the active (same or draft) engine.
+  // Row 1 Segment 2: Model options for the active (same or pending) engine.
   const activeSelectableModels = useMemo(
     () => (isQuotaApiLocked
       ? (quotaLockedModel ? [{ id: quotaLockedModel, label: quotaLockedModel }] : [])
@@ -546,8 +841,12 @@ export function AgentRuntimeControlCard({
 
   const activeModelValue = isQuotaApiLocked
     ? (quotaLockedModel ?? '')
-    : isCrossEngine
-      ? (draftModel && activeSelectableModels.some((entry) => entry.id === draftModel) ? draftModel : '')
+    : isSwitchPending
+      ? (draftModel && activeSelectableModels.some((entry) => entry.id === draftModel)
+          ? draftModel
+          : !isCrossEngine
+            ? (draftModel || resolvedCurrentRuntime.model || '')
+            : '')
       : (resolvedCurrentRuntime.model ?? '');
 
   const modelOptions = useMemo<FridaySelectOption[]>(() => {
@@ -583,8 +882,12 @@ export function AgentRuntimeControlCard({
 
   const activeEffortValue = isQuotaApiLocked
     ? ''
-    : isCrossEngine
-      ? (activeModelValue && draftEffort && activeSupportedEfforts.includes(draftEffort) ? draftEffort : '')
+    : isSwitchPending
+      ? (activeModelValue && draftEffort && activeSupportedEfforts.includes(draftEffort)
+          ? draftEffort
+          : !isCrossEngine && activeSupportedEfforts.includes(resolvedCurrentRuntime.reasoningEffort ?? '')
+            ? (resolvedCurrentRuntime.reasoningEffort ?? '')
+            : '')
       : (resolvedCurrentRuntime.reasoningEffort ?? '');
 
   const effortOptions = useMemo<FridaySelectOption[]>(() => {
@@ -600,9 +903,12 @@ export function AgentRuntimeControlCard({
     return list;
   }, [activeEffortValue, activeSupportedEfforts, isCrossEngine]);
 
-  // Row 2: Cross-engine session history resolution & fail-closed guards.
+  const showModelControl = loadingProbes || Boolean(activeModelValue) || modelOptions.length > 0;
+  const showEffortControl = !isQuotaApiLocked && (effortOptions.length > 0 || Boolean(activeEffortValue));
+
+  // Target-engine history resolution & fail-closed guards (when engine changed directly in Row 1).
   const currentHistoryKey =
-    isCrossEngine && !nodeOffline && draftProvider
+    isEngineInitiatedPending && !nodeOffline && draftProvider
       ? getHistoryCacheKey(targetNode, agent.id, draftProvider)
       : null;
 
@@ -611,21 +917,54 @@ export function AgentRuntimeControlCard({
   );
 
   const resumableEntriesForTarget = useMemo<AgentSessionHistoryEntry[]>(() => {
-    if (!isCrossEngine || nodeOffline || !currentHistoryKey || loadedHistoryKey !== currentHistoryKey) {
+    if (!isEngineInitiatedPending || nodeOffline || !currentHistoryKey || loadedHistoryKey !== currentHistoryKey) {
       return [];
     }
     return filterResumableEntries(sessionHistory, draftProvider, agent.id, targetNode, selfPeerId);
-  }, [agent.id, currentHistoryKey, draftProvider, isCrossEngine, loadedHistoryKey, nodeOffline, selfPeerId, sessionHistory, targetNode]);
+  }, [agent.id, currentHistoryKey, draftProvider, isEngineInitiatedPending, loadedHistoryKey, nodeOffline, selfPeerId, sessionHistory, targetNode]);
+
+  // Display list for target-engine popover: preserves expired / account_scoped items alongside resumable ones.
+  const panelEntriesForTarget = useMemo<AgentSessionHistoryEntry[]>(() => {
+    if (!isEngineInitiatedPending || nodeOffline || !currentHistoryKey || loadedHistoryKey !== currentHistoryKey) {
+      return [];
+    }
+    return filterPanelHistoryEntries([...sessionHistory, ...allHistoryEntries], {
+      agentId: agent.id,
+      targetNode,
+      selfPeerId,
+      currentProvider,
+      currentSessionId: agent.sessionId,
+      providerFilter: draftProvider,
+    });
+  }, [
+    agent.id,
+    agent.sessionId,
+    allHistoryEntries,
+    currentHistoryKey,
+    currentProvider,
+    draftProvider,
+    isEngineInitiatedPending,
+    loadedHistoryKey,
+    nodeOffline,
+    selfPeerId,
+    sessionHistory,
+    targetNode,
+  ]);
 
   const activeHistoryError =
-    isCrossEngine && historyError && (!historyError.scopedProvider || historyError.scopedProvider === draftProvider)
+    isEngineInitiatedPending && historyError && (!historyError.scopedProvider || historyError.scopedProvider === draftProvider)
       ? historyError
       : null;
 
   const historyBlocksSubmit = Boolean(activeHistoryError && !confirmedNewOnHistoryError);
 
   const effectiveSelectedHistoryValue = useMemo(() => {
-    if (!isCrossEngine) return '__current__';
+    if (!isSwitchPending) return '__current__';
+    if (pendingIntent === 'new') return '';
+    if (pendingIntent === 'history') {
+      return pickedHistoryEntry?.id ?? (selectedHistoryChoice.kind === 'history' ? selectedHistoryChoice.id : '');
+    }
+    // Engine-initiated cross-engine switch
     if (isHistoryPendingForTarget) return '';
     if (activeHistoryError && confirmedNewOnHistoryError) return '';
     if (selectedHistoryChoice.kind === 'new') return '';
@@ -638,14 +977,16 @@ export function AgentRuntimeControlCard({
   }, [
     activeHistoryError,
     confirmedNewOnHistoryError,
-    isCrossEngine,
     isHistoryPendingForTarget,
+    isSwitchPending,
+    pendingIntent,
+    pickedHistoryEntry,
     resumableEntriesForTarget,
     selectedHistoryChoice,
   ]);
 
   const effectiveResumeHistoryId =
-    isCrossEngine
+    isSwitchPending
     && !isHistoryPendingForTarget
     && effectiveSelectedHistoryValue
     && effectiveSelectedHistoryValue !== '__stale__'
@@ -653,44 +994,39 @@ export function AgentRuntimeControlCard({
       ? effectiveSelectedHistoryValue
       : null;
 
-  const sameEngineSessionLabel = formatCurrentSessionLabel(agent.sessionId);
+  const resolvedPendingHistoryEntry = useMemo<AgentSessionHistoryEntry | null>(() => {
+    if (!effectiveResumeHistoryId) return null;
+    if (pickedHistoryEntry?.id === effectiveResumeHistoryId) return pickedHistoryEntry;
+    return (
+      resumableEntriesForTarget.find((entry) => entry.id === effectiveResumeHistoryId)
+      ?? allHistoryEntries.find((entry) => entry.id === effectiveResumeHistoryId)
+      ?? null
+    );
+  }, [allHistoryEntries, effectiveResumeHistoryId, pickedHistoryEntry, resumableEntriesForTarget]);
 
-  const historyOptions = useMemo<readonly FridaySelectOption[]>(() => {
-    if (!isCrossEngine) {
-      return [{ value: '__current__', label: sameEngineSessionLabel }];
-    }
-    if (loadingProbes || isHistoryPendingForTarget) {
-      return [{ value: '', label: '检测历史会话中…' }];
-    }
-    return buildResumableHistoryOptions(resumableEntriesForTarget);
-  }, [isCrossEngine, isHistoryPendingForTarget, loadingProbes, resumableEntriesForTarget, sameEngineSessionLabel]);
-
-  const canSelectEngine = !runtimeLockReason && !submitting && !isUpdatingRuntime;
+  const canUpdateSameEngine = Boolean(
+    onUpdateRuntime || (agentsCtx && agent.status !== 'archived'),
+  );
+  const canSelectEngine = !runtimeLockReason && !submitting && !effectiveUpdatingRuntime;
   const canSelectModel =
     !runtimeLockReason
     && !isQuotaApiLocked
     && !submitting
-    && !isUpdatingRuntime
+    && !effectiveUpdatingRuntime
     && !loadingProbes
     && modelOptions.length > 0
-    && (isCrossEngine || Boolean(onUpdateRuntime));
+    && (isSwitchPending || canUpdateSameEngine);
   const canSelectEffort =
     !runtimeLockReason
     && !isQuotaApiLocked
     && !submitting
-    && !isUpdatingRuntime
+    && !effectiveUpdatingRuntime
     && !loadingProbes
     && effortOptions.length > 0
-    && (isCrossEngine || Boolean(onUpdateRuntime));
-  const canSelectHistory =
-    isCrossEngine
-    && !runtimeLockReason
-    && !submitting
-    && !loadingProbes
-    && !isHistoryPendingForTarget
-    && !activeHistoryError;
+    && (isSwitchPending || canUpdateSameEngine);
+  const canOpenHistory = !runtimeLockReason && !submitting && !effectiveUpdatingRuntime;
   const canConfirmSwitch =
-    isCrossEngine
+    isSwitchPending
     && !runtimeLockReason
     && !submitting
     && !loadingProbes
@@ -699,27 +1035,43 @@ export function AgentRuntimeControlCard({
     && !historyBlocksSubmit
     && (!hasProbesLoaded || isActiveProviderUsable);
 
+  const applySameEngineUpdate = useCallback(
+    async (patch: { model?: string | null; reasoningEffort?: string | null }) => {
+      if (onUpdateRuntime) {
+        await onUpdateRuntime(patch);
+        return;
+      }
+      if (!agentsCtx || nodeOffline || isArchived) return;
+      setInternalUpdatingRuntime(true);
+      setInternalRuntimeError(null);
+      try {
+        await agentsCtx.updateAgent(agent.id, patch, targetNode);
+      } catch (err: unknown) {
+        const maybeApiErr = err as { status?: number; code?: string; message?: string } | null;
+        if (maybeApiErr?.status === 409 || maybeApiErr?.code === 'AGENT_BUSY') {
+          setInternalRuntimeError(maybeApiErr.message || RUNTIME_BUSY_LOCK_TITLE);
+        } else {
+          setInternalRuntimeError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
+        }
+      } finally {
+        setInternalUpdatingRuntime(false);
+      }
+    },
+    [agent.id, agentsCtx, isArchived, nodeOffline, onUpdateRuntime, targetNode],
+  );
+
   const handleSelectEngine = (nextValue: string) => {
     if (!canSelectEngine) return;
     const nextProvider = toManagedProvider(nextValue);
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
     setProbeError(null);
+    setHistoryOpen(false);
     onClearExternalError?.();
 
     if (nextProvider === currentProvider) {
-      // Returning to current engine cancels cross-engine draft cleanly.
-      historySeqRef.current += 1;
-      draftProviderRef.current = null;
-      draftModelRef.current = '';
-      draftEffortRef.current = '';
-      setDraftProvider(null);
-      setDraftModel('');
-      setDraftEffort('');
-      setHistoryError(null);
-      setConfirmedNewOnHistoryError(false);
-      selectedHistoryChoiceRef.current = { kind: 'auto' };
-      setSelectedHistoryChoice({ kind: 'auto' });
+      resetPendingSwitch();
       return;
     }
 
@@ -727,19 +1079,20 @@ export function AgentRuntimeControlCard({
     if (hasProbesLoaded && !(nextProbe && nextProbe.installed && nextProbe.supportsManagedAgent)) {
       return;
     }
-    const nextModel = nextProbe?.quotaAccountKind === 'api'
-      ? (nextProbe.quotaLockedModel?.trim() || nextProbe.defaultModel?.trim() || '')
-      : resolveDefaultModelForProvider(nextProbe);
-    const nextEffort = nextProbe?.quotaAccountKind === 'api'
-      ? ''
-      : resolveDefaultEffortForModel(nextProbe, nextModel);
+    const { model: nextModel, effort: nextEffort } = resolveDraftModelAndEffortForProvider(
+      nextProvider,
+      effectiveProbes,
+    );
+    pendingIntentRef.current = 'engine';
     draftProviderRef.current = nextProvider;
     draftModelRef.current = nextModel;
     draftEffortRef.current = nextEffort;
+    selectedHistoryChoiceRef.current = { kind: 'auto' };
+    setPendingIntent('engine');
     setDraftProvider(nextProvider);
     setDraftModel(nextModel);
     setDraftEffort(nextEffort);
-    selectedHistoryChoiceRef.current = { kind: 'auto' };
+    setPickedHistoryEntry(null);
     setSelectedHistoryChoice({ kind: 'auto' });
     setConfirmedNewOnHistoryError(false);
     setHistoryError(null);
@@ -754,13 +1107,14 @@ export function AgentRuntimeControlCard({
     const trimmed = nextModel.trim();
     if (!trimmed) return;
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
     onClearExternalError?.();
 
     const nextModelOpt = activeSelectableModels.find((entry) => entry.id === trimmed);
     const nextSupported = nextModelOpt?.supportedReasoningEfforts ?? [];
 
-    if (isCrossEngine) {
+    if (isSwitchPending) {
       draftModelRef.current = trimmed;
       setDraftModel(trimmed);
       const currentDraftEffort = draftEffortRef.current.trim();
@@ -775,7 +1129,7 @@ export function AgentRuntimeControlCard({
       return;
     }
 
-    if (!onUpdateRuntime || trimmed === (resolvedCurrentRuntime.model ?? '')) return;
+    if (trimmed === (resolvedCurrentRuntime.model ?? '')) return;
     const currentEffort = resolvedCurrentRuntime.reasoningEffort?.trim() || '';
     const nextEffort: string | null =
       nextSupported.length === 0
@@ -783,7 +1137,7 @@ export function AgentRuntimeControlCard({
         : currentEffort && nextSupported.includes(currentEffort)
           ? currentEffort
           : resolveDefaultEffortForModel(currentProbe, trimmed) || null;
-    void onUpdateRuntime({
+    void applySameEngineUpdate({
       model: trimmed,
       reasoningEffort: nextEffort,
     });
@@ -794,67 +1148,132 @@ export function AgentRuntimeControlCard({
     const trimmed = nextEffort.trim();
     if (!trimmed) return;
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
     onClearExternalError?.();
 
-    if (isCrossEngine) {
+    if (isSwitchPending) {
       draftEffortRef.current = trimmed;
       setDraftEffort(trimmed);
       return;
     }
 
-    if (!onUpdateRuntime || trimmed === (resolvedCurrentRuntime.reasoningEffort ?? '')) return;
+    if (trimmed === (resolvedCurrentRuntime.reasoningEffort ?? '')) return;
     const effectiveModel = agent.model?.trim() || resolvedCurrentRuntime.model?.trim() || null;
-    void onUpdateRuntime({
+    void applySameEngineUpdate({
       ...(effectiveModel ? { model: effectiveModel } : {}),
       reasoningEffort: trimmed,
     });
   };
 
-  const handleSelectHistory = (nextValue: string) => {
-    if (!isCrossEngine) return;
-    const nextChoice: SelectedHistoryChoice = nextValue === ''
-      ? { kind: 'new', explicit: true }
-      : { kind: 'history', id: nextValue };
+  const handleToggleHistoryPopover = () => {
+    if (!canOpenHistory) return;
+    setSwitchError(null);
+    setInternalRuntimeError(null);
+    setResumeFailedHint(false);
+    onClearExternalError?.();
+
+    setHistoryOpen((prev) => {
+      const nextOpen = !prev;
+      if (nextOpen) {
+        setHistorySearch('');
+        // In engine-initiated mode, target-engine history is already loaded; also silently hydrate
+        // unfiltered history so target-engine expired / account_scoped items omitted by `?provider=`
+        // still appear as `已失效 🔒` inside the popover.
+        if (!isEngineInitiatedPending) {
+          void loadAllSessionHistory();
+        } else {
+          void loadAllSessionHistory({ silent: true });
+        }
+      }
+      return nextOpen;
+    });
+  };
+
+  const handlePickHistoryEntry = (entry: AgentSessionHistoryEntry) => {
+    if (!isHistoryEntryResumable(entry)) return;
+    const entryProvider = toManagedProvider(entry.provider);
+    const entryProbe = probeById.get(entryProvider) ?? null;
+    if (
+      entryProvider !== currentProvider
+      && hasProbesLoaded
+      && !(entryProbe && entryProbe.installed && entryProbe.supportsManagedAgent)
+    ) {
+      return;
+    }
+
+    const { model: nextModel, effort: nextEffort } = resolveDraftModelAndEffortForProvider(
+      entryProvider,
+      effectiveProbes,
+    );
+    const nextChoice: SelectedHistoryChoice = { kind: 'history', id: entry.id };
+    pendingIntentRef.current = 'history';
+    draftProviderRef.current = entryProvider;
+    draftModelRef.current = nextModel;
+    draftEffortRef.current = nextEffort;
     selectedHistoryChoiceRef.current = nextChoice;
+    setPendingIntent('history');
+    setDraftProvider(entryProvider);
+    setDraftModel(nextModel);
+    setDraftEffort(nextEffort);
+    setPickedHistoryEntry(entry);
     setSelectedHistoryChoice(nextChoice);
+    setHistoryError(null);
+    setConfirmedNewOnHistoryError(false);
     setSwitchError(null);
     setResumeFailedHint(false);
-    setConfirmedNewOnHistoryError(false);
-    if (activeHistoryError) {
-      setHistoryError(null);
+    setHistoryOpen(false);
+    if (!hasProbesLoaded && entryProvider !== currentProvider) {
+      void loadAvailableProviders(false, entryProvider);
     }
+  };
+
+  const handlePickNewSession = () => {
+    const targetProvider = activeProvider;
+    const { model: nextModel, effort: nextEffort } =
+      isSwitchPending && draftProvider === targetProvider
+        ? { model: draftModelRef.current, effort: draftEffortRef.current }
+        : resolveDraftModelAndEffortForProvider(targetProvider, effectiveProbes);
+    const nextChoice: SelectedHistoryChoice = { kind: 'new', explicit: true };
+    pendingIntentRef.current = 'new';
+    draftProviderRef.current = targetProvider;
+    draftModelRef.current = nextModel;
+    draftEffortRef.current = nextEffort;
+    selectedHistoryChoiceRef.current = nextChoice;
+    setPendingIntent('new');
+    setDraftProvider(targetProvider);
+    setDraftModel(nextModel);
+    setDraftEffort(nextEffort);
+    setPickedHistoryEntry(null);
+    setSelectedHistoryChoice(nextChoice);
+    setHistoryError(null);
+    setConfirmedNewOnHistoryError(false);
+    setSwitchError(null);
+    setResumeFailedHint(false);
+    setHistoryOpen(false);
   };
 
   const handleCancelSwitch = () => {
     if (submitting) return;
-    historySeqRef.current += 1;
-    draftProviderRef.current = null;
-    draftModelRef.current = '';
-    draftEffortRef.current = '';
-    setDraftProvider(null);
-    setDraftModel('');
-    setDraftEffort('');
-    setHistoryError(null);
-    setConfirmedNewOnHistoryError(false);
-    selectedHistoryChoiceRef.current = { kind: 'auto' };
-    setSelectedHistoryChoice({ kind: 'auto' });
-    setSwitchError(null);
-    setResumeFailedHint(false);
+    setHistoryOpen(false);
+    resetPendingSwitch();
     onClearExternalError?.();
   };
 
   const handleManualRefresh = () => {
     if (runtimeLockReason || loadingProbes || submitting) return;
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
     setConfirmedNewOnHistoryError(false);
     setHistoryError(null);
     onClearExternalError?.();
     const currentDraft = draftProviderRef.current;
     void loadAvailableProviders(true, currentDraft);
-    if (currentDraft && currentDraft !== currentProvider) {
+    if (isEngineInitiatedPending && currentDraft && currentDraft !== currentProvider) {
       loadSessionHistoryForTarget(currentDraft, { forceFresh: true });
+    } else if (historyOpen) {
+      void loadAllSessionHistory({ forceFresh: true });
     }
   };
 
@@ -866,18 +1285,28 @@ export function AgentRuntimeControlCard({
     const boundModel = activeModelValue.trim();
     const boundEffort = activeEffortValue.trim();
     const boundResumeId = effectiveResumeHistoryId;
+    const isSameProviderSwitch = draftProvider === currentProvider;
+    const isSameEngineNewSession =
+      !boundResumeId
+      && isSameProviderSwitch
+      && pendingIntent === 'new';
 
     setSubmitting(true);
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
+    setHistoryOpen(false);
 
+    // Cross-engine switches request handoff + silent wake; same-engine history switches
+    // and same-engine new sessions omit cross-engine handoff so they also work cleanly
+    // as an escape hatch when the outgoing transcript is missing/unreadable.
     const payload: SwitchAgentProviderInput = {
       targetProvider: draftProvider,
       ...(boundModel ? { model: boundModel } : {}),
       ...(boundEffort ? { reasoningEffort: boundEffort } : {}),
-      generateHandoff: true,
-      wakeForHandoff: true,
+      ...(isSameProviderSwitch ? {} : { generateHandoff: true, wakeForHandoff: true }),
       ...(boundResumeId ? { resumeHistoryId: boundResumeId } : {}),
+      ...(isSameEngineNewSession ? { createNewSession: true } : {}),
     };
 
     try {
@@ -899,21 +1328,18 @@ export function AgentRuntimeControlCard({
         );
       }
       if (submitSeqRef.current !== seq) return;
-      draftProviderRef.current = null;
-      draftModelRef.current = '';
-      draftEffortRef.current = '';
-      setDraftProvider(null);
-      setDraftModel('');
-      setDraftEffort('');
-      setHistoryError(null);
-      setConfirmedNewOnHistoryError(false);
+      resetPendingSwitch();
       onSwitched?.(result);
     } catch (err) {
       if (submitSeqRef.current !== seq) return;
       setSwitchError(getSwitchErrorMessage(err));
       const isNonResumeSpecificFailure =
         err instanceof AgentProviderSwitchError
-        && (err.code === 'AGENT_HANDOFF_SOURCE_UNREADABLE' || err.code === 'AGENT_SESSION_CHANGED');
+        && (
+          err.code === 'AGENT_HANDOFF_SOURCE_UNREADABLE'
+          || err.code === 'AGENT_SESSION_CHANGED'
+          || err.code === 'SAME_SESSION'
+        );
       setResumeFailedHint(Boolean(boundResumeId) && !isNonResumeSpecificFailure);
     } finally {
       if (submitSeqRef.current === seq) {
@@ -922,23 +1348,307 @@ export function AgentRuntimeControlCard({
     }
   };
 
+  // History entries displayed inside the open History Popover.
+  const panelSourceEntries = isEngineInitiatedPending ? panelEntriesForTarget : allHistoryEntries;
+  const panelLoading = isEngineInitiatedPending ? isHistoryPendingForTarget : loadingAllHistory;
+  const panelError = isEngineInitiatedPending ? (activeHistoryError?.message ?? null) : allHistoryError;
+
+  const duplicatePanelTitleSet = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of panelSourceEntries) {
+      if (!entry.preview || !entry.preview.trim()) continue;
+      const title = formatHistoryPreviewTitle(entry);
+      counts.set(title, (counts.get(title) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [title, count] of counts) {
+      if (count > 1) dups.add(title);
+    }
+    return dups;
+  }, [panelSourceEntries]);
+
+  const filteredPanelEntries = useMemo(
+    () => panelSourceEntries.filter((entry) => matchesHistoryEntrySearch(entry, historySearch)),
+    [historySearch, panelSourceEntries],
+  );
+
+  const currentShortId = shortSessionCode(agent.sessionId);
+  const currentSessionMatchesSearch = useMemo(() => {
+    if (!agent.sessionId || isEngineInitiatedPending) return false;
+    if (!historySearch.trim()) return true;
+    return matchesHistoryEntrySearch(
+      {
+        id: 'current',
+        provider: currentProvider,
+        sessionId: agent.sessionId,
+        preview: '当前会话 使用中',
+        unavailableReason: null,
+      },
+      historySearch,
+    );
+  }, [agent.sessionId, currentProvider, historySearch, isEngineInitiatedPending]);
+
   const activeShiny = !isCrossEngine && !isArchived && isShiny;
   const effectiveMegaForm = isQuotaApiLocked ? null : megaForm;
   const megaTheme = isCrossEngine
     ? 'normal'
     : resolveHeroCardMegaTheme(effectiveMegaForm, activeShiny, agent.avatarPokemonId);
-  const themeStyles = HERO_MEGA_THEME_STYLES[megaTheme];
-  const activeMegaBadge = !isCrossEngine && effectiveMegaForm ? effectiveMegaForm : null;
   const modelSummary = isQuotaApiLocked
     ? (quotaLockedModel ?? '')
     : [resolvedCurrentRuntime.model, resolvedCurrentRuntime.reasoningEffort]
         .filter(Boolean)
         .join(' · ');
-  const lockHintShort = nodeOffline ? '节点离线' : isArchived ? '已归档' : isBusy ? '执行中' : null;
-  const inlineErrorText = switchError || probeError || externalError || null;
+  const inlineErrorText = switchError || probeError || internalRuntimeError || externalError || null;
+
+  const sameEngineSessionLabel = formatCurrentSessionLabel(agent.sessionId);
+  const pendingTargetShortId = resolvedPendingHistoryEntry
+    ? shortSessionCode(resolvedPendingHistoryEntry.sessionId, resolvedPendingHistoryEntry.id)
+    : '';
+  const pendingSessionRowLabel = isHistoryPendingForTarget
+    ? '检测历史会话中…'
+    : effectiveResumeHistoryId
+      ? `待切换 · ${pendingTargetShortId || effectiveResumeHistoryId}`
+      : '待切换 · 新建会话';
+
+  const confirmTargetHeadline = isHistoryPendingForTarget
+    ? `正在检查 ${getProviderDisplayLabel(activeProvider)} 历史会话…`
+    : resolvedPendingHistoryEntry
+      ? buildEntryDisplayTitle(resolvedPendingHistoryEntry, duplicatePanelTitleSet)
+      : `用 ${getProviderDisplayLabel(activeProvider)} 新建会话`;
+
+  const confirmCurrentReassurance = `仍在使用 ${getProviderDisplayLabel(currentProvider)}${
+    currentShortId ? ` · ${currentShortId}` : ''
+  }`;
+
+  const historyPopoverNode = historyOpen && popoverGeom ? (
+    <div
+      ref={popoverRef}
+      role="listbox"
+      aria-label={`${agent.name}的历史会话`}
+      data-testid={`${testIdPrefix}-runtime-history-menu`}
+      data-escape-layer="friday-select"
+      data-placement={popoverGeom.placement}
+      style={{
+        position: 'fixed',
+        left: `${popoverGeom.left}px`,
+        width: `${popoverGeom.width}px`,
+        ...(popoverGeom.top !== undefined ? { top: `${popoverGeom.top}px` } : {}),
+        ...(popoverGeom.bottom !== undefined ? { bottom: `${popoverGeom.bottom}px` } : {}),
+        maxHeight: `${popoverGeom.maxHeight}px`,
+        zIndex: 10060,
+      }}
+      className="friday-gba-menu friday-gba-step-enter flex flex-col overflow-hidden bg-[var(--surface-card)] text-[12px] shadow-xl"
+    >
+      {/* Popover Header */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-hairline)] px-3 py-2">
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="truncate text-[12.5px] font-semibold text-foreground">
+            {agent.name}的历史会话
+          </span>
+          <span className="shrink-0 text-[11px] text-muted-foreground">
+            {nodeDisplayLabel}
+          </span>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭历史会话"
+          onClick={() => setHistoryOpen(false)}
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {/* Search Input */}
+      <div className="shrink-0 border-b border-[var(--surface-hairline)] px-2.5 py-2">
+        <div className="relative">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/75"
+          />
+          <input
+            ref={searchInputRef}
+            type="text"
+            data-testid={`${testIdPrefix}-runtime-history-search`}
+            value={historySearch}
+            onChange={(event) => setHistorySearch(event.target.value)}
+            placeholder="搜索内容、会话 ID 或引擎"
+            className="friday-gba-input h-8 w-full pl-8 pr-2.5 text-[12px] text-foreground placeholder:text-muted-foreground/65"
+          />
+        </div>
+      </div>
+
+      {/* Scrollable Sessions List */}
+      <div className="min-h-0 flex-1 overflow-y-auto py-1">
+        {currentSessionMatchesSearch && agent.sessionId && (
+          <div
+            role="option"
+            aria-selected={false}
+            aria-disabled="true"
+            data-testid={`${testIdPrefix}-runtime-history-current`}
+            className="flex cursor-default items-center justify-between gap-2 border-b border-[color:color-mix(in_srgb,var(--surface-hairline)_60%,transparent)] bg-[color-mix(in_srgb,var(--surface-bubble)_60%,transparent)] px-3 py-2"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                <LLMProviderLogo provider={currentProvider} className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{getProviderDisplayLabel(currentProvider)}</span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {currentShortId || agent.sessionId}
+                </span>
+              </div>
+              <div className="mt-0.5 text-[11px] text-muted-foreground">
+                当前活跃会话
+              </div>
+            </div>
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-[2px] bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--gba-green)]">
+              <span>使用中</span>
+              <Check className="h-3 w-3" />
+            </span>
+          </div>
+        )}
+
+        {panelLoading ? (
+          <div
+            data-testid={`${testIdPrefix}-runtime-history-loading`}
+            className="px-3 py-4 text-center text-[11.5px] text-muted-foreground"
+          >
+            正在加载历史会话…
+          </div>
+        ) : panelError ? (
+          <div className="flex items-center justify-between gap-2 px-3 py-3 text-[11.5px] text-amber-800 dark:text-amber-200">
+            <span className="min-w-0 leading-snug">{panelError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                if (isEngineInitiatedPending && draftProvider) {
+                  loadSessionHistoryForTarget(draftProvider, { forceFresh: true });
+                } else {
+                  void loadAllSessionHistory({ forceFresh: true });
+                }
+              }}
+              className="shrink-0 underline underline-offset-2 hover:opacity-80"
+            >
+              重试
+            </button>
+          </div>
+        ) : filteredPanelEntries.length === 0 ? (
+          <div
+            data-testid={`${testIdPrefix}-runtime-history-empty`}
+            className="px-3 py-4 text-center text-[11.5px] text-muted-foreground/80"
+          >
+            {historySearch.trim() ? '没有匹配的历史会话' : '暂无其他历史会话'}
+          </div>
+        ) : (
+          filteredPanelEntries.map((entry) => {
+            const entryProvider = toManagedProvider(entry.provider);
+            const entryProbe = probeById.get(entryProvider) ?? null;
+            const entryProviderUnavailable =
+              entryProvider !== currentProvider
+              && hasProbesLoaded
+              && !(entryProbe && entryProbe.installed && entryProbe.supportsManagedAgent);
+            const isExpired = !isHistoryEntryResumable(entry);
+            const isDisabled = isExpired || entryProviderUnavailable;
+            const isSelected = effectiveResumeHistoryId === entry.id;
+            const displayTitle = buildEntryDisplayTitle(entry, duplicatePanelTitleSet);
+            const shortId = shortSessionCode(entry.sessionId, entry.id);
+            const timeLabel = formatHistoryShortTime(entry.endedAt);
+            const reasonText = isExpired
+              ? (entry.unavailableReason?.trim() || '会话记录已不可续接')
+              : entryProviderUnavailable
+                ? `${getProviderDisplayLabel(entryProvider)} 未安装`
+                : null;
+
+            if (isDisabled) {
+              return (
+                <div
+                  key={entry.id}
+                  role="option"
+                  aria-selected={false}
+                  aria-disabled="true"
+                  data-testid={`${testIdPrefix}-runtime-history-invalid-${entry.id}`}
+                  title={reasonText ?? undefined}
+                  className="flex cursor-not-allowed items-start justify-between gap-2 px-3 py-2 opacity-60"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12px] font-medium text-muted-foreground">
+                      {displayTitle}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground/80">
+                      <LLMProviderLogo provider={toSupportedProvider(entry.provider)} className="h-3 w-3 shrink-0" />
+                      <span>{getProviderDisplayLabel(entry.provider)}</span>
+                      {shortId && <span className="font-mono">{shortId}</span>}
+                      <span>·</span>
+                      <span>{timeLabel}</span>
+                    </div>
+                    {reasonText && (
+                      <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground/85">
+                        {reasonText}
+                      </div>
+                    )}
+                  </div>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-[2px] bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    <span>已失效</span>
+                    <Lock className="h-2.5 w-2.5" />
+                  </span>
+                </div>
+              );
+            }
+
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                data-testid={`${testIdPrefix}-runtime-history-option-${entry.id}`}
+                onClick={() => handlePickHistoryEntry(entry)}
+                className={`flex w-full items-start justify-between gap-2 px-3 py-2 text-left transition-colors ${
+                  isSelected
+                    ? 'bg-[color-mix(in_srgb,var(--gba-blue)_12%,transparent)]'
+                    : 'hover:bg-[var(--surface-hover)]'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12px] font-medium text-foreground">
+                    {displayTitle}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <LLMProviderLogo provider={toSupportedProvider(entry.provider)} className="h-3 w-3 shrink-0" />
+                    <span>{getProviderDisplayLabel(entry.provider)}</span>
+                    {shortId && <span className="font-mono">{shortId}</span>}
+                    <span>·</span>
+                    <span>{timeLabel}</span>
+                  </div>
+                </div>
+                {isSelected && (
+                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+                )}
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {/* Footer: Create New Session with Active Engine */}
+      <div className="shrink-0 border-t border-[var(--surface-hairline)] p-1.5">
+        <button
+          type="button"
+          role="option"
+          aria-selected={pendingIntent === 'new' || (isEngineInitiatedPending && effectiveResumeHistoryId === null)}
+          data-testid={`${testIdPrefix}-runtime-history-new-session`}
+          onClick={handlePickNewSession}
+          className="flex w-full items-center gap-1.5 rounded-[2px] px-2.5 py-1.5 text-left text-[12px] font-medium text-primary transition-colors hover:bg-[var(--surface-hover)]"
+        >
+          <Plus className="h-3.5 w-3.5 shrink-0" />
+          <span>用 {getProviderDisplayLabel(activeProvider)} 新建会话</span>
+        </button>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div
+      ref={cardRef}
       role="group"
       aria-label="引擎、模型、推理强度与历史会话控制"
       data-testid={`${testIdPrefix}-runtime-control-card`}
@@ -946,24 +1656,21 @@ export function AgentRuntimeControlCard({
       data-shiny-active={activeShiny ? 'true' : 'false'}
       data-runtime-locked={runtimeLockReason ? 'true' : 'false'}
       data-quota-api-locked={isQuotaApiLocked ? 'true' : 'false'}
-      data-switch-pending={isCrossEngine ? 'true' : 'false'}
-      className={`w-full p-[1.5px] transition-colors [clip-path:var(--gba-cut)] ${
-        isCrossEngine
-          ? 'bg-primary/80 dark:bg-primary/85'
-          : themeStyles.barShell
+      data-switch-pending={isSwitchPending ? 'true' : 'false'}
+      className={`w-full p-[1px] transition-colors [clip-path:var(--gba-cut)] ${
+        isSwitchPending
+          ? 'bg-primary/75 dark:bg-primary/80'
+          : 'bg-[var(--surface-hairline)] dark:bg-[#3c4553]'
       }`}
     >
-      <div
-        className={`flex w-full flex-col bg-[var(--surface-card)] text-[12px] [clip-path:var(--gba-cut)] ${
-          runtimeLockReason ? 'opacity-75' : ''
-        }`}
-      >
-        {/* Row 1: Engine → Model → Reasoning Effort (+ optional MEGA badge + Refresh) */}
+      <div className="flex w-full flex-col bg-[var(--surface-card)] text-[12px] [clip-path:var(--gba-cut)]">
+        {/* Row 1: Compact left-to-right Engine · Model [· Effort] + trailing Refresh */}
         <div
           data-testid={`${testIdPrefix}-runtime-row-primary`}
-          className="flex min-h-[38px] items-center gap-1 px-2.5 py-1.5"
+          className={`flex min-h-[38px] items-center gap-1 px-2.5 py-1.5 ${
+            runtimeLockReason ? 'text-muted-foreground' : ''
+          }`}
         >
-          {/* Preserve raw provider id readout for accessibility & diagnostics */}
           <span data-testid={`${testIdPrefix}-provider-badge`} className="sr-only">
             {resolvedCurrentRuntime.provider}
           </span>
@@ -974,7 +1681,13 @@ export function AgentRuntimeControlCard({
           )}
 
           {/* 1. Engine Select */}
-          <div className="shrink-0">
+          <div
+            className={`shrink-0 rounded-[2px] transition-colors ${
+              isCrossEngine
+                ? 'bg-[color-mix(in_srgb,var(--gba-blue)_14%,transparent)] ring-1 ring-primary/35'
+                : ''
+            }`}
+          >
             <FridaySelect
               variant="inline"
               size="xs"
@@ -988,104 +1701,79 @@ export function AgentRuntimeControlCard({
               options={engineOptions}
               disabled={!canSelectEngine}
               onChange={handleSelectEngine}
-              className="font-semibold text-foreground"
+              className={`font-semibold ${isCrossEngine ? 'text-primary dark:text-[var(--gba-blue)]' : 'text-foreground'}`}
             />
           </div>
 
-          <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">·</span>
+          {/* 2. Model Select (packed tightly beside Engine; hidden when probe completed with no models to avoid dangling `· — ▾`) */}
+          {showModelControl && (
+            <>
+              <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">·</span>
+              <div className="min-w-0 max-w-full">
+                <FridaySelect
+                  variant="inline"
+                  size="xs"
+                  data-testid={`${testIdPrefix}-runtime-model`}
+                  ariaLabel="选择模型"
+                  title={
+                    runtimeLockReason
+                      ?? quotaLockNotice
+                      ?? (loadingProbes
+                        ? '正在检测可用模型…'
+                        : modelOptions.length === 0
+                          ? '当前引擎无可选模型'
+                          : isSwitchPending
+                            ? `目标模型 ${activeModelValue || '—'}`
+                            : `当前模型 ${activeModelValue || '—'}（选择即生效）`)
+                  }
+                  placeholder={loadingProbes ? '检测中…' : activeModelValue || '—'}
+                  value={activeModelValue}
+                  options={modelOptions}
+                  disabled={!canSelectModel}
+                  onChange={handleSelectModel}
+                  className="max-w-full font-mono text-[11.5px] text-foreground/90"
+                />
+              </div>
+            </>
+          )}
 
-          {/* 2. Model Select (strictly BEFORE Reasoning Effort) */}
-          <div className="min-w-0 flex-1">
-            <FridaySelect
-              variant="inline"
-              size="xs"
-              data-testid={`${testIdPrefix}-runtime-model`}
-              ariaLabel="选择模型"
-              title={
-                runtimeLockReason
-                  ?? quotaLockNotice
-                  ?? (loadingProbes
-                    ? '正在检测可用模型…'
-                    : modelOptions.length === 0
-                      ? '当前引擎无可选模型'
-                      : isCrossEngine
-                        ? `目标模型 ${activeModelValue || '—'}`
-                        : `当前模型 ${activeModelValue || '—'}（选择即生效）`)
-              }
-              placeholder={loadingProbes ? '检测中…' : activeModelValue || '—'}
-              value={activeModelValue}
-              options={modelOptions}
-              disabled={!canSelectModel}
-              onChange={handleSelectModel}
-              className="max-w-full font-mono text-[11.5px] text-foreground/90"
-            />
-          </div>
+          {/* 3. Reasoning Effort Select (rendered ONLY when the active model supports independent tiers) */}
+          {showEffortControl && (
+            <>
+              <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">·</span>
+              <div className="shrink-0">
+                <FridaySelect
+                  variant="inline"
+                  size="xs"
+                  data-testid={`${testIdPrefix}-runtime-effort`}
+                  ariaLabel="选择推理强度"
+                  title={
+                    runtimeLockReason
+                      ?? quotaLockNotice
+                      ?? (loadingProbes
+                        ? '正在检测推理强度…'
+                        : isSwitchPending
+                          ? `目标推理强度 ${activeEffortValue || '—'}`
+                          : `当前推理强度 ${activeEffortValue || '—'}（选择即生效）`)
+                  }
+                  placeholder={activeEffortValue || '—'}
+                  value={activeEffortValue}
+                  options={effortOptions}
+                  disabled={!canSelectEffort}
+                  onChange={handleSelectEffort}
+                  className={`font-mono text-[11.5px] ${
+                    activeShiny && effectiveMegaForm
+                      ? 'font-semibold text-amber-700 dark:text-amber-300'
+                      : activeEffortValue
+                        ? 'font-medium text-foreground/85'
+                        : 'text-muted-foreground'
+                  }`}
+                />
+              </div>
+            </>
+          )}
 
-          <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">·</span>
-
-          {/* 3. Reasoning Effort Select (strictly AFTER Model, always visible even when disabled `—`) */}
-          <div className="shrink-0">
-            <FridaySelect
-              variant="inline"
-              size="xs"
-              data-testid={`${testIdPrefix}-runtime-effort`}
-              ariaLabel="选择推理强度"
-              title={
-                runtimeLockReason
-                  ?? quotaLockNotice
-                  ?? (loadingProbes
-                    ? '正在检测推理强度…'
-                    : effortOptions.length === 0
-                      ? '当前模型不支持独立推理档位'
-                      : isCrossEngine
-                        ? `目标推理强度 ${activeEffortValue || '—'}`
-                        : `当前推理强度 ${activeEffortValue || '—'}（选择即生效）`)
-              }
-              placeholder={activeEffortValue || '—'}
-              value={activeEffortValue}
-              options={effortOptions}
-              disabled={!canSelectEffort}
-              onChange={handleSelectEffort}
-              className={`font-mono text-[11.5px] ${
-                activeMegaBadge && activeShiny
-                  ? 'font-semibold text-amber-700 dark:text-amber-300'
-                  : activeMegaBadge
-                    ? 'font-semibold text-fuchsia-600 dark:text-fuchsia-400'
-                    : activeEffortValue
-                      ? 'font-medium text-foreground/85'
-                      : 'text-muted-foreground'
-              }`}
-            />
-          </div>
-
-          {activeMegaBadge ? (
-            <span
-              data-testid={`${testIdPrefix}-mega-badge`}
-              data-mega-kind={activeMegaBadge.kind}
-              data-mega-variant={activeMegaBadge.variant}
-              className={`font-pixel ml-0.5 inline-flex shrink-0 items-center px-1.5 py-0.5 text-[9px] font-bold leading-none tracking-wider shadow-sm [clip-path:var(--gba-cut-sm)] ${
-                activeShiny
-                  ? 'bg-gradient-to-r from-amber-400 via-yellow-300 to-rose-500 text-zinc-950'
-                  : 'bg-gradient-to-r from-cyan-500 via-fuchsia-500 to-amber-400 text-white'
-              }`}
-            >
-              {activeMegaBadge.kind === 'primal'
-                ? activeShiny
-                  ? 'PRIMAL ★'
-                  : 'PRIMAL'
-                : activeShiny
-                  ? 'MEGA ★'
-                  : 'MEGA'}
-            </span>
-          ) : activeShiny ? (
-            <span
-              data-testid={`${testIdPrefix}-shiny-badge`}
-              className="font-pixel ml-0.5 inline-flex shrink-0 items-center bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 px-1.5 py-0.5 text-[9px] font-bold leading-none tracking-wider text-amber-200 ring-1 ring-amber-400/50 shadow-sm [clip-path:var(--gba-cut-sm)]"
-            >
-              闪光 ★
-            </span>
-          ) : null}
-
+          {/* Trailing Refresh Button pushed right */}
           <button
             type="button"
             data-testid={`${testIdPrefix}-runtime-refresh-btn`}
@@ -1093,7 +1781,7 @@ export function AgentRuntimeControlCard({
             onClick={handleManualRefresh}
             aria-label="刷新引擎与模型探测"
             title={runtimeLockReason ?? '重新探测当前节点的可用引擎与模型'}
-            className="ml-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+            className="ml-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
           >
             <RefreshCw
               aria-hidden="true"
@@ -1102,48 +1790,80 @@ export function AgentRuntimeControlCard({
           </button>
         </div>
 
-        {/* Row 2: History Session Dropdown (+ Cross-Engine Inline Confirm Buttons) */}
+        {/* Row 2: Current / Pending Session + Always-Accessible `历史会话 ▾` Trigger (or clear Lock Copy) */}
         <div
           data-testid={`${testIdPrefix}-runtime-row-history`}
           className="flex min-h-[36px] items-center justify-between gap-2 border-t border-[var(--surface-hairline)] px-2.5 py-1.5"
         >
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <History aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground/80" />
-            <div className="min-w-0 flex-1">
-              <FridaySelect
-                variant="inline"
-                size="xs"
-                data-testid={`${testIdPrefix}-runtime-history`}
-                ariaLabel="选择历史会话"
-                title={
-                  runtimeLockReason
-                    ?? (!isCrossEngine
-                      ? '切换引擎后可选历史会话或新建会话'
-                      : isHistoryPendingForTarget
-                        ? '正在加载目标引擎可续接历史会话…'
-                        : activeHistoryError
-                          ? activeHistoryError.message
-                          : '选择目标引擎的历史会话或新建会话')
-                }
-                placeholder={
-                  !isCrossEngine
-                    ? sameEngineSessionLabel
-                    : loadingProbes || isHistoryPendingForTarget
-                      ? '检测历史会话中…'
-                      : '新建会话'
-                }
-                value={effectiveSelectedHistoryValue === '__stale__' ? '' : effectiveSelectedHistoryValue}
-                options={historyOptions}
-                disabled={!canSelectHistory}
-                onChange={handleSelectHistory}
-                className={`max-w-full text-[11.5px] ${
-                  isCrossEngine ? 'text-foreground/90' : 'text-muted-foreground'
-                }`}
-              />
-            </div>
+            <span
+              data-testid={`${testIdPrefix}-runtime-session-label`}
+              className={`truncate text-[11.5px] ${
+                isSwitchPending
+                  ? 'font-medium text-primary dark:text-[var(--gba-blue)]'
+                  : 'text-muted-foreground'
+              }`}
+            >
+              {isSwitchPending ? pendingSessionRowLabel : sameEngineSessionLabel}
+            </span>
           </div>
 
-          {isCrossEngine ? (
+          <button
+            type="button"
+            data-testid={`${testIdPrefix}-runtime-history`}
+            data-value={effectiveSelectedHistoryValue === '__stale__' ? '' : effectiveSelectedHistoryValue}
+            aria-haspopup="listbox"
+            aria-expanded={historyOpen}
+            disabled={!canOpenHistory}
+            title={runtimeLockReason ?? '查看并切换历史会话或新建会话'}
+            onClick={handleToggleHistoryPopover}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+              runtimeLockReason
+                ? 'cursor-not-allowed text-muted-foreground/80'
+                : historyOpen
+                  ? 'bg-[var(--surface-hover)] font-medium text-foreground'
+                  : 'font-medium text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+            }`}
+          >
+            {lockInlineCopy ? (
+              <>
+                <Lock aria-hidden="true" className="h-3 w-3 shrink-0" />
+                <span data-testid={`${testIdPrefix}-runtime-lock-hint`}>{lockInlineCopy}</span>
+              </>
+            ) : (
+              <>
+                <span>历史会话</span>
+                <ChevronDown
+                  aria-hidden="true"
+                  className={`h-3 w-3 shrink-0 transition-transform ${historyOpen ? 'rotate-180' : ''}`}
+                />
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Inline Confirmation Strip (mandatory before executing any engine/session switch) */}
+        {isSwitchPending && (
+          <div
+            data-testid={`${testIdPrefix}-runtime-confirm-strip`}
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-primary/25 bg-[color-mix(in_srgb,var(--gba-blue)_8%,var(--surface-card))] px-2.5 py-2"
+          >
+            <div className="min-w-0 flex-1">
+              <div
+                data-testid={`${testIdPrefix}-runtime-confirm-target`}
+                className="truncate text-[11.5px] font-medium text-foreground"
+                title={confirmTargetHeadline}
+              >
+                {confirmTargetHeadline}
+              </div>
+              <div
+                data-testid={`${testIdPrefix}-runtime-confirm-current`}
+                className="mt-0.5 truncate text-[10.5px] text-muted-foreground"
+              >
+                {confirmCurrentReassurance}
+              </div>
+            </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
@@ -1166,16 +1886,8 @@ export function AgentRuntimeControlCard({
                 <span>{submitting ? '切换中…' : '确认切换'}</span>
               </button>
             </div>
-          ) : lockHintShort ? (
-            <span
-              data-testid={`${testIdPrefix}-runtime-lock-hint`}
-              title={runtimeLockReason ?? undefined}
-              className="shrink-0 text-[11px] text-muted-foreground"
-            >
-              {lockHintShort}
-            </span>
-          ) : null}
-        </div>
+          </div>
+        )}
 
         {/* Conditional Quota API Account Lock Strip */}
         {quotaLockNotice && (
@@ -1252,12 +1964,16 @@ export function AgentRuntimeControlCard({
             </span>
             {resumeFailedHint && (
               <span data-testid={`${testIdPrefix}-runtime-resume-hint`} className="pl-5 text-[10.5px] opacity-85">
-                未静默新建会话，请重试或在上方手动选择「新建会话」。
+                未静默新建会话，请重试或在历史会话中手动选择「新建会话」。
               </span>
             )}
           </div>
         )}
       </div>
+
+      {historyPopoverNode && typeof document !== 'undefined' && document.body
+        ? createPortal(historyPopoverNode, document.body)
+        : historyPopoverNode}
     </div>
   );
 }

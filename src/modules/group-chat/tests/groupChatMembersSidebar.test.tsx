@@ -406,12 +406,16 @@ test('Main group groups members strictly by node (local first, coordinator pinne
   assert.ok(winRows[1]!.textContent?.includes('Win 工程 4 号'));
   assert.ok(winRows[1]!.textContent?.includes('不会飞'));
 
-  // Left-clicking row opens full-page agent profile; right-clicking -> 打开终端 opens terminal; hover DM triggers onStartDm.
+  // v3.5.20 Plan A: Left-clicking row opens lightweight in-chat quick card without leaving chat;
+  // clicking "完整档案" inside the card dispatches full-page agent detail event.
   const detailEvents: Array<Record<string, unknown>> = [];
   const onDetail = (e: Event) => detailEvents.push((e as CustomEvent<Record<string, unknown>>).detail);
   window.addEventListener('friday:open-workbench-detail', onDetail);
   try {
     fireEvent.click(within(localRows[1]!).getByRole('button', { name: '查看 工程 1 号 员工档案' }));
+    assert.equal(detailEvents.length, 0);
+    assert.equal(screen.getByTestId('chat-agent-quick-card').getAttribute('data-agent-id'), 'eng-1');
+    fireEvent.click(screen.getByTestId('chat-agent-quick-card-full-profile'));
     assert.equal(detailEvents.length, 1);
     assert.equal(detailEvents[0]?.kind, 'agent');
     assert.equal(detailEvents[0]?.id, 'eng-1');
@@ -837,14 +841,22 @@ test('v3.5.2 (v3-5-2-drnr): main group preserves distinct agentIds sharing ident
   assert.ok(rowWin.querySelector('[data-avatar-status="busy"]'));
   assert.equal(rowWin.textContent?.includes('输入中'), false);
 
-  // Left-click on each namesake opens THAT SPECIFIC agent's profile.
+  // Left-click on each namesake opens THAT SPECIFIC agent's lightweight quick card -> 完整档案 routes accurately.
   const detailEvents: Array<Record<string, unknown>> = [];
   const onDetail = (e: Event) => detailEvents.push((e as CustomEvent<Record<string, unknown>>).detail);
   window.addEventListener('friday:open-workbench-detail', onDetail);
   try {
-    fireEvent.click(within(rowA).getByRole('button', { name: '查看 同名测试 员工档案' }));
-    fireEvent.click(within(rowB).getByRole('button', { name: '查看 同名测试 员工档案' }));
-    fireEvent.click(within(rowWin).getByRole('button', { name: '查看 同名测试 员工档案' }));
+    for (const [row, expectedId, expectedNode] of [
+      [rowA, 'qa-dup-a', 'local'],
+      [rowB, 'qa-dup-b', 'local'],
+      [rowWin, 'qa-dup-win', 'node-win'],
+    ] as const) {
+      fireEvent.click(within(row).getByRole('button', { name: '查看 同名测试 员工档案' }));
+      const card = screen.getByTestId('chat-agent-quick-card');
+      assert.equal(card.getAttribute('data-agent-id'), expectedId);
+      assert.equal(card.getAttribute('data-node-id'), expectedNode);
+      fireEvent.click(screen.getByTestId('chat-agent-quick-card-full-profile'));
+    }
   } finally {
     window.removeEventListener('friday:open-workbench-detail', onDetail);
   }

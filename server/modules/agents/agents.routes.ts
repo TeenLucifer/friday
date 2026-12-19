@@ -174,8 +174,16 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     if (resumeHistoryId !== undefined && (typeof resumeHistoryId !== 'string' || !/^[1-9]\d*$/.test(resumeHistoryId))) {
       throw new AppError('无效的历史会话记录，请重新选择', { code: 'INVALID_RESUME_HISTORY_ID', statusCode: 400 });
     }
+    const createNewSession = typeof body.createNewSession === 'boolean' ? body.createNewSession : undefined;
+    if (resumeHistoryId !== undefined && createNewSession === true) {
+      throw new AppError('不能同时指定恢复历史会话与新建会话', {
+        code: 'INVALID_SWITCH_OPTIONS',
+        statusCode: 400,
+      });
+    }
     const result = await service.switchAgentProvider(String(request.params.agentId), {
       resumeHistoryId,
+      createNewSession,
       targetProvider,
       model: body.model === null ? null : (typeof body.model === 'string' ? body.model : undefined),
       reasoningEffort:

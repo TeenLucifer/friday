@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ChevronRight } from 'lucide-react';
 
 import type { TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
@@ -33,6 +33,12 @@ export type TaskSubtasksSectionProps = {
   newSubtaskAssignee: string;
   addingSubtask: boolean;
   readOnly?: boolean;
+  /** Controlled incomplete-only filter (preserved across tab switches and subtask round-trips). */
+  onlyIncomplete?: boolean;
+  onOnlyIncompleteChange?: (next: boolean) => void;
+  /** Subtask ID to scroll into view, focus, and briefly highlight on return / search jump. */
+  focusedSubtaskId?: string | null;
+  onFocusedSubtaskHandled?: () => void;
   workspaceActions: TaskWorkspaceActions;
   onSelectTask: (taskId: string) => void;
   onUpdateTaskStatus: (taskId: string, status: BoardTaskStatus) => Promise<unknown>;
@@ -60,6 +66,10 @@ export function TaskSubtasksSection({
   newSubtaskAssignee,
   addingSubtask,
   readOnly = false,
+  onlyIncomplete: controlledOnlyIncomplete,
+  onOnlyIncompleteChange,
+  focusedSubtaskId = null,
+  onFocusedSubtaskHandled,
   workspaceActions,
   onSelectTask,
   onUpdateTaskStatus,
@@ -68,11 +78,82 @@ export function TaskSubtasksSection({
   onNewSubtaskAssigneeChange,
   onCreateSubtask,
 }: TaskSubtasksSectionProps) {
-  const [onlyIncomplete, setOnlyIncomplete] = useState(false);
+  const [uncontrolledOnlyIncomplete, setUncontrolledOnlyIncomplete] = useState(false);
+  const onlyIncomplete = controlledOnlyIncomplete ?? uncontrolledOnlyIncomplete;
+  const setOnlyIncomplete = useCallback(
+    (next: boolean) => {
+      if (onOnlyIncompleteChange) {
+        onOnlyIncompleteChange(next);
+      } else {
+        setUncontrolledOnlyIncomplete(next);
+      }
+    },
+    [onOnlyIncompleteChange],
+  );
+
   const incompleteCount = Math.max(0, subtasks.length - doneSubtasks);
+
+  // UX-04: When 「未完成」 filter is active and the last remaining incomplete subtask is completed,
+  // automatically switch back to 「全部」 so the list and filter controls never collapse to blank.
+  useEffect(() => {
+    if (onlyIncomplete && subtasks.length > 0 && incompleteCount === 0) {
+      setOnlyIncomplete(false);
+    }
+  }, [incompleteCount, onlyIncomplete, setOnlyIncomplete, subtasks.length]);
+
   const visibleSubtasks = onlyIncomplete
     ? subtasks.filter((child) => normalizeBoardTaskStatus(child.status) !== 'done')
     : subtasks;
+
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const titleBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const highlightSeqRef = useRef(0);
+  const [highlightState, setHighlightState] = useState<{ id: string; seq: number } | null>(null);
+  const highlightedSubtaskId = highlightState?.id ?? null;
+
+  // UX-02 / UX-15: Locate, focus, and briefly highlight the target subtask row (or nearest visible sibling if filtered out).
+  useEffect(() => {
+    if (!focusedSubtaskId || visibleSubtasks.length === 0) return;
+    let resolvedId: string | null = null;
+    if (visibleSubtasks.some((item) => item.id === focusedSubtaskId)) {
+      resolvedId = focusedSubtaskId;
+    } else {
+      const origIndex = subtasks.findIndex((item) => item.id === focusedSubtaskId);
+      if (origIndex >= 0) {
+        let bestId = visibleSubtasks[0]!.id;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const candidate of visibleSubtasks) {
+          const idx = subtasks.findIndex((item) => item.id === candidate.id);
+          const dist = idx >= 0 ? Math.abs(idx - origIndex) : Number.POSITIVE_INFINITY;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestId = candidate.id;
+          }
+        }
+        resolvedId = bestId;
+      } else {
+        resolvedId = visibleSubtasks[0]!.id;
+      }
+    }
+
+    if (resolvedId) {
+      const nextSeq = ++highlightSeqRef.current;
+      setHighlightState({ id: resolvedId, seq: nextSeq });
+      rowRefs.current.get(resolvedId)?.scrollIntoView?.({ block: 'nearest' });
+      titleBtnRefs.current.get(resolvedId)?.focus?.({ preventScroll: true });
+    }
+    onFocusedSubtaskHandled?.();
+  }, [focusedSubtaskId, onFocusedSubtaskHandled, subtasks, visibleSubtasks]);
+
+  // Separate effect owns the 1800ms fade-out timer so parent clearing `focusedSubtaskId` never cancels it prematurely.
+  useEffect(() => {
+    if (!highlightState) return undefined;
+    const activeSeq = highlightState.seq;
+    const timer = window.setTimeout(() => {
+      setHighlightState((prev) => (prev?.seq === activeSeq ? null : prev));
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [highlightState]);
 
   const memberOptionCount = subtaskAssigneeSelectOptions.filter((opt) => opt.value !== '').length;
   const assigneeMenuClass =
@@ -89,21 +170,43 @@ export function TaskSubtasksSection({
           <span className="font-pixel text-[13px] tabular-nums text-[var(--gba-gold-text)]">
             {doneSubtasks}/{subtasks.length}
           </span>
-          {doneSubtasks > 0 && incompleteCount > 0 && (
-            <button
-              type="button"
-              data-testid="subtasks-filter-incomplete"
-              aria-pressed={onlyIncomplete}
-              onClick={() => setOnlyIncomplete((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                onlyIncomplete
-                  ? 'bg-primary/15 text-primary'
-                  : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-              }`}
+          {subtasks.length > 0 && (
+            <div
+              role="group"
+              aria-label="筛选子任务状态"
+              data-testid="subtasks-filter-group"
+              className="inline-flex items-center gap-0.5 rounded-sm bg-[var(--surface-bubble)] p-0.5"
             >
-              <span>隐藏已完成</span>
-              <span className="tabular-nums opacity-80">{incompleteCount}</span>
-            </button>
+              <button
+                type="button"
+                data-testid="subtasks-filter-all"
+                aria-pressed={!onlyIncomplete}
+                onClick={() => setOnlyIncomplete(false)}
+                className={`inline-flex items-center gap-1 rounded-[2px] px-2.5 py-1 text-[12px] transition-colors ${
+                  !onlyIncomplete
+                    ? 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] font-semibold text-primary dark:text-[var(--gba-blue)]'
+                    : 'font-medium text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                }`}
+              >
+                <span>全部</span>
+                <span className="tabular-nums opacity-85">{subtasks.length}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="subtasks-filter-incomplete"
+                aria-pressed={onlyIncomplete}
+                disabled={incompleteCount === 0}
+                onClick={() => setOnlyIncomplete(true)}
+                className={`inline-flex items-center gap-1 rounded-[2px] px-2.5 py-1 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  onlyIncomplete
+                    ? 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] font-semibold text-primary dark:text-[var(--gba-blue)]'
+                    : 'font-medium text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                }`}
+              >
+                <span>未完成</span>
+                <span className="tabular-nums opacity-85">{incompleteCount}</span>
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -144,11 +247,21 @@ export function TaskSubtasksSection({
                       nodeId: activeNodeId,
                     }
                   : null;
+              const isHighlighted = highlightedSubtaskId === child.id;
               return (
                 <div
                   key={child.id}
+                  ref={(el) => {
+                    if (el) rowRefs.current.set(child.id, el);
+                    else rowRefs.current.delete(child.id);
+                  }}
                   data-testid={`drawer-subtask-row-${child.id}`}
-                  className="flex min-h-[49px] items-center gap-3 px-1.5 py-2 transition-colors hover:bg-[var(--surface-hover)]"
+                  data-focused-subtask={isHighlighted ? 'true' : 'false'}
+                  className={`flex min-h-[49px] items-center gap-3 rounded-[2px] px-1.5 py-2 transition-colors ${
+                    isHighlighted
+                      ? 'bg-[color-mix(in_srgb,var(--gba-blue)_14%,transparent)] ring-1 ring-inset ring-primary/45'
+                      : 'hover:bg-[var(--surface-hover)]'
+                  }`}
                 >
                   <FridaySelect
                     ariaLabel={`子任务「${child.title}」状态`}
@@ -164,9 +277,13 @@ export function TaskSubtasksSection({
                   />
 
                   <button
+                    ref={(el) => {
+                      if (el) titleBtnRefs.current.set(child.id, el);
+                      else titleBtnRefs.current.delete(child.id);
+                    }}
                     type="button"
                     onClick={() => onSelectTask(child.id)}
-                    className={`min-w-0 flex-1 truncate text-left text-[14.5px] font-medium hover:text-primary ${
+                    className={`min-w-0 flex-1 truncate text-left text-[14.5px] font-medium hover:text-primary focus-visible:outline-none focus-visible:underline ${
                       childStatus === 'done' ? 'text-muted-foreground line-through' : 'text-foreground'
                     }`}
                   >

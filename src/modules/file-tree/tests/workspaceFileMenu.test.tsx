@@ -1,13 +1,34 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { WorkspaceFileMenu } from '@/modules/file-tree/WorkspaceFileMenu';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkspaceFileMenuTarget } from '@/shared/types';
 import { api } from '@/shared/api';
 
 const mocks = vi.hoisted(() => ({ upload: vi.fn(), uploadInitOptions: [] as Array<{ nodeId?: string }> }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, fallback?: string) => typeof fallback === 'string' ? fallback : key }) }));
-vi.mock('@/shared/api', () => ({ api: { createFile: vi.fn(), renameFile: vi.fn(), deleteFile: vi.fn(), browseFilesystem: vi.fn(), readFileBlob: vi.fn(), getFiles: vi.fn() } }));
+vi.mock('@/shared/api', () => ({
+  readApiErrorMessage: (body: unknown) =>
+    body && typeof body === 'object' && typeof (body as { error?: unknown }).error === 'string'
+      ? (body as { error: string }).error
+      : null,
+  api: {
+    createFile: vi.fn(),
+    renameFile: vi.fn(),
+    deleteFile: vi.fn(),
+    browseFilesystem: vi.fn(),
+    readFileBlob: vi.fn(),
+    getFiles: vi.fn(),
+    fileTree: {
+      revealInFileManager: vi.fn(),
+      getHtmlPreviewUrl: vi.fn(
+        (projectId: string, filePath: string, nodeId?: string) =>
+          `${nodeId ? `/api/nodes/${encodeURIComponent(nodeId)}/proxy` : ''}/api/file-tree/projects/${encodeURIComponent(projectId)}/files/html-preview?path=${encodeURIComponent(filePath)}`,
+      ),
+    },
+  },
+}));
 vi.mock('@/modules/file-tree/hooks/useFileTreeUpload', () => ({
   useFileTreeUpload: (options: { nodeId?: string }) => {
     mocks.uploadInitOptions.push(options);
@@ -18,12 +39,17 @@ const target: WorkspaceFileMenuTarget = { item: { path: 'D:/repo/src/file.bin', 
 const props = () => ({ target, onClose: vi.fn(), onRefresh: vi.fn(), onOpenFile: vi.fn(), onCollapseAll: vi.fn(), clipboard: null, onCopyFile: vi.fn() });
 beforeEach(() => {
   vi.clearAllMocks();
+  setCurrentSelfPeerId('node-mac');
   mocks.uploadInitOptions.length = 0;
   vi.mocked(api.createFile).mockResolvedValue({ ok: true } as Response);
   vi.mocked(api.renameFile).mockResolvedValue({ ok: true } as Response);
   vi.mocked(api.deleteFile).mockResolvedValue({ ok: true } as Response);
   vi.mocked(api.browseFilesystem).mockResolvedValue({ ok: true, json: async () => ({ suggestions: [] }) } as Response);
+  vi.mocked(api.fileTree.revealInFileManager).mockResolvedValue({ ok: true, json: async () => ({ ok: true }) } as Response);
   mocks.upload.mockResolvedValue(undefined);
+});
+afterEach(() => {
+  setCurrentSelfPeerId('');
 });
 
 test('menu omits redundant open/refresh entries and copy selects the clicked resource without mutating it', () => {
@@ -144,4 +170,63 @@ test('WorkspaceFileMenu forwards remote nodeId to create, rename, delete, downlo
   fireEvent.click(screen.getByRole('button', { name: 'actions.save' }));
   await waitFor(() => expect(api.browseFilesystem).toHaveBeenCalledWith('D:/repo/src', true, 'node-win'));
   await waitFor(() => expect(api.readFileBlob).toHaveBeenCalledWith('source', 'D:/source/file.bin', {}, 'node-win'));
+});
+
+test('v3.5.20 shows OS file manager reveal only on local node, shows HTML browser preview only for .html/.htm, and triggers onLocateInTree', async () => {
+  const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+  const locateSpy = vi.fn();
+
+  try {
+    // 1. Local non-HTML file: shows OS reveal, hides HTML browser preview, supports locate-in-tree.
+    const actions = props();
+    const localNonHtml = render(<WorkspaceFileMenu {...actions} nodeId="node-mac" onLocateInTree={locateSpy} />);
+    expect(screen.queryByTestId('workspace-menu-preview-html-browser')).toBeNull();
+    const locateBtn = screen.getByTestId('workspace-menu-locate-in-tree');
+    fireEvent.click(locateBtn);
+    expect(locateSpy).toHaveBeenCalledWith(target.item.path, 'file');
+    localNonHtml.unmount();
+
+    // 2. Local HTML file: shows both OS reveal and HTML browser preview; clicking OS reveal invokes revealInFileManager.
+    const htmlTarget: WorkspaceFileMenuTarget = {
+      ...target,
+      item: { path: '/Users/dev/repo/report.html', name: 'report.html', type: 'file' },
+      project: { projectId: 'project', fullPath: '/Users/dev/repo', displayName: 'repo' },
+    };
+    const localHtml = render(<WorkspaceFileMenu {...props()} target={htmlTarget} nodeId="node-mac" />);
+    const revealBtn = screen.getByTestId('workspace-menu-reveal-os');
+    expect(revealBtn.textContent).toMatch(/在\s*(Finder|资源管理器|文件管理器)\s*中显示/);
+    fireEvent.click(revealBtn);
+    await waitFor(() =>
+      expect(api.fileTree.revealInFileManager).toHaveBeenCalledWith({
+        path: '/Users/dev/repo/report.html',
+        type: 'file',
+        projectId: 'project',
+      }),
+    );
+    localHtml.unmount();
+
+    // 3. Remote HTML file (`node-win`): HIDES OS reveal completely, but KEEPS HTML browser preview pointing at remote proxy URL.
+    const remoteHtml = render(<WorkspaceFileMenu {...props()} target={htmlTarget} nodeId="node-win" />);
+    expect(screen.queryByTestId('workspace-menu-reveal-os')).toBeNull();
+    const browserPreviewBtn = screen.getByTestId('workspace-menu-preview-html-browser');
+    fireEvent.click(browserPreviewBtn);
+    expect(api.fileTree.getHtmlPreviewUrl).toHaveBeenCalledWith('project', '/Users/dev/repo/report.html', 'node-win');
+    expect(openSpy).toHaveBeenCalledWith(
+      expect.stringContaining('/api/nodes/node-win/proxy/api/file-tree/projects/project/files/html-preview?path='),
+      '_blank',
+      'noopener,noreferrer',
+    );
+    remoteHtml.unmount();
+
+    // 4. Local directory shows "打开" wording for OS reveal.
+    const dirTarget: WorkspaceFileMenuTarget = {
+      ...target,
+      item: { path: '/Users/dev/repo/src', name: 'src', type: 'directory' },
+    };
+    const localDir = render(<WorkspaceFileMenu {...props()} target={dirTarget} nodeId="node-mac" />);
+    expect(screen.getByTestId('workspace-menu-reveal-os').textContent).toMatch(/在\s*(Finder|资源管理器|文件管理器)\s*中打开/);
+    localDir.unmount();
+  } finally {
+    openSpy.mockRestore();
+  }
 });

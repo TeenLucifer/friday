@@ -313,10 +313,12 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
     expect(modelTrigger.textContent).toBe('GPT-6.3 Astra');
     expect(effortTrigger.textContent).toBe('high');
     expect(controlCard.textContent).not.toContain('默认');
-    expect(historyTrigger.disabled).toBe(true);
-    expect(historyTrigger.textContent).toContain('当前会话 · 123456');
+    // v3.5.20: History trigger is always clickable when idle & online; current session label lives on Row 2 left.
+    expect(historyTrigger.disabled).toBe(false);
+    expect(historyTrigger.textContent).toContain('历史会话');
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toContain('当前会话 · 123456');
 
-    // Archived agent locks the whole two-row card and keeps effort dropdown visibly mounted as disabled `—`.
+    // Archived agent locks the whole two-row card, shows clear lock copy, and hides dangling `· —` effort when model has no tiers.
     const archivedAgent: AgentRecord = {
       ...baseAgent,
       isCoordinator: false,
@@ -339,13 +341,13 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
 
     expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-runtime-locked')).toBe('true');
     expect((screen.getByTestId('agent-drawer-runtime-engine') as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId('agent-drawer-runtime-model') as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId('agent-drawer-runtime-effort') as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId('agent-drawer-runtime-model').textContent).toBe('—');
-    expect(screen.getByTestId('agent-drawer-runtime-effort').textContent).toBe('—');
-    expect(screen.getByTestId('agent-drawer-runtime-history').textContent).toBe('当前会话（未启动）');
+    expect(screen.queryByTestId('agent-drawer-runtime-model')).toBeNull();
+    expect(screen.queryByTestId('agent-drawer-runtime-effort')).toBeNull();
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话（未启动）');
+    expect((screen.getByTestId('agent-drawer-runtime-history') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId('agent-drawer-runtime-lock-hint').textContent).toBe('已归档不可切换');
 
-    // Model without independent reasoning efforts STILL displays the 3rd effort dropdown in disabled `—` state (never merged into 1 dropdown).
+    // v3.5.20: Model without independent reasoning efforts hides dangling `· —`, and duplicate MEGA badge is omitted from control card.
     rerender(
       <AgentRuntimeControlCard
         agent={{
@@ -382,10 +384,8 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
       />,
     );
     expect(screen.getByTestId('agent-drawer-runtime-model').textContent).toBe('Gemini 4 Neon');
-    const disabledEffort = screen.getByTestId('agent-drawer-runtime-effort') as HTMLButtonElement;
-    expect(disabledEffort.disabled).toBe(true);
-    expect(disabledEffort.textContent).toBe('—');
-    expect(screen.getByTestId('agent-drawer-mega-badge').textContent).toBe('MEGA');
+    expect(screen.queryByTestId('agent-drawer-runtime-effort')).toBeNull();
+    expect(screen.queryByTestId('agent-drawer-mega-badge')).toBeNull();
   });
 
   test('AgentHeroCard Mega UI slots render MEGA/PRIMAL badges, swap sprite/types/ability, and support dual-Mega X/Y variant toggling', () => {
@@ -839,7 +839,8 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-mega-theme')).toBe('mega-x');
     expect(screen.getByTestId('agent-drawer-pokemon-types').className).toContain('text-fuchsia-600');
     expect(screen.getByTestId('agent-drawer-pokemon-abilities').className).toContain('text-fuchsia-600');
-    expect(screen.getByTestId('agent-drawer-mega-badge').textContent).toBe('MEGA');
+    expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('MEGA X');
+    expect(screen.queryByTestId('agent-drawer-mega-badge')).toBeNull();
 
     // 3. Mega Y visual theme: rose shell/control-card.
     rerender(
@@ -877,7 +878,8 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('primal-groudon');
     expect(screen.getByTestId('agent-drawer-progression').className).toContain('bg-amber-400');
     expect(screen.getByTestId('agent-drawer-sprite-stage').className).toContain('#4A1818');
-    expect(screen.getByTestId('agent-drawer-mega-badge').textContent).toBe('PRIMAL');
+    expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('原始回归');
+    expect(screen.queryByTestId('agent-drawer-mega-badge')).toBeNull();
 
     rerender(
       renderPair({
@@ -992,7 +994,7 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('shiny-obsidian');
     expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-mega-theme')).toBe('shiny-obsidian');
     expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('闪光 ★');
-    expect(screen.getByTestId('agent-drawer-shiny-badge').textContent).toBe('闪光 ★');
+    expect(screen.queryByTestId('agent-drawer-shiny-badge')).toBeNull();
     expect(screen.getByTestId('agent-drawer-partner-name').textContent).toBe('黑色烈空坐');
     expect(
       (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
@@ -1008,7 +1010,7 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     expect(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
     expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-mega-theme')).toBe('mega-shiny-obsidian');
     expect(screen.getByTestId('agent-drawer-stage-mega-pill').textContent).toBe('MEGA ★');
-    expect(screen.getByTestId('agent-drawer-mega-badge').textContent).toBe('MEGA ★');
+    expect(screen.queryByTestId('agent-drawer-mega-badge')).toBeNull();
     expect(screen.getByTestId('agent-drawer-partner-name').textContent).toBe('黑色超级烈空坐');
     expect(screen.getByTestId('agent-drawer-pokemon-abilities').textContent).toBe('德尔塔气流');
     expect(
@@ -1406,11 +1408,10 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     expect(lockBanner.textContent).toContain('由额度池 API 账号锁定为 deepseek-chat');
 
     const modelBtn = screen.getByTestId('agent-drawer-runtime-model') as HTMLButtonElement;
-    const effortBtn = screen.getByTestId('agent-drawer-runtime-effort') as HTMLButtonElement;
     expect(modelBtn.disabled).toBe(true);
-    expect(effortBtn.disabled).toBe(true);
     expect(modelBtn.textContent).toContain('deepseek-chat');
-    expect(effortBtn.textContent).toContain('—');
+    // v3.5.20: When quota API lock disables reasoning tiers, dangling `· —` effort selector is hidden.
+    expect(screen.queryByTestId('agent-drawer-runtime-effort')).toBeNull();
     expect(onUpdateRuntime).not.toHaveBeenCalled();
   });
 });

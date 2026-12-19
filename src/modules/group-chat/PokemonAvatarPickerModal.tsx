@@ -546,7 +546,7 @@ export function PokemonAvatarPickerModal({
                       aria-hidden="true"
                       className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${
                         isDefaultCollageSelected
-                          ? 'bg-primary/15 text-primary'
+                          ? 'bg-primary/15 text-primary dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]'
                           : 'bg-[var(--surface-active)] text-muted-foreground'
                       }`}
                     >
@@ -609,7 +609,7 @@ export function PokemonAvatarPickerModal({
                         onClick={() => setSelectedProjectTab(tab.key)}
                         className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
                           isActiveTab
-                            ? 'bg-primary/15 text-primary'
+                            ? 'bg-primary/15 text-primary dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]'
                             : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                         }`}
                       >

@@ -460,9 +460,12 @@ test('v3.5.2: after engine switch, clicking historical message avatar or stale m
   const firstRender = render(<GroupChatPanel isActive />);
 
   // 1. Clicking historical message avatar (even when message.taskId is the projectId, not agentId)
-  // MUST open authoritative new AGY session, NOT old claude session.
-  const avatarButton = screen.getByTestId('group-message-avatar-terminal-msg-old-claude-1');
+  // opens the lightweight in-chat quick card, and clicking its 终端 button MUST open authoritative
+  // new AGY session, NOT old claude session.
+  const avatarButton = screen.getByTestId('group-message-avatar-card-msg-old-claude-1');
   fireEvent.click(avatarButton);
+  assert.equal(screen.getByTestId('chat-agent-quick-card').getAttribute('data-agent-id'), 'utopia-miniprogram-pm');
+  fireEvent.click(screen.getByTestId('chat-agent-quick-card-terminal'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.deepEqual(mockOpenTaskSession.mock.calls[0]?.[0], {
     provider: 'agy',
@@ -481,7 +484,7 @@ test('v3.5.2: after engine switch, clicking historical message avatar or stale m
     label: '梦幻',
   });
 
-  // 3. When switched agent has sessionId=null (not woken yet), clicking old message avatar launches fresh AGY terminal (never resurrects old-claude-session-111).
+  // 3. When switched agent has sessionId=null (not woken yet), clicking old message avatar -> 终端 launches fresh AGY terminal (never resurrects old-claude-session-111).
   firstRender.unmount();
   mockOpenTaskSession.mockClear();
   mockLaunchTaskTerminal.mockClear();
@@ -490,7 +493,8 @@ test('v3.5.2: after engine switch, clicking historical message avatar or stale m
   mockAgentAvatarIndex = buildAgentAvatarIndex([mewFreshUnwoken as never]);
 
   render(<GroupChatPanel isActive />);
-  fireEvent.click(screen.getByTestId('group-message-avatar-terminal-msg-old-claude-1'));
+  fireEvent.click(screen.getByTestId('group-message-avatar-card-msg-old-claude-1'));
+  fireEvent.click(screen.getByTestId('chat-agent-quick-card-terminal'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 0);
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
   assert.equal(mockLaunchTaskTerminal.mock.calls[0]?.[0]?.provider, 'agy');

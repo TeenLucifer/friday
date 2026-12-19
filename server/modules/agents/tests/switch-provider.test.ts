@@ -1431,7 +1431,13 @@ it('lists every distinct resumable thread for the chosen provider and restores t
     assert.equal(calls[0].requireResume, true);
     assert.match(calls[0].prompt, /中间进度唯一标记/);
     assert.ok(!calls[0].prompt.includes('整理路线'));
-    assert.deepEqual(await list(), []);
+    // v3.5.20: same-provider session history now lists the other resumable sessions of the active provider
+    // while strictly excluding the currently active session (`chosen` / `sid(1)`).
+    const sameProviderHistory = await list();
+    assert.deepEqual(sameProviderHistory.map((row) => row.id), [...ids.slice(1)].reverse());
+    const sameSessionRes = await post(chosen);
+    assert.equal(sameSessionRes.status, 400);
+    assert.equal((await sameSessionRes.json() as { code: string }).code, 'SAME_SESSION');
   } finally {
     await http.close();
     if (CODEX_HOME === undefined) delete process.env.CODEX_HOME;
@@ -1462,4 +1468,240 @@ it('uses only a short meaningful user topic and rejects late native identity con
   assert.equal(await preview('🧭'.repeat(110)), '🧭'.repeat(79) + '…');
   await fs.appendFile(file, '\n' + JSON.stringify({ type: 'USER_INPUT', conversationId: 'other', content: 'wrong' }));
   await assert.rejects(readSessionPreview('agy', 'local', file), /标识不匹配/);
+});
+
+it('v3.5.20 supports same-provider resume/new-session, guards SAME_SESSION/SAME_PROVIDER, and returns unfiltered all-engine history with unavailableReason', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-v3520-same-provider-'));
+  const { db, agentsRepository, tasksRepository } = createTestEnvDb();
+  const { CODEX_HOME, ANTIGRAVITY_CLI_DIR } = process.env;
+  process.env.CODEX_HOME = path.join(root, 'codex-home');
+  process.env.ANTIGRAVITY_CLI_DIR = path.join(root, 'agy-home');
+
+  const agentId = 'v3520-owner';
+  const nodeId = 'node-local-test';
+  const codexSid1 = 'd0d00000-0000-4000-8000-000000000001';
+  const codexSid2 = 'd0d00000-0000-4000-8000-000000000002';
+  const codexSidCrossAccount = 'd0d00000-0000-4000-8000-000000000003';
+  const codexSidMissing = 'd0d00000-0000-4000-8000-000000000004';
+  const agySid1 = 'e0e00000-0000-4000-8000-000000000001';
+
+  const stoppedCalls: Array<{ agentId: string; sessionId?: string | null; provider?: string | null }> = [];
+  let tokenDelta = 1200;
+
+  const service = createAgentsService({
+    workbenchRoot: root,
+    nodeId,
+    agentsRepository,
+    tasksRepository,
+    switchFlushDelayMs: 0,
+    listAllPtySnapshots: () => [],
+    broadcast: () => undefined,
+    isProviderInstalled: (provider) => provider === 'codex' || provider === 'agy',
+    collectSessionTokens: async () => tokenDelta,
+    stopManagedPtysForAgent: async (input) => {
+      stoppedCalls.push(input);
+      return { stoppedCount: 1, ptyKeys: ['fake-pty'] };
+    },
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/agents', createAgentsRouter(service));
+  const http = await startServer(app);
+  const apiBase = `${http.baseUrl}/api/agents/${agentId}`;
+
+  const writeCodexRollout = async (
+    sessionId: string,
+    topic: string,
+    extraMeta: Record<string, unknown> = {},
+  ) => {
+    const dir = path.join(process.env.CODEX_HOME!, 'sessions');
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, `rollout-${sessionId}.jsonl`);
+    await fs.writeFile(
+      filePath,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: sessionId, ...extraMeta } }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: topic }] },
+        }),
+      ].join('\n'),
+    );
+    return filePath;
+  };
+
+  const writeAgyTranscript = async (sessionId: string, topic: string) => {
+    const dir = path.join(process.env.ANTIGRAVITY_CLI_DIR!, 'brain', sessionId, '.system_generated', 'logs');
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, 'transcript.jsonl');
+    await fs.writeFile(filePath, JSON.stringify({ type: 'USER_INPUT', content: topic }));
+    return filePath;
+  };
+
+  try {
+    await fs.mkdir(process.env.CODEX_HOME!, { recursive: true });
+    // Active Codex account is acct-A; codexSidCrossAccount belongs to acct-B with account_scoped: true.
+    await fs.writeFile(
+      path.join(process.env.CODEX_HOME!, 'auth.json'),
+      JSON.stringify({ tokens: { account_id: 'acct-A' } }),
+    );
+    const codexMcpSentinel = path.join(process.env.CODEX_HOME!, 'config.toml');
+    await fs.writeFile(codexMcpSentinel, '# preserve active provider config\n');
+
+    const pathCodex1 = await writeCodexRollout(codexSid1, '当前 Codex 主线任务', { account_scoped: true, account_id: 'acct-A' });
+    const pathCodex2 = await writeCodexRollout(codexSid2, '另一条可续接 Codex 历史', { account_scoped: true, account_id: 'acct-A' });
+    const pathCodexCross = await writeCodexRollout(codexSidCrossAccount, '他人账号隔离会话', { account_scoped: true, account_id: 'acct-B' });
+    const pathCodexMissing = path.join(process.env.CODEX_HOME!, 'sessions', `rollout-${codexSidMissing}.jsonl`);
+    const pathAgy1 = await writeAgyTranscript(agySid1, 'AGY 历史方案讨论');
+
+    await service.createAgent({
+      id: agentId,
+      name: '工程 1 号',
+      provider: 'codex',
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      sessionId: codexSid1,
+      skipSessionBootstrap: true,
+    });
+
+    const histCodex2 = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSid2, transcriptPath: pathCodex2,
+      endedAt: '2026-12-18T10:00:00Z',
+    });
+    const histCodexCross = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSidCrossAccount, transcriptPath: pathCodexCross,
+      endedAt: '2026-12-18T11:00:00Z',
+    });
+    const histCodexMissing = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSidMissing, transcriptPath: pathCodexMissing,
+      endedAt: '2026-12-18T12:00:00Z',
+    });
+    const histAgy1 = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'agy', sessionId: agySid1, transcriptPath: pathAgy1,
+      endedAt: '2026-12-18T13:00:00Z',
+    });
+    const histCodex1OldArchive = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSid1, transcriptPath: pathCodex1,
+      endedAt: '2026-12-18T09:00:00Z',
+    });
+
+    // 1. Unfiltered GET /session-history returns ALL engines with preview, canResume, and readable unavailableReason (no raw paths).
+    const allRes = await fetch(`${apiBase}/session-history`);
+    assert.equal(allRes.status, 200);
+    const allBody = await allRes.json() as Awaited<ReturnType<typeof service.listAgentSessionHistory>>;
+    assert.ok(!JSON.stringify(allBody).includes(root), 'session-history must not leak filesystem root paths');
+
+    const byId = new Map(allBody.history.map((item) => [item.id, item]));
+    assert.equal(byId.get(String(histAgy1.id))?.canResume, true);
+    assert.equal(byId.get(String(histAgy1.id))?.preview, 'AGY 历史方案讨论');
+    assert.equal(byId.get(String(histCodex2.id))?.canResume, true);
+    assert.equal(byId.get(String(histCodex2.id))?.preview, '另一条可续接 Codex 历史');
+    assert.equal(byId.get(String(histCodexCross.id))?.canResume, false);
+    assert.match(byId.get(String(histCodexCross.id))?.unavailableReason ?? '', /account_scoped|跨账号/);
+    assert.equal(byId.get(String(histCodexMissing.id))?.canResume, false);
+    assert.ok((byId.get(String(histCodexMissing.id))?.unavailableReason ?? '').length > 0);
+    assert.equal(byId.get(String(histCodex1OldArchive.id))?.canResume, false);
+    assert.match(byId.get(String(histCodex1OldArchive.id))?.unavailableReason ?? '', /当前/);
+
+    // 2. Same-provider with neither resumeHistoryId nor createNewSession keeps 400 SAME_PROVIDER.
+    const sameProviderNoOpts = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetProvider: 'codex' }),
+    });
+    assert.equal(sameProviderNoOpts.status, 400);
+    assert.equal((await sameProviderNoOpts.json() as { code: string }).code, 'SAME_PROVIDER');
+
+    // 3. Passing both resumeHistoryId and createNewSession: true returns 400 INVALID_SWITCH_OPTIONS.
+    const conflictOpts = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetProvider: 'codex', resumeHistoryId: String(histCodex2.id), createNewSession: true }),
+    });
+    assert.equal(conflictOpts.status, 400);
+    assert.equal((await conflictOpts.json() as { code: string }).code, 'INVALID_SWITCH_OPTIONS');
+
+    // 4. Same-provider selecting the currently active session returns 400 SAME_SESSION.
+    const sameSessionRes = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetProvider: 'codex', resumeHistoryId: String(histCodex1OldArchive.id) }),
+    });
+    assert.equal(sameSessionRes.status, 400);
+    assert.equal((await sameSessionRes.json() as { code: string }).code, 'SAME_SESSION');
+
+    // 5. Attempting to resume an account_scoped cross-account Codex session is rejected with 422 AGENT_RESUME_UNAVAILABLE.
+    const crossAccountRes = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetProvider: 'codex', resumeHistoryId: String(histCodexCross.id) }),
+    });
+    assert.equal(crossAccountRes.status, 422);
+    assert.equal((await crossAccountRes.json() as { code: string }).code, 'AGENT_RESUME_UNAVAILABLE');
+
+    // 6. Same-provider switch to another resumable Codex historical session succeeds, settles EXP, archives old session,
+    // preserves model/effort when omitted, and does NOT touch active provider config.
+    const switchSameRes = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetProvider: 'codex', resumeHistoryId: String(histCodex2.id) }),
+    });
+    assert.equal(switchSameRes.status, 200);
+    const switchSameBody = await switchSameRes.json() as {
+      ok: boolean;
+      previousSessionId: string | null;
+      historyRecord: { sessionId: string } | null;
+      agent: { provider: string; sessionId: string | null; model: string | null; reasoningEffort: string | null; expTokens: number };
+    };
+    assert.equal(switchSameBody.ok, true);
+    assert.equal(switchSameBody.agent.provider, 'codex');
+    assert.equal(switchSameBody.agent.sessionId, codexSid2);
+    assert.equal(switchSameBody.agent.model, 'gpt-5.4');
+    assert.equal(switchSameBody.agent.reasoningEffort, 'high');
+    assert.ok(switchSameBody.agent.expTokens >= 1200);
+    assert.equal(switchSameBody.previousSessionId, codexSid1);
+    assert.equal(switchSameBody.historyRecord?.sessionId, codexSid1);
+    assert.equal(stoppedCalls.length, 1);
+    assert.equal(agentsRepository.getPendingHandoff(agentId)?.pendingHandoffPath ?? null, null);
+    assert.ok((await fs.readFile(codexMcpSentinel, 'utf8')).includes('# preserve active provider config'));
+
+    // 7. Same-provider createNewSession: true works even if the active transcript was deleted (escape hatch!),
+    // archives active session, clears sessionId, and applies requested model/reasoningEffort.
+    await fs.unlink(pathCodex2);
+    tokenDelta = 1800;
+    const createNewRes = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        targetProvider: 'codex',
+        createNewSession: true,
+        model: 'o3',
+        reasoningEffort: 'medium',
+      }),
+    });
+    assert.equal(createNewRes.status, 200);
+    const createNewBody = await createNewRes.json() as {
+      ok: boolean;
+      previousSessionId: string | null;
+      historyRecord: { sessionId: string } | null;
+      agent: { provider: string; sessionId: string | null; model: string | null; reasoningEffort: string | null };
+    };
+    assert.equal(createNewBody.ok, true);
+    assert.equal(createNewBody.agent.provider, 'codex');
+    assert.equal(createNewBody.agent.sessionId, null);
+    assert.equal(createNewBody.agent.model, 'o3');
+    assert.equal(createNewBody.agent.reasoningEffort, 'medium');
+    assert.equal(createNewBody.previousSessionId, codexSid2);
+    assert.equal(createNewBody.historyRecord?.sessionId, codexSid2);
+    assert.equal(stoppedCalls.length, 2);
+  } finally {
+    await http.close();
+    if (CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = CODEX_HOME;
+    if (ANTIGRAVITY_CLI_DIR === undefined) delete process.env.ANTIGRAVITY_CLI_DIR;
+    else process.env.ANTIGRAVITY_CLI_DIR = ANTIGRAVITY_CLI_DIR;
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

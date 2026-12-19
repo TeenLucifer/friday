@@ -10,6 +10,11 @@ export type WorkbenchDetailEventDetail = {
     panel: 'chat';
     channelId?: string | null;
     msgUid?: string | null;
+    restoreComposerFocus?: {
+      channelId: string;
+      anchor: number;
+      head: number;
+    } | null;
   };
 };
 

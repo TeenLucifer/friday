@@ -37,6 +37,7 @@ import {
   type GroupChatComposerEditorHandle,
 } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import type { MentionSuggestionControllerState } from '@/modules/group-chat/tiptap/mentionSuggestion';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 import { PixelCloseIcon } from '@/shared/ui';
 
@@ -114,12 +115,44 @@ export function GroupChatComposerNameplate({
 
   const isActorPeeking = (actor: ComposerBusyActor): boolean => {
     if (!activePeekingActorKey) return false;
-    return (
-      activePeekingActorKey === actor.key
-      || (Boolean(actor.sessionId) && activePeekingActorKey === actor.sessionId)
-      || (Boolean(actor.agentId)
-        && (activePeekingActorKey === actor.agentId || activePeekingActorKey === `${actor.nodeId}:${actor.agentId}`))
-    );
+    const trimmedKey = activePeekingActorKey.trim();
+    if (!trimmedKey) return false;
+    if (trimmedKey === actor.key) return true;
+
+    const normActorNode = normalizePeerId(actor.nodeId);
+    // Strict `(nodeId, agentId)` identity matching so cross-node agents sharing the same bare
+    // `agentId` never highlight simultaneously (UX-13).
+    if (actor.agentId) {
+      const cleanAgentId = actor.agentId.trim();
+      if (trimmedKey.startsWith('agent:')) {
+        const parts = trimmedKey.split(':');
+        if (parts.length >= 3 && parts[2] === cleanAgentId && normalizePeerId(parts[1]) === normActorNode) {
+          return true;
+        }
+      } else {
+        const colonIdx = trimmedKey.indexOf(':');
+        if (colonIdx > 0) {
+          const keyNode = normalizePeerId(trimmedKey.slice(0, colonIdx));
+          const keyRest = trimmedKey.slice(colonIdx + 1);
+          if (keyNode === normActorNode && keyRest === cleanAgentId) {
+            return true;
+          }
+        }
+      }
+    }
+
+    if (actor.sessionId) {
+      const cleanSessionId = actor.sessionId.trim();
+      if (
+        trimmedKey === `${normActorNode}:${cleanSessionId}`
+        || trimmedKey === `${normActorNode}:${actor.taskId}:${cleanSessionId}`
+        || trimmedKey === cleanSessionId
+      ) {
+        return true;
+      }
+    }
+
+    return false;
   };
 
   const triggerPeek = (actor: ComposerBusyActor, resolvedPokemonId: number) => {
@@ -461,7 +494,7 @@ export function GroupChatComposer({
   onClearReplyQuote,
   pendingImages,
   isDraggingImages,
-  isSending,
+  isSending: _isSending,
   canSendMessage,
   allMentionCandidates,
   mentionMenuOpen,
@@ -881,11 +914,7 @@ export function GroupChatComposer({
                     : 'bg-[#E8EEF6] font-medium text-[#6D7E94] [clip-path:var(--gba-cut-sm)] dark:bg-[var(--surface-active)] dark:text-muted-foreground/50'
                 }`}
               >
-                {isSending ? (
-                  <PixelBusyMatrix className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <span>发送</span>
-                )}
+                <span>发送</span>
               </button>
             </div>
           </div>

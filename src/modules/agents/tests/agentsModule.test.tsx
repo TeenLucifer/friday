@@ -2002,7 +2002,7 @@ test('TeamBoard passes agent targetCwd to openTaskSession when workspaceDir is n
   ]);
 });
 
-test('TeamBoard opens agent detail on friday:open-workbench-detail and dispatches friday:workbench-detail-return on close', async () => {
+test('TeamBoard opens agent detail on friday:open-workbench-detail and always returns to Team list on close without dispatching friday:workbench-detail-return', async () => {
   mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
   const returnEvents: unknown[] = [];
   const onReturn = (event: Event) => {
@@ -2036,7 +2036,8 @@ test('TeamBoard opens agent detail on friday:open-workbench-detail and dispatche
 
     fireEvent.click(screen.getByTestId('mock-drawer-close-btn'));
     assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
-    assert.deepEqual(returnEvents, [{ returnTo: { panel: 'pokedex-board' } }]);
+    // v3.5.20 Plan A: Full profile back button always returns to Team list and never jumps across tabs.
+    assert.deepEqual(returnEvents, []);
   } finally {
     window.removeEventListener('friday:workbench-detail-return', onReturn);
   }

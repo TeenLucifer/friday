@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 import type { ReplicatedAgentRecord, SyncOpRecord } from '@shared/sync-contract.js';
@@ -245,6 +246,7 @@ export type SupportedAgentProviderId = 'agy' | 'claude' | 'codex' | 'opencode' |
 
 export type SwitchAgentProviderInput = {
   resumeHistoryId?: string;
+  createNewSession?: boolean;
   targetProvider: string;
   model?: string | null;
   reasoningEffort?: string | null;
@@ -255,6 +257,7 @@ export type SwitchAgentProviderInput = {
 
 export type AgentSessionHistoryItem = {
   canResume?: boolean;
+  unavailableReason?: string | null;
   preview?: string | null;
   id: string;
   agentId: string;
@@ -1170,6 +1173,83 @@ export function createAgentsService(options: AgentsServiceOptions) {
     }
   };
 
+  const isSameNativeSessionId = (provider: string, left?: string | null, right?: string | null): boolean => {
+    const cleanLeft = left?.trim() || '';
+    const cleanRight = right?.trim() || '';
+    if (!cleanLeft || !cleanRight) return false;
+    return provider.trim().toLowerCase() === 'codex'
+      ? cleanLeft.toLowerCase() === cleanRight.toLowerCase()
+      : cleanLeft === cleanRight;
+  };
+
+  const readActiveCodexAccountId = async (): Promise<{ accountId: string | null; hasAuthFile: boolean }> => {
+    const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+    const authPath = path.join(codexHome, 'auth.json');
+    try {
+      const raw = await fs.readFile(authPath, 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const tokens = parsed.tokens && typeof parsed.tokens === 'object'
+        ? (parsed.tokens as Record<string, unknown>)
+        : null;
+      const accountId =
+        (typeof tokens?.account_id === 'string' && tokens.account_id.trim())
+        || (typeof parsed.account_id === 'string' && parsed.account_id.trim())
+        || (typeof parsed.accountId === 'string' && parsed.accountId.trim())
+        || null;
+      return { accountId, hasAuthFile: true };
+    } catch {
+      return { accountId: null, hasAuthFile: false };
+    }
+  };
+
+  /**
+   * Detects Codex `account_scoped: true` sessions that belong to a different account than
+   * the currently active `$CODEX_HOME/auth.json` (Codex CLI refuses cross-account resume with code 1).
+   */
+  const detectCodexAccountScopedMismatch = async (transcriptPath: string): Promise<string | null> => {
+    let firstLine = '';
+    try {
+      const handle = await fs.open(transcriptPath, 'r');
+      try {
+        const buf = Buffer.alloc(16 * 1024);
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+        const head = buf.subarray(0, bytesRead).toString('utf8');
+        const nlIdx = head.indexOf('\n');
+        firstLine = (nlIdx >= 0 ? head.slice(0, nlIdx) : head).trim();
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return null;
+    }
+    if (!firstLine) return null;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(firstLine) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (parsed.type !== 'session_meta') return null;
+    const payload = parsed.payload && typeof parsed.payload === 'object'
+      ? (parsed.payload as Record<string, unknown>)
+      : null;
+    const isAccountScoped = payload?.account_scoped === true || parsed.account_scoped === true;
+    if (!isAccountScoped) return null;
+    const sessionAccountId =
+      (typeof payload?.account_id === 'string' && payload.account_id.trim())
+      || (typeof payload?.accountId === 'string' && payload.accountId.trim())
+      || (typeof parsed.account_id === 'string' && parsed.account_id.trim())
+      || null;
+    const active = await readActiveCodexAccountId();
+    if (sessionAccountId && (!active.accountId || active.accountId !== sessionAccountId)) {
+      return '该会话归属其他账号（account_scoped），无法跨账号续接';
+    }
+    if (!sessionAccountId && active.hasAuthFile && !active.accountId) {
+      return '该会话为官方账号隔离会话（account_scoped），当前账号不支持续接';
+    }
+    return null;
+  };
+
   // History IDs are opaque to clients. A row is a candidate only if the local adapter
   // can still open that exact native session, in the directory the PTY will use.
   const resumeCandidates = async (
@@ -1179,9 +1259,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
   ) => {
     const results: Array<{ row: AgentSessionHistoryDbRecord; preview: string | null }> = [];
     const adapter = getProviderAdapter(provider);
-    if (!adapter || agent.nodeId !== nodeId || agent.status !== 'active' || agent.provider === provider) return results;
+    if (!adapter || agent.nodeId !== nodeId || agent.status !== 'active') return results;
     const cwd = agent.workspaceDir;
     if (!cwd || path.relative(path.join(agentsRoot, agent.id), cwd)) return results;
+    const isSameProvider = agent.provider.trim().toLowerCase() === provider.trim().toLowerCase();
     const seen = new Set<string>();
     for (const row of agentsRepository.listResumeCandidates(agent.id, nodeId, provider)) {
       const sid = validateSafeSessionId(row.sessionId);
@@ -1190,11 +1271,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
       if (seen.has(key)) continue;
       // Rows are newest first. A stale selection must never revive a superseded archive.
       seen.add(key);
+      if (isSameProvider && isSameNativeSessionId(provider, sid, agent.sessionId)) continue;
       if (selection.historyId !== undefined && String(row.id) !== selection.historyId) continue;
       if (!row.transcriptPath || agentsRepository.getAgentBySession(provider, sid, nodeId)) continue;
       try {
         const resolved = await resolveAgentTranscript(provider, sid, cwd, options.claudeConfigDir);
         if (!resolved || path.relative(resolved, row.transcriptPath) !== '') continue;
+        if (provider === 'codex' && (await detectCodexAccountScopedMismatch(resolved))) continue;
         if (selection.listAll) {
           results.push({ row, preview: await readSessionPreview(provider, sid, resolved) });
         } else {
@@ -2699,11 +2782,41 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
       const targetProvider: SupportedAgentProviderId = targetSpec.id;
       const previousProvider = existing.provider.trim().toLowerCase();
-      if (targetProvider === previousProvider) {
-        throw new AppError(`该员工当前已在使用 "${targetProvider}" 引擎`, {
-          code: 'SAME_PROVIDER',
+      const isSameProvider = targetProvider === previousProvider;
+      const createNewSession = input.createNewSession === true;
+      if (input.resumeHistoryId !== undefined && createNewSession) {
+        throw new AppError('不能同时指定恢复历史会话与新建会话', {
+          code: 'INVALID_SWITCH_OPTIONS',
           statusCode: 400,
         });
+      }
+      if (isSameProvider) {
+        if (input.resumeHistoryId === undefined && !createNewSession) {
+          throw new AppError(`该员工当前已在使用 "${targetProvider}" 引擎`, {
+            code: 'SAME_PROVIDER',
+            statusCode: 400,
+          });
+        }
+        if (input.resumeHistoryId !== undefined && existing.sessionId) {
+          const allRows = typeof agentsRepository.listAgentSessionHistory === 'function'
+            ? agentsRepository.listAgentSessionHistory({
+                agentId: safeId,
+                nodeId: existing.nodeId,
+                limit: 500,
+              })
+            : [];
+          const matchedHistoryRow = allRows.find((row) => String(row.id) === input.resumeHistoryId);
+          if (
+            matchedHistoryRow
+            && matchedHistoryRow.provider.trim().toLowerCase() === targetProvider
+            && isSameNativeSessionId(targetProvider, matchedHistoryRow.sessionId, existing.sessionId)
+          ) {
+            throw new AppError('所选历史会话已是当前活跃会话', {
+              code: 'SAME_SESSION',
+              statusCode: 400,
+            });
+          }
+        }
       }
       const resume = input.resumeHistoryId !== undefined ? await findResumeCandidate(existing, targetProvider, input.resumeHistoryId) : null;
       if (input.resumeHistoryId !== undefined && (!resume || String(resume.id) !== input.resumeHistoryId)) {
@@ -2711,10 +2824,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
       const resumeId = resume?.sessionId ?? null;
       // Validate requested target model/effort up front before stopping any live PTY.
-      // When omitted on provider switch, always clear stale cross-engine model & reasoningEffort to null.
-      const nextModel = input.model !== undefined ? normalizeAgentModelInput(input.model) : null;
-      const nextReasoningEffort =
-        input.reasoningEffort !== undefined ? normalizeAgentReasoningEffortInput(input.reasoningEffort) : null;
+      // Cross-engine switch clears stale model/effort when omitted; same-engine switch preserves existing unless overridden.
+      const nextModel = input.model !== undefined
+        ? normalizeAgentModelInput(input.model)
+        : (isSameProvider ? (existing.model ?? null) : null);
+      const nextReasoningEffort = input.reasoningEffort !== undefined
+        ? normalizeAgentReasoningEffortInput(input.reasoningEffort)
+        : (isSameProvider ? (existing.reasoningEffort ?? null) : null);
 
       const livePtys = findAgentLivePtys(safeId, existing.sessionId);
       if (livePtys.some((snap) => snap.busy) && !input.forceInterrupt) {
@@ -2758,7 +2874,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
       const settledRow = await syncAgentSessionTokens(existing);
 
       // Read the conversation independently of the optional 12 KB digest.
-      const shouldGenerateHandoff = input.generateHandoff !== false;
+      // Same-provider session switches/new sessions skip cross-engine handoff unless explicitly requested.
+      const shouldGenerateHandoff = isSameProvider
+        ? input.generateHandoff === true
+        : input.generateHandoff !== false;
+      const requireHandoffSource = !isSameProvider || shouldGenerateHandoff || Boolean(input.wakeForHandoff);
       let sourceBody: string | undefined;
       let persistedHandoffPath: string | null = null;
       let persistedHandoffFilename: string | null = null;
@@ -2816,12 +2936,14 @@ export function createAgentsService(options: AgentsServiceOptions) {
           resolvedTranscriptPath = sourcePath;
         }
 
-        try {
-          sourceBody = await readHandoffSource(previousProvider, previousSessionId, resolvedTranscriptPath);
-        } catch {
-          throw new AppError('无法读取刚切出的会话正文，已保留原会话。请恢复原文后重试。', {
-            code: 'AGENT_HANDOFF_SOURCE_UNREADABLE', statusCode: 422,
-          });
+        if (requireHandoffSource) {
+          try {
+            sourceBody = await readHandoffSource(previousProvider, previousSessionId, resolvedTranscriptPath);
+          } catch {
+            throw new AppError('无法读取刚切出的会话正文，已保留原会话。请恢复原文后重试。', {
+              code: 'AGENT_HANDOFF_SOURCE_UNREADABLE', statusCode: 422,
+            });
+          }
         }
         // Persist nothing derived from mismatched transcripts, even when the path looks valid.
         if (markdown) {
@@ -2870,7 +2992,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
         throw resumeUnavailable();
       }
       // With summaries disabled the local source path itself keys the pending history row.
-      const pendingPath = persistedHandoffPath ?? resolvedTranscriptPath;
+      // Same-provider resume / new session clears pending handoff unless handoff/wake was explicitly requested.
+      const pendingPath = isSameProvider && !shouldGenerateHandoff && !input.wakeForHandoff
+        ? null
+        : (persistedHandoffPath ?? resolvedTranscriptPath);
       const switchBatchId = crypto.randomUUID();
       const oldBatch = latestSwitchBatchByAgent.get(safeId);
       const onSessionBound = (boundId: string) => {
@@ -2980,7 +3105,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
         else latestSwitchBatchByAgent.delete(safeId);
         throw error;
       }
-      await cleanupOldProviderMcpArtifacts(previousProvider, safeId);
+      if (!isSameProvider) {
+        await cleanupOldProviderMcpArtifacts(previousProvider, safeId);
+      }
       const updated = readAgent(safeId)!;
       const syncOp = emitAgentUpsertSyncOp(updated);
       broadcast({ type: 'agents_updated', agentId: safeId });
@@ -3046,28 +3173,114 @@ export function createAgentsService(options: AgentsServiceOptions) {
         history: candidates.map(({ row, preview }) => ({ ...toPublicSessionHistoryItem(row), canResume: true, preview })),
       };
     }
+
     const rows = typeof agentsRepository.listAgentSessionHistory === 'function'
       ? agentsRepository.listAgentSessionHistory({
           agentId: safeId,
           nodeId: existing.nodeId,
-          limit: queryOptions.limit ?? 20,
+          limit: queryOptions.limit ?? 50,
         })
       : [];
-    const eligible = new Set<number>();
-    // Preserve unfiltered archive pagination and the latest resume hint for legacy clients.
-    const candidates = await Promise.all(SUPPORTED_PROVIDER_SPECS.map(async (spec) => {
-      if (queryOptions.limit !== undefined && !rows.some((row) => row.provider === spec.id)) return null;
-      const candidate = await findResumeCandidate(existing, spec.id);
-      return candidate && await isProviderReadyForSwitch(spec.id, 'resume') ? candidate : null;
+
+    const providerReadyMap = new Map<SupportedAgentProviderId, boolean>();
+    const resumableById = new Map<number, { row: AgentSessionHistoryDbRecord; preview: string | null }>();
+
+    await Promise.all(SUPPORTED_PROVIDER_SPECS.map(async (spec) => {
+      let ready = false;
+      try {
+        ready = await isProviderReadyForSwitch(spec.id, 'resume');
+      } catch {
+        ready = false;
+      }
+      providerReadyMap.set(spec.id, ready);
+      if (!ready) return;
+      if (queryOptions.limit !== undefined && !rows.some((row) => row.provider === spec.id)) return;
+      const candidates = await resumeCandidates(existing, spec.id, { listAll: true });
+      for (const candidate of candidates) {
+        resumableById.set(candidate.row.id, candidate);
+        if (queryOptions.limit === undefined && !rows.some((row) => row.id === candidate.row.id)) {
+          rows.push(candidate.row);
+        }
+      }
     }));
-    for (const candidate of candidates) {
-      if (!candidate) continue;
-      eligible.add(candidate.id);
-      if (queryOptions.limit === undefined && !rows.some((row) => row.id === candidate.id)) rows.push(candidate);
-    }
+
+    rows.sort((a, b) => (b.endedAt.localeCompare(a.endedAt) || b.id - a.id));
+
+    const latestManualResetId = rows.reduce(
+      (maxId, row) => (row.switchReason === 'manual_reset' && row.id > maxId ? row.id : maxId),
+      0,
+    );
+    const seenByProviderSession = new Set<string>();
+    const cwd = existing.workspaceDir;
+    const workspaceValid = Boolean(cwd && !path.relative(path.join(agentsRoot, existing.id), cwd));
+
+    const history = await Promise.all(rows.map(async (row): Promise<AgentSessionHistoryItem> => {
+      const normalizedProvider = row.provider.trim().toLowerCase();
+      const sessionKey = `${normalizedProvider}:${normalizedProvider === 'codex' ? row.sessionId.toLowerCase() : row.sessionId}`;
+      const isSuperseded = seenByProviderSession.has(sessionKey);
+      seenByProviderSession.add(sessionKey);
+
+      const resumable = resumableById.get(row.id);
+      if (resumable) {
+        return {
+          ...toPublicSessionHistoryItem(row),
+          preview: resumable.preview,
+          canResume: true,
+        };
+      }
+
+      let preview: string | null = null;
+      let unavailableReason = '会话原文文件缺失或不可读';
+      if (existing.status !== 'active') {
+        unavailableReason = '已归档人员不支持恢复历史会话';
+      } else if (existing.nodeId !== nodeId) {
+        unavailableReason = '仅支持在所属节点恢复历史会话';
+      } else if (
+        normalizedProvider === existing.provider.trim().toLowerCase()
+        && isSameNativeSessionId(normalizedProvider, row.sessionId, existing.sessionId)
+      ) {
+        unavailableReason = '当前正在使用此会话';
+      } else if (row.switchReason === 'manual_reset' || (latestManualResetId > 0 && row.id <= latestManualResetId)) {
+        unavailableReason = '会话已手动重置';
+      } else if (isSuperseded) {
+        unavailableReason = '已被更新的归档记录替代';
+      } else {
+        const spec = SUPPORTED_PROVIDER_SPEC_MAP.get(normalizedProvider);
+        if (!spec || providerReadyMap.get(spec.id) === false) {
+          unavailableReason = '当前节点未安装该引擎';
+        } else if (!row.transcriptPath) {
+          unavailableReason = '会话原文文件缺失';
+        } else if (agentsRepository.getAgentBySession(normalizedProvider, row.sessionId, nodeId)) {
+          unavailableReason = '该会话已绑定到其他人员';
+        } else if (workspaceValid && cwd) {
+          const resolved = await resolveAgentTranscript(normalizedProvider, row.sessionId, cwd, options.claudeConfigDir).catch(() => null);
+          if (!resolved || path.relative(resolved, row.transcriptPath) !== '') {
+            unavailableReason = '会话原文文件缺失或路径已变更';
+          } else if (normalizedProvider === 'codex') {
+            const scopeMismatch = await detectCodexAccountScopedMismatch(resolved);
+            if (scopeMismatch) {
+              unavailableReason = scopeMismatch;
+              preview = await readSessionPreview(normalizedProvider, row.sessionId, resolved).catch(() => null);
+            } else {
+              unavailableReason = '会话已手动重置或不可续接';
+            }
+          } else {
+            unavailableReason = '会话已手动重置或不可续接';
+          }
+        }
+      }
+
+      return {
+        ...toPublicSessionHistoryItem(row),
+        preview,
+        canResume: false,
+        unavailableReason,
+      };
+    }));
+
     return {
       agentId: safeId,
-      history: rows.map((row) => ({ ...toPublicSessionHistoryItem(row), canResume: eligible.has(row.id) })),
+      history,
     };
   };
 

@@ -530,6 +530,7 @@ export type SwitchAgentProviderInput = {
   wakeForHandoff?: boolean;
   forceInterrupt?: boolean;
   resumeHistoryId?: string;
+  createNewSession?: boolean;
 };
 
 /** Server switch summary returned inside `POST /api/agents/:id/switch-provider`. */
@@ -566,6 +567,7 @@ export type AgentSessionHistoryEntry = {
   sessionId: string | null;
   hasHandoff: boolean;
   canResume?: boolean;
+  unavailableReason?: string | null;
   preview?: string | null;
   expTokens: number;
   switchReason: AgentSessionHistorySwitchReason;
@@ -771,6 +773,13 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
       || (typeof rec.handoffFilename === 'string' && rec.handoffFilename.trim()),
     );
     const canResume = typeof rec.canResume === 'boolean' ? rec.canResume : undefined;
+    const rawUnavailableReason = rec.unavailableReason ?? rec.unavailable_reason;
+    const unavailableReason =
+      typeof rawUnavailableReason === 'string' && rawUnavailableReason.trim()
+        ? rawUnavailableReason.trim()
+        : rawUnavailableReason === null
+          ? null
+          : undefined;
     const preview =
       typeof rec.preview === 'string' && rec.preview.trim()
         ? rec.preview.trim()
@@ -785,6 +794,7 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
       sessionId,
       hasHandoff,
       ...(canResume !== undefined ? { canResume } : {}),
+      ...(unavailableReason !== undefined ? { unavailableReason } : {}),
       ...(preview !== undefined ? { preview } : {}),
       expTokens,
       switchReason,

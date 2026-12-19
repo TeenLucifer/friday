@@ -8,9 +8,11 @@ import {
   Download,
   Ellipsis,
   ExternalLink,
+  Eye,
   FileText,
   GitCompare,
   ListTree,
+  LocateFixed,
   RefreshCw,
   Rows2,
   Terminal,
@@ -32,10 +34,12 @@ import {
   detectReadOnlyFileKind,
   extractMarkdownOutline,
   isEditableInTerminalKind,
+  isHtmlFileName,
   pathsMatch,
   resolveProjectIdForNodeFile,
 } from '@/modules/code-editor/utils/fileReader';
 import '@/modules/code-editor/viewer.css';
+import { requestRevealFileInTree } from '@/modules/file-tree';
 import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
 import { getCurrentSelfPeerId, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import { ImageLightboxModal, PixelBusyMatrix } from '@/shared/ui';
@@ -162,6 +166,12 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   const [showOutline, setShowOutline] = useState(true);
   const [markdownSourceView, setMarkdownSourceView] = useState(false);
+  const htmlViewKey = `${effectiveNodeId}::${activePath}::${requestId ?? ''}::${targetLine ?? ''}`;
+  const defaultHtmlViewMode: 'source' | 'preview' = targetLine && targetLine > 0 ? 'source' : 'preview';
+  const [htmlViewOverride, setHtmlViewOverride] = useState<{ key: string; mode: 'source' | 'preview' } | null>(null);
+  const htmlViewMode: 'source' | 'preview' =
+    htmlViewOverride && htmlViewOverride.key === htmlViewKey ? htmlViewOverride.mode : defaultHtmlViewMode;
+  const setHtmlViewMode = (mode: 'source' | 'preview') => setHtmlViewOverride({ key: htmlViewKey, mode });
   // A layout choice never changes the terminal's key, jump target or disk snapshot.
   const [layout, setLayout] = useState<'edit' | 'preview' | 'columns' | 'rows'>('edit');
   const formatted = layout === 'preview';
@@ -481,10 +491,13 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   );
   const canToggleGitDiff = Boolean(hasGitChanges && typeof activeGitGutter?.headContent === 'string');
   const isShowingGitDiff = Boolean(showGitDiff && canToggleGitDiff);
+  const isHtmlFile = !showLoading && !state.error && state.kind === 'code' && isHtmlFileName(activeName, activePath);
+  const isHtmlPreview = isHtmlFile && htmlViewMode === 'preview' && !isShowingGitDiff;
   // Only a successful text read may launch a command. Unknown extensions and empty files
   // pass the same binary check. Disk refreshes never replay a navigation request.
   const editable = primaryEditor && !showLoading && !state.error && state.kind === initialKind
-    && (state.kind === 'code' || state.kind === 'markdown');
+    && (state.kind === 'code' || state.kind === 'markdown')
+    && !isHtmlPreview;
   const target = useMemo(() => editable
     ? { path: activePath, nodeId: effectiveNodeId, line: targetLine, requestId }
     : null, [editable, activePath, effectiveNodeId, targetLine, requestId]);
@@ -500,7 +513,11 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     primaryEditor && !file.diffInfo ? { nodeId: effectiveNodeId, path: activePath } : undefined,
     previewEnabled,
   );
-  const showEditor = (editable || Boolean(editor.view?.blockedPath)) && !editor.view?.hint && !formatted && !isShowingGitDiff;
+  const showEditor = (editable || Boolean(editor.view?.blockedPath))
+    && !editor.view?.hint
+    && !formatted
+    && !isShowingGitDiff
+    && !isHtmlPreview;
   const blockedPath = showEditor ? editor.view?.blockedPath : undefined;
   const displayPath = blockedPath || activePath;
   const restoringPath = displayPath !== activePath;
@@ -588,6 +605,25 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     if (isRemote) url.searchParams.set('nodeId', effectiveNodeId);
     if (syncedActiveLine && syncedActiveLine > 0) url.searchParams.set('line', String(syncedActiveLine));
     window.open(url.href, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleOpenHtmlInBrowser = () => {
+    if (!state.projectId) return;
+    setMoreMenuOpen(false);
+    const url = api.fileTree.getHtmlPreviewUrl(
+      state.projectId,
+      activePath,
+      isRemote ? effectiveNodeId : undefined,
+    );
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleLocateInTree = () => {
+    setMoreMenuOpen(false);
+    requestRevealFileInTree({
+      filePath: activePath,
+      nodeId: effectiveNodeId,
+    });
   };
 
   const handleTerminalButtonClick = () => {
@@ -844,6 +880,70 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             </button>
           )}
 
+          {!restoringPath && isHtmlFile && !isShowingGitDiff && (
+            <div className="flex items-center gap-1.5">
+              <div
+                role="group"
+                aria-label="HTML 视图切换"
+                className="inline-flex h-7 items-center border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-0.5"
+              >
+                <button
+                  type="button"
+                  data-testid="file-viewer-html-source-btn"
+                  aria-pressed={htmlViewMode === 'source'}
+                  onClick={() => setHtmlViewMode('source')}
+                  className={`inline-flex h-6 items-center gap-1 px-2 text-xs transition-colors ${
+                    htmlViewMode === 'source'
+                      ? 'bg-[var(--surface-card)] font-medium text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>源码</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="file-viewer-html-preview-btn"
+                  aria-pressed={htmlViewMode === 'preview'}
+                  onClick={() => setHtmlViewMode('preview')}
+                  className={`inline-flex h-6 items-center gap-1 px-2 text-xs transition-colors ${
+                    htmlViewMode === 'preview'
+                      ? 'bg-[var(--surface-card)] font-medium text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5 shrink-0" />
+                  <span>预览</span>
+                </button>
+              </div>
+              {state.projectId && (
+                <button
+                  type="button"
+                  data-testid="file-viewer-html-browser-btn"
+                  title="在浏览器新标签页安全预览"
+                  onClick={handleOpenHtmlInBrowser}
+                  className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">在浏览器中预览</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {!isStandalone && !restoringPath && (
+            <button
+              type="button"
+              data-testid="file-viewer-locate-in-tree-btn"
+              title="在文件树中定位"
+              aria-label="在文件树中定位"
+              onClick={handleLocateInTree}
+              className="inline-flex h-7 w-7 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+            >
+              <LocateFixed className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           {/* Overflow actions menu (`⋯`) */}
           <div ref={moreMenuRef} hidden={restoringPath} className="relative">
             <button
@@ -897,6 +997,28 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                         <span>查看只读源码</span>
                       </>
                     )}
+                  </button>
+                )}
+                {!isStandalone && (
+                  <button
+                    type="button"
+                    data-testid="file-viewer-more-locate-btn"
+                    onClick={handleLocateInTree}
+                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                  >
+                    <LocateFixed className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>在文件树中定位</span>
+                  </button>
+                )}
+                {isHtmlFile && state.projectId && (
+                  <button
+                    type="button"
+                    data-testid="file-viewer-more-html-browser-btn"
+                    onClick={handleOpenHtmlInBrowser}
+                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--surface-hover)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>在浏览器中预览</span>
                   </button>
                 )}
                 <button
@@ -986,7 +1108,10 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       })}
       {split && <MarkdownSplitDivider key={split} columns={split === 'columns'} />}
       {(split || !(showEditor && editor.view?.id)) && (
-      <div className="friday-file-reader min-h-0 min-w-0 flex-1 overflow-auto" data-testid="file-viewer-reader">
+      <div
+        className={`friday-file-reader min-h-0 min-w-0 flex-1 ${isHtmlPreview ? 'overflow-hidden' : 'overflow-auto'}`}
+        data-testid="file-viewer-reader"
+      >
         {previewEnabled && !restoringPath && !live && !showLoading && (
           <div role="status" className="sticky top-0 z-10 bg-[var(--gba-warm)] px-4 py-1 text-xs text-[var(--gba-gold-text)]">
             {fallbackNotice}
@@ -1053,6 +1178,16 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             followEnabled={!split && followEnabled}
             modified={isModifiedWaiting}
             onOpenInTerminal={onOpenInTerminal}
+          />
+        ) : isHtmlPreview ? (
+          <iframe
+            key={`${state.loadedNodeId}::${state.loadedPath}::html-preview`}
+            data-testid="file-viewer-html-preview"
+            title={`预览 ${activeName}`}
+            sandbox="allow-scripts allow-forms allow-downloads"
+            srcDoc={state.content}
+            referrerPolicy="no-referrer"
+            className="block h-full w-full border-0 bg-white"
           />
         ) : state.kind === 'markdown' || state.kind === 'code' ? (
           <CodeReadOnlyBody

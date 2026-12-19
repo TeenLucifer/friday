@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, History } from 'lucide-react';
 
 import {
@@ -26,6 +26,10 @@ import {
   findMatchingAgentRecord,
   usePublishedAgentsSnapshot,
 } from '@/modules/group-chat/chatContextMenuHelpers';
+import {
+  ChatAgentQuickCard,
+  type ChatAgentQuickCardTarget,
+} from '@/modules/group-chat/components/ChatAgentQuickCard';
 import {
   GROUP_MAIN_CHANNEL_ID,
   useGroupChat,
@@ -63,6 +67,12 @@ import {
   resolvePreferredStructuredMentionId,
 } from '@/modules/group-chat/structuredMentions';
 import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
+import { serializeComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
+import {
+  captureComposerFocusSnapshot,
+  FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT,
+  restoreComposerFocusSnapshot,
+} from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import { useNodes } from '@/modules/nodes';
 import { useTasks, type TaskContextDirectoryTarget } from '@/modules/tasks';
 import { api, readApiErrorMessage } from '@/shared/api';
@@ -166,6 +176,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     activeChannel,
     messagesByChannel,
     messages,
+    pendingOutgoingByChannel,
     hasMore,
     isLoading,
     isLoadingMembers,
@@ -184,6 +195,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     refreshMembers,
     loadOlderMessages,
     sendMessage,
+    retryPendingMessage,
+    dismissPendingMessage,
     deleteMessage,
     markRead,
     resumeAutoWakeup,
@@ -631,6 +644,171 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     sendMessage,
     onSentInActiveChannel: scroll.snapToBottomAfterSend,
   });
+
+  const chatPanelRootRef = useRef<HTMLElement | null>(null);
+  const effectiveActiveRef = useRef(effectiveActive);
+  const activeChannelIdRef = useRef(activeChannelId);
+  const pendingReturnComposerFocusRef = useRef<{
+    channelId: string;
+    anchor: number;
+    head: number;
+    requestedAt: number;
+  } | null>(null);
+  const [returnComposerFocusSeq, setReturnComposerFocusSeq] = useState(0);
+
+  useLayoutEffect(() => {
+    effectiveActiveRef.current = effectiveActive;
+    activeChannelIdRef.current = activeChannelId;
+  }, [activeChannelId, effectiveActive]);
+
+  useEffect(() => {
+    const handleRestoreComposerFocus = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ channelId?: unknown; anchor?: unknown; head?: unknown } | undefined>
+      ).detail;
+      const channelId = typeof detail?.channelId === 'string' ? detail.channelId.trim() : '';
+      const anchor =
+        typeof detail?.anchor === 'number' && Number.isFinite(detail.anchor) && detail.anchor >= 0
+          ? detail.anchor
+          : null;
+      const head =
+        typeof detail?.head === 'number' && Number.isFinite(detail.head) && detail.head >= 0
+          ? detail.head
+          : null;
+      if (!channelId || anchor === null || head === null) return;
+      pendingReturnComposerFocusRef.current = {
+        channelId,
+        anchor,
+        head,
+        requestedAt: Date.now(),
+      };
+      setReturnComposerFocusSeq((seq) => seq + 1);
+    };
+    window.addEventListener(FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT, handleRestoreComposerFocus);
+    return () => {
+      window.removeEventListener(FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT, handleRestoreComposerFocus);
+    };
+  }, []);
+
+  // When returning from full-page Project Detail (`返回群聊`), restore composer focus & exact caret
+  // without scrolling ONLY if the user was actively editing a non-empty draft before leaving.
+  useLayoutEffect(() => {
+    const pending = pendingReturnComposerFocusRef.current;
+    if (!pending) return undefined;
+    if (Date.now() - pending.requestedAt > 3_000) {
+      pendingReturnComposerFocusRef.current = null;
+      return undefined;
+    }
+    if (!effectiveActive) return undefined;
+    if (activeChannelId !== pending.channelId) return undefined;
+    if (isComposerReadOnly) {
+      pendingReturnComposerFocusRef.current = null;
+      return undefined;
+    }
+
+    let cancelled = false;
+    let frameId: number | null = null;
+    const scheduleFrame = (cb: () => void) => {
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        frameId = window.requestAnimationFrame(() => {
+          frameId = null;
+          cb();
+        });
+      }
+    };
+
+    const isFocusedOnAnotherChatControl = (editorEl: HTMLElement): boolean => {
+      const activeEl = document.activeElement;
+      if (!(activeEl instanceof HTMLElement)) return false;
+      if (activeEl === document.body || activeEl === document.documentElement) return false;
+      if (activeEl === editorEl || editorEl.contains(activeEl)) return false;
+      return Boolean(chatPanelRootRef.current?.contains(activeEl));
+    };
+
+    const attemptRestore = (remainingRetries: number) => {
+      if (cancelled) return;
+      if (!effectiveActiveRef.current || activeChannelIdRef.current !== pending.channelId) {
+        return;
+      }
+      const editor = composer.editorRef.current?.getEditor() ?? null;
+      const editorEl = editor?.view?.dom ?? null;
+      if (!editor || editor.isDestroyed || !editor.isEditable || !editorEl || !editorEl.isConnected) {
+        if (remainingRetries > 0) {
+          scheduleFrame(() => attemptRestore(remainingRetries - 1));
+        } else {
+          pendingReturnComposerFocusRef.current = null;
+        }
+        return;
+      }
+      if (!serializeComposerDoc(editor.getJSON()).hasContent) {
+        pendingReturnComposerFocusRef.current = null;
+        return;
+      }
+      if (isFocusedOnAnotherChatControl(editorEl)) {
+        pendingReturnComposerFocusRef.current = null;
+        return;
+      }
+
+      restoreComposerFocusSnapshot({
+        editorEl,
+        channelId: pending.channelId,
+        anchor: pending.anchor,
+        head: pending.head,
+      });
+
+      const activeAfter = document.activeElement;
+      const isFocusedNow = activeAfter === editorEl || (activeAfter instanceof Node && editorEl.contains(activeAfter));
+      if (isFocusedNow) {
+        pendingReturnComposerFocusRef.current = null;
+        // Guard against a closing Workbench drawer / Dockview focus pass dropping focus back to BODY on the next frame.
+        scheduleFrame(() => {
+          if (cancelled) return;
+          if (!effectiveActiveRef.current || activeChannelIdRef.current !== pending.channelId) return;
+          const currentActive = document.activeElement;
+          if (
+            currentActive
+            && currentActive !== document.body
+            && currentActive !== document.documentElement
+          ) {
+            return;
+          }
+          const latestEditor = composer.editorRef.current?.getEditor() ?? null;
+          const latestEl = latestEditor?.view?.dom ?? null;
+          if (
+            !latestEditor
+            || latestEditor.isDestroyed
+            || !latestEditor.isEditable
+            || !latestEl
+            || !latestEl.isConnected
+            || !serializeComposerDoc(latestEditor.getJSON()).hasContent
+          ) {
+            return;
+          }
+          restoreComposerFocusSnapshot({
+            editorEl: latestEl,
+            channelId: pending.channelId,
+            anchor: pending.anchor,
+            head: pending.head,
+          });
+        });
+        return;
+      }
+
+      if (remainingRetries > 0) {
+        scheduleFrame(() => attemptRestore(remainingRetries - 1));
+      } else {
+        pendingReturnComposerFocusRef.current = null;
+      }
+    };
+
+    attemptRestore(4);
+    return () => {
+      cancelled = true;
+      if (frameId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(frameId);
+      }
+    };
+  }, [activeChannelId, composer.editorRef, effectiveActive, isComposerReadOnly, returnComposerFocusSeq]);
 
   const handleOpenArtifact = useCallback(
     (artifactPath: string, nodeId?: string) => {
@@ -1463,6 +1641,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   );
 
   const [activePeekingActorKey, setActivePeekingActorKey] = useState<string | null>(null);
+  const [quickCardTarget, setQuickCardTarget] = useState<ChatAgentQuickCardTarget | null>(null);
   const [channelLightbox, setChannelLightbox] = useState<{
     items: LightboxImageItem[];
     initialIndex: number;
@@ -1472,12 +1651,18 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const channelLightboxUserNavigatedRef = useRef(false);
 
   useEffect(() => {
+    setQuickCardTarget(null);
+  }, [activeChannelId]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const handleCompanionState = (event: Event) => {
       const detail = (
         event as CustomEvent<{
           open?: boolean;
+          activeNodeId?: string | null;
           activeAgentId?: string | null;
+          activeSessionId?: string | null;
           activeTabId?: string | null;
         }>
       ).detail;
@@ -1485,16 +1670,35 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         setActivePeekingActorKey(null);
         return;
       }
-      setActivePeekingActorKey(detail.activeAgentId || detail.activeTabId || null);
+      if (detail.activeNodeId && detail.activeAgentId) {
+        setActivePeekingActorKey(
+          `${normalizePeerId(detail.activeNodeId, selfPeerId)}:${detail.activeAgentId}`,
+        );
+        return;
+      }
+      if (detail.activeNodeId && detail.activeSessionId) {
+        setActivePeekingActorKey(
+          `${normalizePeerId(detail.activeNodeId, selfPeerId)}:${detail.activeSessionId}`,
+        );
+        return;
+      }
+      setActivePeekingActorKey(detail.activeTabId || null);
     };
     window.addEventListener('friday:companion-terminal-state', handleCompanionState);
     return () => {
       window.removeEventListener('friday:companion-terminal-state', handleCompanionState);
     };
-  }, []);
+  }, [selfPeerId]);
 
   const handlePeekBusyActor = useCallback((actor: ComposerBusyActor) => {
-    setActivePeekingActorKey(actor.agentId || actor.sessionId || actor.key);
+    const scopedNodeId = normalizePeerId(actor.nodeId, selfPeerId);
+    setActivePeekingActorKey(
+      actor.agentId
+        ? `${scopedNodeId}:${actor.agentId}`
+        : actor.sessionId
+          ? `${scopedNodeId}:${actor.sessionId}`
+          : actor.key,
+    );
     if (typeof window === 'undefined') return;
     window.dispatchEvent(
       new CustomEvent('friday:open-companion-terminal', {
@@ -1511,7 +1715,129 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         },
       }),
     );
-  }, []);
+  }, [selfPeerId]);
+
+  const handleOpenMessageAgentQuickCard = useCallback(
+    (incoming: ChatAgentQuickCardTarget) => {
+      const targetNodeId = normalizePeerId(incoming.nodeId, selfPeerId);
+      const targetTaskId = incoming.taskId?.trim() || incoming.agentId?.trim() || '';
+      const targetAgentId = incoming.agentId?.trim() || null;
+      const returnComposerFocus =
+        incoming.returnComposerFocus !== undefined
+          ? incoming.returnComposerFocus
+          : captureComposerFocusSnapshot(activeChannelId);
+      setQuickCardTarget({
+        ...incoming,
+        nodeId: targetNodeId,
+        returnComposerFocus,
+        onOpenTerminal: targetTaskId
+          ? () =>
+              handleOpenMessageTerminal({
+                taskId: targetTaskId,
+                agentId: targetAgentId,
+                nodeId: targetNodeId,
+                sessionId: incoming.sessionId ?? null,
+                provider: incoming.provider ?? null,
+                label: incoming.displayName ?? targetTaskId,
+              })
+          : undefined,
+        onStartDm: () => {
+          void startDmChannel({
+            ...(targetAgentId ? { toAgentId: targetAgentId } : {}),
+            ...(targetAgentId ? { toMemberId: `agent:${targetNodeId}:${targetAgentId}` } : {}),
+            ...(targetTaskId ? { toTaskId: targetTaskId } : {}),
+            toNodeId: targetNodeId,
+            ...(incoming.sessionId ? { toSessionId: incoming.sessionId } : {}),
+          });
+        },
+      });
+    },
+    [activeChannelId, handleOpenMessageTerminal, selfPeerId, startDmChannel],
+  );
+
+  const handleOpenDmHeaderQuickCard = useCallback(() => {
+    if (isGroupChannel || isTransparentAgentDm) return;
+    const dmPeer = channelDisplay.focusAgent ?? channelDisplay.primaryAgent;
+    if (!dmPeer) return;
+    const dmNodeId = normalizePeerId(dmPeer.nodeId, selfPeerId);
+    const peerMeta = dmPeer as typeof dmPeer & { agentId?: string | null; avatarPokemonId?: number | null };
+    const keyParts = dmPeer.key?.trim().startsWith('agent:') ? dmPeer.key.trim().split(':') : [];
+    const peerAgentId =
+      peerMeta.agentId?.trim()
+      || (keyParts.length === 3 ? keyParts[2]?.trim() || null : null);
+    const isOwnerPeer = dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID;
+    const peerTaskId = dmPeer.taskId?.trim() || (isOwnerPeer ? COORDINATOR_TASK_ID : peerAgentId || '');
+    const authMeta = lookupAuthoritativeAgentMeta(
+      {
+        nodeId: dmNodeId,
+        agentId: peerAgentId,
+        taskId: isOwnerPeer ? COORDINATOR_TASK_ID : peerTaskId,
+        sessionId: dmPeer.sessionId ?? null,
+      },
+      agentAvatarIndex,
+    );
+    const resolvedAgentId = peerAgentId || authMeta?.id?.trim() || null;
+    handleOpenMessageAgentQuickCard({
+      agentId: resolvedAgentId,
+      nodeId: dmNodeId,
+      taskId: peerTaskId || null,
+      sessionId: dmPeer.sessionId ?? authMeta?.sessionId ?? null,
+      provider: primaryDmTarget?.provider ?? authMeta?.provider ?? null,
+      displayName: authMeta?.name?.trim() || channelDisplay.title,
+      avatarPokemonId:
+        lookupAuthoritativeAvatarPokemonId(
+          {
+            nodeId: dmNodeId,
+            agentId: resolvedAgentId,
+            taskId: isOwnerPeer ? COORDINATOR_TASK_ID : peerTaskId,
+            sessionId: dmPeer.sessionId ?? null,
+          },
+          agentAvatarIndex,
+        )
+        ?? readAvatarPokemonId(peerMeta),
+      isOwner: isOwnerPeer,
+    });
+  }, [
+    agentAvatarIndex,
+    channelDisplay.focusAgent,
+    channelDisplay.primaryAgent,
+    channelDisplay.title,
+    handleOpenMessageAgentQuickCard,
+    isGroupChannel,
+    isTransparentAgentDm,
+    primaryDmTarget?.provider,
+    selfPeerId,
+  ]);
+
+  const isQuickCardCurrentDmTarget = useMemo(() => {
+    if (!quickCardTarget || isGroupChannel || isTransparentAgentDm) return false;
+    const dmPeer = channelDisplay.focusAgent ?? channelDisplay.primaryAgent;
+    if (!dmPeer) return false;
+    const dmNodeId = normalizePeerId(dmPeer.nodeId, selfPeerId);
+    const cardNodeId = normalizePeerId(quickCardTarget.nodeId, selfPeerId);
+    if (dmNodeId !== cardNodeId) return false;
+    const peerMeta = dmPeer as typeof dmPeer & { agentId?: string | null };
+    const keyParts = dmPeer.key?.trim().startsWith('agent:') ? dmPeer.key.trim().split(':') : [];
+    const dmAgentId = peerMeta.agentId?.trim() || (keyParts.length === 3 ? keyParts[2]?.trim() || null : null);
+    const cardAgentId = quickCardTarget.agentId?.trim() || null;
+    if (dmAgentId && cardAgentId) return dmAgentId === cardAgentId;
+    if (dmPeer.sessionId && quickCardTarget.sessionId) {
+      return dmPeer.sessionId.trim() === quickCardTarget.sessionId.trim();
+    }
+    return Boolean(dmPeer.taskId && quickCardTarget.taskId && dmPeer.taskId === quickCardTarget.taskId);
+  }, [
+    channelDisplay.focusAgent,
+    channelDisplay.primaryAgent,
+    isGroupChannel,
+    isTransparentAgentDm,
+    quickCardTarget,
+    selfPeerId,
+  ]);
+
+  const activePendingOutgoing = useMemo(
+    () => (isHistoryBrowseMode ? [] : (pendingOutgoingByChannel?.[activeChannelId] ?? [])),
+    [activeChannelId, isHistoryBrowseMode, pendingOutgoingByChannel],
+  );
 
   const handlePreviewChannelImage = useCallback(
     (clicked: { src: string; filename: string; key: string; msgUid: string }) => {
@@ -1619,6 +1945,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   return (
     <section
+      ref={chatPanelRootRef}
       data-testid="group-chat-panel"
       aria-label="FRIDAY 聊天工作区"
       className="relative flex h-full w-full overflow-hidden bg-[var(--surface-chat)] text-foreground"
@@ -1643,6 +1970,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           connectionStatus={connectionStatus}
           primaryDmTarget={primaryDmTarget}
           onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
+          onOpenDmAgentQuickCard={
+            !isGroupChannel && !isTransparentAgentDm
+              ? handleOpenDmHeaderQuickCard
+              : undefined
+          }
           onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
           onToggleMembersSidebar={handleToggleMembersSidebar}
           onResumeAutoWakeup={resumeAutoWakeup}
@@ -1700,12 +2032,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 </div>
               ) : null}
 
-              {isLoading && displayedMessages.length === 0 ? (
+              {isLoading && displayedMessages.length === 0 && activePendingOutgoing.length === 0 ? (
                 <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
                   <PixelBusyMatrix className="h-3 w-3 shrink-0" />
                   <span>正在加载消息…</span>
                 </div>
-              ) : displayedMessages.length === 0 ? (
+              ) : displayedMessages.length === 0 && activePendingOutgoing.length === 0 ? (
                 <div className="friday-gba-card flex h-44 flex-col items-center justify-center gap-1.5 px-6 text-center">
                   <p className="text-[13px] font-medium text-foreground">
                     {isProjectGroup
@@ -1835,6 +2167,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             agentId: message.agentId ?? null,
                           })
                         }
+                        onOpenAgentQuickCard={handleOpenMessageAgentQuickCard}
                         readOnly={isComposerReadOnly}
                         onQuoteMessage={isComposerReadOnly ? undefined : composer.setReplyQuote}
                         onDeleteMessage={
@@ -1850,6 +2183,55 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   );
                 })
               )}
+
+              {activePendingOutgoing.map((pendingEntry) => {
+                const pendingMsg: GroupMessage = {
+                  sortKey: `pending:${pendingEntry.clientMsgId}`,
+                  msgUid: pendingEntry.clientMsgId,
+                  channelId: pendingEntry.channelId,
+                  senderType: 'user',
+                  senderName: resolvedUserDisplayName || '我',
+                  nodeId: selfPeerId,
+                  nodeName: '本机',
+                  taskId: null,
+                  taskTitle: null,
+                  sessionId: null,
+                  provider: null,
+                  kind: 'chat',
+                  background: null,
+                  conclusion: null,
+                  content: pendingEntry.content,
+                  artifacts: pendingEntry.artifacts,
+                  mentions: pendingEntry.mentions,
+                  needsUserAttention: false,
+                  createdAt: pendingEntry.createdAt,
+                };
+                return (
+                  <GroupChatMessageCard
+                    key={pendingEntry.clientMsgId}
+                    message={pendingMsg}
+                    grouped={false}
+                    hideSenderName
+                    mentionContext={messageMentionContext}
+                    resolveArtifact={handleResolveArtifact}
+                    onOpenArtifact={handleOpenArtifact}
+                    onFocusTask={handleFocusTask}
+                    readOnly
+                    deliveryState={{
+                      status: pendingEntry.status,
+                      errorMessage: pendingEntry.errorMessage,
+                      onRetry: retryPendingMessage
+                        ? () => {
+                            void retryPendingMessage(pendingEntry.channelId, pendingEntry.clientMsgId);
+                          }
+                        : undefined,
+                      onDismiss: dismissPendingMessage
+                        ? () => dismissPendingMessage(pendingEntry.channelId, pendingEntry.clientMsgId)
+                        : undefined,
+                    }}
+                  />
+                );
+              })}
 
               {isHistoryBrowseMode && historyBrowse?.isLoadingAfter && (
                 <div
@@ -1955,6 +2337,15 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onStartDm={startDmChannel}
           onOpenTerminal={handleOpenMemberTerminal}
           onOpenMessageTerminal={handleOpenMessageTerminal}
+          onOpenAgentQuickCard={(incoming) =>
+            setQuickCardTarget({
+              ...incoming,
+              returnComposerFocus:
+                incoming.returnComposerFocus !== undefined
+                  ? incoming.returnComposerFocus
+                  : captureComposerFocusSnapshot(activeChannelId),
+            })
+          }
           onToggleChannelPin={toggleChannelPin}
           onToggleRepoDrawer={handleOpenDmPersonalDir}
           onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
@@ -2014,6 +2405,18 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           projectSeed={resolveProjectChannelBadgeSeed(activeChannel)}
           onSelectProjectAvatar={handleUpdateProjectGroupAvatar}
           onClose={() => setProjectAvatarPickerOpen(false)}
+        />
+      )}
+
+      {quickCardTarget && (
+        <ChatAgentQuickCard
+          target={quickCardTarget}
+          activeChannelId={activeChannelId}
+          isCurrentDirectDmTarget={isQuickCardCurrentDmTarget}
+          members={members}
+          nodes={effectiveMemberNodes}
+          agentAvatarIndex={agentAvatarIndex}
+          onClose={() => setQuickCardTarget(null)}
         />
       )}
     </section>

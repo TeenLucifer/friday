@@ -179,6 +179,7 @@ vi.mock('@/modules/agents', () => ({
       <button type="button" onClick={onClose}>关闭弹窗</button>
     </div>
   ),
+  AgentRuntimeControlCard: () => <div data-testid="mock-agent-runtime-control-card" />,
 }));
 
 vi.mock('@/shared/api', async (importOriginal) => {
@@ -1120,8 +1121,14 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     };
     window.addEventListener('friday:open-workbench-detail', onMemberDetail);
     try {
-      // Left-clicking active member row dispatches full-page agent detail event.
+      // v3.5.20 Plan A: Left-clicking active member row opens lightweight in-chat quick card (no immediate navigation);
+      // clicking "完整档案" inside the card dispatches full-page agent detail event.
       fireEvent.click(within(engRow).getByRole('button', { name: '查看 工程 1 号 员工档案' }));
+      assert.equal(memberDetailEvents.length, 0);
+      const quickCard = screen.getByTestId('chat-agent-quick-card');
+      assert.equal(quickCard.getAttribute('data-agent-id'), 'eng-1');
+      assert.equal(quickCard.getAttribute('data-node-id'), 'local');
+      fireEvent.click(screen.getByTestId('chat-agent-quick-card-full-profile'));
       assert.equal(memberDetailEvents.length, 1);
       assert.equal(memberDetailEvents[0]?.kind, 'agent');
       assert.equal(memberDetailEvents[0]?.id, 'eng-1');
@@ -1178,6 +1185,9 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       fireEvent.keyDown(document, { key: 'Escape' });
 
       fireEvent.click(within(archivedEngRow).getByRole('button', { name: '查看 工程 1 号 员工档案' }));
+      assert.equal(memberDetailEvents.length, 1);
+      assert.equal(screen.getByTestId('chat-agent-quick-card').getAttribute('data-agent-id'), 'eng-1');
+      fireEvent.click(screen.getByTestId('chat-agent-quick-card-full-profile'));
       assert.equal(memberDetailEvents.length, 2);
       assert.equal(memberDetailEvents[1]?.id, 'eng-1');
     } finally {

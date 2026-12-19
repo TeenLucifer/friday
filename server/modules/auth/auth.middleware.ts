@@ -169,14 +169,50 @@ const SSE_QUERY_TOKEN_PATHS = new Set([
   '/search/sessions',
 ]);
 
+const HTML_PREVIEW_QUERY_TOKEN_REGEX =
+  /^(?:\/api\/nodes\/[^/\r\n]+\/proxy)?(?:\/api\/file-tree)?\/projects\/[^/\r\n]+\/files\/html-preview$/;
+const HTML_PREVIEW_TICKET_SCOPE = 'html-preview';
+const HTML_PREVIEW_TICKET_TTL = '5m';
+
+function resolveNormalizedRequestPath(req: Request): string {
+  const cleanPath = typeof req.path === 'string' ? req.path.replace(/\/+$/, '') : '';
+  const cleanBase = typeof req.baseUrl === 'string' ? req.baseUrl.replace(/\/+$/, '') : '';
+  return `${cleanBase}${cleanPath}`;
+}
+
 function isSseQueryTokenRoute(req: Request): boolean {
   if (typeof req?.method !== 'string' || req.method.toUpperCase() !== 'GET') {
     return false;
   }
   const cleanPath = typeof req.path === 'string' ? req.path.replace(/\/+$/, '') : '';
-  const cleanBase = typeof req.baseUrl === 'string' ? req.baseUrl.replace(/\/+$/, '') : '';
-  const fullPath = `${cleanBase}${cleanPath}`;
+  const fullPath = resolveNormalizedRequestPath(req);
   return SSE_QUERY_TOKEN_PATHS.has(fullPath) || SSE_QUERY_TOKEN_PATHS.has(cleanPath);
+}
+
+function isHtmlPreviewQueryRoute(req: Request): boolean {
+  if (typeof req?.method !== 'string' || req.method.toUpperCase() !== 'GET') {
+    return false;
+  }
+  const fullPath = resolveNormalizedRequestPath(req);
+  return HTML_PREVIEW_QUERY_TOKEN_REGEX.test(fullPath);
+}
+
+function mintHtmlPreviewTicket(
+  user: Pick<AuthUserRecord, 'id' | 'username'>,
+  routePath: string,
+  filePath: string,
+): string {
+  return jwt.sign(
+    {
+      scope: HTML_PREVIEW_TICKET_SCOPE,
+      userId: Number(user.id),
+      username: user.username,
+      routePath,
+      filePath,
+    },
+    JWT_SECRET,
+    { expiresIn: HTML_PREVIEW_TICKET_TTL },
+  );
 }
 
 function hasForwardedForHeader(req: Request): boolean {
@@ -236,6 +272,9 @@ function hasActorTokenOnRequest(req: Request): boolean {
       return true;
     }
   }
+  if (typeof req.query?.token === 'string' && isMcpActorTokenString(req.query.token.trim())) {
+    return true;
+  }
   return false;
 }
 
@@ -292,10 +331,66 @@ const authenticateToken = async (
   // Normal OSS JWT validation
   const authHeader = req.headers['authorization'];
   let token = typeof authHeader === 'string' ? authHeader.split(' ')[1] : undefined;
+  const htmlPreviewRoute = isHtmlPreviewQueryRoute(req);
 
-  // Only allow ?token= query authentication on GET SSE/EventSource endpoints (EventSource cannot set custom headers).
-  if (!token && isSseQueryTokenRoute(req) && typeof req.query?.token === 'string' && req.query.token.trim()) {
+  // Scoped single-file ticket for browser HTML preview tabs (prevents leaking the long-lived user JWT into window.location.search).
+  if (!token && htmlPreviewRoute && typeof req.query?.previewTicket === 'string' && req.query.previewTicket.trim()) {
+    try {
+      const decoded = jwt.verify(req.query.previewTicket.trim(), JWT_SECRET);
+      const payload = typeof decoded === 'object' && decoded !== null ? decoded : null;
+      const expectedRoute = resolveNormalizedRequestPath(req);
+      const rawFilePath = typeof req.query?.path === 'string' ? req.query.path : null;
+      const userId = typeof payload?.userId === 'number' ? payload.userId : null;
+      if (
+        !payload
+        || payload.scope !== HTML_PREVIEW_TICKET_SCOPE
+        || payload.routePath !== expectedRoute
+        || !rawFilePath
+        || payload.filePath !== rawFilePath
+        || userId === null
+      ) {
+        res.setHeader('X-Auth-Error', 'invalid-token');
+        res.status(401).json({
+          error: 'Invalid HTML preview ticket',
+          code: 'AUTH_TOKEN_INVALID',
+        });
+        return;
+      }
+      const user = userDb.getUserById(userId) as AuthUserRecord | null | undefined;
+      if (!user) {
+        res.setHeader('X-Auth-Error', 'invalid-token');
+        res.status(401).json({
+          error: 'Invalid token. User not found.',
+          code: 'AUTH_TOKEN_INVALID',
+        });
+        return;
+      }
+      req.user = user;
+      next();
+      return;
+    } catch (error) {
+      if (error instanceof jwt.TokenExpiredError) {
+        res.setHeader('X-Auth-Error', 'session-expired');
+        res.status(401).json({
+          error: 'HTML preview link expired. Please reopen from FRIDAY.',
+          code: 'AUTH_TOKEN_EXPIRED',
+        });
+        return;
+      }
+      res.setHeader('X-Auth-Error', 'invalid-token');
+      res.status(401).json({
+        error: 'Invalid HTML preview ticket',
+        code: 'AUTH_TOKEN_INVALID',
+      });
+      return;
+    }
+  }
+
+  let usedHtmlPreviewQueryToken = false;
+  // Only allow ?token= query authentication on GET SSE endpoints or HTML preview ticket-exchange.
+  if (!token && (isSseQueryTokenRoute(req) || htmlPreviewRoute) && typeof req.query?.token === 'string' && req.query.token.trim()) {
     token = req.query.token.trim();
+    usedHtmlPreviewQueryToken = htmlPreviewRoute;
   }
 
   if (!token) {
@@ -310,6 +405,14 @@ const authenticateToken = async (
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
     const decodedPayload = typeof decoded === 'object' && decoded !== null ? decoded : null;
+    if (decodedPayload?.scope === HTML_PREVIEW_TICKET_SCOPE) {
+      res.setHeader('X-Auth-Error', 'invalid-token');
+      res.status(401).json({
+        error: 'HTML preview tickets cannot be used for general API access.',
+        code: 'AUTH_TOKEN_INVALID',
+      });
+      return;
+    }
     const userId = typeof decodedPayload?.userId === 'number' ? decodedPayload.userId : null;
 
     // Verify user still exists and is active
@@ -325,8 +428,22 @@ const authenticateToken = async (
       return;
     }
 
-    // Auto-refresh: if token is past halfway through its lifetime, issue a new one
-    if (decodedPayload && typeof decodedPayload.exp === 'number' && typeof decodedPayload.iat === 'number') {
+    // Exchange ?token= on GET html-preview into a short-lived single-file ticket so the HTML document
+    // never sees the long-lived user JWT in window.location.search or browser history.
+    if (usedHtmlPreviewQueryToken && typeof req.query?.path === 'string' && req.query.path.trim()) {
+      const routePath = resolveNormalizedRequestPath(req);
+      const ticket = mintHtmlPreviewTicket(user, routePath, req.query.path);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.redirect(
+        302,
+        `${routePath}?path=${encodeURIComponent(req.query.path)}&previewTicket=${encodeURIComponent(ticket)}`,
+      );
+      return;
+    }
+
+    // Auto-refresh: if token is past halfway through its lifetime, issue a new one (never on HTML preview responses)
+    if (!htmlPreviewRoute && decodedPayload && typeof decodedPayload.exp === 'number' && typeof decodedPayload.iat === 'number') {
       const now = Math.floor(Date.now() / 1000);
       const halfLife = (decodedPayload.exp - decodedPayload.iat) / 2;
       if (now > decodedPayload.iat + halfLife) {
@@ -383,8 +500,12 @@ const authenticateWebSocket = (token: string | null | undefined): AuthenticatedW
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    const userId = typeof decoded === 'object' && decoded !== null && typeof decoded.userId === 'number'
-      ? decoded.userId
+    const decodedPayload = typeof decoded === 'object' && decoded !== null ? decoded : null;
+    if (decodedPayload?.scope === HTML_PREVIEW_TICKET_SCOPE) {
+      return null;
+    }
+    const userId = typeof decodedPayload?.userId === 'number'
+      ? decodedPayload.userId
       : null;
     if (userId === null) {
       return null;

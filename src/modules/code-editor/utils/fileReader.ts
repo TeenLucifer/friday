@@ -82,6 +82,11 @@ export function isEditableInTerminalKind(kind: ReadOnlyFileKind): boolean {
   return kind === 'markdown' || kind === 'code' || kind === 'diff';
 }
 
+export function isHtmlFileName(name: string, filePath?: string): boolean {
+  const target = (name || filePath || '').trim().split(/[?#]/)[0] ?? '';
+  return /\.html?$/i.test(target);
+}
+
 const EXT_TO_HLJS_LANG: Readonly<Record<string, string>> = {
   ts: 'typescript',
   mts: 'typescript',

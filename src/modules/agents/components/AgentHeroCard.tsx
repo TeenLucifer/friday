@@ -638,7 +638,7 @@ export function AgentHeroCard({
                             : 'h-6 min-w-[38px] px-2 text-[11px]'
                         } ${
                           !isShinyActive
-                            ? 'bg-emerald-600 text-white'
+                            ? 'bg-zinc-800 text-white dark:bg-zinc-200 dark:text-zinc-950'
                             : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                         }`}
                       >
@@ -749,7 +749,7 @@ export function AgentHeroCard({
               {agent.isCoordinator && (
                 <span
                   data-testid={`${testIdPrefix}-coordinator-badge`}
-                  className="shrink-0 bg-primary/12 px-1.5 py-0.5 text-[11px] font-medium leading-none text-primary [clip-path:var(--gba-cut-sm)]"
+                  className="shrink-0 bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-primary dark:text-[var(--gba-blue)] [clip-path:var(--gba-cut-sm)]"
                 >
                   总控
                 </span>

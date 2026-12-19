@@ -34,7 +34,7 @@ export const EMPTY_MENTION_SUGGESTION_STATE: MentionSuggestionControllerState = 
   open: false,
   query: '',
   candidates: [],
-  highlightedIndex: 0,
+  highlightedIndex: -1,
 };
 
 export type MentionSuggestionBridge = {
@@ -90,14 +90,34 @@ export function createMentionSuggestionConfig(options: {
     startIndex: number,
     direction: 1 | -1,
   ): number => {
-    if (list.length === 0) return 0;
+    if (list.length === 0) return -1;
     for (let step = 0; step < list.length; step += 1) {
       const idx = (startIndex + direction * step + list.length * 2) % list.length;
       if (!list[idx]?.disabled) {
         return idx;
       }
     }
-    return Math.max(0, Math.min(startIndex, list.length - 1));
+    return -1;
+  };
+
+  /**
+   * Computes the initial highlighted option when opening `@` or returning to an empty query:
+   * - Bare `@` (`query === ''`) MUST NOT highlight `@所有人` (`candidate.isAll`) by default so
+   *   accidental Enter never broadcasts `["all"]` (UX-12). It highlights the first selectable
+   *   non-all member, or `-1` (none highlighted) if only `@所有人` exists.
+   * - Explicit non-empty queries (e.g. `@all` / `@所有人`) allow highlighting the matched option.
+   */
+  const findInitialHighlightedIndex = (
+    list: readonly MentionCandidate[],
+    rawQuery: string,
+  ): number => {
+    if (list.length === 0) return -1;
+    const isBareTrigger = rawQuery.trim().length === 0;
+    if (isBareTrigger) {
+      const firstMemberIdx = list.findIndex((item) => !item.disabled && !item.isAll);
+      return firstMemberIdx;
+    }
+    return findNextSelectableIndex(list, 0, 1);
   };
 
   const selectCandidate = (candidate: MentionCandidate) => {
@@ -188,25 +208,42 @@ export function createMentionSuggestionConfig(options: {
           open: candidates.length > 0,
           query: props.query,
           candidates,
-          highlightedIndex: findNextSelectableIndex(candidates, 0, 1),
+          highlightedIndex: findInitialHighlightedIndex(candidates, props.query),
         });
       },
       onUpdate: (props) => {
         activeProps = props;
         const candidates = computeCandidates(props.query);
-        const clamped =
-          candidates.length > 0
-            ? Math.min(currentState.highlightedIndex, candidates.length - 1)
-            : 0;
-        const safeIndex =
-          candidates[clamped]?.disabled
-            ? findNextSelectableIndex(candidates, clamped, 1)
-            : clamped;
+        const queryBecameBare = props.query.trim().length === 0 && currentState.query.trim().length > 0;
+        let nextIndex: number;
+        if (candidates.length === 0) {
+          nextIndex = -1;
+        } else if (queryBecameBare) {
+          nextIndex = findInitialHighlightedIndex(candidates, props.query);
+        } else if (currentState.highlightedIndex < 0) {
+          nextIndex = props.query.trim().length > 0
+            ? findInitialHighlightedIndex(candidates, props.query)
+            : -1;
+        } else {
+          const clamped = Math.min(currentState.highlightedIndex, candidates.length - 1);
+          const candidateAtClamped = candidates[clamped];
+          if (!candidateAtClamped || candidateAtClamped.disabled) {
+            nextIndex = findInitialHighlightedIndex(candidates, props.query);
+          } else if (props.query.trim().length === 0 && candidateAtClamped.isAll) {
+            // Preserve explicit keyboard navigation onto `@所有人` when user already moved there,
+            // otherwise guard against snapping back to `@所有人` on list changes.
+            nextIndex = currentState.candidates[currentState.highlightedIndex]?.isAll
+              ? clamped
+              : findInitialHighlightedIndex(candidates, props.query);
+          } else {
+            nextIndex = clamped;
+          }
+        }
         publish({
           open: candidates.length > 0,
           query: props.query,
           candidates,
-          highlightedIndex: safeIndex,
+          highlightedIndex: nextIndex,
         });
       },
       onKeyDown: ({ event }: SuggestionKeyDownProps) => {
@@ -220,33 +257,32 @@ export function createMentionSuggestionConfig(options: {
 
         if (event.key === 'ArrowDown') {
           event.preventDefault();
-          const nextIndex = findNextSelectableIndex(
-            currentState.candidates,
-            currentState.highlightedIndex + 1,
-            1,
-          );
+          const startIdx = currentState.highlightedIndex < 0
+            ? 0
+            : currentState.highlightedIndex + 1;
+          const nextIndex = findNextSelectableIndex(currentState.candidates, startIdx, 1);
           publish({ ...currentState, highlightedIndex: nextIndex });
           return true;
         }
         if (event.key === 'ArrowUp') {
           event.preventDefault();
-          const nextIndex = findNextSelectableIndex(
-            currentState.candidates,
-            currentState.highlightedIndex - 1,
-            -1,
-          );
+          const startIdx = currentState.highlightedIndex < 0
+            ? currentState.candidates.length - 1
+            : currentState.highlightedIndex - 1;
+          const nextIndex = findNextSelectableIndex(currentState.candidates, startIdx, -1);
           publish({ ...currentState, highlightedIndex: nextIndex });
           return true;
         }
         if (event.key === 'Enter' || event.key === 'Tab') {
-          event.preventDefault();
-          const highlighted = currentState.candidates[currentState.highlightedIndex];
-          const chosen = highlighted && !highlighted.disabled
-            ? highlighted
-            : currentState.candidates.find((item) => !item.disabled);
-          if (chosen) {
-            selectCandidate(chosen);
+          const highlighted =
+            currentState.highlightedIndex >= 0
+              ? currentState.candidates[currentState.highlightedIndex]
+              : undefined;
+          if (!highlighted || highlighted.disabled) {
+            return false;
           }
+          event.preventDefault();
+          selectCandidate(highlighted);
           return true;
         }
         if (event.key === 'Escape') {

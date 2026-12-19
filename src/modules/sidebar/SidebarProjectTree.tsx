@@ -42,6 +42,7 @@ type SidebarProjectTreeProps = {
   expandRootsByDefault?: boolean;
   flatSingleRoot?: boolean;
   activeFilePath?: string | null;
+  activeFileRevealNonce?: number;
   revealDirectoryPath?: string | null;
   revealDirectoryNonce?: number;
   collapseAllNonce?: number;
@@ -55,6 +56,7 @@ type SidebarProjectTreeProps = {
   onOpenSessions?: (project: Project) => void;
   onRenameProject?: (project: Project) => void;
   onRemoveProject?: (project: Project) => void;
+  onLocateInTree?: (path: string, type: 'file' | 'directory') => void;
   t: TFunction;
 };
 
@@ -160,12 +162,12 @@ const GIT_STATUS_LABELS: Record<FileGitDecoration['status'], string> = {
 };
 
 /** Used by SidebarProjectList to display files using VS Code's virtualized, keyboard-accessible AsyncDataTree. */
-export default function SidebarProjectTree({ projects, sortOrder = 'name', directoryRefreshVersion = 0, selectedProject, revealMatches, expandRootsByDefault = false, flatSingleRoot = false, activeFilePath = null, revealDirectoryPath = null, revealDirectoryNonce = 0, collapseAllNonce = 0, nodeId, uploadRootPath, externalGitSnapshots, onFilesystemChange, renderProject, onOpenFile, onDirectorySelect, onOpenSessions, onRenameProject, onRemoveProject, t }: SidebarProjectTreeProps) {
+export default function SidebarProjectTree({ projects, sortOrder = 'name', directoryRefreshVersion = 0, selectedProject, revealMatches, expandRootsByDefault = false, flatSingleRoot = false, activeFilePath = null, activeFileRevealNonce = 0, revealDirectoryPath = null, revealDirectoryNonce = 0, collapseAllNonce = 0, nodeId, uploadRootPath, externalGitSnapshots, onFilesystemChange, renderProject, onOpenFile, onDirectorySelect, onOpenSessions, onRenameProject, onRemoveProject, onLocateInTree, t }: SidebarProjectTreeProps) {
   const roots = useMemo(() => buildDirectoryTree(projects, sortOrder), [projects, sortOrder]);
   const host = useRef<HTMLDivElement>(null);
   const widget = useRef<NativeTree | null>(null);
-  const latest = useRef({ roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, revealDirectoryPath, revealDirectoryNonce, nodeId, onDirectorySelect, onFilesystemChange });
-  useEffect(() => { latest.current = { roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, revealDirectoryPath, revealDirectoryNonce, nodeId, onDirectorySelect, onFilesystemChange }; }, [roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, revealDirectoryPath, revealDirectoryNonce, nodeId, onDirectorySelect, onFilesystemChange]);
+  const latest = useRef({ roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, activeFileRevealNonce, revealDirectoryPath, revealDirectoryNonce, nodeId, onDirectorySelect, onFilesystemChange });
+  useEffect(() => { latest.current = { roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, activeFileRevealNonce, revealDirectoryPath, revealDirectoryNonce, nodeId, onDirectorySelect, onFilesystemChange }; }, [roots, selectedProject, revealMatches, expandRootsByDefault, flatSingleRoot, activeFilePath, activeFileRevealNonce, revealDirectoryPath, revealDirectoryNonce, nodeId, onDirectorySelect, onFilesystemChange]);
   // React portals preserve application contexts while VS Code owns row virtualization and indentation.
   const [rows, setRows] = useState<RenderedDirectory[]>([]);
   // One context menu serves virtual rows, including folders not registered as projects.
@@ -346,6 +348,35 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     let lastRevealed: string | null = null;
     let lastRevealedActiveFile: string | null = null;
     let lastRevealedDirectory: string | null = null;
+    const scrollRowIntoView = (targetNorm: string) => {
+      const tryScrollNow = (): boolean => {
+        if (disposed || !host.current) return false;
+        const rowsInDom = host.current.querySelectorAll<HTMLElement>('[data-directory-path]');
+        for (const rowEl of rowsInDom) {
+          const rowPath = rowEl.dataset.directoryPath;
+          if (rowPath && canonicalFilePathKey(rowPath) === targetNorm) {
+            rowEl.scrollIntoView?.({ block: 'nearest' });
+            return true;
+          }
+        }
+        for (const [rowContainer, rendered] of visibleRows.entries()) {
+          if (canonicalFilePathKey(rendered.node.path) === targetNorm) {
+            rowContainer.scrollIntoView?.({ block: 'nearest' });
+            return true;
+          }
+        }
+        return false;
+      };
+      const scheduleScroll = (retriesLeft: number) => {
+        if (tryScrollNow() || retriesLeft <= 0 || disposed) return;
+        window.setTimeout(() => scheduleScroll(retriesLeft - 1), 16);
+      };
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => scheduleScroll(3));
+      } else {
+        scheduleScroll(2);
+      }
+    };
     const revealDirectoryInTree = async (targetPathRaw: string): Promise<boolean> => {
       const targetNorm = canonicalFilePathKey(targetPathRaw);
       if (!targetNorm) return false;
@@ -363,6 +394,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
             }
             const revealFn = (tree as NativeTree & { reveal?: (node: DirectoryNode, relativeTop?: number) => void }).reveal;
             try { revealFn?.call(tree, el, 0.25); } catch { /* Reveal is best-effort for virtualized rows. */ }
+            scrollRowIntoView(targetNorm);
             return true;
           }
           if (targetNorm.startsWith(elNorm === '/' ? '/' : `${elNorm}/`)) {
@@ -381,7 +413,9 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     const revealActiveFileAncestors = async (targetPathRaw: string): Promise<boolean> => {
       const targetNorm = canonicalFilePathKey(targetPathRaw);
       if (!targetNorm) return false;
-      const walkTreeNode = async (parentTreeNode: TreeNode): Promise<boolean> => {
+      const revealFn = (tree as NativeTree & { reveal?: (node: DirectoryNode, relativeTop?: number) => void }).reveal;
+      const setFocusFn = (tree as NativeTree & { setFocus?: (nodes: DirectoryNode[]) => void }).setFocus;
+      const walkTreeNode = async (parentTreeNode: TreeNode, allowRefresh: boolean): Promise<boolean> => {
         for (const child of parentTreeNode.children) {
           if (disposed) return false;
           const el = child.element;
@@ -389,7 +423,12 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
           const elNorm = canonicalFilePathKey(el.path);
           if (!elNorm) continue;
           if (el.type === 'file') {
-            if (elNorm === targetNorm) return true;
+            if (elNorm === targetNorm) {
+              try { revealFn?.call(tree, el, 0.5); } catch { /* Reveal is best-effort for virtualized rows. */ }
+              try { setFocusFn?.call(tree, [el]); } catch { /* Focus is best-effort for virtualized rows. */ }
+              scrollRowIntoView(targetNorm);
+              return true;
+            }
             continue;
           }
           if (targetNorm.startsWith(elNorm === '/' ? '/' : `${elNorm}/`)) {
@@ -397,14 +436,24 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
               await tree.expand(el);
               if (disposed) return false;
             }
-            const refreshed = tree.getNode(el);
-            await walkTreeNode(refreshed);
-            return true;
+            let refreshed = tree.getNode(el);
+            const found = await walkTreeNode(refreshed, allowRefresh);
+            if (found) return true;
+            if (allowRefresh) {
+              listings.delete(el.key);
+              await tree._updateChildren(el, false);
+              if (disposed) return false;
+              refreshed = tree.getNode(el);
+              const foundAfterRefresh = await walkTreeNode(refreshed, false);
+              if (foundAfterRefresh) return true;
+            }
+            try { revealFn?.call(tree, el, 0.35); } catch { /* Reveal parent as fallback. */ }
+            return false;
           }
         }
         return false;
       };
-      return walkTreeNode(tree.getNode());
+      return walkTreeNode(tree.getNode(), true);
     };
     const update = async () => {
       if (disposed) return;
@@ -426,7 +475,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
       const nextActiveFile = latest.current.activeFilePath?.trim() || null;
       const rootsSig = latest.current.roots.map((r) => r.key).join('|');
       const activeRevealKey = nextActiveFile
-        ? `${latest.current.nodeId || 'local'}:${rootsSig}:${canonicalFilePathKey(nextActiveFile)}`
+        ? `${latest.current.nodeId || 'local'}:${rootsSig}:${canonicalFilePathKey(nextActiveFile)}:${latest.current.activeFileRevealNonce}`
         : null;
       if (nextActiveFile && activeRevealKey !== lastRevealedActiveFile) {
         const revealed = await revealActiveFileAncestors(nextActiveFile);
@@ -495,7 +544,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     };
   }, []);
 
-  useEffect(() => { refresh.current(); }, [roots, selectedProject?.projectId, revealMatches, activeFilePath, revealDirectoryPath, revealDirectoryNonce]);
+  useEffect(() => { refresh.current(); }, [roots, selectedProject?.projectId, revealMatches, activeFilePath, activeFileRevealNonce, revealDirectoryPath, revealDirectoryNonce]);
   useEffect(() => { if (directoryRefreshVersion) refresh.current(true); }, [directoryRefreshVersion]);
   useEffect(() => {
     if (!collapseAllNonce || !widget.current) return;
@@ -604,6 +653,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
       clipboard={fileClipboard} onCopyFile={setFileClipboard}
       onRefresh={() => { refresh.current(true); setFilesystemVersion((version) => version + 1); onFilesystemChange?.(); }}
       onOpenFile={onOpenFile} onOpenSessions={onOpenSessions} onRenameProject={onRenameProject} onRemoveProject={onRemoveProject}
+      onLocateInTree={onLocateInTree}
       onCollapseAll={() => { for (const node of widget.current?.getNode().children || []) widget.current?.collapse(node.element); }} />}
   </div>;
 }

@@ -1,9 +1,11 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   CornerUpLeft,
   FileCode2,
@@ -38,6 +40,8 @@ import {
   readCurrentWindowSelectionText,
   type ComposerReplyQuote,
 } from '@/modules/group-chat/chatContextMenuHelpers';
+import type { ChatAgentQuickCardTarget } from '@/modules/group-chat/components/ChatAgentQuickCard';
+import { captureComposerFocusSnapshot } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import {
   extractCloudCliAssetImageFilename,
   isImageArtifactPath,
@@ -81,6 +85,7 @@ import {
   AppContextMenu,
   ConfirmDialog,
   ImageLightboxModal,
+  PixelCloseIcon,
   useContextMenu,
   type ContextMenuItem,
 } from '@/shared/ui';
@@ -126,6 +131,15 @@ type GroupChatMessageCardProps = {
   onStartDirectMessage?: (target: StartDmTarget) => void;
   /** In DM channels, clicking an Agent's avatar or name jumps straight to that exact session's CLI terminal. */
   onOpenTerminal?: (target: OpenMessageTerminalTarget) => void;
+  /** Opens the lightweight in-chat agent popover card without switching the left navigation away from chat. */
+  onOpenAgentQuickCard?: (target: ChatAgentQuickCardTarget) => void;
+  /** Optimistic outgoing delivery state (sending / failed with independent retry & dismiss). */
+  deliveryState?: {
+    status: 'sending' | 'failed';
+    errorMessage?: string | null;
+    onRetry?: () => void;
+    onDismiss?: () => void;
+  };
   /** Phase 1 lightweight quote-reply callback invoked from the message context menu. */
   onQuoteMessage?: (quote: ComposerReplyQuote) => void;
   /** Deletes a single message after confirmation (returns `{ ok, error? }`). */
@@ -248,7 +262,7 @@ function CollapsibleContent({
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10"
+            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10 dark:text-[var(--gba-blue)]"
           >
             {expanded ? (
               <>
@@ -507,6 +521,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onFocusTask,
   onStartDirectMessage,
   onOpenTerminal,
+  onOpenAgentQuickCard,
+  deliveryState,
   onQuoteMessage,
   onDeleteMessage,
   readOnly = false,
@@ -693,8 +709,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               badge.isAll
                 ? 'border border-[#E6CFA0] bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:border-transparent dark:bg-[#FFD16A]/15'
                 : isUser
-                  ? 'border border-[#B7D3F5] bg-white text-[#2055AC] dark:border-transparent dark:bg-primary/20 dark:text-primary'
-                  : 'bg-[#DFEDFF] text-[#2055AC] dark:bg-primary/15 dark:text-primary'
+                  ? 'border border-[#B7D3F5] bg-white text-[#2055AC] dark:border-[color-mix(in_srgb,var(--gba-blue)_32%,transparent)] dark:bg-[color-mix(in_srgb,var(--gba-brand)_22%,transparent)] dark:text-[var(--gba-blue)]'
+                  : 'bg-[#DFEDFF] text-[#2055AC] dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]'
             }`}
           >
             <span>@{badge.displayName}</span>
@@ -885,7 +901,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       },
     ];
 
-    if (!isEffectiveReadOnly && onQuoteMessage && !isSystem) {
+    if (!deliveryState && !isEffectiveReadOnly && onQuoteMessage && !isSystem) {
       items.push({
         id: 'quote-reply',
         label: '引用',
@@ -894,7 +910,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       });
     }
 
-    if (!isEffectiveReadOnly && effectiveDeleteMessage) {
+    if (!deliveryState && !isEffectiveReadOnly && effectiveDeleteMessage) {
       items.push({
         id: 'delete-message',
         label: '删除',
@@ -1162,6 +1178,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       <article
         data-testid={`group-message-${message.msgUid}`}
         data-msg-uid={message.msgUid}
+        data-delivery-status={deliveryState?.status}
         data-highlighted={highlighted ? 'true' : undefined}
         data-sender-type={message.senderType}
         data-message-kind={message.kind}
@@ -1174,33 +1191,89 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         }`}
       >
         <div className="relative flex w-auto max-w-[min(74%,640px)] min-w-0 flex-col items-end">
-          <div
-            data-testid={`group-message-bubble-${message.msgUid}`}
-            onContextMenu={handleBubbleContextMenu}
-            className="w-fit max-w-full min-w-0 border border-[#B7D3F5] bg-[var(--surface-self-bubble)] px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors [clip-path:var(--gba-cut)] dark:border-primary/25"
-          >
-            {renderStructuredMentionStrip()}
-            {!isPureImageMessage && (
-              <CollapsibleContent
-                key={`content:${message.msgUid}`}
-                maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                fadeFromClass="from-[var(--surface-self-bubble)] via-[var(--surface-self-bubble)] dark:from-background dark:via-background/85"
-                contentSignature={message.content}
-                testId="group-message-body"
+          <div className="flex max-w-full items-center justify-end gap-2">
+            {deliveryState?.status === 'sending' && (
+              <span
+                data-testid={`group-message-sending-${message.msgUid}`}
+                role="status"
+                className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground"
               >
-                <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                  <ReactMarkdown
-                    remarkPlugins={REMARK_PLUGINS}
-                    rehypePlugins={bodyRehypePlugins as never}
-                    components={MARKDOWN_COMPONENTS}
-                  >
-                    {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.content))}
-                  </ReactMarkdown>
-                </div>
-              </CollapsibleContent>
+                <Clock className="h-3 w-3 shrink-0" />
+                <span>发送中</span>
+              </span>
             )}
+            {deliveryState?.status === 'failed' && (
+              <div
+                data-testid={`group-message-failed-${message.msgUid}`}
+                role="alert"
+                className="flex shrink-0 items-center gap-1.5 text-[11px]"
+              >
+                <span
+                  title={deliveryState.errorMessage || '发送失败'}
+                  className="inline-flex items-center gap-1 font-medium text-destructive"
+                >
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span>发送失败</span>
+                </span>
+                {deliveryState.onRetry && (
+                  <button
+                    type="button"
+                    data-testid={`group-message-retry-${message.msgUid}`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={deliveryState.onRetry}
+                    className="inline-flex items-center gap-0.5 rounded border border-[var(--surface-hairline)] bg-[var(--surface-card)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--gba-blue)] transition-colors hover:bg-[var(--surface-hover)]"
+                  >
+                    <RefreshCw className="h-2.5 w-2.5 shrink-0" />
+                    <span>重试</span>
+                  </button>
+                )}
+                {deliveryState.onDismiss && (
+                  <button
+                    type="button"
+                    data-testid={`group-message-dismiss-failed-${message.msgUid}`}
+                    aria-label="移除失败消息"
+                    title="移除"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={deliveryState.onDismiss}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  >
+                    <PixelCloseIcon className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </div>
+            )}
+            <div
+              data-testid={`group-message-bubble-${message.msgUid}`}
+              onContextMenu={handleBubbleContextMenu}
+              className={`w-fit max-w-full min-w-0 border px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors [clip-path:var(--gba-cut)] ${
+                deliveryState?.status === 'failed'
+                  ? 'border-destructive/50 bg-[var(--surface-self-bubble)]'
+                  : 'border-[#B7D3F5] bg-[var(--surface-self-bubble)] dark:border-primary/25'
+              } ${deliveryState?.status === 'sending' ? 'opacity-85' : ''}`}
+            >
+              {renderStructuredMentionStrip()}
+              {!isPureImageMessage && (
+                <CollapsibleContent
+                  key={`content:${message.msgUid}`}
+                  maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+                  fadeFromClass="from-[var(--surface-self-bubble)] via-[var(--surface-self-bubble)] dark:from-background dark:via-background/85"
+                  contentSignature={message.content}
+                  testId="group-message-body"
+                >
+                  <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                    <ReactMarkdown
+                      remarkPlugins={REMARK_PLUGINS}
+                      rehypePlugins={bodyRehypePlugins as never}
+                      components={MARKDOWN_COMPONENTS}
+                    >
+                      {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.content))}
+                    </ReactMarkdown>
+                  </div>
+                </CollapsibleContent>
+              )}
 
-            {renderArtifacts(!isPureImageMessage)}
+              {renderArtifacts(!isPureImageMessage)}
+            </div>
           </div>
         </div>
 
@@ -1223,9 +1296,26 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const columnWidthClass = hasRichBlock
     ? 'w-auto max-w-[min(86%,780px)]'
     : 'w-auto max-w-[min(76%,680px)]';
-  const canOpenTerminal = Boolean(onOpenTerminal && dmTaskId);
-  const canStartDm = Boolean(!canOpenTerminal && onStartDirectMessage && dmTaskId);
+  const canOpenQuickCard = Boolean(
+    onOpenAgentQuickCard && (dmTaskId || messageAgentId || authoritativeAgentMeta?.id),
+  );
+  const canOpenTerminal = Boolean(!canOpenQuickCard && onOpenTerminal && dmTaskId);
+  const canStartDm = Boolean(!canOpenQuickCard && !canOpenTerminal && onStartDirectMessage && dmTaskId);
   const handleAvatarOrSenderClick = () => {
+    if (canOpenQuickCard && onOpenAgentQuickCard) {
+      onOpenAgentQuickCard({
+        agentId: messageAgentId || authoritativeAgentMeta?.id || null,
+        nodeId: targetNodeId,
+        taskId: dmTaskId,
+        sessionId: message.sessionId ?? null,
+        provider: message.provider ?? null,
+        displayName: senderDisplayName || message.taskTitle || dmTaskId || '成员',
+        avatarPokemonId: resolvedAvatarPokemonId,
+        isOwner,
+        returnComposerFocus: captureComposerFocusSnapshot(),
+      });
+      return;
+    }
     if (!dmTaskId) return;
     if (onOpenTerminal) {
       onOpenTerminal({
@@ -1246,17 +1336,27 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       });
     }
   };
-  const isActionableSender = canOpenTerminal || canStartDm;
-  const senderActionTitle = canOpenTerminal ? '打开终端 CLI' : '点击发起单聊';
-  const avatarActionAriaLabel = canOpenTerminal
-    ? `打开 ${senderDisplayName} 终端 CLI`
-    : `与 ${senderDisplayName} 发起单聊`;
-  const avatarActionTestId = canOpenTerminal
-    ? `group-message-avatar-terminal-${message.msgUid}`
-    : `group-message-avatar-dm-${message.msgUid}`;
-  const senderActionTestId = canOpenTerminal
-    ? `group-message-sender-terminal-${message.msgUid}`
-    : `group-message-sender-dm-${message.msgUid}`;
+  const isActionableSender = canOpenQuickCard || canOpenTerminal || canStartDm;
+  const senderActionTitle = canOpenQuickCard
+    ? '查看成员信息'
+    : canOpenTerminal
+      ? '打开终端 CLI'
+      : '点击发起单聊';
+  const avatarActionAriaLabel = canOpenQuickCard
+    ? `查看 ${senderDisplayName} 成员信息`
+    : canOpenTerminal
+      ? `打开 ${senderDisplayName} 终端 CLI`
+      : `与 ${senderDisplayName} 发起单聊`;
+  const avatarActionTestId = canOpenQuickCard
+    ? `group-message-avatar-card-${message.msgUid}`
+    : canOpenTerminal
+      ? `group-message-avatar-terminal-${message.msgUid}`
+      : `group-message-avatar-dm-${message.msgUid}`;
+  const senderActionTestId = canOpenQuickCard
+    ? `group-message-sender-card-${message.msgUid}`
+    : canOpenTerminal
+      ? `group-message-sender-terminal-${message.msgUid}`
+      : `group-message-sender-dm-${message.msgUid}`;
   const showSenderHeader = !grouped && (!hideSenderName || Boolean(message.needsUserAttention));
 
   return (
@@ -1284,6 +1384,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               data-testid={avatarActionTestId}
               title={senderActionTitle}
               aria-label={avatarActionAriaLabel}
+              onMouseDown={canOpenQuickCard ? (event) => event.preventDefault() : undefined}
               onClick={handleAvatarOrSenderClick}
               className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-xl transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
             >
@@ -1320,6 +1421,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   type="button"
                   data-testid={senderActionTestId}
                   title={senderActionTitle}
+                  onMouseDown={canOpenQuickCard ? (event) => event.preventDefault() : undefined}
                   onClick={handleAvatarOrSenderClick}
                   className="cursor-pointer truncate text-[12px] font-medium text-muted-foreground/85 transition-colors hover:text-foreground"
                 >
@@ -1371,7 +1473,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
                 {message.conclusion && (
                   <div className="bg-black/[0.04] px-3 py-2 [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.04]">
-                    <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary">
+                    <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary dark:text-[var(--gba-blue)]">
                       结论
                     </div>
                     <CollapsibleContent

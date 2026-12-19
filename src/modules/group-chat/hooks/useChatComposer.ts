@@ -19,6 +19,7 @@ import {
   EMPTY_CHANNEL_DRAFT,
   useGroupChatDrafts,
   type PendingChatImage,
+  type SendMessageOptions,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
   buildMentionCandidates,
@@ -64,6 +65,7 @@ export type UseChatComposerOptions = {
     mentions?: string[],
     channelId?: string,
     artifacts?: string[],
+    options?: SendMessageOptions,
   ) => Promise<unknown>;
   onSentInActiveChannel: () => void;
 };
@@ -72,6 +74,21 @@ export type UseChatComposerOptions = {
  * Encapsulates Tiptap inline-mention composer drafts, `@mention` suggestion menu state,
  * clipboard/drag-drop/file-picker image uploads, and message submission with failure rollback.
  */
+function generateOutgoingClientMsgId(seq: number): string {
+  if (typeof crypto !== 'undefined') {
+    if (typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    if (typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      return `client-${Date.now()}-${seq}-${hex}`;
+    }
+  }
+  return `client-${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export function useChatComposer({
   activeChannelId,
   activeChannel,
@@ -79,13 +96,14 @@ export function useChatComposer({
   unassignedTasks,
   nodes,
   agentAvatarIndex,
-  isSending,
+  isSending: _isSending,
   isReadOnly = false,
   sendMessage,
   onSentInActiveChannel,
 }: UseChatComposerOptions) {
   const {
     draftsByChannel,
+    draftSyncVersionByChannel,
     setChannelDraftDocument,
     setChannelDraftImages,
     setChannelDraftReplyQuote,
@@ -112,7 +130,7 @@ export function useChatComposer({
     : null;
 
   const [isDraggingImages, setIsDraggingImages] = useState(false);
-  const [editorSyncVersion, setEditorSyncVersion] = useState(0);
+  const editorSyncVersion = draftSyncVersionByChannel?.[activeChannelId] ?? 0;
   const [suggestionState, setSuggestionState] = useState<MentionSuggestionControllerState>(
     EMPTY_MENTION_SUGGESTION_STATE,
   );
@@ -156,8 +174,10 @@ export function useChatComposer({
   const visibleMentionCandidates = suggestionState.candidates;
   const mentionMenuOpen = Boolean(suggestionState.open && visibleMentionCandidates.length > 0);
   const safeMentionIndex = mentionMenuOpen
-    ? Math.min(suggestionState.highlightedIndex, visibleMentionCandidates.length - 1)
-    : 0;
+    ? suggestionState.highlightedIndex < 0
+      ? -1
+      : Math.min(suggestionState.highlightedIndex, visibleMentionCandidates.length - 1)
+    : -1;
 
   const resetComposerTransientState = useCallback(() => {
     editorRef.current?.closeMentionMenu();
@@ -394,9 +414,10 @@ export function useChatComposer({
     [pendingImages],
   );
   const canSendMessage = !isReadOnly
-    && !isSending
     && !hasUploadingImages
     && (draft.trim().length > 0 || selectedMentions.length > 0 || readyPendingImages.length > 0);
+
+  const clientMsgSeqRef = useRef(0);
 
   const handleSend = useCallback(async () => {
     if (isReadOnly) return;
@@ -414,15 +435,12 @@ export function useChatComposer({
     );
     const uploadingNow = stagedSnapshot.some((item) => item.status === 'uploading');
 
-    if (isSending || uploadingNow || (!trimmed && mentionsSnapshot.length === 0 && currentReady.length === 0)) {
+    if (uploadingNow || (!trimmed && mentionsSnapshot.length === 0 && currentReady.length === 0)) {
       return;
     }
 
     const artifactPaths = currentReady.map((item) => item.uploadedPath!);
     const resolvedMentions = Array.from(new Set(mentionsSnapshot.map((entry) => entry.id)));
-
-    setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
-    setSuggestionState(EMPTY_MENTION_SUGGESTION_STATE);
 
     const baseOutgoingContent =
       trimmed
@@ -435,52 +453,57 @@ export function useChatComposer({
       ? `${formatQuotedReplyPrefix(quoteSnapshot)}${baseOutgoingContent}`
       : baseOutgoingContent;
 
+    clientMsgSeqRef.current += 1;
+    const clientMsgId = generateOutgoingClientMsgId(clientMsgSeqRef.current);
+    let previewUrlsRevoked = false;
+    const revokePreviewUrls = () => {
+      if (previewUrlsRevoked) return;
+      previewUrlsRevoked = true;
+      if (typeof URL.revokeObjectURL === 'function') {
+        for (const item of stagedSnapshot) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+    };
+
+    // Freeze this submission's payload and immediately clear the composer draft so the user
+    // can keep typing the next message (or switch channels) while awaiting a slow receipt.
+    setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
+    setSuggestionState(EMPTY_MENTION_SUGGESTION_STATE);
+    if (activeChannelIdRef.current === targetChannelId) {
+      editorRef.current?.clear();
+    }
+    clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
+    if (activeChannelIdRef.current === targetChannelId) {
+      onSentInActiveChannel();
+    }
+
     const sent = await sendMessage(
       outgoingContent,
       resolvedMentions,
       targetChannelId,
       artifactPaths.length > 0 ? artifactPaths : undefined,
-    );
-    if (!sent) {
-      // Preserve draft verbatim on failure (including OWNER_NODE_OFFLINE 403) without clearing editor DOM.
-      const currentStored = draftsByChannelRef.current[targetChannelId];
-      if (!currentStored || (!currentStored.text && currentStored.mentions.length === 0)) {
-        setChannelDraftDocument(targetChannelId, {
+      {
+        clientMsgId,
+        offlineDraftFallback: {
           doc: docSnapshot,
           text: rawDraft,
           mentions: mentionsSnapshot,
-        });
-      }
-      if (quoteSnapshot && !currentStored?.replyQuote) {
-        setChannelDraftReplyQuote(targetChannelId, quoteSnapshot);
-      }
-      setChannelDraftImages(targetChannelId, (prev) => (prev.length > 0 ? prev : stagedSnapshot));
-      if (activeChannelIdRef.current === targetChannelId) {
-        setEditorSyncVersion((prev) => prev + 1);
-      }
-      return;
-    }
-    if (activeChannelIdRef.current === targetChannelId) {
-      editorRef.current?.clear();
-    }
-    clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
-    if (typeof URL.revokeObjectURL === 'function') {
-      for (const item of stagedSnapshot) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      }
-    }
-    if (activeChannelIdRef.current === targetChannelId) {
-      onSentInActiveChannel();
+          pendingImages: stagedSnapshot,
+          replyQuote: quoteSnapshot,
+        },
+        revokePreviewUrls,
+      },
+    );
+    if (sent) {
+      // Idempotent cleanup for standalone mocked `sendMessage` callers that do not invoke `revokePreviewUrls`.
+      revokePreviewUrls();
     }
   }, [
     clearChannelDraft,
     isReadOnly,
-    isSending,
     onSentInActiveChannel,
     sendMessage,
-    setChannelDraftDocument,
-    setChannelDraftImages,
-    setChannelDraftReplyQuote,
   ]);
 
   const openPreviewPendingImage = useCallback(

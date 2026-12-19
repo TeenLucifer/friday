@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
 
 import { FileReadOnlyViewer } from '@/modules/code-editor';
-import { useNodeFileTreeWatch } from '@/modules/file-tree';
+import { requestRevealFileInTree, useNodeFileTreeWatch } from '@/modules/file-tree';
 import { useNodes } from '@/modules/nodes';
 import {
   consumePendingWorkspaceFileRequest,
@@ -86,10 +86,15 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
     });
   }, []);
   const offline = isRemoteNode(selected, selfPeerId) && !nodes.some((node) => node.id === selected && node.status === 'online');
-  const filePath = !offline ? requests.get(selected)?.filePath : undefined;
+  const activeRequestForSelected = !offline ? requests.get(selected) : undefined;
+  const filePath = activeRequestForSelected?.filePath;
+  const activeRequestId = activeRequestForSelected?.requestId;
   useEffect(() => {
     publishActiveWorkspaceFile(filePath ? { filePath, nodeId: selected } : null);
-  }, [filePath, selected]);
+    if (filePath && isActive) {
+      requestRevealFileInTree({ filePath, nodeId: selected, openWorkspace: false });
+    }
+  }, [activeRequestId, filePath, isActive, selected]);
 
   return (
     <>

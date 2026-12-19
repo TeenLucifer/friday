@@ -2,15 +2,32 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { api } from '@/shared/api';
-import { copyTextToClipboard } from '@/shared/utils';
-import { Button, Dialog, DialogContent, DialogTitle, Input } from '@/shared/ui';
-import type { FileTreeNode, Project, WorkspaceFileClipboard, WorkspaceFileMenuTarget } from '@/shared/types';
 import { useFileTreeOperations } from '@/modules/file-tree/hooks/useFileTreeOperations';
 import { useFileTreeUpload } from '@/modules/file-tree/hooks/useFileTreeUpload';
+import { api, readApiErrorMessage } from '@/shared/api';
+import { getCurrentSelfPeerId, isRemoteNode } from '@/shared/nodeRouting';
+import type { FileTreeNode, Project, WorkspaceFileClipboard, WorkspaceFileMenuTarget } from '@/shared/types';
+import { Button, Dialog, DialogContent, DialogTitle, Input } from '@/shared/ui';
+import { copyTextToClipboard } from '@/shared/utils';
+
+function getRevealInFileManagerLabel(type: 'file' | 'directory'): string {
+  const nav = typeof navigator !== 'undefined' ? navigator : null;
+  const platformHint = `${nav?.platform ?? ''} ${nav?.userAgent ?? ''}`;
+  if (/mac/i.test(platformHint)) {
+    return type === 'file' ? '在 Finder 中显示' : '在 Finder 中打开';
+  }
+  if (/win/i.test(platformHint)) {
+    return type === 'file' ? '在资源管理器中显示' : '在资源管理器中打开';
+  }
+  return type === 'file' ? '在文件管理器中显示' : '在文件管理器中打开';
+}
+
+function isHtmlPreviewableFilename(name: string): boolean {
+  return /\.html?$/i.test(name.trim());
+}
 
 /** Used by the sidebar's VS Code tree to reuse workspace file operations and their confirmations. */
-export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onRefresh, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
+export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onRefresh, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, onLocateInTree, clipboard, onCopyFile }: {
   target: WorkspaceFileMenuTarget;
   nodeId?: string;
   uploadRootPath?: string;
@@ -21,6 +38,7 @@ export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onR
   onRenameProject?: (project: Project) => void;
   onRemoveProject?: (project: Project) => void;
   onCollapseAll: () => void;
+  onLocateInTree?: (path: string, type: 'file' | 'directory') => void;
   clipboard: WorkspaceFileClipboard | null;
   onCopyFile: (file: WorkspaceFileClipboard) => void;
 }) {
@@ -45,6 +63,41 @@ export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onR
   const deleting = operations.deleteConfirmation.isOpen;
   const finish = (action: () => void) => { action(); onClose(); };
   const start = (action: () => void) => { setMenuOpen(false); setError(null); action(); };
+  const selfPeerId = getCurrentSelfPeerId();
+  const isRemote = isRemoteNode(nodeId, selfPeerId);
+  const canPreviewHtmlInBrowser = Boolean(
+    target.project && target.item.type === 'file' && isHtmlPreviewableFilename(target.item.name),
+  );
+  const revealLabel = getRevealInFileManagerLabel(target.item.type);
+  const revealInSystemFileManager = async () => {
+    setMenuOpen(false);
+    setError(null);
+    try {
+      const response = await api.fileTree.revealInFileManager({
+        path: target.item.path,
+        type: target.item.type,
+        ...(target.project?.projectId ? { projectId: target.project.projectId } : {}),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        setError(readApiErrorMessage(body) || '无法打开系统文件管理器');
+        return;
+      }
+      onClose();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '无法打开系统文件管理器');
+    }
+  };
+  const openHtmlInBrowser = () => {
+    if (!target.project) return;
+    const url = api.fileTree.getHtmlPreviewUrl(
+      target.project.projectId,
+      target.item.path,
+      isRemote ? nodeId : undefined,
+    );
+    window.open(url, '_blank', 'noopener,noreferrer');
+    onClose();
+  };
   const parentPath = target.item.type === 'directory' ? target.item.path : target.item.path.replace(/[\\/][^\\/]+$/, '');
   const root = (target.project?.fullPath || target.project?.path || '').replace(/\\/g, '/').replace(/\/$/, '');
   const relativePath = target.item.path.replace(/\\/g, '/').slice(root.length).replace(/^\//, '') || '.';
@@ -136,6 +189,36 @@ export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onR
       })}>{t('explorer.pasteFile')}</button>}
       <button role="menuitem" className={entryClass} onClick={() => finish(() => { void copyTextToClipboard(target.item.path); })}>{t('actions.copyPath')}</button>
       {target.project && <button role="menuitem" className={entryClass} onClick={() => finish(() => { void copyTextToClipboard(relativePath); })}>{t('explorer.copyRelativePath')}</button>}
+      {onLocateInTree && (
+        <button
+          role="menuitem"
+          data-testid="workspace-menu-locate-in-tree"
+          className={entryClass}
+          onClick={() => finish(() => onLocateInTree(target.item.path, target.item.type))}
+        >
+          在文件树中定位
+        </button>
+      )}
+      {!isRemote && (
+        <button
+          role="menuitem"
+          data-testid="workspace-menu-reveal-os"
+          className={entryClass}
+          onClick={() => void revealInSystemFileManager()}
+        >
+          {revealLabel}
+        </button>
+      )}
+      {canPreviewHtmlInBrowser && (
+        <button
+          role="menuitem"
+          data-testid="workspace-menu-preview-html-browser"
+          className={entryClass}
+          onClick={openHtmlInBrowser}
+        >
+          在浏览器中预览
+        </button>
+      )}
       {target.project && <button role="menuitem" className={entryClass} onClick={() => void download()}>{t('explorer.download')}</button>}
       <div className="my-1 border-t border-border/70" role="separator" />
       {target.isProjectRoot && target.project ? <>

@@ -44,7 +44,7 @@ function Kind({ api: isApi }: { api: boolean }) {
   return (
     <span className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[11px] font-semibold leading-none ${isApi
       ? 'bg-amber-500/15 text-[var(--gba-gold-text)] dark:text-amber-300'
-      : 'bg-primary/10 text-primary'}`}>{isApi ? 'API' : '官方'}</span>
+      : 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary dark:text-[var(--gba-blue)]'}`}>{isApi ? 'API' : '官方'}</span>
   );
 }
 

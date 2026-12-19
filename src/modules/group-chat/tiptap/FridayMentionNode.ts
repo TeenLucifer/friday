@@ -52,7 +52,7 @@ export const FridayMentionNode = Mention.extend({
 
         const pillToneClass = isAll
           ? 'friday-tiptap-mention-pill--all border-[#E6CFA0] bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:border-[#FFD16A]/35 dark:bg-[#FFD16A]/15'
-          : 'friday-tiptap-mention-pill--member border-primary/30 bg-primary/10 text-primary';
+          : 'friday-tiptap-mention-pill--member border-[#C6DCF7] bg-[#DFEDFF] text-[#2055AC] dark:border-[color-mix(in_srgb,var(--gba-blue)_32%,transparent)] dark:bg-[color-mix(in_srgb,var(--gba-brand)_22%,transparent)] dark:text-[var(--gba-blue)]';
 
         const children: Array<string | [string, Record<string, string>, string]> = [
           ['span', { class: 'friday-tiptap-mention-label' }, `@${label}`],

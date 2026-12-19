@@ -25,9 +25,13 @@ import {
 } from '@/modules/group-chat/channelDisplay';
 import {
   ChatConfirmActionModal,
-  dispatchOpenWorkbenchDetail,
   type ChatConfirmActionSpec,
 } from '@/modules/group-chat/ChatContextActionModals';
+import {
+  ChatAgentQuickCard,
+  type ChatAgentQuickCardTarget,
+} from '@/modules/group-chat/components/ChatAgentQuickCard';
+import { captureComposerFocusSnapshot } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import {
   findMatchingAgentRecord,
   usePublishedAgentsSnapshot,
@@ -156,6 +160,7 @@ type GroupChatMembersSidebarProps = {
   onStartDm: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
   onOpenTerminal?: (session: SessionMemberItem) => void;
   onOpenMessageTerminal?: (target: OpenMessageTerminalTarget & { agentId?: string | null }) => void;
+  onOpenAgentQuickCard?: (target: ChatAgentQuickCardTarget) => void;
   onToggleChannelPin?: (channelId: string) => void;
   onToggleRepoDrawer?: (target: { name: string; path: string; nodeId?: string }) => void;
   onOpenProjectAvatarPicker?: () => void;
@@ -914,6 +919,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onStartDm,
   onOpenTerminal,
   onOpenMessageTerminal,
+  onOpenAgentQuickCard,
   onToggleChannelPin,
   onToggleRepoDrawer,
   onFocusTask,
@@ -983,6 +989,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const publishedAgents = usePublishedAgentsSnapshot();
   const memberContextMenu = useContextMenu<SessionMemberItem>();
   const [pendingConfirmAction, setPendingConfirmAction] = useState<ChatConfirmActionSpec | null>(null);
+  const [localQuickCardTarget, setLocalQuickCardTarget] = useState<ChatAgentQuickCardTarget | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readPersistedSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
@@ -1238,14 +1245,35 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       const resolved = resolveMemberAgentContext(session);
       const targetAgentId = resolved.matchedAgent?.id || resolved.resolvedAgentId;
       if (!targetAgentId) return;
-      dispatchOpenWorkbenchDetail({
-        kind: 'agent',
-        id: targetAgentId,
+      const quickTarget: ChatAgentQuickCardTarget = {
+        agentId: targetAgentId,
         nodeId: resolved.nodeId,
-        returnTo: { panel: 'chat', channelId: activeChannel?.id ?? null },
-      });
+        taskId: session.taskId,
+        sessionId:
+          session.sessionId
+          ?? resolved.matchedAgent?.sessionId
+          ?? resolved.authMeta?.sessionId
+          ?? null,
+        provider:
+          session.provider
+          ?? resolved.matchedAgent?.provider
+          ?? resolved.authMeta?.provider
+          ?? null,
+        displayName: session.displayName,
+        avatarPokemonId: resolveSessionAvatarId(session),
+        isOwner: session.isOwner,
+        returnComposerFocus: captureComposerFocusSnapshot(activeChannel?.id),
+        onOpenTerminal: () => handleOpenSessionTerminal(session),
+        onStartDm: () => handleStartSessionDm(session),
+      };
+      if (onOpenAgentQuickCard) {
+        onOpenAgentQuickCard(quickTarget);
+      } else {
+        setLocalQuickCardTarget(quickTarget);
+      }
     },
-    [activeChannel?.id, resolveMemberAgentContext],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [handleOpenSessionTerminal, handleStartSessionDm, onOpenAgentQuickCard, resolveMemberAgentContext],
   );
 
   const handleOpenMemberPrimaryAction = useCallback(
@@ -1430,6 +1458,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 ? `${rowTitle} · 节点离线`
                 : `${rowTitle} · 打开终端`
           }
+          onMouseDown={hasAgentProfile ? (event) => event.preventDefault() : undefined}
           onClick={() => handleOpenMemberPrimaryAction(session, nodeOffline)}
           className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
             isRowButtonDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -1732,6 +1761,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 ? `${rowTitle} · 查看员工档案`
                 : `${rowTitle} · 打开终端`
             }
+            onMouseDown={hasProjectMemberProfile ? (event) => event.preventDefault() : undefined}
             onClick={() => handleOpenMemberPrimaryAction(session, isNodeOffline)}
             className={`flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 cursor-pointer ${
               isNodeOffline && !hasProjectMemberProfile ? 'opacity-60' : ''
@@ -2064,7 +2094,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                         title={isOwnerOffline ? '所属节点当前离线，暂不可访问目录' : `打开个人目录：${dmPersonalContext.workspaceDir}`}
                         className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                           isDmPersonalDirActive
-                            ? 'bg-primary/15 font-medium text-primary'
+                            ? 'bg-primary/15 font-medium text-primary dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]'
                             : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
                         }`}
                       >
@@ -2154,6 +2184,18 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         action={pendingConfirmAction}
         onClose={() => setPendingConfirmAction(null)}
       />
+
+      {!onOpenAgentQuickCard && localQuickCardTarget && (
+        <ChatAgentQuickCard
+          target={localQuickCardTarget}
+          activeChannelId={activeChannel?.id ?? ''}
+          isCurrentDirectDmTarget={Boolean(isDmChannel)}
+          members={members}
+          nodes={nodes}
+          agentAvatarIndex={agentAvatarIndex}
+          onClose={() => setLocalQuickCardTarget(null)}
+        />
+      )}
     </aside>
   );
 });

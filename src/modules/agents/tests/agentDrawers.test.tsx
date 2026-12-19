@@ -1508,7 +1508,8 @@ test('AgentDetailDrawer preserves remote Primal Groudon model/reasoningEffort wh
       assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'true');
     });
     assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-theme'), 'primal-groudon');
-    assert.equal(screen.getByTestId('agent-drawer-mega-badge').textContent, 'PRIMAL');
+    assert.equal(screen.getByTestId('agent-drawer-stage-mega-pill').textContent, '原始回归');
+    assert.equal(screen.queryByTestId('agent-drawer-mega-badge'), null);
     assert.equal(
       (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),
       '/avatars/pokemon/10078.png',
@@ -1537,7 +1538,8 @@ test('AgentDetailDrawer preserves remote Primal Groudon model/reasoningEffort wh
     assert.equal(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value'), 'gemini-4-carbon');
     assert.equal(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value'), 'high');
     assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'true');
-    assert.equal(screen.getByTestId('agent-drawer-mega-badge').textContent, 'PRIMAL');
+    assert.equal(screen.getByTestId('agent-drawer-stage-mega-pill').textContent, '原始回归');
+    assert.equal(screen.queryByTestId('agent-drawer-mega-badge'), null);
 
     // When live AgentsContext DOES receive an explicit newer value (`low`), the newer list value takes precedence.
     mockAgentsList = [
@@ -1561,6 +1563,7 @@ test('AgentDetailDrawer preserves remote Primal Groudon model/reasoningEffort wh
     assert.equal(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value'), 'gemini-4-carbon');
     assert.equal(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value'), 'low');
     assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'false');
+    assert.equal(screen.queryByTestId('agent-drawer-stage-mega-pill'), null);
     assert.equal(screen.queryByTestId('agent-drawer-mega-badge'), null);
     assert.equal(
       (screen.getByTestId('agent-drawer-sprite-stage').querySelector('img') as HTMLImageElement).getAttribute('src'),

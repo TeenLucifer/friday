@@ -246,6 +246,21 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   createFolder: (folderPath: string, nodeId?: string) =>
     post(withNodeApiPrefix('/api/file-tree/create-folder', nodeId), { path: folderPath }),
 
+  fileTree: {
+    revealInFileManager: (
+      payload: { path: string; type: 'file' | 'directory'; projectId?: string },
+      nodeId?: string,
+    ) => post(withNodeApiPrefix('/api/file-tree/reveal', nodeId), payload),
+    getHtmlPreviewUrl: (projectId: string, filePath: string, nodeId?: string) =>
+      withNodeApiPrefix(
+        `/api/file-tree/projects/${encodeURIComponent(projectId)}/files/html-preview${query({
+          path: filePath,
+          token: IS_PLATFORM ? undefined : (getStoredAuthToken() || undefined),
+        })}`,
+        nodeId,
+      ),
+  },
+
   // Git endpoints
   git: {
     status: (projectId: string, options: ApiRequestOptions = {}, path?: string, nodeId?: string) =>
@@ -497,6 +512,7 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         wakeForHandoff?: boolean;
         forceInterrupt?: boolean;
         resumeHistoryId?: string;
+        createNewSession?: boolean;
       },
       nodeId?: string,
     ) =>
@@ -614,6 +630,7 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       mentions?: string[];
       needsUserAttention?: boolean;
       msgUid?: string;
+      clientMsgId?: string;
     }) => post('/api/group/messages', body),
     deleteMessage: (msgUid: string) =>
       del(`/api/group/messages/${encodeURIComponent(msgUid)}`),

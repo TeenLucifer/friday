@@ -449,7 +449,7 @@ export default function PokedexPanel() {
               }}
               className={`inline-flex h-9 shrink-0 items-center gap-1 px-3 text-[13px] transition-colors ${
                 gridShinyPreview
-                  ? 'friday-gba-card bg-gradient-to-r from-zinc-900 via-zinc-800 to-amber-600 font-semibold text-amber-200 shadow-sm ring-1 ring-amber-400/70'
+                  ? 'friday-gba-card bg-[var(--gba-warm)] font-semibold text-[var(--gba-gold-text)] shadow-sm ring-1 ring-[color:color-mix(in_srgb,var(--gba-gold-fill)_70%,transparent)] dark:bg-gradient-to-r dark:from-zinc-900 dark:via-zinc-800 dark:to-amber-600 dark:text-amber-200 dark:ring-amber-400/70'
                   : 'friday-gba-btn-secondary font-medium text-foreground/80 hover:text-foreground'
               }`}
             >
@@ -457,7 +457,9 @@ export default function PokedexPanel() {
               <span
                 aria-hidden="true"
                 className={`text-[12px] leading-none ${
-                  gridShinyPreview ? 'text-amber-300' : 'text-amber-600 dark:text-amber-400'
+                  gridShinyPreview
+                    ? 'text-[var(--gba-gold-text)] dark:text-amber-300'
+                    : 'text-amber-600 dark:text-amber-400'
                 }`}
               >
                 ★
@@ -630,71 +632,85 @@ export default function PokedexPanel() {
                 </div>
 
                 <div className="min-w-0 flex-1 space-y-2">
-                  {/* First layer: NO + Form Name (zh/en) + Mega/Shiny Badge + Easter-egg Gold Title + Collected + Types + Genus + Abilities */}
-                  <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-                    <span className="font-pixel text-[13px] text-muted-foreground">
-                      NO.{selectedEntry.paddedId}
-                    </span>
-                    <span
-                      data-testid="pokedex-detail-name"
-                      className="text-[16px] font-semibold text-foreground"
+                  {/* Layer 1A: Identity row — NO + Form Name (zh/en) + Mega/Shiny Badge + Easter-egg Gold Title + Collected */}
+                  <div className="space-y-1">
+                    <div
+                      data-testid="pokedex-detail-header-identity"
+                      className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1"
                     >
-                      {detailZhName}
-                    </span>
-                    {detailEnName && (
+                      <span className="font-pixel text-[13px] text-muted-foreground">
+                        NO.{selectedEntry.paddedId}
+                      </span>
                       <span
-                        data-testid="pokedex-detail-en-name"
-                        className="text-[12px] font-medium text-muted-foreground"
+                        data-testid="pokedex-detail-name"
+                        className="text-[16px] font-semibold text-foreground"
                       >
-                        {detailEnName}
+                        {detailZhName}
                       </span>
-                    )}
-                    {detailFormBadgeLabel && (
-                      <span
-                        data-testid="pokedex-detail-form-badge"
-                        className={detailFormBadgeClassName}
+                      {detailEnName && (
+                        <span
+                          data-testid="pokedex-detail-en-name"
+                          className="text-[12px] font-medium text-muted-foreground"
+                        >
+                          {detailEnName}
+                        </span>
+                      )}
+                      {detailFormBadgeLabel && (
+                        <span
+                          data-testid="pokedex-detail-form-badge"
+                          className={detailFormBadgeClassName}
+                        >
+                          {detailFormBadgeLabel}
+                        </span>
+                      )}
+                      {selectedEasterEggTitle && (
+                        <span
+                          data-testid="pokedex-detail-easter-egg"
+                          className="shrink-0 text-[14px] font-medium leading-none text-[var(--gba-gold-text)]"
+                        >
+                          {selectedEasterEggTitle}
+                        </span>
+                      )}
+                      {selectedCollected && (
+                        <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--gba-green)]">
+                          已收录
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Layer 1B: Species metadata row — Types + Genus + Abilities */}
+                    {(detailTypes.length > 0 || selectedDexMeta?.genus || detailAbilities.length > 0) && (
+                      <div
+                        data-testid="pokedex-detail-header-meta"
+                        className="flex flex-wrap items-center gap-x-2.5 gap-y-1"
                       >
-                        {detailFormBadgeLabel}
-                      </span>
-                    )}
-                    {selectedEasterEggTitle && (
-                      <span
-                        data-testid="pokedex-detail-easter-egg"
-                        className="shrink-0 text-[14px] font-medium leading-none text-[var(--gba-gold-text)]"
-                      >
-                        {selectedEasterEggTitle}
-                      </span>
-                    )}
-                    {selectedCollected && (
-                      <span className="rounded-sm bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--gba-green)]">
-                        已收录
-                      </span>
-                    )}
-                    {detailTypes.length > 0 && (
-                      <span
-                        data-testid="pokedex-detail-types"
-                        className="inline-flex items-center gap-1"
-                      >
-                        {detailTypes.map((type) => (
-                          <PokemonTypeBadge key={type} type={type} />
-                        ))}
-                      </span>
-                    )}
-                    {selectedDexMeta?.genus && (
-                      <span
-                        data-testid="pokedex-detail-genus"
-                        className="text-[13px] text-muted-foreground"
-                      >
-                        {selectedDexMeta.genus}
-                      </span>
-                    )}
-                    {detailAbilities.length > 0 && (
-                      <span
-                        data-testid="pokedex-detail-abilities"
-                        className="text-[13px] text-muted-foreground"
-                      >
-                        特性：{detailAbilities.join(' / ')}
-                      </span>
+                        {detailTypes.length > 0 && (
+                          <span
+                            data-testid="pokedex-detail-types"
+                            className="inline-flex items-center gap-1"
+                          >
+                            {detailTypes.map((type) => (
+                              <PokemonTypeBadge key={type} type={type} />
+                            ))}
+                          </span>
+                        )}
+                        {selectedDexMeta?.genus && (
+                          <span
+                            data-testid="pokedex-detail-genus"
+                            className="text-[13px] text-muted-foreground"
+                          >
+                            {selectedDexMeta.genus}
+                          </span>
+                        )}
+                        {detailAbilities.length > 0 && (
+                          <span
+                            data-testid="pokedex-detail-abilities"
+                            className="text-[13px] text-muted-foreground"
+                          >
+                            特性：{detailAbilities.join(' / ')}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -761,7 +777,7 @@ export default function PokedexPanel() {
                             onClick={() => setDetailShiny(false)}
                             className={`inline-flex h-6 min-w-[38px] items-center justify-center px-2 text-[11px] font-bold leading-none transition-colors ${
                               !isDetailShiny
-                                ? 'bg-emerald-600 text-white'
+                                ? 'bg-zinc-800 text-white dark:bg-zinc-200 dark:text-zinc-950'
                                 : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                             }`}
                           >

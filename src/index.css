@@ -104,6 +104,10 @@
     --gba-red: #BF2926;
     --gba-cta: #DFEDFF;
     --gba-warm: #FFF4D8;
+    --chat-mention-bg: #DFEDFF;
+    --chat-mention-self-bg: #FFFFFF;
+    --chat-mention-border: #C6DCF7;
+    --chat-mention-fg: #2055AC;
     --gba-stage-base: #EAF4FF;
     --gba-stage-stripe: #DAEBFC;
     --gba-band-bg: #EAF4FF;
@@ -206,6 +210,10 @@
     --gba-red: #FF887F;
     --gba-cta: rgba(37, 99, 235, 0.16);
     --gba-warm: color-mix(in srgb, #FFD16A 10%, #1E2026);
+    --chat-mention-bg: color-mix(in srgb, var(--gba-brand) 20%, var(--surface-bubble));
+    --chat-mention-self-bg: color-mix(in srgb, var(--gba-brand) 22%, var(--surface-bubble));
+    --chat-mention-border: color-mix(in srgb, var(--gba-blue) 32%, transparent);
+    --chat-mention-fg: var(--gba-blue);
     --gba-stage-base: #141923;
     --gba-stage-stripe: #1B2332;
     --gba-band-bg: rgba(37, 99, 235, 0.14);

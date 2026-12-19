@@ -25,9 +25,14 @@ vi.mock('@/modules/tasks', () => ({
 vi.mock('@/modules/project-workspace', () => ({
   FRIDAY_ACTIVE_FILE_CHANGED_EVENT: 'friday:active-file-changed', getActiveWorkspaceFile: () => null,
 }));
-vi.mock('@/modules/file-tree', () => ({
-  canonicalFilePathKey: (path: string) => path, stripMacPrivateAlias: (path: string) => path,
-}));
+vi.mock('@/modules/file-tree', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    canonicalFilePathKey: (path: string) => path,
+    stripMacPrivateAlias: (path: string) => path,
+  };
+});
 vi.mock('@/modules/sidebar/SidebarProjectTree', () => ({
   default: (props: { uploadRootPath: string }) => <div>{props.uploadRootPath}</div>,
 }));

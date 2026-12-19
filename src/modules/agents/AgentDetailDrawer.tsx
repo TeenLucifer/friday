@@ -138,7 +138,7 @@ const STATUS_BADGE_META: Record<
   },
   in_progress: {
     label: '进行中',
-    className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+    className: 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary dark:text-[var(--gba-blue)]',
   },
   in_review: {
     label: '待验收',
@@ -882,12 +882,12 @@ function AgentDetailDrawerContent({
           </div>
         )}
 
-        {/* Full-Page 2-Column GBA Summary Body (`043`): 1240px centered, 468px left column (Hero Card + two-row Runtime Control Card) + 56px gap + right 3-tab panel */}
+        {/* Full-Page 2-Column GBA Summary Body: 1040px centered, 468px left column (Hero Card + Runtime Control Card) + 56px gap + right 3-tab panel */}
         <div
           ref={scrollViewportRef}
           className={`min-h-0 flex-1 overflow-y-auto px-6 ${isCompactScrollViewport ? 'py-3' : 'py-7'}`}
         >
-          <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[56px] lg:grid-cols-[468px_minmax(0,1fr)]">
+          <div className="mx-auto grid w-full max-w-[1040px] grid-cols-1 gap-[56px] lg:grid-cols-[468px_minmax(0,1fr)]">
             <div className="flex w-full flex-col gap-2.5 self-start">
               <AgentHeroCard
                 agent={displayAgent}

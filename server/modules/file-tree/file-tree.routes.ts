@@ -6,7 +6,14 @@ import type {
   FileTreeServices,
   FileTreeUploadedFile,
 } from '@/shared/types.js';
+import type { FileTreeExtendedServices } from '@/modules/file-tree/file-tree.service.js';
 import { AppError, readBody } from '@/shared/utils.js';
+
+type RemoteAuthAwareRequest = Request & {
+  isNodeAuth?: boolean;
+};
+
+type FileTreeRouterServices = FileTreeServices & Partial<Pick<FileTreeExtendedServices, 'revealInFileManager' | 'openHtmlPreview'>>;
 
 type FileTreeUploadLimits = {
   maximumFileSizeMegabytes: number;
@@ -102,7 +109,7 @@ function createRouteHandler(
  * complete HTTP surface has one feature-owned namespace.
  */
 export function createFileTreeRouter(
-  services: FileTreeServices,
+  services: FileTreeRouterServices,
   uploadFilesMiddleware: RequestHandler,
   uploadLimits: FileTreeUploadLimits,
   logger: FileTreeLogger,
@@ -119,6 +126,31 @@ export function createFileTreeRouter(
     response.json(await services.createWorkspaceFolder(folderPath));
   }, logger));
 
+  router.post('/reveal', createRouteHandler(async (request, response) => {
+    const authRequest = request as RemoteAuthAwareRequest;
+    const rawNodeToken = request.headers['x-node-token'];
+    const hasNodeTokenHeader =
+      (typeof rawNodeToken === 'string' && rawNodeToken.trim().length > 0)
+      || (Array.isArray(rawNodeToken) && rawNodeToken.some((entry) => entry.trim().length > 0));
+    if (authRequest.isNodeAuth === true || hasNodeTokenHeader) {
+      throw new AppError('仅支持在本机打开系统文件管理器，不支持远端节点', {
+        code: 'REMOTE_NODE_UNSUPPORTED',
+        statusCode: 403,
+      });
+    }
+    if (typeof services.revealInFileManager !== 'function') {
+      throw new AppError('File manager reveal is not available', {
+        code: 'REVEAL_UNAVAILABLE',
+        statusCode: 501,
+      });
+    }
+    const body = readBody(request);
+    const targetPath = readRequiredString(body.path, 'path', 'Path is required');
+    const type = readEntryType(body.type);
+    const projectId = readOptionalString(body.projectId);
+    response.json(await services.revealInFileManager({ path: targetPath, type, projectId }));
+  }, logger));
+
   router.get('/projects/:projectId/file', createRouteHandler(async (request, response) => {
     const filePath = readRequiredString(request.query.filePath, 'filePath', 'Invalid file path');
     response.json(await services.readTextFile(readProjectId(request), filePath));
@@ -131,6 +163,29 @@ export function createFileTreeRouter(
     file.stream.pipe(response);
     file.stream.on('error', (error) => {
       logger.error('Error streaming File Tree content', error);
+      if (!response.headersSent) {
+        response.status(500).json({ error: 'Error reading file' });
+      }
+    });
+  }, logger));
+
+  router.get('/projects/:projectId/files/html-preview', createRouteHandler(async (request, response) => {
+    const filePath = readRequiredString(request.query.path, 'path', 'Invalid file path');
+    if (typeof services.openHtmlPreview !== 'function') {
+      throw new AppError('HTML preview is not available', {
+        code: 'HTML_PREVIEW_UNAVAILABLE',
+        statusCode: 501,
+      });
+    }
+    const file = await services.openHtmlPreview(readProjectId(request), filePath);
+    response.setHeader('Content-Type', file.contentType);
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-downloads');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('Cache-Control', 'no-store');
+    file.stream.pipe(response);
+    file.stream.on('error', (error) => {
+      logger.error('Error streaming File Tree HTML preview', error);
       if (!response.headersSent) {
         response.status(500).json({ error: 'Error reading file' });
       }

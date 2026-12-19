@@ -150,8 +150,6 @@ function TeamBoard({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [toolbarPortalTarget, setToolbarPortalTarget] = useState<HTMLElement | null>(null);
   const [isActiveWorkbenchTab, setIsActiveWorkbenchTab] = useState(true);
-  const externalReturnToRef = useRef<unknown>(null);
-  const openedViaExternalNavRef = useRef(false);
   const contextMenu = useContextMenu<AgentRecord>();
 
   useLayoutEffect(() => {
@@ -211,8 +209,6 @@ function TeamBoard({
         event as CustomEvent<{ kind?: string; id?: string; nodeId?: string; returnTo?: unknown }>
       ).detail;
       if (detail?.kind !== 'agent' || !detail.id) return;
-      openedViaExternalNavRef.current = true;
-      externalReturnToRef.current = detail.returnTo ?? null;
       const targetNode = detail.nodeId ? normalizePeerId(detail.nodeId, selfPeerId) : null;
       const matched = allAgents.find(
         (candidate) =>
@@ -321,13 +317,28 @@ function TeamBoard({
 
     if (!normalizedQuery) return true;
     const deptLabel = departments.find((d) => d.nodeId === nid)?.label;
-    const pokemonName = resolveAgentPokemonSpec(agent).name;
+    const pokemonSpec = resolveAgentPokemonSpec(agent);
+    const easterEggTitle = getPokemonEasterEggTitle(pokemonSpec.id);
+    const nodeProbes = getNodeProviderProbes(nid);
+    const activeDisplayAvatarId = agent.status === 'archived'
+      ? null
+      : resolveActiveAgentDisplayAvatarId(agent, {
+          availableProviders: nodeProbes,
+          megaVariantMap,
+          shinyVariantMap,
+          selfPeerId,
+        });
+    const activeDisplaySpec = activeDisplayAvatarId != null ? getPokemonAvatarById(activeDisplayAvatarId) : null;
     const fields: Array<string | null | undefined> = [
       agent.name,
       agent.isCoordinator ? '总控' : null,
       agent.nodeName,
       deptLabel,
-      pokemonName,
+      pokemonSpec.name,
+      pokemonSpec.englishName,
+      easterEggTitle,
+      activeDisplaySpec?.name,
+      activeDisplaySpec?.englishName,
     ];
     for (const proj of agent.projects ?? []) {
       fields.push(proj.projectTitle, proj.projectId);
@@ -342,13 +353,6 @@ function TeamBoard({
   };
 
   const departmentSections = useMemo<DepartmentBoardSection[]>(() => {
-    const statusRank = (item: AgentRecord) => {
-      const st = resolveAgentLiveStatus(item, busySessionIds);
-      if (st === 'busy') return 0;
-      if (st === 'idle') return 1;
-      return 2;
-    };
-
     const targetDepts =
       normalizedExternalNodeSet !== null
         ? departments.filter((dept) => normalizedExternalNodeSet.has(dept.nodeId))
@@ -369,10 +373,9 @@ function TeamBoard({
 
       if (deptAgents.length === 0 && !showEmptyDepartments) continue;
 
+      // UX-17: Stable card order — pin coordinator first, then sort stably by name so busy/idle flips never jump cards.
       deptAgents.sort((a, b) => {
         if (a.isCoordinator !== b.isCoordinator) return a.isCoordinator ? -1 : 1;
-        const diff = statusRank(a) - statusRank(b);
-        if (diff !== 0) return diff;
         return a.name.localeCompare(b.name, 'zh-CN');
       });
 
@@ -391,8 +394,11 @@ function TeamBoard({
     departments,
     effectiveDeptFilter,
     embedded,
+    megaVariantMap,
     normalizedExternalNodeSet,
     normalizedQuery,
+    providerProbesVersion,
+    shinyVariantMap,
     statusFilter,
   ]);
 
@@ -493,8 +499,22 @@ function TeamBoard({
   };
 
   const handleSelectProject = (projectId: string, projectNodeId: string) => {
-    setFocusedTask(projectId, normalizePeerId(projectNodeId, selfPeerId));
+    const normalizedProjectNodeId = normalizePeerId(projectNodeId, selfPeerId);
+    // NAV-03/04: Close agent detail drawer, switch Workbench to 「项目」 tab, and open the target project detail.
+    setDetailAgentKey(null);
+    setFocusedTask(projectId, normalizedProjectNodeId);
     workspaceActions.openKanban();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('friday:open-workbench-detail', {
+          detail: {
+            kind: 'project',
+            id: projectId,
+            nodeId: normalizedProjectNodeId,
+          },
+        }),
+      );
+    }
   };
 
   const handleRestoreArchivedAgent = async (agent: AgentRecord) => {
@@ -649,12 +669,20 @@ function TeamBoard({
           }
         }}
         style={{ clipPath: 'none' }}
-        className={`friday-gba-card group relative flex min-h-[132px] cursor-pointer flex-col justify-between overflow-visible px-[17px] pb-[14px] pt-[16px] text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+        className={`group relative flex min-h-[132px] cursor-pointer flex-col justify-between overflow-visible px-[17px] pb-[14px] pt-[16px] text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
           isOfflineVisual ? 'opacity-85 hover:opacity-100' : ''
         }`}
       >
-        {/* Top identity: top-left straddling pixel Pokéball + 52px sprite (56px slot) + 3-line text stack */}
-        <div className="flex items-start gap-4">
+        {/* Clipped GBA 2px chamfer surface layer (keeps --gba-cut corners while peeking Pokéball stays unclipped) */}
+        <div
+          aria-hidden="true"
+          data-testid={`team-card-surface-${agent.id}`}
+          data-selected={isCardSelected ? 'true' : 'false'}
+          className="friday-gba-card pointer-events-none absolute inset-0 transition-colors"
+        />
+
+        {/* Top identity: top-left straddling pixel Pokéball + 52px sprite (56px slot) + text stack */}
+        <div className="relative z-[1] flex items-start gap-4">
           <div className="relative flex w-[56px] shrink-0 items-center justify-center">
             <img
               src="/favicon.svg"
@@ -677,19 +705,10 @@ function TeamBoard({
                 status={null}
               />
             </span>
-            {liveStatus === 'busy' && (
-              <span
-                aria-hidden="true"
-                data-avatar-status-badge="busy"
-                className="pointer-events-none absolute -bottom-0.5 right-0 z-[2] inline-flex h-[18px] w-[18px] items-center justify-center rounded-[2px] bg-[var(--surface-bubble)] p-0.5 ring-1 ring-emerald-500/40"
-              >
-                <PixelBusyMatrix className="h-[14px] w-[14px]" />
-              </span>
-            )}
           </div>
 
           <div className="min-w-0 flex-1">
-            {/* Row 1: Name + real PM + Pokémon ID Easter-egg gold title | Right-aligned immovable LV */}
+            {/* Row 1: Name + real PM + Pokémon ID Easter-egg gold title + Mega/Shiny | Top-right status ([4-dot] 工作中 / 离线) */}
             <div className="flex items-baseline justify-between gap-2">
               <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <span className="truncate text-[15px] font-semibold leading-snug text-foreground">
@@ -717,7 +736,7 @@ function TeamBoard({
                     title={isShinyCard ? displayPokemon.name : (activeMegaForm?.chineseName ?? megaPillLabel)}
                     className={`font-pixel shrink-0 rounded-[2px] px-1 py-0.5 text-[9px] leading-none ${
                       isShinyCard
-                        ? 'bg-zinc-900/90 text-amber-200 ring-1 ring-amber-400/55 dark:bg-amber-400/20 dark:text-amber-200'
+                        ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)] ring-1 ring-[color:color-mix(in_srgb,var(--gba-gold-fill)_60%,transparent)] dark:bg-amber-400/20 dark:text-amber-200 dark:ring-amber-400/45'
                         : activeMegaForm?.kind === 'primal'
                           ? 'bg-orange-500/15 text-orange-600 dark:text-orange-300'
                           : 'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-300'
@@ -728,46 +747,32 @@ function TeamBoard({
                 )}
               </div>
 
-              <span
-                data-testid={`team-card-level-${agent.id}`}
-                data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                title={`LV.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
-                className={`font-pixel shrink-0 text-[14px] leading-none tabular-nums ${
-                  progression.isMaxLevel
-                    ? 'text-[var(--gba-gold-text)]'
-                    : 'text-foreground'
-                }`}
-              >
-                LV.{progression.level}
-              </span>
+              {liveStatus === 'busy' ? (
+                <span
+                  data-testid={`team-card-status-text-${agent.id}`}
+                  className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium leading-none text-[var(--gba-green)]"
+                >
+                  <PixelBusyMatrix aria-hidden="true" className="h-[11px] w-[11px] shrink-0" />
+                  <span>工作中</span>
+                </span>
+              ) : isAgentOffline ? (
+                <span
+                  data-testid={`team-card-offline-badge-${agent.id}`}
+                  title="所属节点当前离线，仅支持只读查看"
+                  className="shrink-0 text-[12px] leading-none text-muted-foreground"
+                >
+                  离线
+                </span>
+              ) : null}
             </div>
 
-            {/* Status and hover actions */}
+            {/* Row 2: Role badge + hover/focus actions */}
             <div className="mt-1 flex min-h-[20px] items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5 text-[12px] leading-tight text-muted-foreground">
-                {agent.isCoordinator && <span className="shrink-0 text-primary">总控</span>}
-                {liveStatus === 'busy' && (
-                  <>
-                    {agent.isCoordinator && <span aria-hidden="true" className="opacity-60">·</span>}
-                    <span
-                      data-testid={`team-card-status-text-${agent.id}`}
-                      className="shrink-0 font-medium text-[var(--gba-green)]"
-                    >
-                      工作中
-                    </span>
-                  </>
-                )}
-                {isAgentOffline && (
-                  <>
-                    {(agent.isCoordinator || liveStatus === 'busy') && <span aria-hidden="true" className="opacity-60">·</span>}
-                    <span
-                      data-testid={`team-card-offline-badge-${agent.id}`}
-                      title="所属节点当前离线，仅支持只读查看"
-                      className="shrink-0 text-muted-foreground"
-                    >
-                      离线
-                    </span>
-                  </>
+                {agent.isCoordinator && (
+                  <span className="shrink-0 rounded-[2px] bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-primary dark:text-[var(--gba-blue)]">
+                    总控
+                  </span>
                 )}
               </div>
 
@@ -891,22 +896,41 @@ function TeamBoard({
           </div>
         </div>
 
-        {/* Standard GBA Segmented Pixel EXP bar flowing inside card (14px from card bottom) */}
-        <div
-          aria-label={`${agent.name} 经验进度`}
-          aria-valuenow={progression.levelProgressPct}
-          title={
-            progression.isMaxLevel
-              ? `LV.${progression.level} MAX · ${progression.exp.toLocaleString('en-US')} EXP`
-              : `LV.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`
-          }
-          data-testid={`team-card-exp-bar-${agent.id}`}
-          className="mt-[13px] w-full"
-        >
-          <PixelExpBar
-            progress={progression.levelProgressPct}
-            isMaxLevel={progression.isMaxLevel}
-          />
+        {/* Bottom row: LV.N inline alongside 18px GBA Segmented Pixel EXP bar (softer max-level gold fill) */}
+        <div className="relative z-[1] mt-[13px] flex items-center gap-2.5">
+          <span
+            data-testid={`team-card-level-${agent.id}`}
+            data-max-level={progression.isMaxLevel ? 'true' : 'false'}
+            title={`LV.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
+            className={`font-pixel shrink-0 text-[13px] leading-none tabular-nums ${
+              progression.isMaxLevel
+                ? 'text-[var(--gba-gold-text)]'
+                : 'text-foreground'
+            }`}
+          >
+            LV.{progression.level}
+          </span>
+          <div
+            aria-label={`${agent.name} 经验进度`}
+            aria-valuenow={progression.levelProgressPct}
+            title={
+              progression.isMaxLevel
+                ? `LV.${progression.level} MAX · ${progression.exp.toLocaleString('en-US')} EXP`
+                : `LV.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`
+            }
+            data-testid={`team-card-exp-bar-${agent.id}`}
+            className="min-w-0 flex-1"
+          >
+            <PixelExpBar
+              progress={progression.levelProgressPct}
+              isMaxLevel={progression.isMaxLevel}
+              className={
+                progression.isMaxLevel
+                  ? '[&_[data-pixel-exp-fill]]:opacity-70 [&_[data-pixel-exp-fill]]:saturate-[0.72]'
+                  : ''
+              }
+            />
+          </div>
         </div>
       </div>
     );
@@ -1184,23 +1208,12 @@ function TeamBoard({
         </div>
       </div>
 
-      {/* Right-hand Agent Detail Drawer (Lane 3) */}
+      {/* Right-hand Agent Detail Drawer (Lane 3): always returns to Team list */}
       <AgentDetailDrawer
         agent={selectedDetailAgent}
         open={Boolean(selectedDetailAgent)}
         onClose={() => {
           setDetailAgentKey(null);
-          const wasExternal = openedViaExternalNavRef.current;
-          const returnTo = externalReturnToRef.current;
-          openedViaExternalNavRef.current = false;
-          externalReturnToRef.current = null;
-          if (wasExternal || returnTo) {
-            window.dispatchEvent(
-              new CustomEvent('friday:workbench-detail-return', {
-                detail: returnTo ? { returnTo } : {},
-              }),
-            );
-          }
         }}
         onOpenTerminal={handleOpenAgentTerminal}
         onOpenDm={groupChat ? handleOpenAgentDm : undefined}

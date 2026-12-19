@@ -90,6 +90,12 @@ export function useChatScrollAnchor({
   const isSmoothScrollingBottomRef = useRef(false);
   const smoothScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastMarkedByChannelRef = useRef<Record<string, string>>({});
+  const lastActiveChannelIdRef = useRef<string>(activeChannelId);
+  const savedReadingScrollByChannelRef = useRef<Map<string, { scrollTop: number; isAway: boolean }>>(
+    new Map(),
+  );
+  const pendingRestoreScrollRef = useRef<{ channelId: string; scrollTop: number } | null>(null);
+  const restoreScrollFrameRef = useRef<number | null>(null);
 
   const latestSortKey = getMessageSortKey(messages[messages.length - 1]);
 
@@ -102,6 +108,10 @@ export function useChatScrollAnchor({
       if (programmaticScrollFrameRef.current !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(programmaticScrollFrameRef.current);
         programmaticScrollFrameRef.current = null;
+      }
+      if (restoreScrollFrameRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(restoreScrollFrameRef.current);
+        restoreScrollFrameRef.current = null;
       }
     },
     [],
@@ -230,6 +240,15 @@ export function useChatScrollAnchor({
     const container = scrollContainerRef.current;
     if (!inner && !container) return undefined;
     const observer = new ResizeObserver(() => {
+      const pendingRestore = pendingRestoreScrollRef.current;
+      if (pendingRestore && pendingRestore.channelId === activeChannelId && container) {
+        if (container.clientHeight > 0 && container.scrollHeight > container.clientHeight) {
+          container.scrollTop = pendingRestore.scrollTop;
+          markProgrammaticScroll(container);
+          pendingRestoreScrollRef.current = null;
+        }
+        return;
+      }
       if (pendingAnchorRef.current) return;
       if (!isAtBottomRef.current || hasUserScrolledRef.current) return;
       scrollToBottom('auto');
@@ -237,7 +256,7 @@ export function useChatScrollAnchor({
     if (inner) observer.observe(inner);
     if (container) observer.observe(container);
     return () => observer.disconnect();
-  }, [activeChannelId, effectiveActive, isHistoryBrowseMode, scrollToBottom]);
+  }, [activeChannelId, effectiveActive, isHistoryBrowseMode, markProgrammaticScroll, scrollToBottom]);
 
   // Auto-load older messages when the top sentinel enters view after the user has actively scrolled.
   useEffect(() => {
@@ -264,9 +283,71 @@ export function useChatScrollAnchor({
     return () => observer.disconnect();
   }, [hasMore, isLoading, isLoadingOlder, messages.length, triggerLoadOlder]);
 
-  // Reset scroll anchor to latest message when switching channels or activating the chat tab (skipped in history browse mode).
+  // Reset scroll anchor to latest message on channel switch, while preserving the user's
+  // reading scroll position when reactivating the SAME channel after returning from another tab (NAV-05).
   useLayoutEffect(() => {
-    if (!effectiveActive || isHistoryBrowseMode) return;
+    if (!effectiveActive || isHistoryBrowseMode) {
+      return undefined;
+    }
+    const prevChannelId = lastActiveChannelIdRef.current;
+    lastActiveChannelIdRef.current = activeChannelId;
+    const isSameChannelReactivation = prevChannelId === activeChannelId;
+    const savedReading = isSameChannelReactivation
+      ? savedReadingScrollByChannelRef.current.get(activeChannelId) ?? null
+      : null;
+
+    if (!isSameChannelReactivation) {
+      savedReadingScrollByChannelRef.current.delete(prevChannelId);
+      pendingRestoreScrollRef.current = null;
+    }
+
+    if (savedReading) {
+      pendingAnchorRef.current = null;
+      hasUserScrolledRef.current = true;
+      isAtBottomRef.current = false;
+      setIsAwayFromBottom(savedReading.isAway);
+      prevTailRef.current = { channelId: activeChannelId, latestSortKey };
+
+      const applySavedScroll = () => {
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        if (el.clientHeight > 0 && el.scrollHeight > el.clientHeight) {
+          el.scrollTop = savedReading.scrollTop;
+          markProgrammaticScroll(el);
+          pendingRestoreScrollRef.current = null;
+        } else {
+          // Container still laying out after Dockview un-hide; keep pending for RAF / ResizeObserver.
+          pendingRestoreScrollRef.current = {
+            channelId: activeChannelId,
+            scrollTop: savedReading.scrollTop,
+          };
+          el.scrollTop = savedReading.scrollTop;
+          markProgrammaticScroll(el);
+        }
+      };
+
+      applySavedScroll();
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (restoreScrollFrameRef.current !== null) {
+          window.cancelAnimationFrame(restoreScrollFrameRef.current);
+        }
+        restoreScrollFrameRef.current = window.requestAnimationFrame(() => {
+          restoreScrollFrameRef.current = null;
+          const latestSaved = savedReadingScrollByChannelRef.current.get(activeChannelId);
+          if (latestSaved && hasUserScrolledRef.current && !isAtBottomRef.current) {
+            const el = scrollContainerRef.current;
+            if (el && el.clientHeight > 0 && el.scrollHeight > el.clientHeight) {
+              el.scrollTop = latestSaved.scrollTop;
+              markProgrammaticScroll(el);
+              pendingRestoreScrollRef.current = null;
+            }
+          }
+        });
+      }
+      return undefined;
+    }
+
+    pendingRestoreScrollRef.current = null;
     pendingAnchorRef.current = null;
     hasUserScrolledRef.current = false;
     isAtBottomRef.current = true;
@@ -275,6 +356,7 @@ export function useChatScrollAnchor({
     if (latestSortKey) {
       maybeMarkLatestRead();
     }
+    return undefined;
     // Intentionally scoped to channel switch / tab activation so incoming messages never hijack history scroll.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChannelId, effectiveActive, isHistoryBrowseMode]);
@@ -330,19 +412,24 @@ export function useChatScrollAnchor({
   ]);
 
   const resetScrollOnChannelSwitch = useCallback(() => {
+    savedReadingScrollByChannelRef.current.delete(activeChannelId);
+    pendingRestoreScrollRef.current = null;
     setIsAwayFromBottom(false);
     setPendingNewCount(0);
     pendingAnchorRef.current = null;
     hasUserScrolledRef.current = false;
-  }, []);
+  }, [activeChannelId]);
 
   const handleJumpToBottom = useCallback(() => {
+    savedReadingScrollByChannelRef.current.delete(activeChannelId);
+    pendingRestoreScrollRef.current = null;
     hasUserScrolledRef.current = false;
     scrollToBottom('smooth');
     maybeMarkLatestRead();
-  }, [maybeMarkLatestRead, scrollToBottom]);
+  }, [activeChannelId, maybeMarkLatestRead, scrollToBottom]);
 
   const markUserScrollIntent = useCallback(() => {
+    pendingRestoreScrollRef.current = null;
     isProgrammaticScrollRef.current = false;
     hasUserScrolledRef.current = true;
   }, []);
@@ -385,6 +472,10 @@ export function useChatScrollAnchor({
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    // Ignore layout collapse scroll events while the chat tab is hidden by Dockview (`display: none`).
+    if (!effectiveActive || (el.clientHeight === 0 && el.scrollHeight === 0)) {
+      return;
+    }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom <= BOTTOM_THRESHOLD_PX;
     const matchesProgrammaticTop =
@@ -398,6 +489,8 @@ export function useChatScrollAnchor({
           clearTimeout(smoothScrollTimerRef.current);
           smoothScrollTimerRef.current = null;
         }
+        savedReadingScrollByChannelRef.current.delete(activeChannelId);
+        pendingRestoreScrollRef.current = null;
         hasUserScrolledRef.current = false;
         isAtBottomRef.current = true;
         setIsAwayFromBottom(false);
@@ -419,9 +512,9 @@ export function useChatScrollAnchor({
       return;
     }
 
-    // Ignore scroll events triggered by our own programmatic scrollToBottom / prepend-anchoring
+    // Ignore scroll events triggered by our own programmatic scrollToBottom / prepend-anchoring / restore
     // or layout growth while scrollTop has not moved away from our programmatic anchor.
-    if (!hasUserScrolledRef.current && matchesProgrammaticTop) {
+    if ((!hasUserScrolledRef.current || isProgrammaticScrollRef.current) && matchesProgrammaticTop) {
       if (isAtBottomRef.current && !nearBottom) {
         scrollToBottom('auto');
       }
@@ -429,24 +522,34 @@ export function useChatScrollAnchor({
     }
 
     // User moved scrollTop away from our programmatic anchor (e.g. scrollbar drag or gesture).
+    pendingRestoreScrollRef.current = null;
     hasUserScrolledRef.current = true;
     isProgrammaticScrollRef.current = false;
     isAtBottomRef.current = nearBottom;
-    setIsAwayFromBottom(distanceFromBottom > AWAY_FROM_BOTTOM_THRESHOLD_PX);
+    const awayFromBottom = distanceFromBottom > AWAY_FROM_BOTTOM_THRESHOLD_PX;
+    setIsAwayFromBottom(awayFromBottom);
     if (nearBottom) {
+      savedReadingScrollByChannelRef.current.delete(activeChannelId);
       hasUserScrolledRef.current = false;
       setPendingNewCount(0);
       maybeMarkLatestRead();
+    } else {
+      savedReadingScrollByChannelRef.current.set(activeChannelId, {
+        scrollTop: el.scrollTop,
+        isAway: awayFromBottom,
+      });
     }
     if (hasUserScrolledRef.current && el.scrollTop <= TOP_AUTOLOAD_THRESHOLD_PX) {
       triggerLoadOlder();
     }
-  }, [isHistoryBrowseMode, maybeMarkLatestRead, scrollToBottom, triggerLoadNewer, triggerLoadOlder]);
+  }, [activeChannelId, effectiveActive, isHistoryBrowseMode, maybeMarkLatestRead, scrollToBottom, triggerLoadNewer, triggerLoadOlder]);
 
   const snapToBottomAfterSend = useCallback(() => {
+    savedReadingScrollByChannelRef.current.delete(activeChannelId);
+    pendingRestoreScrollRef.current = null;
     isAtBottomRef.current = true;
     scrollToBottom();
-  }, [scrollToBottom]);
+  }, [activeChannelId, scrollToBottom]);
 
   return {
     scrollContainerRef,

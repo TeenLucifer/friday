@@ -67,7 +67,7 @@ export default function QuotaBoardPanel() {
         </button>
       </header>
       <div className="min-h-0 flex-1 overflow-auto">
-        <main key={nodeId} className="mx-auto max-w-[1320px] px-4 py-6 text-sm lg:px-10 lg:py-9">
+        <main key={nodeId} className="mx-auto max-w-[1240px] px-4 py-6 text-sm lg:px-10 lg:py-9">
           {!selfPeerId || (!offline && !data && !error) ? (
             <p data-testid="quota-loading-skeleton" className="text-muted-foreground">正在读取额度…</p>
           ) : offline ? (

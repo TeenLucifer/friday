@@ -31,7 +31,7 @@ import {
   type ProjectContextTarget,
   type ProjectPendingConfirmAction,
 } from '@/modules/tasks/projectContextMenu';
-import TaskDetailDrawer from '@/modules/tasks/TaskDetailDrawer';
+import TaskDetailDrawer, { type ProjectProgressViewState } from '@/modules/tasks/TaskDetailDrawer';
 import TaskFormModal from '@/modules/tasks/TaskFormModal';
 import { resolveTaskAgentDisplaySpec } from '@/modules/tasks/utils/taskAgentAvatars';
 import {
@@ -103,10 +103,20 @@ function makeScopedTaskKey(nodeId: string, taskId: string): string {
   return `${normalizePeerId(nodeId)}:${taskId}`;
 }
 
+type DrawerTargetState = {
+  taskId: string;
+  nodeId: string;
+  initialTab?: 'overview' | 'progress' | 'artifacts' | 'members';
+  focusSubtaskId?: string | null;
+  parentReturnProject?: { taskId: string; nodeId: string; focusSubtaskId: string } | null;
+};
+
 type ProjectCapsuleCardProps = {
   task: ExtendedWorkbenchTask;
   effectiveStatus: ProjectBoardStatus;
   subtasks: ExtendedWorkbenchTask[];
+  /** UX-15: Subtasks matching the current search query, surfaced inline below the card title. */
+  matchedSubtasks?: ExtendedWorkbenchTask[];
   lookupAgent: (agentId: string, nodeId?: string | null) => TaskAgentRecord | undefined;
   taskNodeId: string;
   isNodeOffline?: boolean;
@@ -114,6 +124,7 @@ type ProjectCapsuleCardProps = {
   isSelected: boolean;
   workspaceActions: TaskWorkspaceActions;
   onCardClick: (taskId: string, nodeId: string) => void;
+  onMatchedSubtaskClick?: (projectId: string, nodeId: string, subtaskId: string) => void;
   onSelectTaskOnly: (taskId: string, nodeId: string) => void;
   onCardContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
 };
@@ -122,6 +133,7 @@ function ProjectCapsuleCard({
   task,
   effectiveStatus,
   subtasks,
+  matchedSubtasks = [],
   lookupAgent,
   taskNodeId,
   isNodeOffline = false,
@@ -129,10 +141,33 @@ function ProjectCapsuleCard({
   isSelected,
   workspaceActions,
   onCardClick,
+  onMatchedSubtaskClick,
   onSelectTaskOnly,
   onCardContextMenu,
 }: ProjectCapsuleCardProps) {
   const { selfPeerId, isNodeOffline: checkPeerOffline } = useNodes();
+  const [memberHintText, setMemberHintText] = useState<string | null>(null);
+  const memberHintTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (memberHintTimerRef.current !== null) {
+        window.clearTimeout(memberHintTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const showMemberHint = (message: string) => {
+    setMemberHintText(message);
+    if (memberHintTimerRef.current !== null) {
+      window.clearTimeout(memberHintTimerRef.current);
+    }
+    memberHintTimerRef.current = window.setTimeout(() => {
+      setMemberHintText(null);
+      memberHintTimerRef.current = null;
+    }, 2600);
+  };
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
   const assigneeAgent = task.assigneeAgentId
@@ -221,7 +256,16 @@ function ProjectCapsuleCard({
                   : agent?.alive
                     ? 'idle'
                     : null;
-              const memberTitle = `${memberName}${isPm ? ' (PM)' : ''}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
+              const memberHintReason = memberOffline
+                ? `${memberName} 所属节点离线，暂无法打开终端`
+                : `${memberName} 暂无活跃终端会话`;
+              const memberTitle = `${memberName}${isPm ? ' (PM)' : ''} · ${
+                canOpenTerminal
+                  ? '点击打开终端'
+                  : memberOffline
+                    ? '节点离线，暂无法打开终端'
+                    : '暂无活跃终端会话'
+              }`;
               const spriteWrapClass = `relative inline-flex h-9 w-9 shrink-0 items-center justify-center transition-transform ${
                 memberOffline ? 'opacity-75 saturate-[0.35]' : ''
               }`;
@@ -273,9 +317,13 @@ function ProjectCapsuleCard({
                   key={`${member.agentNodeId}:${member.agentId}`}
                   data-testid={`kanban-member-badge-${task.id}-${member.agentId}`}
                   data-member-role={isPm ? 'pm' : 'member'}
+                  data-session-inactive="true"
                   title={memberTitle}
-                  onClick={(event) => event.stopPropagation()}
-                  className={spriteWrapClass}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    showMemberHint(memberHintReason);
+                  }}
+                  className={`${spriteWrapClass} cursor-help opacity-85 hover:opacity-100`}
                 >
                   {avatarEl}
                 </span>
@@ -305,7 +353,16 @@ function ProjectCapsuleCard({
                   : assigneeAgent.alive
                     ? 'idle'
                     : null;
-              const assigneeTitle = `${assigneeAgent.name}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
+              const assigneeHintReason = assigneeOffline
+                ? `${assigneeAgent.name} 所属节点离线，暂无法打开终端`
+                : `${assigneeAgent.name} 暂无活跃终端会话`;
+              const assigneeTitle = `${assigneeAgent.name} · ${
+                canOpenTerminal
+                  ? '点击打开终端'
+                  : assigneeOffline
+                    ? '节点离线，暂无法打开终端'
+                    : '暂无活跃终端会话'
+              }`;
               const avatarEl = (
                 <PokemonAvatar
                   taskId={assigneeAgent.id}
@@ -352,9 +409,13 @@ function ProjectCapsuleCard({
               return (
                 <span
                   data-testid={`kanban-assignee-badge-${task.id}`}
+                  data-session-inactive="true"
                   title={assigneeTitle}
-                  onClick={(event) => event.stopPropagation()}
-                  className={`relative inline-flex h-9 w-9 shrink-0 items-center justify-center ${
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    showMemberHint(assigneeHintReason);
+                  }}
+                  className={`relative inline-flex h-9 w-9 shrink-0 cursor-help items-center justify-center opacity-85 hover:opacity-100 ${
                     assigneeOffline ? 'opacity-75 saturate-[0.35]' : ''
                   }`}
                 >
@@ -415,6 +476,56 @@ function ProjectCapsuleCard({
           </span>
         )}
       </div>
+
+      {/* UX-06: Non-intrusive inline feedback when clicking a member avatar without an active session */}
+      {memberHintText && (
+        <div
+          role="status"
+          data-testid={`kanban-member-hint-${task.id}`}
+          onClick={(event) => event.stopPropagation()}
+          className="mt-2 rounded-[2px] bg-[var(--surface-bubble)] px-2.5 py-1 text-[11.5px] text-muted-foreground"
+        >
+          {memberHintText}
+        </div>
+      )}
+
+      {/* UX-15: Search-matched subtask rows shown beneath parent card; clicking jumps straight to Progress row */}
+      {matchedSubtasks.length > 0 && (
+        <div
+          data-testid={`kanban-matched-subtasks-${task.id}`}
+          onClick={(event) => event.stopPropagation()}
+          className="mt-2.5 space-y-1 border-t border-[var(--surface-hairline)] pt-2"
+        >
+          {matchedSubtasks.slice(0, 3).map((child) => {
+            const childStatus = normalizeBoardTaskStatus(child.status);
+            return (
+              <button
+                key={child.id}
+                type="button"
+                data-testid={`kanban-matched-subtask-${child.id}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onMatchedSubtaskClick?.(task.id, taskNodeId, child.id);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-[2px] px-1.5 py-1 text-left text-[12px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <span className="shrink-0 text-[10.5px] opacity-75">↳</span>
+                  <span className={`truncate ${childStatus === 'done' ? 'line-through opacity-75' : 'text-foreground/90'}`}>
+                    {child.title}
+                  </span>
+                </span>
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-65" />
+              </button>
+            );
+          })}
+          {matchedSubtasks.length > 3 && (
+            <div className="px-1.5 text-[11px] text-muted-foreground">
+              还有 {matchedSubtasks.length - 3} 项匹配子任务
+            </div>
+          )}
+        </div>
+      )}
     </article>
   );
 }
@@ -513,7 +624,8 @@ export default function KanbanBoard({
   const [queryText, setQueryText] = useState('');
 
   // Right-side drawer, create/edit modal, archived section, context menu, and optimistic status overrides.
-  const [drawerTarget, setDrawerTarget] = useState<{ taskId: string; nodeId: string } | null>(null);
+  const [drawerTarget, setDrawerTarget] = useState<DrawerTargetState | null>(null);
+  const progressStateByProjectKeyRef = useRef<Map<string, ProjectProgressViewState>>(new Map());
   const [modalState, setModalState] = useState<{
     mode: 'create' | 'edit';
     defaultStatus: BoardTaskStatus;
@@ -533,6 +645,7 @@ export default function KanbanBoard({
   const archivedSectionRef = useRef<HTMLDivElement | null>(null);
   const externalReturnToRef = useRef<unknown>(null);
   const openedViaExternalNavRef = useRef(false);
+  const [externalReturnPanel, setExternalReturnPanel] = useState<string | null>(null);
 
   useLayoutEffect(() => {
     if (!embedded || hideEmbeddedHeader || typeof document === 'undefined') {
@@ -591,7 +704,7 @@ export default function KanbanBoard({
     });
   }, []);
 
-  // Open full-page Project Summary when triggered from chat or other modules via `friday:open-workbench-detail`.
+  // Open full-page Project Summary when triggered from chat, TeamBoard, or AgentDetailDrawer via `friday:open-workbench-detail`.
   useEffect(() => {
     const handleOpenDetail = (event: Event) => {
       const detail = (
@@ -599,13 +712,29 @@ export default function KanbanBoard({
       ).detail;
       if (detail?.kind !== 'project' || !detail.id) return;
       const targetNode = normalizePeerId(detail.nodeId ?? selectedNodeId, selfPeerId);
-      openedViaExternalNavRef.current = true;
+      const hasExternalReturn = Boolean(detail.returnTo);
+      openedViaExternalNavRef.current = hasExternalReturn;
       externalReturnToRef.current = detail.returnTo ?? null;
+      const returnPanel =
+        detail.returnTo && typeof detail.returnTo === 'object' && 'panel' in detail.returnTo
+          ? (detail.returnTo as { panel?: unknown }).panel
+          : null;
+      setExternalReturnPanel(typeof returnPanel === 'string' ? returnPanel : null);
       setDrawerTarget({ taskId: detail.id, nodeId: targetNode });
+      // If the jumped-to project is archived and archived tasks aren't loaded yet, fetch them so drawer resolves cleanly.
+      if (!includeArchived && typeof loadArchivedTasks === 'function') {
+        const key = makeScopedTaskKey(targetNode, detail.id);
+        const alreadyKnown = tasks.some(
+          (item) => makeScopedTaskKey(readTaskNodeId(asExtendedTask(item), selectedNodeId), item.id) === key,
+        );
+        if (!alreadyKnown) {
+          void loadArchivedTasks(targetNode);
+        }
+      }
     };
     window.addEventListener('friday:open-workbench-detail', handleOpenDetail);
     return () => window.removeEventListener('friday:open-workbench-detail', handleOpenDetail);
-  }, [selectedNodeId, selfPeerId]);
+  }, [includeArchived, loadArchivedTasks, selectedNodeId, selfPeerId, tasks]);
 
   const effectiveQuery = externalSearchQuery !== undefined ? externalSearchQuery : queryText;
 
@@ -924,19 +1053,43 @@ export default function KanbanBoard({
     }
   };
 
-  const drawerTask = drawerTarget
-    ? taskByKey.get(makeScopedTaskKey(drawerTarget.nodeId, drawerTarget.taskId)) ?? null
-    : null;
+  const drawerTask = useMemo(() => {
+    if (!drawerTarget) return null;
+    const targetKey = makeScopedTaskKey(drawerTarget.nodeId, drawerTarget.taskId);
+    const direct = taskByKey.get(targetKey);
+    if (direct) return direct;
+    // Fallback to owning node snapshot when jumping across nodes from TeamBoard / AgentDetailDrawer before node filter switches.
+    const snapTasks = typeof getNodeSnapshot === 'function' ? (getNodeSnapshot(drawerTarget.nodeId)?.tasks ?? []) : [];
+    const fromSnap = snapTasks.find((item) => item.id === drawerTarget.taskId);
+    if (fromSnap) {
+      return { ...asExtendedTask(fromSnap), nodeId: drawerTarget.nodeId };
+    }
+    return null;
+  }, [drawerTarget, getNodeSnapshot, taskByKey]);
   const drawerTaskNodeId = drawerTask
     ? readTaskNodeId(drawerTask, drawerTarget?.nodeId ?? selectedNodeId)
     : (drawerTarget?.nodeId ?? selectedNodeId);
   const drawerSnapshot = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(drawerTaskNodeId) : null;
-  const drawerParentTask = drawerTask?.parentId
-    ? taskByKey.get(makeScopedTaskKey(drawerTaskNodeId, drawerTask.parentId)) ?? null
-    : null;
-  const drawerSubtasks = drawerTask
-    ? (childrenByParentKey.get(makeScopedTaskKey(drawerTaskNodeId, drawerTask.id)) ?? [])
-    : [];
+  const resolveDrawerNodeTask = useCallback(
+    (taskId: string): ExtendedWorkbenchTask | null => {
+      const direct = taskByKey.get(makeScopedTaskKey(drawerTaskNodeId, taskId));
+      if (direct) return direct;
+      const snapTasks = drawerSnapshot?.tasks ?? [];
+      const fromSnap = snapTasks.find((item) => item.id === taskId);
+      return fromSnap ? { ...asExtendedTask(fromSnap), nodeId: drawerTaskNodeId } : null;
+    },
+    [drawerSnapshot?.tasks, drawerTaskNodeId, taskByKey],
+  );
+  const drawerParentTask = drawerTask?.parentId ? resolveDrawerNodeTask(drawerTask.parentId) : null;
+  const drawerSubtasks = useMemo(() => {
+    if (!drawerTask) return [];
+    const direct = childrenByParentKey.get(makeScopedTaskKey(drawerTaskNodeId, drawerTask.id));
+    if (direct) return direct;
+    const snapTasks = drawerSnapshot?.tasks ?? [];
+    return snapTasks
+      .map((item) => ({ ...asExtendedTask(item), nodeId: drawerTaskNodeId }))
+      .filter((item) => item.parentId === drawerTask.id);
+  }, [childrenByParentKey, drawerSnapshot?.tasks, drawerTask, drawerTaskNodeId]);
 
   const createModalNodeId = normalizePeerId(
     modalState?.nodeId
@@ -1068,17 +1221,17 @@ export default function KanbanBoard({
 
   const gridAndArchivedContent = (
     <div className="mx-auto w-full max-w-[1240px] pt-4">
-      {/* Section Header: 进行中 N 项 (027) */}
+      {/* Section Header: 未归档项目 N (UX-14) */}
       <div
         data-testid="kanban-embedded-header"
         className="mb-3 flex min-h-[36px] items-center justify-between gap-2"
       >
         <div className="flex items-baseline gap-2.5">
           <h2 className="text-[18px] font-semibold leading-9 tracking-tight text-foreground">
-            进行中
+            未归档项目
           </h2>
           <span className="text-[13px] font-normal tabular-nums text-muted-foreground">
-            <span data-testid="kanban-embedded-count">{filteredCards.length}</span> 项
+            <span data-testid="kanban-embedded-count">{filteredCards.length}</span>
           </span>
         </div>
         {embedded && !hideEmbeddedHeader && !toolbarPortalTarget && createProjectButton}
@@ -1098,6 +1251,12 @@ export default function KanbanBoard({
           {filteredCards.map((card) => {
             const cardNodeId = readTaskNodeId(card, selectedNodeId);
             const cardSubtasks = childrenByParentKey.get(makeScopedTaskKey(cardNodeId, card.id)) ?? [];
+            const trimmedSearch = effectiveQuery.trim();
+            const matchedSubtasks = trimmedSearch
+              ? cardSubtasks.filter((child) =>
+                  matchesAnyFuzzyField([child.title, child.id, child.description, ...child.repos], trimmedSearch),
+                )
+              : [];
             const rawStatus = getEffectiveStatus(card);
             const cardStatus: ProjectBoardStatus =
               rawStatus === 'todo' || rawStatus === 'in_progress' || rawStatus === 'in_review'
@@ -1111,6 +1270,7 @@ export default function KanbanBoard({
                 task={card}
                 effectiveStatus={cardStatus}
                 subtasks={cardSubtasks}
+                matchedSubtasks={matchedSubtasks}
                 lookupAgent={lookupAgent}
                 taskNodeId={cardNodeId}
                 isNodeOffline={offlineNodeIdSet.has(cardNodeId)}
@@ -1118,12 +1278,39 @@ export default function KanbanBoard({
                 isSelected={isDrawerSelected}
                 workspaceActions={workspaceActions}
                 onCardClick={(taskId, nodeId) => {
+                  openedViaExternalNavRef.current = false;
+                  externalReturnToRef.current = null;
+                  setExternalReturnPanel(null);
                   if (typeof setFocusedTask === 'function') {
                     setFocusedTask(taskId, nodeId);
                   } else {
                     setSelectedTaskId(taskId);
                   }
                   setDrawerTarget({ taskId, nodeId });
+                }}
+                onMatchedSubtaskClick={(projectId, nodeId, subtaskId) => {
+                  openedViaExternalNavRef.current = false;
+                  externalReturnToRef.current = null;
+                  setExternalReturnPanel(null);
+                  const projectKey = makeScopedTaskKey(nodeId, projectId);
+                  const existing = progressStateByProjectKeyRef.current.get(projectKey);
+                  if (existing?.onlyIncomplete) {
+                    progressStateByProjectKeyRef.current.set(projectKey, {
+                      ...existing,
+                      onlyIncomplete: false,
+                    });
+                  }
+                  if (typeof setFocusedTask === 'function') {
+                    setFocusedTask(projectId, nodeId);
+                  } else {
+                    setSelectedTaskId(projectId);
+                  }
+                  setDrawerTarget({
+                    taskId: projectId,
+                    nodeId,
+                    initialTab: 'progress',
+                    focusSubtaskId: subtaskId,
+                  });
                 }}
                 onSelectTaskOnly={(taskId, nodeId) => {
                   if (typeof setFocusedTask === 'function') {
@@ -1342,62 +1529,137 @@ export default function KanbanBoard({
       )}
 
       {/* Right-Side Ticket / Project Detail Drawer */}
-      {drawerTask && (
-        <TaskDetailDrawer
-          key={`${drawerTaskNodeId}:${drawerTask.id}`}
-          task={drawerTask}
-          hidden={hostHidden}
-          parentTask={drawerParentTask}
-          subtasks={drawerSubtasks}
-          availableAgents={availableAgents}
-          availableRepos={drawerSnapshot?.availableRepos ?? availableRepos}
-          workbenchRoot={drawerSnapshot?.workbenchRoot ?? workbenchRoot}
-          activeNodeId={drawerTaskNodeId}
-          repoGitSummaries={drawerSnapshot?.repoGitSummaries ?? repoGitSummaries}
-          busySessionIds={busySessionIds}
-          workspaceActions={workspaceActions}
-          onClose={() => {
-            setDrawerTarget(null);
-            const wasExternal = openedViaExternalNavRef.current;
-            const returnTo = externalReturnToRef.current;
-            openedViaExternalNavRef.current = false;
-            externalReturnToRef.current = null;
-            if (wasExternal || returnTo) {
-              window.dispatchEvent(
-                new CustomEvent('friday:workbench-detail-return', {
-                  detail: returnTo ? { returnTo } : {},
-                }),
+      {drawerTask && (() => {
+        const drawerProjectKey = makeScopedTaskKey(drawerTaskNodeId, drawerTask.id);
+        const returnParentTarget = drawerTask.parentId
+          ? (drawerTarget?.parentReturnProject ?? {
+              taskId: drawerParentTask?.id ?? drawerTask.parentId,
+              nodeId: drawerTaskNodeId,
+              focusSubtaskId: drawerTask.id,
+            })
+          : null;
+        return (
+          <TaskDetailDrawer
+            key={`${drawerTaskNodeId}:${drawerTask.id}`}
+            task={drawerTask}
+            hidden={hostHidden}
+            parentTask={drawerParentTask}
+            subtasks={drawerSubtasks}
+            availableAgents={availableAgents}
+            availableRepos={drawerSnapshot?.availableRepos ?? availableRepos}
+            workbenchRoot={drawerSnapshot?.workbenchRoot ?? workbenchRoot}
+            activeNodeId={drawerTaskNodeId}
+            repoGitSummaries={drawerSnapshot?.repoGitSummaries ?? repoGitSummaries}
+            busySessionIds={busySessionIds}
+            workspaceActions={workspaceActions}
+            initialTab={drawerTarget?.initialTab ?? 'overview'}
+            savedProgressState={
+              !drawerTask.parentId
+                ? (progressStateByProjectKeyRef.current.get(drawerProjectKey) ?? null)
+                : null
+            }
+            onProgressStateChange={
+              !drawerTask.parentId
+                ? (nextState) => {
+                    progressStateByProjectKeyRef.current.set(drawerProjectKey, nextState);
+                  }
+                : undefined
+            }
+            focusedSubtaskId={!drawerTask.parentId ? (drawerTarget?.focusSubtaskId ?? null) : null}
+            backLabel={externalReturnPanel === 'chat' ? '返回群聊' : undefined}
+            onFocusedSubtaskHandled={() => {
+              setDrawerTarget((prev) =>
+                prev && prev.focusSubtaskId ? { ...prev, focusSubtaskId: null } : prev,
               );
+            }}
+            onReturnToParent={
+              returnParentTarget
+                ? () => {
+                    if (typeof setFocusedTask === 'function') {
+                      setFocusedTask(returnParentTarget.taskId, returnParentTarget.nodeId);
+                    } else {
+                      setSelectedTaskId(returnParentTarget.taskId);
+                    }
+                    setDrawerTarget({
+                      taskId: returnParentTarget.taskId,
+                      nodeId: returnParentTarget.nodeId,
+                      initialTab: 'progress',
+                      focusSubtaskId: returnParentTarget.focusSubtaskId,
+                      parentReturnProject: null,
+                    });
+                  }
+                : undefined
             }
-          }}
-          onSelectTask={(nextId) => {
-            if (typeof setFocusedTask === 'function') {
-              setFocusedTask(nextId, drawerTaskNodeId);
-            } else {
-              setSelectedTaskId(nextId);
-            }
-            setDrawerTarget({ taskId: nextId, nodeId: drawerTaskNodeId });
-          }}
-          onOpenRepoByName={(repo) => {
-            openedViaExternalNavRef.current = false;
-            externalReturnToRef.current = null;
-            openRepoByName(repo, drawerTaskNodeId);
-          }}
-          onOpenDirectory={(target) => {
-            openedViaExternalNavRef.current = false;
-            externalReturnToRef.current = null;
-            requestRevealWorkspaceDirectory({
-              name: target.name,
-              path: target.path,
-              nodeId: target.nodeId ?? drawerTaskNodeId,
-            });
-          }}
-          onUpdateTask={(taskId, patch) => updateTask(taskId, patch, drawerTaskNodeId)}
-          onUpdateTaskStatus={(taskId, status) => applyStatusChange(taskId, status, drawerTaskNodeId)}
-          onCreateSubtask={(input) => createTask(input, drawerTaskNodeId)}
-          onRefreshTasks={() => refreshTasks(drawerTaskNodeId)}
-        />
-      )}
+            onClose={() => {
+              if (!drawerTask.parentId) {
+                progressStateByProjectKeyRef.current.delete(drawerProjectKey);
+              }
+              setDrawerTarget(null);
+              const wasExternal = openedViaExternalNavRef.current;
+              const returnTo = externalReturnToRef.current;
+              openedViaExternalNavRef.current = false;
+              externalReturnToRef.current = null;
+              setExternalReturnPanel(null);
+              if (wasExternal && returnTo) {
+                window.dispatchEvent(
+                  new CustomEvent('friday:workbench-detail-return', {
+                    detail: { returnTo },
+                  }),
+                );
+              }
+            }}
+            onSelectTask={(nextId) => {
+              if (typeof setFocusedTask === 'function') {
+                setFocusedTask(nextId, drawerTaskNodeId);
+              } else {
+                setSelectedTaskId(nextId);
+              }
+              const nextTask = resolveDrawerNodeTask(nextId);
+              if (!drawerTask.parentId && nextTask?.parentId === drawerTask.id) {
+                setDrawerTarget({
+                  taskId: nextId,
+                  nodeId: drawerTaskNodeId,
+                  parentReturnProject: {
+                    taskId: drawerTask.id,
+                    nodeId: drawerTaskNodeId,
+                    focusSubtaskId: nextId,
+                  },
+                });
+              } else if (drawerTask.parentId && nextId === drawerTask.parentId) {
+                setDrawerTarget({
+                  taskId: nextId,
+                  nodeId: drawerTaskNodeId,
+                  initialTab: 'progress',
+                  focusSubtaskId: drawerTask.id,
+                  parentReturnProject: null,
+                });
+              } else {
+                setDrawerTarget({ taskId: nextId, nodeId: drawerTaskNodeId });
+              }
+            }}
+            onOpenRepoByName={(repo) => {
+              openedViaExternalNavRef.current = false;
+              externalReturnToRef.current = null;
+              setExternalReturnPanel(null);
+              openRepoByName(repo, drawerTaskNodeId);
+            }}
+            onOpenDirectory={(target) => {
+              openedViaExternalNavRef.current = false;
+              externalReturnToRef.current = null;
+              setExternalReturnPanel(null);
+              requestRevealWorkspaceDirectory({
+                name: target.name,
+                path: target.path,
+                nodeId: target.nodeId ?? drawerTaskNodeId,
+              });
+            }}
+            onUpdateTask={(taskId, patch) => updateTask(taskId, patch, drawerTaskNodeId)}
+            onUpdateTaskStatus={(taskId, status) => applyStatusChange(taskId, status, drawerTaskNodeId)}
+            onCreateSubtask={(input) => createTask(input, drawerTaskNodeId)}
+            onRefreshTasks={() => refreshTasks(drawerTaskNodeId)}
+          />
+        );
+      })()}
 
       {/* Create / Edit Project Modal */}
       {modalState && (

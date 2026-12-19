@@ -2454,11 +2454,14 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     assert.ok(selectedOption.querySelector('.friday-gba-cursor'));
     assert.ok(scrollIntoViewSpy.mock.calls.some((call) => call[0]?.block === 'nearest'));
 
-    // 3. Clicking member bubble avatar in group chat directly opens their terminal CLI (never opens a DM).
-    const memberAvatarBtn = await screen.findByTestId('group-message-avatar-terminal-uid-960');
-    assert.equal(memberAvatarBtn.getAttribute('title'), '打开终端 CLI');
+    // 3. v3.5.20 Plan A: Clicking member bubble avatar in group chat opens lightweight in-chat quick card;
+    // clicking 终端 inside the card opens their terminal CLI (never starts a DM).
+    const memberAvatarBtn = await screen.findByTestId('group-message-avatar-card-uid-960');
+    assert.equal(memberAvatarBtn.getAttribute('title'), '查看成员信息');
     assert.equal(Boolean(screen.queryByTestId('group-message-avatar-dm-uid-960')), false);
     fireEvent.click(memberAvatarBtn);
+    assert.ok(screen.getByTestId('chat-agent-quick-card'));
+    fireEvent.click(screen.getByTestId('chat-agent-quick-card-terminal'));
     assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
       { provider: 'codex', id: 'sess-win', label: '训练主进程' },
       'trainer',
@@ -2467,11 +2470,13 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     ]);
     assert.equal(mockEnsureDmChannel.mock.calls.length, 0);
 
-    // Clicking owner sender name in group chat directly opens Friday's live terminal session (never opens a DM).
-    const ownerNameBtn = await screen.findByTestId('group-message-sender-terminal-uid-961');
-    assert.equal(ownerNameBtn.getAttribute('title'), '打开终端 CLI');
+    // Clicking owner sender name in group chat opens quick card -> 终端 opens Friday's live terminal session.
+    const ownerNameBtn = await screen.findByTestId('group-message-sender-card-uid-961');
+    assert.equal(ownerNameBtn.getAttribute('title'), '查看成员信息');
     assert.equal(Boolean(screen.queryByTestId('group-message-sender-dm-uid-961')), false);
     fireEvent.click(ownerNameBtn);
+    assert.ok(screen.getByTestId('chat-agent-quick-card'));
+    fireEvent.click(screen.getByTestId('chat-agent-quick-card-terminal'));
     assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
       { provider: 'agy', id: 'friday-1', label: '星期五' },
       undefined,
@@ -2954,9 +2959,12 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('bg-[var(--surface-self-bubble)]'));
   assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('dark:border-primary/25'));
 
-  // Clicking bubble avatar in DM opens that exact Agent CLI terminal instead of starting a DM!
+  // v3.5.20 Plan A: Clicking bubble avatar in 1v1 DM opens lightweight quick card (hiding self-colliding 单聊 button) -> 终端 opens that exact Agent CLI terminal!
   assert.equal(Boolean(within(ownerCard).queryByTestId('group-message-avatar-dm-uid-901')), false);
-  fireEvent.click(within(ownerCard).getByTestId('group-message-avatar-terminal-uid-901'));
+  fireEvent.click(within(ownerCard).getByTestId('group-message-avatar-card-uid-901'));
+  assert.ok(screen.getByTestId('chat-agent-quick-card'));
+  assert.equal(screen.queryByTestId('chat-agent-quick-card-dm'), null);
+  fireEvent.click(screen.getByTestId('chat-agent-quick-card-terminal'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
     { provider: 'agy', id: 'f-high', label: '星期五 · high' },
@@ -4290,11 +4298,12 @@ test('async send completion clears only the sent channel draft and never wipes a
   await screen.findByTestId('group-message-uid-3');
   await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
 
-  // Type in Channel A and fire send (held pending). v3 preserves draft until send resolves (so OWNER_NODE_OFFLINE never wipes it).
+  // Type in Channel A and fire send (held pending). v3.5.20 freezes the outgoing bubble immediately and clears the composer for the next sentence.
   const textarea = screen.getByLabelText('发送工作群消息');
   setComposerText(textarea, '发往工作群的消息');
   fireEvent.click(screen.getByLabelText('发送消息'));
-  assert.equal(getComposerText(textarea), '发往工作群的消息');
+  assert.equal(getComposerText(textarea), '');
+  assert.ok(screen.getByText('发送中'));
 
   // Switch to Channel B while A's send is still in flight, and type a draft in B.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));

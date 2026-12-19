@@ -430,8 +430,8 @@ function buildInlineMentionHastNode(
   const toneClass = badge.isAll
     ? 'border-[#E6CFA0] bg-[#FFF4D8] text-[var(--gba-gold-text,#975800)] dark:border-[#FFD16A]/35 dark:bg-[#FFD16A]/15'
     : isUserBubble
-      ? 'border-[#B7D3F5] bg-white text-[#2055AC] dark:border-primary/30 dark:bg-primary/20 dark:text-primary'
-      : 'border-[#C6DCF7] bg-[#DFEDFF] text-[#2055AC] dark:border-primary/25 dark:bg-primary/10 dark:text-primary';
+      ? 'border-[#B7D3F5] bg-white text-[#2055AC] dark:border-[color-mix(in_srgb,var(--gba-blue)_32%,transparent)] dark:bg-[color-mix(in_srgb,var(--gba-brand)_22%,transparent)] dark:text-[var(--gba-blue)]'
+      : 'border-[#C6DCF7] bg-[#DFEDFF] text-[#2055AC] dark:border-[color-mix(in_srgb,var(--gba-blue)_28%,transparent)] dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]';
 
   const children: HastNode[] = [
     {

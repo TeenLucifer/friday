@@ -55,7 +55,9 @@ export type {
   GroupChatContextValue,
   GroupChatDraftsContextValue,
   PendingChatImage,
+  PendingOutgoingMessage,
   SelectedComposerMention,
+  SendMessageOptions,
   SendNoticeState,
   StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';

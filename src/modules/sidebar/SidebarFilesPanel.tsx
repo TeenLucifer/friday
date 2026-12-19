@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { Folder, Loader2 } from 'lucide-react';
 
-import { canonicalFilePathKey, stripMacPrivateAlias } from '@/modules/file-tree';
+import {
+  canonicalFilePathKey,
+  consumePendingRevealFileInTreeRequest,
+  FRIDAY_REVEAL_FILE_IN_TREE_EVENT,
+  peekPendingRevealFileInTreeRequest,
+  stripMacPrivateAlias,
+  type RevealFileInTreeRequest,
+} from '@/modules/file-tree';
 import { isNodeOnline, useNodes } from '@/modules/nodes';
 import {
   consumePendingWorkspaceDirectoryRequest,
@@ -118,6 +125,7 @@ function NodeFilesTree({
   const [activeFile, setActiveFile] = useState<ActiveWorkspaceFileSnapshot | null>(
     () => getActiveWorkspaceFile(),
   );
+  const [activeFileRevealNonce, setActiveFileRevealNonce] = useState(0);
   const [revealedDirectory, setRevealedDirectory] = useState<{
     path: string;
     name?: string;
@@ -148,10 +156,37 @@ function NodeFilesTree({
     const handleActiveFileChanged = (event: Event) => {
       const detail = (event as CustomEvent<ActiveWorkspaceFileSnapshot | null>).detail ?? null;
       setActiveFile(detail);
+      if (detail?.filePath) {
+        setActiveFileRevealNonce((n) => n + 1);
+      }
     };
     window.addEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, handleActiveFileChanged);
     return () => window.removeEventListener(FRIDAY_ACTIVE_FILE_CHANGED_EVENT, handleActiveFileChanged);
   }, []);
+
+  // Listen for explicit "locate in file tree" / re-activation reveal requests.
+  useEffect(() => {
+    const applyRevealFileRequest = (request: RevealFileInTreeRequest | null) => {
+      if (!request?.filePath) return;
+      const targetNode = request.nodeId
+        ? normalizePeerId(request.nodeId, selfPeerId)
+        : normalizedActiveNode;
+      if (targetNode && targetNode !== normalizedActiveNode) {
+        setActiveNodeId(targetNode);
+        return;
+      }
+      consumePendingRevealFileInTreeRequest(request.requestId);
+      setActiveFile({ filePath: request.filePath, nodeId: normalizedActiveNode });
+      setActiveFileRevealNonce((n) => n + 1);
+    };
+    const handleRevealFileEvent = (event: Event) => {
+      const detail = (event as CustomEvent<RevealFileInTreeRequest | undefined>).detail ?? null;
+      applyRevealFileRequest(detail);
+    };
+    window.addEventListener(FRIDAY_REVEAL_FILE_IN_TREE_EVENT, handleRevealFileEvent);
+    applyRevealFileRequest(peekPendingRevealFileInTreeRequest());
+    return () => window.removeEventListener(FRIDAY_REVEAL_FILE_IN_TREE_EVENT, handleRevealFileEvent);
+  }, [normalizedActiveNode, selfPeerId, setActiveNodeId]);
 
   // Listen for explicit directory reveal requests (Kanban open dir, Task repo pill, Team workspace, terminal/chat dir click).
   useEffect(() => {
@@ -217,30 +252,67 @@ function NodeFilesTree({
     };
   }, [normalizedActiveNode, resolvedProjectId, resolvedRootPath]);
 
+  const matchingActiveFilePath = useMemo(() => {
+    if (!activeFile?.filePath) return null;
+    if (normalizePeerId(activeFile.nodeId, selfPeerId) !== normalizedActiveNode) return null;
+    return activeFile.filePath;
+  }, [activeFile, normalizedActiveNode, selfPeerId]);
+
   const treeProjects = useMemo<Project[]>(() => {
     const list: Project[] = rootProject ? [rootProject] : [];
-    const targetPath = revealedDirectory?.path?.trim();
-    if (!targetPath) return list;
-    const targetKey = canonicalFilePathKey(targetPath);
     const rootKey = resolvedRootPath ? canonicalFilePathKey(resolvedRootPath) : '';
-    const insideWorkbenchRoot = Boolean(
-      rootKey
-      && targetKey
-      && (targetKey === rootKey || targetKey.startsWith(rootKey === '/' ? '/' : `${rootKey}/`)),
-    );
-    if (!insideWorkbenchRoot && targetKey) {
-      const displayName = revealedDirectory?.name?.trim() || deriveRootDisplayName(targetPath);
-      list.push({
-        projectId: `dir:${normalizedActiveNode}:${targetKey}`,
-        name: displayName,
-        displayName,
-        path: targetPath,
-        fullPath: targetPath,
-        nodeId: normalizedActiveNode,
-      });
+    const isInsideRoot = (candidateKey: string, existingRootKey: string) =>
+      Boolean(
+        existingRootKey
+        && candidateKey
+        && (candidateKey === existingRootKey
+          || candidateKey.startsWith(existingRootKey === '/' ? '/' : `${existingRootKey}/`)),
+      );
+
+    const targetPath = revealedDirectory?.path?.trim();
+    if (targetPath) {
+      const targetKey = canonicalFilePathKey(targetPath);
+      if (targetKey && !isInsideRoot(targetKey, rootKey)) {
+        const displayName = revealedDirectory?.name?.trim() || deriveRootDisplayName(targetPath);
+        list.push({
+          projectId: `dir:${normalizedActiveNode}:${targetKey}`,
+          name: displayName,
+          displayName,
+          path: targetPath,
+          fullPath: targetPath,
+          nodeId: normalizedActiveNode,
+        });
+      }
+    }
+
+    if (matchingActiveFilePath) {
+      const activeKey = canonicalFilePathKey(matchingActiveFilePath);
+      const alreadyCovered = list.some((proj) => isInsideRoot(activeKey, canonicalFilePathKey(proj.fullPath || proj.path || '')));
+      if (!alreadyCovered) {
+        const parentDir = matchingActiveFilePath.replace(/[\\/][^\\/]+$/, '');
+        const parentKey = canonicalFilePathKey(parentDir);
+        if (parentDir && parentKey) {
+          const displayName = deriveRootDisplayName(parentDir);
+          list.push({
+            projectId: `filedir:${normalizedActiveNode}:${parentKey}`,
+            name: displayName,
+            displayName,
+            path: parentDir,
+            fullPath: parentDir,
+            nodeId: normalizedActiveNode,
+          });
+        }
+      }
     }
     return list;
-  }, [normalizedActiveNode, resolvedRootPath, revealedDirectory?.name, revealedDirectory?.path, rootProject]);
+  }, [
+    matchingActiveFilePath,
+    normalizedActiveNode,
+    resolvedRootPath,
+    revealedDirectory?.name,
+    revealedDirectory?.path,
+    rootProject,
+  ]);
 
   // Flat filename search index (only fetched when user types in search box).
   const trimmedSearch = searchQuery.trim().toLowerCase();
@@ -334,11 +406,20 @@ function NodeFilesTree({
     }
   }
 
-  const matchingActiveFilePath = useMemo(() => {
-    if (!activeFile?.filePath) return null;
-    if (normalizePeerId(activeFile.nodeId, selfPeerId) !== normalizedActiveNode) return null;
-    return activeFile.filePath;
-  }, [activeFile, normalizedActiveNode, selfPeerId]);
+  const handleLocateInTree = useCallback(
+    (targetPath: string, type: 'file' | 'directory') => {
+      if (type === 'directory') {
+        setRevealedDirectory((prev) => ({
+          path: targetPath,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      } else {
+        setActiveFile({ filePath: targetPath, nodeId: normalizedActiveNode });
+        setActiveFileRevealNonce((n) => n + 1);
+      }
+    },
+    [normalizedActiveNode],
+  );
 
   return (
     <div
@@ -448,6 +529,7 @@ function NodeFilesTree({
             revealMatches={false}
             expandRootsByDefault
             activeFilePath={matchingActiveFilePath}
+            activeFileRevealNonce={activeFileRevealNonce}
             revealDirectoryPath={revealedDirectory?.path ?? null}
             revealDirectoryNonce={revealedDirectory?.nonce ?? 0}
             collapseAllNonce={collapseAllNonce}
@@ -455,6 +537,7 @@ function NodeFilesTree({
             nodeId={normalizedActiveNode}
             uploadRootPath={resolvedRootPath}
             onOpenFile={handleOpenFile}
+            onLocateInTree={handleLocateInTree}
             renderProject={(project, toggleDirectory, _expanded, git) => (
               <SidebarProjectItem
                 project={project}

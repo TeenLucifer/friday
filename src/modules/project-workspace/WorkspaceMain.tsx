@@ -18,6 +18,7 @@ import {
   type IWatermarkPanelProps,
 } from 'dockview-react';
 
+import { useGroupChatOptional } from '@/modules/group-chat';
 import CompanionTerminalDockHost, {
   type CompanionDockMode,
   FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT,
@@ -52,6 +53,7 @@ import {
 import {
   bufferPendingWorkbenchDetail,
   consumeActiveWorkbenchReturnTo,
+  FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT,
   FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT,
   FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT,
   isWorkbenchHostMounted,
@@ -141,6 +143,9 @@ function WorkspaceMain({
   onDockSessionFocus,
 }: WorkspaceMainProps) {
   const { isDarkMode } = useTheme();
+  const groupChat = useGroupChatOptional();
+  const groupChatRef = useRef(groupChat);
+  groupChatRef.current = groupChat;
 
   const manager = useDockviewPanelManager({
     projects,
@@ -428,7 +433,26 @@ function WorkspaceMain({
       const target = explicit ?? stored;
       if (!target) return;
       if (target.panel === 'chat') {
+        const restoreComposerFocus =
+          target.restoreComposerFocus
+          ?? (stored
+            && stored.panel === 'chat'
+            && (!target.channelId || !stored.channelId || stored.channelId === target.channelId)
+            ? stored.restoreComposerFocus ?? null
+            : null);
+        if (target.channelId) {
+          groupChatRef.current?.selectChannel?.(target.channelId);
+        }
         openGroupChat();
+        if (target.channelId && target.msgUid) {
+          void groupChatRef.current?.jumpToMessageAround?.(target.channelId, target.msgUid);
+        } else if (restoreComposerFocus) {
+          window.dispatchEvent(
+            new CustomEvent(FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT, {
+              detail: restoreComposerFocus,
+            }),
+          );
+        }
       } else if (target.panel === 'pokedex-board') {
         openPokedexBoard();
       } else if (target.panel === 'quota-board') {

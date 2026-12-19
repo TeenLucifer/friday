@@ -685,9 +685,9 @@ describe('v3.3.0 Engine Ecosystem UI & Two-Row AgentRuntimeControlCard', () => {
     await Promise.resolve();
 
     const historyTrigger = screen.getByTestId('agent-drawer-runtime-history');
-    // Auto-selects latest OpenCode entry `h-1` with disambiguator code placed BEFORE duplicate topic.
+    // Auto-selects latest OpenCode entry `h-1` with disambiguator code shown in Confirmation Strip.
     expect(historyTrigger.getAttribute('data-value')).toBe('h-1');
-    expect(historyTrigger.textContent).toContain('(111111) · 相同主题任务排查');
+    expect(screen.getByTestId('agent-drawer-runtime-confirm-target').textContent).toContain('(111111) · 相同主题任务排查');
 
     // Open dropdown -> verify earlier entry `h-2`, unnamed entry `h-3`, and explicit 新建会话.
     fireEvent.click(historyTrigger);

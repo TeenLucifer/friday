@@ -261,7 +261,11 @@ export function TaskMembersSection({
                           PM
                         </span>
                       )}
-                      {agent?.isCoordinator && <span className="shrink-0 text-xs text-primary">总控</span>}
+                      {agent?.isCoordinator && (
+                        <span className="shrink-0 rounded-[2px] bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary dark:text-[var(--gba-blue)]">
+                          总控
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

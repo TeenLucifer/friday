@@ -635,13 +635,15 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     'local',
   ]);
 
-  // Clicking member avatar WITHOUT sessionId does NOT launch terminal and does NOT bubble to open drawer.
+  // Clicking member avatar WITHOUT sessionId does NOT launch terminal and does NOT bubble to open drawer,
+  // while surfacing clear tooltip & non-intrusive status hint (UX-06).
   const newMemberBadge = screen.getByTestId('kanban-member-badge-proj-alpha-agent-new');
-  assert.equal(newMemberBadge.getAttribute('title'), '妙蛙种子新兵');
+  assert.equal(newMemberBadge.getAttribute('title'), '妙蛙种子新兵 · 暂无活跃终端会话');
   fireEvent.click(newMemberBadge);
   assert.equal(screen.queryByTestId('task-detail-drawer'), null);
   assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 1);
   assert.equal(mockTasksContext.workspaceActions.launchTaskTerminal.mock.calls.length, 0);
+  assert.ok(screen.getByTestId('kanban-member-hint-proj-alpha').textContent?.includes('暂无活跃终端会话'));
 
   // Clicking the project card itself opens the right-side TaskDetailDrawer.
   const card = document.querySelector('[data-kanban-card="proj-alpha"]') as HTMLElement;
@@ -1593,13 +1595,18 @@ test('TaskDetailDrawer subtasks section supports "仅看未完成" toggle to hid
   assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-open'));
   assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-closed'));
 
+  const allToggle = within(drawer).getByTestId('subtasks-filter-all');
   const filterToggle = within(drawer).getByTestId('subtasks-filter-incomplete');
+  assert.equal(allToggle.getAttribute('aria-pressed'), 'true');
+  assert.ok(allToggle.textContent?.includes('全部'));
+  assert.ok(allToggle.textContent?.includes('2'));
   assert.equal(filterToggle.getAttribute('aria-pressed'), 'false');
-  assert.ok(filterToggle.textContent?.includes('隐藏已完成'));
+  assert.ok(filterToggle.textContent?.includes('未完成'));
   assert.ok(filterToggle.textContent?.includes('1'));
 
   fireEvent.click(filterToggle);
   assert.equal(filterToggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(allToggle.getAttribute('aria-pressed'), 'false');
   assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-open'));
   assert.equal(Boolean(within(drawer).queryByTestId('drawer-subtask-row-sub-closed')), false);
 });

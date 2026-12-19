@@ -449,7 +449,7 @@ test('composer embeds inline structured mention pills, deletes atomically with B
   assert.equal(mockSendMessage.mock.calls[0][0].content, '@星期五 请帮我看下');
   assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, []);
 
-  // 7. Send failure rolls back BOTH inline mention pill AND surrounding text.
+  // 7. v3.5.20 UX-19: Send failure retains the frozen bubble (with inline structured mention pill & independent retry) without clobbering the composer.
   mockSendMessage.mockResolvedValueOnce(makeJsonResponse({ error: 'network down' }, 500));
   setComposerText(editor, '@');
   const menuAgain = await screen.findByTestId('group-chat-mention-menu');
@@ -462,10 +462,44 @@ test('composer embeds inline structured mention pills, deletes atomically with B
   });
   assert.equal(mockSendMessage.mock.calls[1][0].content, '@{agent:node-win:friday-win} 请检查 GPU 状态');
   assert.deepEqual(mockSendMessage.mock.calls[1][0].mentions, ['agent:node-win:friday-win']);
+  const failedRetryBtn = await screen.findByTestId(/^group-message-retry-/);
+  assert.equal(getComposerText(editor), '');
+  assert.ok(screen.getByText('发送失败'));
+  mockSendMessage.mockResolvedValueOnce(
+    makeJsonResponse({
+      channelId: 'group',
+      message: {
+        sortKey: '0000000000999:0000:msg-retry-ok',
+        msgUid: 'uid-retry-ok',
+        channelId: 'group',
+        senderType: 'user',
+        senderName: '老板',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: null,
+        taskTitle: null,
+        sessionId: null,
+        provider: null,
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: '@{agent:node-win:friday-win} 请检查 GPU 状态',
+        artifacts: [],
+        mentions: ['agent:node-win:friday-win'],
+        needsUserAttention: false,
+        createdAt: '2026-12-06T00:05:00.000Z',
+      },
+      unreadCount: 0,
+      channelUnreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  fireEvent.click(failedRetryBtn);
   await waitFor(() => {
-    assert.equal(getComposerText(editor), '@{agent:node-win:friday-win} 请检查 GPU 状态');
-    assert.ok(within(editor).getByTestId('composer-mention-pill-agent:node-win:friday-win'));
+    assert.equal(mockSendMessage.mock.calls.length, 3);
   });
+  assert.equal(mockSendMessage.mock.calls[2][0].content, '@{agent:node-win:friday-win} 请检查 GPU 状态');
+  assert.deepEqual(mockSendMessage.mock.calls[2][0].mentions, ['agent:node-win:friday-win']);
 });
 
 test('project group @ menu offers @所有人 (all), keeps remote Win Friday scoped to node-win, and shows LINUX/WIN badges', () => {

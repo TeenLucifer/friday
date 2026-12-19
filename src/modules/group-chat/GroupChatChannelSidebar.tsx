@@ -36,6 +36,10 @@ import {
   dispatchOpenWorkbenchDetail,
   type ChatConfirmActionSpec,
 } from '@/modules/group-chat/ChatContextActionModals';
+import {
+  captureComposerFocusSnapshot,
+  type ComposerFocusSnapshot,
+} from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import { useTasksSafe } from '@/modules/group-chat/useTasksSafe';
 import {
   GroupChannelAvatar,
@@ -441,8 +445,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const tasksCtx = useTasksSafe();
   const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const channelContextMenu = useContextMenu<GroupChannelSummary>();
+  const composerFocusBeforeContextMenuRef = useRef<{
+    snapshot: ComposerFocusSnapshot | null;
+    capturedAt: number;
+  } | null>(null);
   const [pickerHighlightedIndex, setPickerHighlightedIndex] = useState(0);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<ChatConfirmActionSpec | null>(null);
+
+  useEffect(() => {
+    if (!channelContextMenu.state) {
+      composerFocusBeforeContextMenuRef.current = null;
+    }
+  }, [channelContextMenu.state]);
   const effectiveDraftsByChannel = draftsByChannel ?? draftsContext?.draftsByChannel;
   const effectiveNodes = useMemo(
     () => nodes ?? groupChatContext?.memberNodes ?? [],
@@ -999,12 +1013,34 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const target = resolveProjectChannelTarget(channel);
       if (!target) return;
       const nodeId = normalizePeerId(target.nodeId, selfPeerId);
+      const returnChannelId = activeChannelId || channel.id;
+      const capturedComposerFocus =
+        composerFocusBeforeContextMenuRef.current !== null
+          ? composerFocusBeforeContextMenuRef.current.snapshot
+          : captureComposerFocusSnapshot(activeChannelId, {
+              allowRecentBlur: false,
+              requireContent: true,
+            });
+      composerFocusBeforeContextMenuRef.current = null;
+      const restoreComposerFocus =
+        capturedComposerFocus
+        && (!capturedComposerFocus.channelId || capturedComposerFocus.channelId === returnChannelId)
+          ? {
+              channelId: returnChannelId,
+              anchor: capturedComposerFocus.anchor,
+              head: capturedComposerFocus.head,
+            }
+          : undefined;
       tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
       dispatchOpenWorkbenchDetail({
         kind: 'project',
         id: target.taskId,
         nodeId,
-        returnTo: { panel: 'chat', channelId: activeChannelId || channel.id },
+        returnTo: {
+          panel: 'chat',
+          channelId: returnChannelId,
+          ...(restoreComposerFocus ? { restoreComposerFocus } : {}),
+        },
       });
     },
     [activeChannelId, selfPeerId, tasksCtx],
@@ -1256,7 +1292,30 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       <div
         key={channel.id}
         data-pinned={isPinned ? 'true' : 'false'}
-        onContextMenu={(event) => channelContextMenu.open(event, channel)}
+        onMouseDownCapture={(event) => {
+          if (event.button === 2 || (event.button === 0 && event.ctrlKey)) {
+            composerFocusBeforeContextMenuRef.current = {
+              snapshot: captureComposerFocusSnapshot(activeChannelId, {
+                allowRecentBlur: false,
+                requireContent: true,
+              }),
+              capturedAt: Date.now(),
+            };
+          }
+        }}
+        onContextMenu={(event) => {
+          const recentPointerCapture = composerFocusBeforeContextMenuRef.current;
+          if (!recentPointerCapture || Date.now() - recentPointerCapture.capturedAt > 1_500) {
+            composerFocusBeforeContextMenuRef.current = {
+              snapshot: captureComposerFocusSnapshot(activeChannelId, {
+                allowRecentBlur: false,
+                requireContent: true,
+              }),
+              capturedAt: Date.now(),
+            };
+          }
+          channelContextMenu.open(event, channel);
+        }}
         className="group/row relative"
       >
         <button
@@ -1609,7 +1668,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             onClick={() => setPickerOpen((prev) => !prev)}
             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
               pickerOpen
-                ? 'bg-primary/15 text-primary'
+                ? 'bg-primary/15 text-primary dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]'
                 : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
             }`}
           >
@@ -1638,7 +1697,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               onClick={() => setPickerOpen((prev) => !prev)}
               className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
                 pickerOpen
-                  ? 'bg-primary/15 text-primary'
+                  ? 'bg-primary/15 text-primary dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]'
                   : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
             >
@@ -1750,7 +1809,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-1">
                         <span className="truncate text-xs font-medium text-foreground">{title}</span>
-                        <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
+                        <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary dark:bg-[color-mix(in_srgb,var(--gba-brand)_20%,transparent)] dark:text-[var(--gba-blue)]">
                           {entry.matchCount} 条
                         </span>
                       </div>

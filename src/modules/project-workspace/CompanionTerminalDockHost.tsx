@@ -24,7 +24,7 @@ import {
   subscribeAgentsSnapshot,
 } from '@/shared/api';
 import { isLocalNode, isRemoteNode, normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
-import type { LLMProvider, Project, ProjectSession } from '@/shared/types';
+import type { LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import { ConfirmDialog, PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 
 export const FRIDAY_OPEN_COMPANION_TERMINAL_EVENT = 'friday:open-companion-terminal';
@@ -226,6 +226,40 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+function resolveShortCompanionNodeBadge(
+  nodeId: string,
+  nodes: readonly WorkbenchNodeInfo[],
+  selfPeerId?: string | null,
+): string {
+  const normalized = normalizePeerId(nodeId, selfPeerId);
+  const matched = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalized);
+  const platform = (matched?.platform ?? '').trim().toLowerCase();
+  if (platform === 'darwin' || platform.includes('mac')) return 'MAC';
+  if (platform === 'win32' || platform.startsWith('win')) return 'WIN';
+  if (platform === 'linux' || platform.includes('linux')) return 'LNX';
+
+  const hint = `${normalized} ${matched?.displayName ?? ''} ${matched?.name ?? ''}`.toLowerCase();
+  if (/\bwin\b|win32|windows|win-/.test(hint)) return 'WIN';
+  if (/\blinux\b|\blnx\b|小新|ubuntu|debian/.test(hint)) return 'LNX';
+  if (/\bmac\b|macbook|darwin/.test(hint) || isLocalNode(normalized, selfPeerId)) return 'MAC';
+  const ascii = (matched?.displayName || normalized).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return ascii.slice(0, 3) || 'REM';
+}
+
+function resolveFullCompanionNodeName(
+  nodeId: string,
+  nodes: readonly WorkbenchNodeInfo[],
+  selfPeerId?: string | null,
+): string {
+  const normalized = normalizePeerId(nodeId, selfPeerId);
+  const matched = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalized);
+  return (
+    matched?.displayName?.trim()
+    || matched?.name?.trim()
+    || (isLocalNode(normalized, selfPeerId) ? '本机' : normalized)
+  );
+}
+
 function readProjectNodeId(project: Project | null | undefined): string | undefined {
   const raw = project?.nodeId;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
@@ -330,10 +364,12 @@ function CompanionTerminalDockHost({
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [shellMenuOpen, setShellMenuOpen] = useState(false);
   const [pendingKillTab, setPendingKillTab] = useState<CompanionTerminalTab | null>(null);
+  const [isResizing, setIsResizing] = useState(false);
 
   const sectionRef = useRef<HTMLElement | null>(null);
   const tabsRef = useRef(tabs);
   const activeTabIdRef = useRef(activeTabId);
+  const mruTabOrderRef = useRef<string[]>([]);
   const openRef = useRef(open);
   const dockModeRef = useRef(dockMode);
   const liveAgentsRef = useRef<AgentIdentitySnapshot[]>([]);
@@ -380,6 +416,35 @@ function CompanionTerminalDockHost({
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[tabs.length - 1] ?? null,
     [activeTabId, tabs],
   );
+
+  const touchTabMru = useCallback((tabId: string | null) => {
+    if (!tabId) return;
+    mruTabOrderRef.current = [tabId, ...mruTabOrderRef.current.filter((id) => id !== tabId)];
+  }, []);
+
+  const activateTab = useCallback(
+    (tabId: string | null) => {
+      activeTabIdRef.current = tabId;
+      if (tabId) {
+        touchTabMru(tabId);
+      }
+      setActiveTabId(tabId);
+    },
+    [touchTabMru],
+  );
+
+  const duplicateLabelSet = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const tab of tabs) {
+      const key = tab.label.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [key, count] of counts.entries()) {
+      if (count > 1) dups.add(key);
+    }
+    return dups;
+  }, [tabs]);
 
   // Publish live terminal count for the left Activity Rail emerald badge.
   useEffect(() => {
@@ -460,11 +525,16 @@ function CompanionTerminalDockHost({
           open,
           dockMode,
           activeTabId: open ? (activeTab?.id ?? null) : null,
+          activeNodeId: open && activeTab ? normalizePeerId(activeTab.nodeId, selfPeerId) : null,
           activeAgentId: open && activeTab && !activeTab.isPlainShell ? (activeTab.agentId ?? null) : null,
+          activeSessionId:
+            open && activeTab && !activeTab.isPlainShell
+              ? (activeTab.boundSessionId ?? activeTab.session?.id ?? null)
+              : null,
         },
       }),
     );
-  }, [activeTab, dockMode, open]);
+  }, [activeTab, dockMode, open, selfPeerId]);
 
   // Dismiss `+ Shell` menu on outside click or Escape.
   useEffect(() => {
@@ -727,7 +797,7 @@ function CompanionTerminalDockHost({
             tabsRef.current = patchExisting(tabsRef.current);
             setTabs(patchExisting);
           }
-          setActiveTabId(existing.id);
+          activateTab(existing.id);
           if (detail.dockMode) onDockModeChange(detail.dockMode);
           onOpenChange(true);
           return;
@@ -855,13 +925,14 @@ function CompanionTerminalDockHost({
         }
         return [...prev.filter((tab) => !isStaleDuplicateForSameAgent(tab)), nextTab];
       });
-      setActiveTabId(id);
+      activateTab(id);
       if (detail.dockMode) {
         onDockModeChange(detail.dockMode);
       }
       onOpenChange(true);
     },
     [
+      activateTab,
       activeNodeId,
       agentAvatarIndex,
       nodes,
@@ -1083,6 +1154,9 @@ function CompanionTerminalDockHost({
             },
           };
           nextTabs.push(replacementTab);
+          mruTabOrderRef.current = mruTabOrderRef.current.map((id) =>
+            id === tab.id ? replacementId : id,
+          );
           if (nextActiveId === tab.id) {
             nextActiveId = replacementId;
           }
@@ -1094,21 +1168,22 @@ function CompanionTerminalDockHost({
       if (!mutated) return;
 
       tabsRef.current = nextTabs;
+      mruTabOrderRef.current = mruTabOrderRef.current.filter((id) =>
+        nextTabs.some((t) => t.id === id),
+      );
       setTabs(nextTabs);
       if (nextTabs.length === 0) {
-        activeTabIdRef.current = null;
-        setActiveTabId(null);
+        activateTab(null);
         onOpenChange(false);
       } else if (!nextActiveId || !nextTabs.some((t) => t.id === nextActiveId)) {
-        const fallbackId = nextTabs[nextTabs.length - 1].id;
-        activeTabIdRef.current = fallbackId;
-        setActiveTabId(fallbackId);
+        const mruFallback = mruTabOrderRef.current.find((id) => nextTabs.some((t) => t.id === id));
+        const fallbackId = mruFallback ?? nextTabs[nextTabs.length - 1].id;
+        activateTab(fallbackId);
       } else if (nextActiveId !== activeTabIdRef.current) {
-        activeTabIdRef.current = nextActiveId;
-        setActiveTabId(nextActiveId);
+        activateTab(nextActiveId);
       }
     },
-    [onOpenChange, recordConfirmedAgentTransition, selfPeerId],
+    [activateTab, onOpenChange, recordConfirmedAgentTransition, selfPeerId],
   );
 
   useEffect(() => {
@@ -1298,17 +1373,25 @@ function CompanionTerminalDockHost({
         kill?.();
       }
       killRegistryRef.current.delete(tabId);
+      const closedIndex = tabsRef.current.findIndex((t) => t.id === tabId);
       const next = tabsRef.current.filter((t) => t.id !== tabId);
       tabsRef.current = next;
+      mruTabOrderRef.current = mruTabOrderRef.current.filter(
+        (id) => id !== tabId && next.some((t) => t.id === id),
+      );
       setTabs(next);
       if (next.length === 0) {
         onOpenChange(false);
-        setActiveTabId(null);
-      } else if (activeTabId === tabId) {
-        setActiveTabId(next[next.length - 1].id);
+        activateTab(null);
+      } else if (activeTabIdRef.current === tabId) {
+        // UX-07: Prefer returning to the most recently used surviving tab; fall back to adjacent neighbor.
+        const mruCandidate = mruTabOrderRef.current.find((id) => next.some((t) => t.id === id));
+        const neighborIndex = closedIndex >= 0 ? Math.min(closedIndex, next.length - 1) : next.length - 1;
+        const fallbackId = mruCandidate ?? next[neighborIndex]?.id ?? next[next.length - 1].id;
+        activateTab(fallbackId);
       }
     },
-    [activeTabId, onOpenChange],
+    [activateTab, onOpenChange],
   );
 
   const handleCloseTabClick = useCallback(
@@ -1347,6 +1430,7 @@ function CompanionTerminalDockHost({
       startValue: dockMode === 'bottom' ? bottomHeightPct : rightWidthPx,
       containerHeight: parentRect?.height || window.innerHeight || 800,
     };
+    setIsResizing(true);
     document.body.style.userSelect = 'none';
   };
 
@@ -1366,6 +1450,7 @@ function CompanionTerminalDockHost({
   const handleResizeEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!resizeStateRef.current) return;
     resizeStateRef.current = null;
+    setIsResizing(false);
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -1378,7 +1463,7 @@ function CompanionTerminalDockHost({
       ? 'fixed inset-y-0 left-0 right-0 md:left-[44px] z-[9450] flex flex-col bg-[var(--surface-rail)]'
       : dockMode === 'right'
         ? 'friday-gba-drawer-right relative z-[9450] flex h-full shrink-0 flex-col border-l border-[var(--surface-hairline)] bg-[var(--surface-rail)]'
-        : 'friday-gba-drawer-bottom relative z-[9450] flex w-full shrink-0 flex-col border-t-2 border-[var(--gba-brand)] bg-[var(--surface-rail)]';
+        : 'friday-gba-drawer-bottom relative z-[9450] flex w-full shrink-0 flex-col border-t border-[var(--surface-hairline)] bg-[var(--surface-rail)]';
 
   const containerStyle = !open
     ? undefined
@@ -1398,22 +1483,40 @@ function CompanionTerminalDockHost({
       className={containerClassName}
       style={containerStyle}
     >
-      {/* Drag resize handle */}
+      {/* Drag resize handle: neutral hairline at rest, brand-blue highlight only on hover or drag */}
       {open && dockMode !== 'fullscreen' && (
         <div
           role="separator"
           aria-orientation={dockMode === 'bottom' ? 'horizontal' : 'vertical'}
           aria-label="调整终端尺寸"
+          data-testid="companion-resize-handle"
+          data-resizing={isResizing ? 'true' : 'false'}
           onPointerDown={handleResizeStart}
           onPointerMove={handleResizeMove}
           onPointerUp={handleResizeEnd}
           onPointerCancel={handleResizeEnd}
           className={
             dockMode === 'bottom'
-              ? 'absolute inset-x-0 -top-1 z-30 h-2 cursor-ns-resize hover:bg-[var(--gba-cta)]'
-              : 'absolute inset-y-0 -left-1 z-30 w-2 cursor-ew-resize hover:bg-[var(--gba-cta)]'
+              ? 'group/resize absolute inset-x-0 -top-1 z-30 flex h-2 cursor-ns-resize items-center'
+              : 'group/resize absolute inset-y-0 -left-1 z-30 flex w-2 cursor-ew-resize justify-center'
           }
-        />
+        >
+          <div
+            className={
+              dockMode === 'bottom'
+                ? `h-[2px] w-full transition-colors ${
+                    isResizing
+                      ? 'bg-[var(--gba-brand)]'
+                      : 'bg-transparent group-hover/resize:bg-[var(--gba-brand)]'
+                  }`
+                : `h-full w-[2px] transition-colors ${
+                    isResizing
+                      ? 'bg-[var(--gba-brand)]'
+                      : 'bg-transparent group-hover/resize:bg-[var(--gba-brand)]'
+                  }`
+            }
+          />
+        </div>
       )}
 
       {/* 32px GBA pixel header bar */}
@@ -1506,6 +1609,14 @@ function CompanionTerminalDockHost({
                 : null)
               ?? tab.avatarPokemonId;
             const liveAvatarSrc = liveAvatarId ? (getPokemonAvatarById(liveAvatarId)?.src ?? null) : null;
+            const isDuplicateLabel = duplicateLabelSet.has(tab.label.trim().toLowerCase());
+            const shortNodeBadge = isDuplicateLabel
+              ? resolveShortCompanionNodeBadge(tab.nodeId, nodes, selfPeerId)
+              : null;
+            const fullNodeName = resolveFullCompanionNodeName(tab.nodeId, nodes, selfPeerId);
+            const tabTooltip = isDuplicateLabel || onlineNodes.length > 1
+              ? `${tab.label} · ${fullNodeName}`
+              : tab.label;
             return (
               <div
                 key={tab.id}
@@ -1522,13 +1633,15 @@ function CompanionTerminalDockHost({
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setActiveTabId(tab.id);
+                    activateTab(tab.id);
                     if (tab.taskId) {
                       onTabFocus?.(tab.taskId, tab.nodeId);
                     }
                   }}
-                  className="flex h-full max-w-[168px] items-center gap-1.5 px-2 text-xs font-medium"
-                  title={tab.label}
+                  className={`flex h-full items-center gap-1.5 px-2 text-xs font-medium ${
+                    isDuplicateLabel ? 'max-w-[208px]' : 'max-w-[168px]'
+                  }`}
+                  title={tabTooltip}
                 >
                   {!tab.isPlainShell && liveAvatarSrc && (
                     <img
@@ -1538,6 +1651,14 @@ function CompanionTerminalDockHost({
                     />
                   )}
                   <span className="truncate">{tab.label}</span>
+                  {shortNodeBadge && (
+                    <span
+                      data-testid={`companion-tab-node-badge-${tab.id}`}
+                      className="font-pixel shrink-0 bg-[var(--surface-active)] px-1 py-0.5 text-[9px] font-medium uppercase leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+                    >
+                      {shortNodeBadge}
+                    </span>
+                  )}
                   {liveBusy && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                 </button>
                 <button

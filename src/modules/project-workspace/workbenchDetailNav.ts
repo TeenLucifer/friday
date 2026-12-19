@@ -16,11 +16,19 @@
 
 export const FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT = 'friday:open-workbench-detail';
 export const FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT = 'friday:workbench-detail-return';
+export const FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT = 'friday:chat-restore-composer-focus';
+
+export type WorkbenchDetailComposerFocusRestore = {
+  channelId: string;
+  anchor: number;
+  head: number;
+};
 
 export type WorkbenchDetailReturnTarget = {
   panel: 'chat' | 'pokedex-board' | 'quota-board' | (string & {});
   channelId?: string | null;
   msgUid?: string | null;
+  restoreComposerFocus?: WorkbenchDetailComposerFocusRestore | null;
 };
 
 export type WorkbenchDetailNavTarget = {
@@ -49,6 +57,22 @@ export function isWorkbenchHostMounted(): boolean {
   return mountedWorkbenchHostCount > 0;
 }
 
+function parseComposerFocusRestore(raw: unknown): WorkbenchDetailComposerFocusRestore | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const candidate = raw as Partial<WorkbenchDetailComposerFocusRestore>;
+  const channelId = typeof candidate.channelId === 'string' ? candidate.channelId.trim() : '';
+  const anchor = typeof candidate.anchor === 'number' && Number.isFinite(candidate.anchor) ? candidate.anchor : null;
+  const head = typeof candidate.head === 'number' && Number.isFinite(candidate.head) ? candidate.head : null;
+  if (!channelId || anchor === null || head === null || anchor < 0 || head < 0) {
+    return undefined;
+  }
+  return {
+    channelId,
+    anchor,
+    head,
+  };
+}
+
 /** Parses and validates raw `CustomEvent.detail` for `friday:open-workbench-detail`. */
 export function parseWorkbenchDetailNavEvent(raw: unknown): WorkbenchDetailNavTarget | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -58,6 +82,7 @@ export function parseWorkbenchDetailNavEvent(raw: unknown): WorkbenchDetailNavTa
   }
   const trimmedId = candidate.id.trim();
   if (!trimmedId) return null;
+  const parsedRestoreFocus = parseComposerFocusRestore(candidate.returnTo?.restoreComposerFocus);
   return {
     kind: candidate.kind,
     id: trimmedId,
@@ -68,6 +93,7 @@ export function parseWorkbenchDetailNavEvent(raw: unknown): WorkbenchDetailNavTa
             panel: candidate.returnTo.panel,
             channelId: candidate.returnTo.channelId ?? null,
             msgUid: candidate.returnTo.msgUid ?? null,
+            ...(parsedRestoreFocus ? { restoreComposerFocus: parsedRestoreFocus } : {}),
           }
         : null,
     __replayed: Boolean(candidate.__replayed),

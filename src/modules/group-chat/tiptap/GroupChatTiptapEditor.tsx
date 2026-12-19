@@ -58,7 +58,32 @@ export type GroupChatComposerEditorHandle = {
   getEditor: () => Editor | null;
 };
 
+export const FRIDAY_CHAT_RESTORE_COMPOSER_FOCUS_EVENT = 'friday:chat-restore-composer-focus';
+
+export type ComposerFocusSnapshot = {
+  editorEl: HTMLElement;
+  channelId: string;
+  anchor: number;
+  head: number;
+  hasContent?: boolean;
+};
+
+export type CaptureComposerFocusOptions = {
+  /** Allow falling back to a recent (<= 600ms) blur snapshot caused by trigger `mousedown`. Default `true`. */
+  allowRecentBlur?: boolean;
+  /** Require non-empty composer content (text or mention pills). Default `false`. */
+  requireContent?: boolean;
+};
+
+type BlurredComposerSnapshot = ComposerFocusSnapshot & {
+  hasContent: boolean;
+  blurredAt: number;
+};
+
+const COMPOSER_BLUR_HANDOFF_WINDOW_MS = 600;
 const tiptapEditorsByDom = new WeakMap<HTMLElement, Editor>();
+const tiptapChannelIdByDom = new WeakMap<HTMLElement, string>();
+let lastBlurredComposerSnapshot: BlurredComposerSnapshot | null = null;
 
 /** Looks up the active Tiptap `Editor` mounted on a given ProseMirror root element (used by tests/tools). */
 export function getTiptapEditorForElement(element: Element | null | undefined): Editor | null {
@@ -71,6 +96,155 @@ export function getTiptapEditorForElement(element: Element | null | undefined): 
     if (found && !found.isDestroyed) return found;
   }
   return null;
+}
+
+function readLiveSelectionPositions(
+  editor: Editor,
+  editorEl: HTMLElement,
+): { anchor: number; head: number } {
+  const view = editor.view;
+  const doc = editor.state.doc;
+  const maxPos = doc.content.size;
+  const domSel = editorEl.ownerDocument.defaultView?.getSelection();
+  if (
+    view
+    && !view.isDestroyed
+    && domSel
+    && domSel.rangeCount > 0
+    && domSel.anchorNode
+    && domSel.focusNode
+    && editorEl.contains(domSel.anchorNode)
+    && editorEl.contains(domSel.focusNode)
+  ) {
+    try {
+      const domAnchor = view.posAtDOM(domSel.anchorNode, domSel.anchorOffset);
+      const domHead = view.posAtDOM(domSel.focusNode, domSel.focusOffset);
+      if (Number.isFinite(domAnchor) && Number.isFinite(domHead)) {
+        return {
+          anchor: Math.max(0, Math.min(domAnchor, maxPos)),
+          head: Math.max(0, Math.min(domHead, maxPos)),
+        };
+      }
+    } catch {
+      // Fall back to ProseMirror state selection when DOM node is mid-transition.
+    }
+  }
+  return {
+    anchor: Math.max(0, Math.min(editor.state.selection.anchor, maxPos)),
+    head: Math.max(0, Math.min(editor.state.selection.head, maxPos)),
+  };
+}
+
+/**
+ * Captures the currently focused chat composer element and its exact ProseMirror/DOM caret position
+ * right before opening a transient overlay (such as `ChatAgentQuickCard`).
+ * Falls back to a very recent `blur` snapshot (<= 600ms) when a trigger's `mousedown` blurred the
+ * composer right before `click` fired.
+ */
+export function captureComposerFocusSnapshot(
+  expectedChannelId?: string | null,
+  options?: CaptureComposerFocusOptions,
+): ComposerFocusSnapshot | null {
+  if (typeof document === 'undefined') return null;
+  const allowRecentBlur = options?.allowRecentBlur ?? true;
+  const requireContent = options?.requireContent ?? false;
+  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const activeEditorEl =
+    activeEl?.closest<HTMLElement>('[data-testid="group-chat-tiptap-editor"], .friday-tiptap-editor')
+    ?? null;
+  if (activeEditorEl && activeEditorEl.isConnected) {
+    const editor = getTiptapEditorForElement(activeEditorEl);
+    if (editor && !editor.isDestroyed && editor.isEditable) {
+      const editorChannelId = tiptapChannelIdByDom.get(activeEditorEl) ?? expectedChannelId ?? '';
+      if (!expectedChannelId || !editorChannelId || editorChannelId === expectedChannelId) {
+        const hasContent = serializeComposerDoc(editor.getJSON()).hasContent;
+        if (requireContent && !hasContent) {
+          return null;
+        }
+        const { anchor, head } = readLiveSelectionPositions(editor, activeEditorEl);
+        return {
+          editorEl: activeEditorEl,
+          channelId: editorChannelId,
+          anchor,
+          head,
+          hasContent,
+        };
+      }
+    }
+  }
+
+  if (
+    allowRecentBlur
+    && lastBlurredComposerSnapshot
+    && lastBlurredComposerSnapshot.editorEl.isConnected
+    && Date.now() - lastBlurredComposerSnapshot.blurredAt <= COMPOSER_BLUR_HANDOFF_WINDOW_MS
+    && (!expectedChannelId
+      || !lastBlurredComposerSnapshot.channelId
+      || lastBlurredComposerSnapshot.channelId === expectedChannelId)
+  ) {
+    const editor = getTiptapEditorForElement(lastBlurredComposerSnapshot.editorEl);
+    if (editor && !editor.isDestroyed && editor.isEditable) {
+      const hasContent =
+        lastBlurredComposerSnapshot.hasContent && serializeComposerDoc(editor.getJSON()).hasContent;
+      if (requireContent && !hasContent) {
+        return null;
+      }
+      return {
+        editorEl: lastBlurredComposerSnapshot.editorEl,
+        channelId: lastBlurredComposerSnapshot.channelId,
+        anchor: lastBlurredComposerSnapshot.anchor,
+        head: lastBlurredComposerSnapshot.head,
+        hasContent,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Restores focus AND exact ProseMirror + browser DOM selection back into the chat composer without
+ * scrolling, so typing immediately after dismissing a transient popover inserts at the original caret.
+ */
+export function restoreComposerFocusSnapshot(
+  snapshot: ComposerFocusSnapshot | null | undefined,
+): boolean {
+  if (!snapshot || !snapshot.editorEl.isConnected) return false;
+  const editor = getTiptapEditorForElement(snapshot.editorEl);
+  if (!editor || editor.isDestroyed || !editor.isEditable || !editor.view) {
+    snapshot.editorEl.focus({ preventScroll: true });
+    return true;
+  }
+  const currentChannelId = tiptapChannelIdByDom.get(snapshot.editorEl);
+  if (snapshot.channelId && currentChannelId && currentChannelId !== snapshot.channelId) {
+    return false;
+  }
+
+  const view = editor.view;
+  const doc = view.state.doc;
+  const prevScrollTop = view.dom.scrollTop;
+  const maxPos = doc.content.size;
+  const anchor = Math.max(0, Math.min(snapshot.anchor, maxPos));
+  const head = Math.max(0, Math.min(snapshot.head, maxPos));
+
+  try {
+    const nextSelection = TextSelection.create(doc, anchor, head);
+    if (!view.state.selection.eq(nextSelection)) {
+      view.dispatch(view.state.tr.setSelection(nextSelection).setMeta('addToHistory', false));
+    }
+  } catch {
+    const fallbackSel = Selection.near(doc.resolve(head));
+    if (!view.state.selection.eq(fallbackSel)) {
+      view.dispatch(view.state.tr.setSelection(fallbackSel).setMeta('addToHistory', false));
+    }
+  }
+
+  view.dom.focus({ preventScroll: true });
+  syncDomSelectionIfOutOfSync(view, { allowNonEmpty: true });
+  if (view.dom.scrollTop !== prevScrollTop) {
+    view.dom.scrollTop = prevScrollTop;
+  }
+  return true;
 }
 
 type GroupChatTiptapEditorProps = {
@@ -403,7 +577,20 @@ export const GroupChatTiptapEditor = forwardRef<
           const wasComposing = isComposingRef.current || view.composing;
           isComposingRef.current = false;
           if (!wasComposing) {
-            captureChannelSelection(currentChannelIdRef.current, editorInstanceRef.current);
+            const currentEditor = editorInstanceRef.current;
+            captureChannelSelection(currentChannelIdRef.current, currentEditor);
+            if (currentEditor && !currentEditor.isDestroyed && currentEditor.isEditable && view.dom) {
+              const { anchor, head } = readLiveSelectionPositions(currentEditor, view.dom);
+              const hasContent = serializeComposerDoc(currentEditor.getJSON()).hasContent;
+              lastBlurredComposerSnapshot = {
+                editorEl: view.dom,
+                channelId: currentChannelIdRef.current,
+                anchor,
+                head,
+                hasContent,
+                blurredAt: Date.now(),
+              };
+            }
           }
           return false;
         },
@@ -568,10 +755,15 @@ export const GroupChatTiptapEditor = forwardRef<
     const dom = editor.view?.dom;
     if (!dom) return undefined;
     tiptapEditorsByDom.set(dom, editor);
+    tiptapChannelIdByDom.set(dom, channelId);
     return () => {
       tiptapEditorsByDom.delete(dom);
+      tiptapChannelIdByDom.delete(dom);
+      if (lastBlurredComposerSnapshot?.editorEl === dom) {
+        lastBlurredComposerSnapshot = null;
+      }
     };
-  }, [editor]);
+  }, [channelId, editor]);
 
   // Sync disabled/read-only state onto ProseMirror editable flag and aria-disabled attribute.
   useEffect(() => {
@@ -609,6 +801,12 @@ export const GroupChatTiptapEditor = forwardRef<
     captureChannelSelection(currentChannelIdRef.current, editor);
     lastSyncKeyRef.current = nextSyncKey;
     currentChannelIdRef.current = channelId;
+    if (editor.view?.dom) {
+      tiptapChannelIdByDom.set(editor.view.dom, channelId);
+      if (lastBlurredComposerSnapshot?.editorEl === editor.view.dom) {
+        lastBlurredComposerSnapshot = null;
+      }
+    }
 
     suggestionBridgeRef.current.close();
     const targetDoc = resolveDraftDoc(draft);
@@ -700,6 +898,9 @@ export const GroupChatTiptapEditor = forwardRef<
       clear: () => {
         if (!editor || editor.isDestroyed) return;
         clearComposerDraftSelection(currentChannelIdRef.current);
+        if (editor.view?.dom && lastBlurredComposerSnapshot?.editorEl === editor.view.dom) {
+          lastBlurredComposerSnapshot = null;
+        }
         suggestionBridgeRef.current.close();
         suppressUpdateRef.current = true;
         try {

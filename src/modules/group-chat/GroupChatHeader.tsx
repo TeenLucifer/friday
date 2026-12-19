@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronRight,
   MoreHorizontal,
   Play,
   WifiOff,
@@ -75,6 +76,7 @@ export type GroupChatHeaderProps = {
   isDmPersonalDirActive?: boolean;
   onToggleMobileChannels?: () => void;
   onOpenProjectAvatarPicker: () => void;
+  onOpenDmAgentQuickCard?: () => void;
   onRefreshMembersAndChannels: () => void;
   onToggleRepoDrawer?: (target: { name: string; path: string; nodeId?: string }) => void;
   onOpenTaskFile?: (filePath: string, nodeId: string) => void;
@@ -92,7 +94,7 @@ const ICON_BTN_BASE =
 const ICON_BTN_IDLE =
   'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground';
 const ICON_BTN_ACTIVE =
-  'bg-[var(--gba-cta)] text-primary';
+  'bg-[var(--gba-cta)] text-primary dark:text-[var(--gba-blue)]';
 
 /** Ultra-minimal modern IM top channel bar: avatar/title + concise subtitle on the left, single `⋯` toggle for the unified right sidebar on the right. */
 export function GroupChatHeader({
@@ -113,6 +115,7 @@ export function GroupChatHeader({
   connectionStatus,
   primaryDmTarget,
   onOpenProjectAvatarPicker,
+  onOpenDmAgentQuickCard,
   onRefreshMembersAndChannels,
   onToggleMembersSidebar,
   onResumeAutoWakeup,
@@ -120,6 +123,7 @@ export function GroupChatHeader({
   const dmPeer = !isGroupChannel ? (channelDisplay.focusAgent ?? channelDisplay.primaryAgent) : null;
   const dmPeerNodeId = dmPeer ? normalizePeerId(dmPeer.nodeId) : null;
   const dmPeerIsOwner = Boolean(dmPeer && (dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID));
+  const canOpenDmQuickCard = Boolean(!isGroupChannel && dmPeer && onOpenDmAgentQuickCard);
   const isAvatarEditLocked = isProjectGroup && (isOwnerOffline || isArchivedProjectGroup);
   const [isResumingAutoWake, setIsResumingAutoWake] = useState(false);
   const [resumeAutoWakeError, setResumeAutoWakeError] = useState<string | null>(null);
@@ -186,6 +190,24 @@ export function GroupChatHeader({
                 dimmed={isArchivedProjectGroup || isOwnerOffline}
               />
             </button>
+          ) : canOpenDmQuickCard ? (
+            <button
+              type="button"
+              data-testid="chat-header-dm-avatar-trigger"
+              title="查看成员信息"
+              aria-label={`查看 ${channelDisplay.title} 成员信息`}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={onOpenDmAgentQuickCard}
+              className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-lg p-0.5 transition-transform hover:scale-105 hover:bg-[var(--surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            >
+              <GroupChannelAvatar
+                channel={activeChannel}
+                members={members}
+                agentAvatarIndex={agentAvatarIndex}
+                busyChannelByMember={busyChannelByMember}
+                size="sm"
+              />
+            </button>
           ) : (
             <GroupChannelAvatar
               channel={activeChannel}
@@ -199,53 +221,86 @@ export function GroupChatHeader({
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               {primaryDmTarget?.sessionId && primaryDmTarget.sessionLabel ? (
-                <h2
-                  data-testid="chat-active-channel-title"
-                  className="flex min-w-0 items-center text-[15px] font-semibold leading-tight tracking-tight text-foreground"
-                >
-                  {primaryDmTarget.isOwner
-                    && !primaryDmTarget.hasAuthoritativeName
-                    && primaryDmTarget.sessionLabel.trim() !== primaryDmTarget.taskTitle.trim()
-                    && !/^星期五(?:\s*[·-]|$)/.test(primaryDmTarget.sessionLabel.trim()) && (
-                    <span className="max-w-[140px] shrink-0 truncate">
-                      {primaryDmTarget.taskTitle}
-                      {' · '}
-                    </span>
-                  )}
-                  {isOwnerOffline ? (
-                    <span
-                      data-testid="chat-header-session-rename-readonly"
-                      title="所属节点当前离线，暂不支持重命名会话"
-                      className="truncate px-0.5 py-0 text-[15px] font-semibold text-foreground/85"
-                    >
-                      {primaryDmTarget.isOwner
-                        && !primaryDmTarget.hasAuthoritativeName
-                        && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
-                        ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
-                        : primaryDmTarget.sessionLabel}
-                    </span>
-                  ) : (
-                    <SessionInlineRenameControl
-                      taskId={primaryDmTarget.taskId}
-                      nodeId={primaryDmTarget.nodeId}
-                      sessionId={primaryDmTarget.sessionId}
-                      provider={primaryDmTarget.provider}
-                      currentLabel={
-                        primaryDmTarget.isOwner
-                        && !primaryDmTarget.hasAuthoritativeName
-                        && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                <>
+                  <h2
+                    data-testid="chat-active-channel-title"
+                    className="flex min-w-0 items-center text-[15px] font-semibold leading-tight tracking-tight text-foreground"
+                  >
+                    {primaryDmTarget.isOwner
+                      && !primaryDmTarget.hasAuthoritativeName
+                      && primaryDmTarget.sessionLabel.trim() !== primaryDmTarget.taskTitle.trim()
+                      && !/^星期五(?:\s*[·-]|$)/.test(primaryDmTarget.sessionLabel.trim()) && (
+                      <span className="max-w-[140px] shrink-0 truncate">
+                        {primaryDmTarget.taskTitle}
+                        {' · '}
+                      </span>
+                    )}
+                    {isOwnerOffline ? (
+                      <span
+                        data-testid="chat-header-session-rename-readonly"
+                        title="所属节点当前离线，暂不支持重命名会话"
+                        className="truncate px-0.5 py-0 text-[15px] font-semibold text-foreground/85"
+                      >
+                        {primaryDmTarget.isOwner
+                          && !primaryDmTarget.hasAuthoritativeName
+                          && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
                           ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
-                          : primaryDmTarget.sessionLabel
-                      }
-                      hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
-                      fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
-                      testIdPrefix="chat-header-session-rename"
-                      triggerClassName="px-0.5 py-0 text-[15px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
-                      inputClassName="h-6 w-36 max-w-[180px] text-xs font-normal"
-                      onRenamed={onRefreshMembersAndChannels}
-                    />
+                          : primaryDmTarget.sessionLabel}
+                      </span>
+                    ) : (
+                      <SessionInlineRenameControl
+                        taskId={primaryDmTarget.taskId}
+                        nodeId={primaryDmTarget.nodeId}
+                        sessionId={primaryDmTarget.sessionId}
+                        provider={primaryDmTarget.provider}
+                        currentLabel={
+                          primaryDmTarget.isOwner
+                          && !primaryDmTarget.hasAuthoritativeName
+                          && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                            ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
+                            : primaryDmTarget.sessionLabel
+                        }
+                        hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
+                        fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
+                        testIdPrefix="chat-header-session-rename"
+                        triggerClassName="px-0.5 py-0 text-[15px] font-semibold text-foreground hover:bg-[var(--surface-hover)]"
+                        inputClassName="h-6 w-36 max-w-[180px] text-xs font-normal"
+                        onRenamed={onRefreshMembersAndChannels}
+                      />
+                    )}
+                  </h2>
+                  {canOpenDmQuickCard && (
+                    <button
+                      type="button"
+                      data-testid="chat-header-dm-agent-trigger"
+                      aria-label={`查看 ${channelDisplay.title} 成员信息`}
+                      title="查看成员信息"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={onOpenDmAgentQuickCard}
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
                   )}
-                </h2>
+                </>
+              ) : canOpenDmQuickCard ? (
+                <button
+                  type="button"
+                  data-testid="chat-header-dm-agent-trigger"
+                  aria-label={`查看 ${channelDisplay.title} 成员信息`}
+                  title="查看成员信息"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={onOpenDmAgentQuickCard}
+                  className="inline-flex min-w-0 items-center gap-1 rounded px-0.5 text-left transition-colors hover:bg-[var(--surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                >
+                  <h2
+                    data-testid="chat-active-channel-title"
+                    className="truncate text-[15px] font-semibold leading-tight tracking-tight text-foreground"
+                  >
+                    {channelDisplay.title}
+                  </h2>
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/75" />
+                </button>
               ) : (
                 <h2
                   data-testid="chat-active-channel-title"

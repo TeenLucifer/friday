@@ -1412,3 +1412,16 @@ test('pending banner omits auto-reopen hint and does not poll when idle session 
     vi.useRealTimers();
   }
 });
+
+test('v3.5.20 Track 3: QuotaBoardPanel aligns max-w-[1240px] without node switcher and QuotaProviderCard 官方 badge uses dark-safe contrast', async () => {
+  items = [snapshot('codex', local, 'A', 1)];
+  await ready();
+  const main = screen.getByTestId('quota-board-panel').querySelector('main');
+  expect(main?.className).toContain('max-w-[1240px]');
+  expect(screen.queryByTestId('quota-board-node-switcher')).toBeNull();
+  const codexCard = screen.getByTestId(`quota-provider-section-codex-${local}`);
+  const officialBadges = within(codexCard).getAllByText('官方');
+  expect(officialBadges.length).toBeGreaterThan(0);
+  expect(officialBadges[0]?.className).toContain('dark:text-[var(--gba-blue)]');
+  expect(officialBadges[0]?.className).toContain('color-mix(in_srgb,var(--gba-blue)_15%,transparent)');
+});

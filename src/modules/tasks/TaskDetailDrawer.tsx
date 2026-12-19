@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, Ellipsis, FileText, Pencil, Trash2 } from 'lucide-react';
 
 import {
@@ -65,6 +65,13 @@ import {
   type FridaySelectOption,
 } from '@/shared/ui';
 
+export type ProjectProgressViewState = {
+  onlyIncomplete: boolean;
+  newSubtaskTitle: string;
+  newSubtaskAssignee: string;
+  scrollTop: number;
+};
+
 type TaskDetailDrawerProps = {
   task: ExtendedWorkbenchTask;
   parentTask?: ExtendedWorkbenchTask | null;
@@ -78,6 +85,18 @@ type TaskDetailDrawerProps = {
   workspaceActions: TaskWorkspaceActions;
   onClose: () => void;
   onSelectTask: (taskId: string) => void;
+  /** Initial tab when opening (e.g. `'progress'` when returning from a subtask or jumping from search). */
+  initialTab?: 'overview' | 'progress' | 'artifacts' | 'members';
+  /** Restored progress tab state (filter, draft new-subtask fields, scrollTop) for parent project return. */
+  savedProgressState?: ProjectProgressViewState | null;
+  onProgressStateChange?: (state: ProjectProgressViewState) => void;
+  /** Target subtask ID to scroll into view, focus, and briefly highlight on `'progress'` tab. */
+  focusedSubtaskId?: string | null;
+  onFocusedSubtaskHandled?: () => void;
+  /** Returns from a subtask detail directly to its parent project's `'progress'` tab (UX-01/UX-02/NAV-02). */
+  onReturnToParent?: () => void;
+  /** Custom top-left back button label for top-level projects opened from an external source (e.g. `'返回群聊'`). */
+  backLabel?: string;
   onOpenRepoByName: (repoName: string) => void;
   onOpenDirectory: (target: TaskDirectoryTarget) => void;
   onUpdateTask: (
@@ -133,6 +152,13 @@ export default function TaskDetailDrawer({
   workspaceActions,
   onClose,
   onSelectTask,
+  initialTab = 'overview',
+  savedProgressState = null,
+  onProgressStateChange,
+  focusedSubtaskId = null,
+  onFocusedSubtaskHandled,
+  onReturnToParent,
+  backLabel,
   onOpenRepoByName,
   onOpenDirectory,
   onUpdateTask,
@@ -158,12 +184,15 @@ export default function TaskDetailDrawer({
   const taskNodeId = normalizePeerId(activeNodeId, selfPeerId);
   const isNodeOffline = checkNodeOffline(taskNodeId);
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'progress' | 'artifacts' | 'members'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'progress' | 'artifacts' | 'members'>(
+    () => (isTopLevelProject ? initialTab : 'overview'),
+  );
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [savingTitle, setSavingTitle] = useState(false);
 
   const [editingDescription, setEditingDescription] = useState(false);
   const [descriptionDraft, setDescriptionDraft] = useState(task.description ?? '');
+  const [descriptionDiscardConfirm, setDescriptionDiscardConfirm] = useState(false);
   const [savingDescription, setSavingDescription] = useState(false);
 
   const [editingRepos, setEditingRepos] = useState(false);
@@ -181,9 +210,18 @@ export default function TaskDetailDrawer({
   const [memberActionBusy, setMemberActionBusy] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const progressScrollTopRef = useRef<number>(savedProgressState?.scrollTop ?? 0);
 
-  const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
-  const [newSubtaskAssignee, setNewSubtaskAssignee] = useState('');
+  const [onlyIncompleteSubtasks, setOnlyIncompleteSubtasks] = useState<boolean>(
+    () => Boolean(savedProgressState?.onlyIncomplete),
+  );
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState(
+    () => savedProgressState?.newSubtaskTitle ?? '',
+  );
+  const [newSubtaskAssignee, setNewSubtaskAssignee] = useState(
+    () => savedProgressState?.newSubtaskAssignee ?? '',
+  );
   const [addingSubtask, setAddingSubtask] = useState(false);
 
   const [closePanelOpen, setClosePanelOpen] = useState(false);
@@ -208,11 +246,52 @@ export default function TaskDetailDrawer({
     });
   }, []);
 
-  // Close drawer on Escape key (yield to open FridaySelect menus, overflow menu, or nested avatar picker modal).
+  // Sync external initialTab requests (e.g. search-matched subtask click while project drawer is open).
+  useEffect(() => {
+    if (isTopLevelProject && initialTab && initialTab !== 'overview') {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, isTopLevelProject]);
+
+  // Keep parent KanbanBoard synced with this project's progress filter, unsubmitted draft, and scrollTop.
+  useEffect(() => {
+    if (!isTopLevelProject || !onProgressStateChange) return;
+    onProgressStateChange({
+      onlyIncomplete: onlyIncompleteSubtasks,
+      newSubtaskTitle,
+      newSubtaskAssignee,
+      scrollTop: progressScrollTopRef.current,
+    });
+  }, [isTopLevelProject, newSubtaskAssignee, newSubtaskTitle, onProgressStateChange, onlyIncompleteSubtasks]);
+
+  // Restore saved progress tab scroll position when returning to the parent project's progress tab.
+  useLayoutEffect(() => {
+    if (!isTopLevelProject || activeTab !== 'progress' || hidden) return;
+    const scrollEl = bodyScrollRef.current;
+    if (scrollEl && progressScrollTopRef.current > 0) {
+      scrollEl.scrollTop = progressScrollTopRef.current;
+    }
+  }, [activeTab, hidden, isTopLevelProject]);
+
+  const handleBackAction = useCallback(() => {
+    if (!isTopLevelProject) {
+      if (onReturnToParent) {
+        onReturnToParent();
+        return;
+      }
+      if (parentTask) {
+        onSelectTask(parentTask.id);
+        return;
+      }
+    }
+    onClose();
+  }, [isTopLevelProject, onClose, onReturnToParent, onSelectTask, parentTask]);
+
+  // Close drawer on Escape key (respect IME composition, FridaySelect menus, overflow menu, description edit draft guard, and subtask return stack).
   useEffect(() => {
     if (hidden) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (document.querySelector('[data-escape-layer="friday-select"]')) return;
       if (moreMenuOpen) {
         event.preventDefault();
@@ -220,13 +299,36 @@ export default function TaskDetailDrawer({
         setMoreMenuOpen(false);
         return;
       }
-      if (!avatarPickerOpen) {
-        onClose();
+      if (avatarPickerOpen) return;
+      if (editingDescription) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (descriptionDiscardConfirm) {
+          setDescriptionDiscardConfirm(false);
+          return;
+        }
+        const hasUnsavedChanges = descriptionDraft !== (task.description ?? '');
+        if (hasUnsavedChanges) {
+          setDescriptionDiscardConfirm(true);
+        } else {
+          setEditingDescription(false);
+        }
+        return;
       }
+      handleBackAction();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [avatarPickerOpen, hidden, moreMenuOpen, onClose]);
+  }, [
+    avatarPickerOpen,
+    descriptionDiscardConfirm,
+    descriptionDraft,
+    editingDescription,
+    handleBackAction,
+    hidden,
+    moreMenuOpen,
+    task.description,
+  ]);
 
   // Close overflow menu on outside pointer click.
   useEffect(() => {
@@ -579,6 +681,7 @@ export default function TaskDetailDrawer({
     setActionError('');
     try {
       await onUpdateTask(task.id, { description: descriptionDraft });
+      setDescriptionDiscardConfirm(false);
       setEditingDescription(false);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '描述保存失败');
@@ -880,7 +983,7 @@ export default function TaskDetailDrawer({
 
   const statusPillClass =
     effectiveDrawerStatus === 'in_progress'
-      ? 'bg-primary/15 text-primary'
+      ? 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary dark:text-[var(--gba-blue)]'
       : effectiveDrawerStatus === 'in_review'
         ? 'bg-[var(--gba-warm)] text-[var(--gba-gold-text)]'
         : effectiveDrawerStatus === 'done'
@@ -965,6 +1068,7 @@ export default function TaskDetailDrawer({
     const assignedAgent = assigneeKey ? agentByCompositeKey.get(assigneeKey) : undefined;
     if (assignedAgent?.sessionId) {
       return {
+        kind: 'open' as const,
         session: {
           provider: (assignedAgent.provider || 'agy') as LLMProvider,
           id: assignedAgent.sessionId,
@@ -975,8 +1079,16 @@ export default function TaskDetailDrawer({
     }
     if (task.sessions[0]) {
       return {
+        kind: 'open' as const,
         session: task.sessions[0],
         nodeId: taskNodeId,
+      };
+    }
+    if (assignedAgent) {
+      return {
+        kind: 'launch' as const,
+        agent: assignedAgent,
+        nodeId: assignedAgent.nodeId || taskNodeId,
       };
     }
     return null;
@@ -1036,11 +1148,11 @@ export default function TaskDetailDrawer({
               type="button"
               data-testid="task-detail-back-btn"
               aria-label="返回"
-              onClick={onClose}
+              onClick={handleBackAction}
               className="inline-flex shrink-0 items-center gap-1.5 text-[14px] font-medium text-primary transition-opacity hover:opacity-80"
             >
               <ArrowLeft className="h-4 w-4 shrink-0" />
-              <span>{isTopLevelProject ? '工作台' : '项目进度'}</span>
+              <span>{isTopLevelProject ? (backLabel || '工作台') : '项目进度'}</span>
             </button>
 
             <span aria-hidden="true" className="text-muted-foreground/50">/</span>
@@ -1049,7 +1161,8 @@ export default function TaskDetailDrawer({
               <div className="flex shrink-0 items-center gap-1.5 text-[14px] text-muted-foreground">
                 <button
                   type="button"
-                  onClick={() => onSelectTask(parentTask.id)}
+                  data-testid="task-detail-parent-breadcrumb"
+                  onClick={() => (onReturnToParent ? onReturnToParent() : onSelectTask(parentTask.id))}
                   className="max-w-[180px] truncate rounded-sm px-1 py-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
                   {parentTask.title}
@@ -1107,17 +1220,30 @@ export default function TaskDetailDrawer({
                 data-testid="drawer-subtask-companion-terminal"
                 disabled={isNodeOffline}
                 onClick={() => {
-                  workspaceActions.openTaskSession(
-                    subtaskTerminalTarget.session,
-                    task.repos[0] ?? parentTask?.repos[0],
-                    task.id,
-                    subtaskTerminalTarget.nodeId,
-                  );
+                  const preferredRepo = task.repos[0] ?? parentTask?.repos[0];
+                  if (subtaskTerminalTarget.kind === 'open') {
+                    workspaceActions.openTaskSession(
+                      subtaskTerminalTarget.session,
+                      preferredRepo,
+                      task.id,
+                      subtaskTerminalTarget.nodeId,
+                    );
+                  } else {
+                    workspaceActions.launchTaskTerminal({
+                      taskId: task.id,
+                      ...(preferredRepo ? { repoName: preferredRepo } : {}),
+                      provider: (subtaskTerminalTarget.agent.provider || 'agy') as LLMProvider,
+                      nodeId: subtaskTerminalTarget.nodeId,
+                      agentId: subtaskTerminalTarget.agent.id,
+                      cwd: subtaskTerminalTarget.agent.workspaceDir,
+                      label: subtaskTerminalTarget.agent.name,
+                    });
+                  }
                 }}
                 className="friday-gba-btn-secondary inline-flex h-9 items-center gap-1.5 px-3.5 text-[14px] font-medium disabled:opacity-45"
               >
                 <PixelTerminalIcon className="h-3.5 w-3.5" />
-                <span>伴随终端</span>
+                <span>查看终端</span>
               </button>
             )}
 
@@ -1178,7 +1304,22 @@ export default function TaskDetailDrawer({
         )}
 
         {/* Full-Page 2-Column GBA Summary Body: 1240px centered, 320px left card + 62px gap + 858px right column */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-9">
+        <div
+          ref={bodyScrollRef}
+          onScroll={(event) => {
+            if (isTopLevelProject && effectiveActiveTab === 'progress') {
+              const nextTop = event.currentTarget.scrollTop;
+              progressScrollTopRef.current = nextTop;
+              onProgressStateChange?.({
+                onlyIncomplete: onlyIncompleteSubtasks,
+                newSubtaskTitle,
+                newSubtaskAssignee,
+                scrollTop: nextTop,
+              });
+            }
+          }}
+          className="min-h-0 flex-1 overflow-y-auto px-6 py-9"
+        >
           <div className="mx-auto grid w-full max-w-[1240px] grid-cols-1 gap-[62px] lg:grid-cols-[320px_minmax(0,1fr)]">
             {/* Left Fixed Identity Card (320px, 26px padding) */}
             <aside className="friday-gba-card flex flex-col self-start p-[26px]">
@@ -1425,7 +1566,8 @@ export default function TaskDetailDrawer({
                         <span className="shrink-0 text-muted-foreground">所属项目</span>
                         <button
                           type="button"
-                          onClick={() => onSelectTask(parentTask.id)}
+                          data-testid="task-detail-parent-link"
+                          onClick={() => (onReturnToParent ? onReturnToParent() : onSelectTask(parentTask.id))}
                           className="inline-flex min-w-0 items-center gap-1 text-[13px] font-medium text-foreground transition-colors hover:text-primary"
                         >
                           <span className="truncate">{parentTask.title}</span>
@@ -1566,14 +1708,49 @@ export default function TaskDetailDrawer({
                             rows={6}
                             autoFocus
                             value={descriptionDraft}
-                            onChange={(event) => setDescriptionDraft(event.target.value)}
+                            onChange={(event) => {
+                              setDescriptionDraft(event.target.value);
+                              if (descriptionDiscardConfirm) setDescriptionDiscardConfirm(false);
+                            }}
                             placeholder="添加描述…"
                             className="friday-gba-input w-full px-3.5 py-2.5 text-[15px] leading-[1.8]"
                           />
+                          {descriptionDiscardConfirm && (
+                            <div
+                              data-testid="drawer-description-discard-confirm"
+                              role="alert"
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-[var(--gba-warm)] px-3 py-2 text-[12px] text-[var(--gba-gold-text)]"
+                            >
+                              <span>有未保存的说明修改，确认放弃吗？</span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid="drawer-description-keep-editing"
+                                  onClick={() => setDescriptionDiscardConfirm(false)}
+                                  className="friday-gba-btn-secondary h-7 px-2.5 text-[12px]"
+                                >
+                                  继续编辑
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="drawer-description-confirm-discard"
+                                  onClick={() => {
+                                    setDescriptionDiscardConfirm(false);
+                                    setDescriptionDraft(task.description ?? '');
+                                    setEditingDescription(false);
+                                  }}
+                                  className="inline-flex h-7 items-center rounded-sm bg-destructive px-2.5 text-[12px] font-medium text-destructive-foreground hover:opacity-90"
+                                >
+                                  放弃修改
+                                </button>
+                              </div>
+                            </div>
+                          )}
                           <div className="flex justify-end gap-2">
                             <button
                               type="button"
                               onClick={() => {
+                                setDescriptionDiscardConfirm(false);
                                 setDescriptionDraft(task.description ?? '');
                                 setEditingDescription(false);
                               }}
@@ -1687,6 +1864,10 @@ export default function TaskDetailDrawer({
                     newSubtaskAssignee={newSubtaskAssignee}
                     addingSubtask={addingSubtask}
                     readOnly={isNodeOffline}
+                    onlyIncomplete={onlyIncompleteSubtasks}
+                    onOnlyIncompleteChange={setOnlyIncompleteSubtasks}
+                    focusedSubtaskId={focusedSubtaskId}
+                    onFocusedSubtaskHandled={onFocusedSubtaskHandled}
                     workspaceActions={workspaceActions}
                     onSelectTask={onSelectTask}
                     onUpdateTaskStatus={onUpdateTaskStatus}
