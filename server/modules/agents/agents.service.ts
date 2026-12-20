@@ -48,6 +48,7 @@ import {
   probeAvailableProviders,
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
+  sanitizeSafeServiceTier,
   type CollectSessionNonCachedTokensInput,
   type ProviderModelOption,
 } from '@/modules/providers/index.js';
@@ -121,6 +122,7 @@ export type CreateAgentInput = {
   provider?: string;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   initialProjects?: InitialProjectAssignment[];
@@ -165,6 +167,7 @@ export type UpdateAgentInput = {
   provider?: string;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   everstone?: boolean;
@@ -250,6 +253,7 @@ export type SwitchAgentProviderInput = {
   targetProvider: string;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   generateHandoff?: boolean;
   wakeForHandoff?: boolean;
   forceInterrupt?: boolean;
@@ -266,6 +270,7 @@ export type AgentSessionHistoryItem = {
   sessionId: string;
   model: string | null;
   reasoningEffort: string | null;
+  serviceTier: string | null;
   transcriptFilename: string | null;
   handoffFilename: string | null;
   hasHandoff: boolean;
@@ -315,6 +320,7 @@ export type AvailableProviderItem = {
   models?: ProviderModelOption[];
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  defaultServiceTier?: string | null;
 };
 
 export type AvailableProvidersPayload = {
@@ -870,6 +876,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         provider: agent.provider,
         model: agent.model ?? null,
         reasoningEffort: agent.reasoningEffort ?? null,
+        serviceTier: agent.serviceTier ?? null,
         rev,
         deletedAt: null,
       },
@@ -937,7 +944,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   }
 
   function hydrateReplicatedRemoteAgent(
-    rep: ReplicatedAgentRecord,
+    rep: ReplicatedAgentRecord & { serviceTier?: string | null },
     displayName: string,
     replicatedTasksByKey: ReadonlyMap<string, { title: string; status: WorkbenchTaskStatus }>,
     allMembers: readonly ReturnType<SyncService['repository']['listReplicatedTaskMembers']>[number][],
@@ -997,6 +1004,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       provider: rep.provider,
       model: rep.model ?? null,
       reasoningEffort: rep.reasoningEffort ?? null,
+      serviceTier: rep.serviceTier ?? null,
       sessionId: rep.boundSessionId,
       avatarPokemonId: rep.avatarPokemonId,
       expTokens: rep.totalTokens,
@@ -1309,6 +1317,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     sessionId: row.sessionId,
     model: row.model ?? null,
     reasoningEffort: row.reasoningEffort ?? null,
+    serviceTier: row.serviceTier ?? null,
     transcriptFilename: row.transcriptPath ? path.basename(row.transcriptPath) : null,
     handoffFilename: row.handoffPath ? path.basename(row.handoffPath) : null,
     hasHandoff: Boolean(row.handoffPath),
@@ -1342,6 +1351,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
             ...(hit?.defaultModel !== undefined ? { defaultModel: hit.defaultModel } : {}),
             ...(hit?.defaultReasoningEffort !== undefined
               ? { defaultReasoningEffort: hit.defaultReasoningEffort }
+              : {}),
+            ...(hit?.defaultServiceTier !== undefined
+              ? { defaultServiceTier: hit.defaultServiceTier }
               : {}),
           };
         });
@@ -1537,6 +1549,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
     );
     return {
       ...row,
+      model: row.model ?? null,
+      reasoningEffort: row.reasoningEffort ?? null,
+      serviceTier: row.serviceTier ?? null,
       nodeName: row.nodeId === nodeId ? nodeName : row.nodeId,
       projects: maps.projectsMap.get(row.id) ?? [],
       archivedProjects: maps.archivedProjectsMap.get(row.id) ?? [],
@@ -1793,9 +1808,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
         if (rep?.deletedAt) continue;
         const localModel = row.model?.trim() || null;
         const localEffort = row.reasoningEffort?.trim() || null;
+        const localServiceTier = row.serviceTier?.trim() || null;
         const repModel = rep?.model?.trim() || null;
         const repEffort = rep?.reasoningEffort?.trim() || null;
-        if (localModel !== repModel || localEffort !== repEffort) {
+        const repServiceTier = rep?.serviceTier?.trim() || null;
+        if (localModel !== repModel || localEffort !== repEffort || localServiceTier !== repServiceTier) {
           const hydrated = hydrateAgentRecord(row, emptyMaps, emptyPtyIndex);
           if (emitAgentUpsertSyncOp(hydrated)) {
             reconciledRuntimeSyncAgentIds.push(row.id);
@@ -1977,7 +1994,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
           })
         : [];
 
-      const byPeer = new Map<string, ReplicatedAgentRecord[]>();
+      const byPeer = new Map<string, Array<ReplicatedAgentRecord & { serviceTier?: string | null }>>();
       for (const rep of remoteAgentsAll) {
         if (
           textQuery
@@ -2214,6 +2231,20 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return safe;
   };
 
+  const normalizeAgentServiceTierInput = (raw: string | null | undefined): string | null => {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const safe = sanitizeSafeServiceTier(trimmed);
+    if (!safe) {
+      throw new AppError(`Invalid serviceTier "${raw}"`, {
+        code: 'INVALID_SERVICE_TIER',
+        statusCode: 400,
+      });
+    }
+    return safe;
+  };
+
   const createAgent = async (input: CreateAgentInput): Promise<AgentRecord> => {
     const name = input.name?.trim() || '';
     if (!name) {
@@ -2224,6 +2255,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const provider = normalizeProvider(input.provider, 'agy');
     const model = normalizeAgentModelInput(input.model);
     const reasoningEffort = normalizeAgentReasoningEffortInput(input.reasoningEffort);
+    const serviceTier = normalizeAgentServiceTierInput(input.serviceTier);
     const sessionId = input.sessionId?.trim() || null;
 
     let id = input.id?.trim() ? assertValidAgentId(input.id) : slugifyAgentId(name);
@@ -2292,6 +2324,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       provider,
       model,
       reasoningEffort,
+      serviceTier,
       sessionId,
       avatarPokemonId,
       workspaceDir,
@@ -2380,9 +2413,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const nextReasoningEffort = patch.reasoningEffort !== undefined
       ? normalizeAgentReasoningEffortInput(patch.reasoningEffort)
       : (providerChanged ? null : (existing.reasoningEffort ?? null));
+    const nextServiceTier = patch.serviceTier !== undefined
+      ? normalizeAgentServiceTierInput(patch.serviceTier)
+      : (providerChanged ? null : (existing.serviceTier ?? null));
     const modelChanged = nextModel !== (existing.model ?? null);
     const reasoningEffortChanged = nextReasoningEffort !== (existing.reasoningEffort ?? null);
-    const runtimeConfigChanged = providerChanged || modelChanged || reasoningEffortChanged;
+    const serviceTierChanged = nextServiceTier !== (existing.serviceTier ?? null);
+    const runtimeConfigChanged = providerChanged || modelChanged || reasoningEffortChanged || serviceTierChanged;
     const nextSessionId = patch.sessionId !== undefined
       ? (patch.sessionId?.trim() || null)
       : existing.sessionId;
@@ -2446,6 +2483,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       provider: nextProvider,
       model: nextModel,
       reasoningEffort: nextReasoningEffort,
+      serviceTier: nextServiceTier,
       sessionId: nextSessionId,
       avatarPokemonId: effectivePokemonId,
       ...(patch.everstone !== undefined ? { everstone: Boolean(patch.everstone) } : {}),
@@ -2475,10 +2513,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
     } else if (
       !providerChanged
-      && (modelChanged || reasoningEffortChanged)
+      && (modelChanged || reasoningEffortChanged || serviceTierChanged)
       && existing.nodeId === nodeId
     ) {
-      // Same-provider idle model/effort update: preserve sessionId and gracefully recycle
+      // Same-provider idle model/effort/speed update: preserve sessionId and gracefully recycle
       // any alive idle PTY. Re-check busy & userTypingActive right before stopping; if a
       // race occurred, roll back the DB update and reject with 409 AGENT_BUSY (never silent 200).
       const livePtysNow = findAgentLivePtys(safeId, existing.sessionId);
@@ -2491,6 +2529,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
           provider: existing.provider,
           model: existing.model ?? null,
           reasoningEffort: existing.reasoningEffort ?? null,
+          serviceTier: existing.serviceTier ?? null,
           sessionId: existing.sessionId,
           avatarPokemonId: existing.avatarPokemonId,
           everstone: existing.everstone,
@@ -2702,6 +2741,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         sessionId: previousSessionId ?? '',
         model: existing.model ?? null,
         reasoningEffort: existing.reasoningEffort ?? null,
+        serviceTier: existing.serviceTier ?? null,
         transcriptPath,
         handoffPath: null,
         expTokens: previousSessionId ? settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0 : 0,
@@ -2831,11 +2871,12 @@ export function createAgentsService(options: AgentsServiceOptions) {
       const resumeId = resume?.sessionId ?? null;
       const resumeModel = resume?.model ?? null;
       const resumeEffort = resume?.reasoningEffort ?? null;
+      const resumeServiceTier = resume?.serviceTier ?? null;
       const isLegacyResumeRow = resume !== null && resumeModel === null && resumeEffort === null;
-      // Validate requested target model/effort up front before stopping any live PTY.
-      // Resuming a historical session restores its remembered model/effort unless explicitly overridden;
+      // Validate requested target model/effort/serviceTier up front before stopping any live PTY.
+      // Resuming a historical session restores its remembered model/effort/serviceTier unless explicitly overridden;
       // switching to a different explicit model without specifying effort clears effort to avoid mismatches;
-      // legacy rows (both null) fall back to existing on same-engine and null on cross-engine.
+      // legacy rows (null) fall back to existing on same-engine and null on cross-engine.
       const nextModel = input.model !== undefined
         ? normalizeAgentModelInput(input.model)
         : (resume !== null
@@ -2848,6 +2889,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
             ? null
             : (resumeEffort ?? (isLegacyResumeRow && isSameProvider ? (existing.reasoningEffort ?? null) : null)))
           : (isSameProvider ? (existing.reasoningEffort ?? null) : null));
+      const nextServiceTier = input.serviceTier !== undefined
+        ? normalizeAgentServiceTierInput(input.serviceTier)
+        : (resume !== null
+          ? (resumeServiceTier ?? (isSameProvider ? (existing.serviceTier ?? null) : null))
+          : (isSameProvider ? (existing.serviceTier ?? null) : null));
 
       const livePtys = findAgentLivePtys(safeId, existing.sessionId);
       if (livePtys.some((snap) => snap.busy) && !input.forceInterrupt) {
@@ -3048,6 +3094,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
             sessionId: previousSessionId,
             model: current.model ?? null,
             reasoningEffort: current.reasoningEffort ?? null,
+            serviceTier: current.serviceTier ?? null,
             transcriptPath: resolvedTranscriptPath,
             handoffPath: persistedHandoffPath,
             expTokens: flushedExpTokens,
@@ -3061,6 +3108,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
           provider: targetProvider,
           model: nextModel,
           reasoningEffort: nextReasoningEffort,
+          serviceTier: nextServiceTier,
           sessionId: resumeId,
           updatedAt: new Date().toISOString(),
         });

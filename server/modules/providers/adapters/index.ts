@@ -113,10 +113,13 @@ export async function probeAvailableProviders(
 
         let defaultModel: string | null = probe.defaultModel ?? null;
         let defaultReasoningEffort: string | null = probe.defaultReasoningEffort ?? null;
+        let defaultServiceTier: string | null | undefined = probe.defaultServiceTier;
         let quotaAccountKind = probe.quotaAccountKind;
         let quotaLockedModel = probe.quotaLockedModel;
         const hasPrepopulatedDefaults =
-          probe.defaultModel !== undefined || probe.defaultReasoningEffort !== undefined;
+          probe.defaultModel !== undefined
+          || probe.defaultReasoningEffort !== undefined
+          || probe.defaultServiceTier !== undefined;
 
         if (
           !hasPrepopulatedDefaults
@@ -132,6 +135,9 @@ export async function probeAvailableProviders(
             if (discoveredDefaults && typeof discoveredDefaults === 'object') {
               defaultModel = discoveredDefaults.defaultModel ?? null;
               defaultReasoningEffort = discoveredDefaults.defaultReasoningEffort ?? null;
+              if (discoveredDefaults.defaultServiceTier !== undefined) {
+                defaultServiceTier = discoveredDefaults.defaultServiceTier ?? null;
+              }
               if (discoveredDefaults.quotaAccountKind !== undefined) {
                 quotaAccountKind = discoveredDefaults.quotaAccountKind;
               }
@@ -142,6 +148,9 @@ export async function probeAvailableProviders(
           } catch {
             defaultModel = null;
             defaultReasoningEffort = null;
+            if (adapter.id === 'codex') {
+              defaultServiceTier = null;
+            }
           }
         }
 
@@ -150,6 +159,7 @@ export async function probeAvailableProviders(
           models,
           defaultModel,
           defaultReasoningEffort,
+          ...(defaultServiceTier !== undefined ? { defaultServiceTier } : {}),
           ...(quotaAccountKind !== undefined ? { quotaAccountKind } : {}),
           ...(quotaLockedModel !== undefined ? { quotaLockedModel } : {}),
         };
@@ -229,11 +239,13 @@ export {
   SAFE_ADAPTER_SESSION_ID_PATTERN,
   SAFE_MODEL_ID_PATTERN,
   SAFE_REASONING_EFFORT_PATTERN,
+  SAFE_SERVICE_TIER_PATTERN,
   sanitizeAddDirs,
   sanitizeAgentIdForFilename,
   sanitizeSafeCliPath,
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
+  sanitizeSafeServiceTier,
   stripAnsiAndSpinnerFrames,
   syncManagedRulesMirror,
   validateSafeSessionId,

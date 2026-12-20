@@ -1,5 +1,7 @@
 import {
   AgentProviderSwitchError,
+  formatServiceTierLabel,
+  isAcceleratedServiceTier,
   normalizeSessionHistoryList,
   type AgentSessionHistoryEntry,
   type SupportedAgentProvider,
@@ -256,12 +258,15 @@ export function matchesHistoryEntrySearch(
   entry: Pick<
     AgentSessionHistoryEntry,
     'id' | 'provider' | 'sessionId' | 'preview' | 'unavailableReason' | 'model' | 'reasoningEffort'
-  >,
+  > & { serviceTier?: string | null },
   rawQuery: string,
 ): boolean {
   const q = rawQuery.trim();
   if (!q) return true;
   const shortId = shortSessionCode(entry.sessionId, entry.id);
+  const acceleratedTierLabel = isAcceleratedServiceTier(entry.serviceTier)
+    ? formatServiceTierLabel(entry.serviceTier)
+    : null;
   return matchesAnyFuzzyField(
     [
       entry.preview,
@@ -272,6 +277,8 @@ export function matchesHistoryEntrySearch(
       getProviderDisplayLabel(entry.provider),
       entry.model,
       entry.reasoningEffort,
+      entry.serviceTier,
+      acceleratedTierLabel,
       entry.unavailableReason,
     ],
     q,

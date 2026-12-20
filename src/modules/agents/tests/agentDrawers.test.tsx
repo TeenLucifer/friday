@@ -1375,9 +1375,13 @@ test('AgentDetailDrawer bottom inline effort dropdown patches runtime (0ms Mega 
 
     assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'false');
 
-    // Select xhigh in inline effort dropdown -> calls updateAgent and flips immediately to Mega Charizard X.
+    // Select xhigh in effort dropdown -> stays in local draft (0 eager PATCH), shows diff confirm bar, then Apply triggers updateAgent and flips to Mega Charizard X.
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-effort'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-effort-menu')).getByText('xhigh'));
+    assert.equal(mockUpdateAgent.mock.calls.length, 0);
+    assert.equal(screen.getByTestId('agent-drawer-runtime-field-effort').getAttribute('data-changed'), 'true');
+    assert.ok(screen.getByTestId('agent-drawer-runtime-confirm-target').textContent?.includes('推理强度'));
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
 
     await waitFor(() => {
       assert.equal(mockUpdateAgent.mock.calls.length, 1);
@@ -1402,6 +1406,7 @@ test('AgentDetailDrawer bottom inline effort dropdown patches runtime (0ms Mega 
 
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('GPT-5.4'));
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
 
     const alertEl = await screen.findByTestId('agent-drawer-runtime-error');
     assert.ok(alertEl.textContent?.includes('正在处理任务'));
@@ -1492,9 +1497,11 @@ test('AgentDetailDrawer preserves remote Primal Groudon model/reasoningEffort wh
     });
     assert.equal(screen.getByTestId('agent-drawer-progression').getAttribute('data-mega-active'), 'false');
 
-    // Switch model inline to `Gemini 4 Carbon` (keeps `high`, which IS the max tier for Carbon -> Primal Groudon!).
+    // Switch model to `Gemini 4 Carbon` (keeps `high`, which IS the max tier for Carbon -> Primal Groudon!) and apply via unified confirm bar.
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('Gemini 4 Carbon'));
+    assert.equal(mockUpdateAgent.mock.calls.length, 0);
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
 
     await waitFor(() => {
       assert.equal(mockUpdateAgent.mock.calls.length, 1);
@@ -1665,6 +1672,7 @@ test('v3.5.19: AgentDetailDrawer dynamically shrinks hero card height budget on 
 
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('GPT-5.4'));
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
 
     const inlineErr = await screen.findByTestId('agent-drawer-runtime-error');
     assert.ok(inlineErr.textContent?.includes('草稿'));

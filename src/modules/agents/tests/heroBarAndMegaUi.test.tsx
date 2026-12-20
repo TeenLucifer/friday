@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
@@ -188,6 +188,8 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
       model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
       isMaxTier: false,
+      effectiveServiceTier: null,
+      serviceTierSource: 'unsupported',
     });
     expect(
       resolveEffectiveAgentRuntime(
@@ -199,6 +201,8 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
       model: 'gpt-6.3-astra',
       reasoningEffort: 'xhigh',
       isMaxTier: true,
+      effectiveServiceTier: null,
+      serviceTierSource: 'unsupported',
     });
     expect(
       resolveEffectiveAgentRuntime(
@@ -215,6 +219,8 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
       model: 'bare',
       reasoningEffort: null,
       isMaxTier: false,
+      effectiveServiceTier: null,
+      serviceTierSource: 'unsupported',
     });
     expect(
       resolveEffectiveAgentRuntime(
@@ -226,6 +232,8 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
       model: null,
       reasoningEffort: null,
       isMaxTier: false,
+      effectiveServiceTier: null,
+      serviceTierSource: 'unsupported',
     });
   });
 
@@ -313,12 +321,12 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
     expect(modelTrigger.textContent).toBe('GPT-6.3 Astra');
     expect(effortTrigger.textContent).toBe('high');
     expect(controlCard.textContent).not.toContain('默认');
-    // v3.5.20: History trigger is always clickable when idle & online; current session label lives on Row 2 left.
+    // v3.5.22: History & + 新建会话 live on Row 1 header; current session label displays `当前会话 <shortId>`.
     expect(historyTrigger.disabled).toBe(false);
     expect(historyTrigger.textContent).toContain('历史会话');
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toContain('当前会话 · 123456');
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toContain('当前会话 123456');
 
-    // Archived agent locks the whole two-row card, shows clear lock copy, and hides dangling `· —` effort when model has no tiers.
+    // Archived agent locks the whole card, shows clear lock copy, and hides dangling model/effort/speed when unavailable.
     const archivedAgent: AgentRecord = {
       ...baseAgent,
       isCoordinator: false,
@@ -343,7 +351,7 @@ describe('Track B: provider defaults normalization & hero card runtime bar + Meg
     expect((screen.getByTestId('agent-drawer-runtime-engine') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByTestId('agent-drawer-runtime-model')).toBeNull();
     expect(screen.queryByTestId('agent-drawer-runtime-effort')).toBeNull();
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话（未启动）');
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 未绑定');
     expect((screen.getByTestId('agent-drawer-runtime-history') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId('agent-drawer-runtime-lock-hint').textContent).toBe('已归档不可切换');
 
@@ -736,7 +744,7 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     ).toBe(10038);
   });
 
-  test('AgentHeroCard + AgentRuntimeControlCard Mega/Primal visual themes (Mega X sky, Mega Y rose, Primal Groudon lava amber, Primal Kyogre deep-sea), inline model/effort dropdowns, and busy lock', () => {
+  test('AgentHeroCard + AgentRuntimeControlCard Mega/Primal visual themes (Mega X sky, Mega Y rose, Primal Groudon lava amber, Primal Kyogre deep-sea), inline model/effort dropdowns, and busy lock', async () => {
     const onUpdateRuntime = vi.fn();
     const charizardSpec = resolveAgentPokemonSpec({
       id: 'agent-charizard',
@@ -815,21 +823,31 @@ describe('Mega Evolution full-site wiring (store, Hero Card auto-switch, Group C
     expect(screen.getByTestId('agent-drawer-runtime-control-card').getAttribute('data-mega-theme')).toBe('normal');
     expect(screen.getByTestId('agent-drawer-pokemon-types').className).not.toContain('text-fuchsia');
 
-    // Open inline model dropdown -> switch to GPT-5.4 (keeps 'high' since gpt-5.4 supports 'high').
+    // Open model dropdown -> switch to GPT-5.4 (draft only, 0 eager calls) -> Apply calls onUpdateRuntime with model & kept effort.
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-model'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-model-menu')).getByText('GPT-5.4'));
+    expect(onUpdateRuntime).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
     expect(onUpdateRuntime).toHaveBeenCalledWith({
       model: 'gpt-5.4',
       reasoningEffort: 'high',
     });
+    await waitFor(() => {
+      expect(screen.queryByTestId('agent-drawer-runtime-confirm-strip')).toBeNull();
+    });
 
-    // Open inline reasoning effort dropdown -> switch to 'xhigh'.
+    // Open reasoning effort dropdown -> switch to 'xhigh' (draft only) -> Apply calls onUpdateRuntime.
     onUpdateRuntime.mockClear();
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-effort'));
     fireEvent.click(within(screen.getByTestId('agent-drawer-runtime-effort-menu')).getByText('xhigh'));
+    expect(onUpdateRuntime).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
     expect(onUpdateRuntime).toHaveBeenCalledWith({
       model: 'gpt-6.3-astra',
       reasoningEffort: 'xhigh',
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('agent-drawer-runtime-confirm-strip')).toBeNull();
     });
 
     // 2. Mega X visual theme: electric blue shell/control-card + neon fuchsia types & abilities.

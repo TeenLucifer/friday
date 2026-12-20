@@ -35,11 +35,19 @@ export function normalizeSupportedAgentProvider(value: unknown): SupportedAgentP
   return null;
 }
 
+export type ProviderServiceTierOption = {
+  id: string;
+  label: string;
+  description?: string;
+};
+
 export type ProviderModelOption = {
   id: string;
   label?: string;
   defaultReasoningEffort?: string | null;
   supportedReasoningEfforts?: string[];
+  defaultServiceTier?: string | null;
+  supportedServiceTiers?: ProviderServiceTierOption[];
 };
 
 export type ProviderModelProbeOptions = {
@@ -54,6 +62,7 @@ export type ProviderModelProbeOptions = {
 export type ProviderDefaultsProbeResult = {
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  defaultServiceTier?: string | null;
   /** Active quota-pool account kind when known without triggering secrets/keychain prompts. */
   quotaAccountKind?: 'official' | 'api' | null;
   /** Model locked by an active third-party API quota account (e.g. Codex API account `model`). */
@@ -73,6 +82,8 @@ export type ProviderInstallProbe = {
   defaultModel?: string | null;
   /** Real default reasoning effort configured in this CLI on this node (`null` when unconfigured/unsupported). */
   defaultReasoningEffort?: string | null;
+  /** Real default service tier configured in this CLI on this node (Codex only; omitted for engines without tiers). */
+  defaultServiceTier?: string | null;
   /** Active quota-pool account kind when known without triggering secrets/keychain prompts. */
   quotaAccountKind?: 'official' | 'api' | null;
   /** Model locked by an active third-party API quota account (e.g. Codex API account `model`). */
@@ -103,6 +114,7 @@ export type ProviderLaunchContext = {
   sessionId?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   addDirs?: string[];
   bypassPermissions?: boolean;
   colorScheme?: 'light' | 'dark' | null;

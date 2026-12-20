@@ -1296,4 +1296,76 @@ describe('v3.5.20 Track 2 — Chat quick card, slow-receipt draft safety, @all g
       window.removeEventListener('friday:open-workbench-detail', onDetail);
     }
   });
+
+  test('v3.5.22: ChatAgentQuickCard forwards serviceTier through onUpdateRuntime to PATCH /api/agents/:id and persists localAgentOverride', async () => {
+    const { ChatAgentQuickCard } = await import('@/modules/group-chat/components/ChatAgentQuickCard');
+    testMocks.agentsUpdate.mockResolvedValueOnce(
+      makeJsonResponse({
+        ok: true,
+        agent: {
+          id: 'mew',
+          nodeId: 'local',
+          provider: 'codex',
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'xhigh',
+          serviceTier: 'priority',
+        },
+      }),
+    );
+
+    render(
+      <ChatAgentQuickCard
+        target={{
+          agentId: 'mew',
+          nodeId: 'local',
+          sessionId: 'sess-mew',
+          provider: 'codex',
+          displayName: '梦幻',
+        }}
+        activeChannelId={PROJECT_CHANNEL.id}
+        members={SAMPLE_MEMBERS}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await screen.findByTestId('mock-runtime-control-card');
+    const latestProps = testMocks.runtimeCardProps[testMocks.runtimeCardProps.length - 1];
+    const onUpdateRuntime = latestProps?.onUpdateRuntime as
+      | ((patch: { model?: string | null; reasoningEffort?: string | null; serviceTier?: string | null }) => Promise<boolean>)
+      | undefined;
+    assert.ok(typeof onUpdateRuntime === 'function', 'Expected onUpdateRuntime callback');
+
+    let ok = false;
+    await act(async () => {
+      ok = await onUpdateRuntime({
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'xhigh',
+        serviceTier: 'priority',
+      });
+    });
+    assert.equal(ok, true);
+    assert.equal(testMocks.agentsUpdate.mock.calls.length, 1);
+    assert.deepEqual(testMocks.agentsUpdate.mock.calls[0], [
+      'mew',
+      {
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'xhigh',
+        serviceTier: 'priority',
+      },
+      undefined,
+    ]);
+
+    const afterProps = testMocks.runtimeCardProps[testMocks.runtimeCardProps.length - 1];
+    assert.equal((afterProps?.agent as { serviceTier?: string | null } | undefined)?.serviceTier, 'priority');
+
+    // 409 error returns false so AgentRuntimeControlCard preserves user draft & surfaces inline error.
+    testMocks.agentsUpdate.mockResolvedValueOnce(
+      makeJsonResponse({ error: { code: 'AGENT_BUSY', message: '正在处理任务' } }, 409),
+    );
+    let busyOk = true;
+    await act(async () => {
+      busyOk = await onUpdateRuntime({ serviceTier: 'default' });
+    });
+    assert.equal(busyOk, false);
+  });
 });

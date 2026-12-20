@@ -1768,8 +1768,20 @@ it('per-session model & reasoningEffort binding: archives, auto-restores, honors
 
   type SwitchResponse = {
     ok: boolean;
-    historyRecord: { id: string; sessionId: string; model: string | null; reasoningEffort: string | null } | null;
-    agent: { provider: string; sessionId: string | null; model: string | null; reasoningEffort: string | null };
+    historyRecord: {
+      id: string;
+      sessionId: string;
+      model: string | null;
+      reasoningEffort: string | null;
+      serviceTier: string | null;
+    } | null;
+    agent: {
+      provider: string;
+      sessionId: string | null;
+      model: string | null;
+      reasoningEffort: string | null;
+      serviceTier: string | null;
+    };
   };
 
   const postSwitch = async (body: Record<string, unknown>): Promise<SwitchResponse> => {
@@ -1979,6 +1991,91 @@ it('per-session model & reasoningEffort binding: archives, auto-restores, honors
       .find((row) => String(row.id) === archivedAgyId);
     assert.equal(archivedAgyLatest?.model, 'gemini-4-carbon');
     assert.equal(archivedAgyLatest?.reasoningEffort, 'high');
+
+    // 9. v3.5.22 Codex serviceTier persistence: createNewSession, PATCH update, archive, restore, override & cross-engine clear.
+    const codexSidFast = 'a1a10000-0000-4000-8000-000000000099';
+    await writeCodexRollout(codexSidFast, 'Codex Fast session');
+    const createFastNew = await postSwitch({
+      targetProvider: 'codex',
+      createNewSession: true,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      serviceTier: 'priority',
+      generateHandoff: false,
+    });
+    assert.equal(createFastNew.agent.provider, 'codex');
+    assert.equal(createFastNew.agent.serviceTier, 'priority');
+
+    // Bind native session and archive into resumable history via switching to a fresh Standard session.
+    agentsRepository.updateAgent(agentId, { sessionId: codexSidFast });
+    const switchToStandardNew = await postSwitch({
+      targetProvider: 'codex',
+      createNewSession: true,
+      model: 'gpt-6.3-astra',
+      reasoningEffort: 'high',
+      serviceTier: 'default',
+      generateHandoff: false,
+    });
+    assert.equal(switchToStandardNew.agent.serviceTier, 'default');
+    assert.equal(switchToStandardNew.historyRecord?.sessionId, codexSidFast);
+    assert.equal(switchToStandardNew.historyRecord?.serviceTier, 'priority');
+    const fastHistId = switchToStandardNew.historyRecord!.id;
+
+    // PATCH same-engine serviceTier and verify invalid serviceTier rejected with 400.
+    const patchStandardRes = await fetch(apiBase, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ serviceTier: null }),
+    });
+    assert.equal(patchStandardRes.status, 200);
+    const patchStandardBody = (await patchStandardRes.json()) as { agent: { serviceTier: string | null } };
+    assert.equal(patchStandardBody.agent.serviceTier, null);
+
+    const badTierRes = await fetch(apiBase, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ serviceTier: '--bad;cmd' }),
+    });
+    assert.equal(badTierRes.status, 400);
+
+    // Resume archived Fast session without passing serviceTier -> restores 'priority'.
+    const resumedFast = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: fastHistId,
+      generateHandoff: false,
+    });
+    assert.equal(resumedFast.agent.sessionId, codexSidFast);
+    assert.equal(resumedFast.agent.serviceTier, 'priority');
+
+    // Legacy v3.5.21 Codex history row (model/effort set, service_tier NULL) resumed on same engine
+    // inherits existing 'priority'; cross-engine switch to AGY clears serviceTier to null.
+    const codexSidLegacyTier = 'a1a10000-0000-4000-8000-000000000098';
+    const pathCodexLegacyTier = await writeCodexRollout(codexSidLegacyTier, 'Codex v3.5.21 legacy tier row');
+    const histCodexLegacyTier = agentsRepository.insertAgentSessionHistory({
+      agentId,
+      nodeId,
+      provider: 'codex',
+      sessionId: codexSidLegacyTier,
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      transcriptPath: pathCodexLegacyTier,
+      endedAt: '2026-12-20T09:00:00Z',
+    });
+    assert.equal(histCodexLegacyTier.serviceTier, null);
+
+    const legacySameTier = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: String(histCodexLegacyTier.id),
+      generateHandoff: false,
+    });
+    assert.equal(legacySameTier.agent.serviceTier, 'priority');
+
+    const crossEngineClearTier = await postSwitch({
+      targetProvider: 'agy',
+      createNewSession: true,
+      generateHandoff: false,
+    });
+    assert.equal(crossEngineClearTier.agent.serviceTier, null);
   } finally {
     await http.close();
     if (CODEX_HOME === undefined) delete process.env.CODEX_HOME;

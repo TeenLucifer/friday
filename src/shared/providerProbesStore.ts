@@ -2,19 +2,28 @@ import { useSyncExternalStore } from 'react';
 
 import { api } from '@/shared/api';
 import { isLocalNode } from '@/shared/nodeRouting';
-import type { ProviderInstallProbe, SupportedAgentProvider } from '@/shared/types';
+import type {
+  ProviderInstallProbe,
+  ProviderServiceTierOption,
+  SupportedAgentProvider,
+} from '@/shared/types';
+
+export type { ProviderServiceTierOption };
 
 export type SharedProviderModelOption = {
   id: string;
   label?: string;
   defaultReasoningEffort?: string | null;
   supportedReasoningEfforts?: string[];
+  defaultServiceTier?: string | null;
+  supportedServiceTiers?: ProviderServiceTierOption[];
 };
 
 export type SharedProviderProbeInfo = ProviderInstallProbe & {
   models?: SharedProviderModelOption[];
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  defaultServiceTier?: string | null;
   quotaAccountKind?: 'official' | 'api' | null;
   quotaLockedModel?: string | null;
 };
@@ -134,6 +143,42 @@ function normalizeOptionalString(value: unknown): string | null | undefined {
   return trimmed || null;
 }
 
+function normalizeOptionalServiceTier(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed || null;
+}
+
+function parseServiceTierOptions(raw: unknown): ProviderServiceTierOption[] {
+  if (!Array.isArray(raw)) return [];
+  const result: ProviderServiceTierOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const rawId = typeof rec.id === 'string' ? rec.id.trim().toLowerCase() : '';
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+    const label =
+      typeof rec.label === 'string' && rec.label.trim()
+        ? rec.label.trim()
+        : typeof rec.name === 'string' && rec.name.trim()
+          ? rec.name.trim()
+          : rawId;
+    const description =
+      typeof rec.description === 'string' && rec.description.trim()
+        ? rec.description.trim()
+        : undefined;
+    result.push({
+      id: rawId,
+      label,
+      ...(description ? { description } : {}),
+    });
+  }
+  return result;
+}
+
 function normalizeQuotaAccountKind(value: unknown): 'official' | 'api' | null | undefined {
   if (value === null) return null;
   if (typeof value !== 'string') return undefined;
@@ -160,6 +205,14 @@ export function parseSharedProviderProbes(payload: unknown): SharedProviderProbe
     const rawProvider = typeof rec.provider === 'string' ? rec.provider.trim().toLowerCase() : '';
     if (!VALID_SHARED_PROVIDERS.has(rawProvider) || seen.has(rawProvider)) continue;
     seen.add(rawProvider);
+    const rawQuotaAccountKind =
+      'quotaAccountKind' in rec ? rec.quotaAccountKind : rec.quota_account_kind;
+    const rawQuotaLockedModel =
+      'quotaLockedModel' in rec ? rec.quotaLockedModel : rec.quota_locked_model;
+    const quotaAccountKind = normalizeQuotaAccountKind(rawQuotaAccountKind);
+    const quotaLockedModel = normalizeOptionalString(rawQuotaLockedModel);
+    const isApiQuotaAccount = quotaAccountKind === 'api';
+
     const rawModels = Array.isArray(rec.models) ? rec.models : [];
     const models: SharedProviderModelOption[] = [];
     for (const modelItem of rawModels) {
@@ -192,24 +245,33 @@ export function parseSharedProviderProbes(payload: unknown): SharedProviderProbe
               : '',
         )
         .filter(Boolean);
+      const rawModelDefaultServiceTier =
+        'defaultServiceTier' in mRec ? mRec.defaultServiceTier : mRec.default_service_tier;
+      const defaultServiceTier = isApiQuotaAccount
+        ? undefined
+        : normalizeOptionalServiceTier(rawModelDefaultServiceTier);
+      const rawServiceTiers =
+        mRec.supportedServiceTiers ?? mRec.service_tiers ?? mRec.supported_service_tiers;
+      const supportedServiceTiers = isApiQuotaAccount ? [] : parseServiceTierOptions(rawServiceTiers);
       models.push({
         id,
         ...(label ? { label } : {}),
         ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
         ...(supportedReasoningEfforts.length > 0 ? { supportedReasoningEfforts } : {}),
+        ...(defaultServiceTier !== undefined ? { defaultServiceTier } : {}),
+        ...(supportedServiceTiers.length > 0 ? { supportedServiceTiers } : {}),
       });
     }
     const rawDefaultModel = 'defaultModel' in rec ? rec.defaultModel : rec.default_model;
     const rawDefaultEffort =
       'defaultReasoningEffort' in rec ? rec.defaultReasoningEffort : rec.default_reasoning_effort;
-    const rawQuotaAccountKind =
-      'quotaAccountKind' in rec ? rec.quotaAccountKind : rec.quota_account_kind;
-    const rawQuotaLockedModel =
-      'quotaLockedModel' in rec ? rec.quotaLockedModel : rec.quota_locked_model;
+    const rawDefaultServiceTier =
+      'defaultServiceTier' in rec ? rec.defaultServiceTier : rec.default_service_tier;
     const defaultModel = normalizeOptionalString(rawDefaultModel);
     const defaultReasoningEffort = normalizeOptionalString(rawDefaultEffort);
-    const quotaAccountKind = normalizeQuotaAccountKind(rawQuotaAccountKind);
-    const quotaLockedModel = normalizeOptionalString(rawQuotaLockedModel);
+    const defaultServiceTier = isApiQuotaAccount
+      ? null
+      : normalizeOptionalServiceTier(rawDefaultServiceTier);
     probes.push({
       provider: rawProvider as SupportedAgentProvider,
       installed: Boolean(rec.installed),
@@ -223,6 +285,7 @@ export function parseSharedProviderProbes(payload: unknown): SharedProviderProbe
       ...(models.length > 0 ? { models } : {}),
       ...(defaultModel !== undefined ? { defaultModel } : {}),
       ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+      ...(defaultServiceTier !== undefined ? { defaultServiceTier } : {}),
       ...(quotaAccountKind !== undefined ? { quotaAccountKind } : {}),
       ...(quotaLockedModel !== undefined ? { quotaLockedModel } : {}),
     });

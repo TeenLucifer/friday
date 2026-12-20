@@ -810,7 +810,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
       if (tableExists(db, 'workbench_agents')) {
         const localAgents = db
           .prepare(
-            `SELECT id, node_id, name, is_coordinator, provider, model, reasoning_effort, session_id, avatar_pokemon_id, exp_tokens, everstone, status
+            `SELECT id, node_id, name, is_coordinator, provider, model, reasoning_effort, service_tier, session_id, avatar_pokemon_id, exp_tokens, everstone, status
              FROM workbench_agents WHERE node_id = ?`,
           )
           .all(selfPeerId) as Array<{
@@ -821,6 +821,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             provider: string;
             model: string | null;
             reasoning_effort: string | null;
+            service_tier: string | null;
             session_id: string | null;
             avatar_pokemon_id: number | null;
             exp_tokens: number;
@@ -845,6 +846,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             provider: ag.provider,
             model: ag.model ?? null,
             reasoningEffort: ag.reasoning_effort ?? null,
+            serviceTier: ag.service_tier ?? null,
             rev: 1,
             deletedAt: null,
           };
@@ -852,8 +854,8 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
           db.prepare(
             `INSERT OR REPLACE INTO replicated_agents (
                owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-               everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)`,
+               everstone, status, bound_session_id, provider, model, reasoning_effort, service_tier, rev, deleted_at, updated_hlc
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)`,
           ).run(
             selfPeerId,
             ag.id,
@@ -869,6 +871,7 @@ export function migrateV210ToV300(options: MigrateV210ToV300Options): MigrateV21
             ag.provider,
             ag.model ?? null,
             ag.reasoning_effort ?? null,
+            ag.service_tier ?? null,
             hlc,
           );
           report.seededAgents += 1;

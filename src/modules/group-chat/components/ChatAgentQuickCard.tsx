@@ -426,11 +426,15 @@ export function ChatAgentQuickCard({
   }, [agentNodeOffline, busySessionIds, matchedMember?.alive, matchedMember?.busy, resolvedAgent]);
 
   const handleUpdateRuntime = useCallback(
-    async (patch: { model?: string | null; reasoningEffort?: string | null }) => {
-      if (!resolvedAgent || agentNodeOffline || resolvedAgent.status === 'archived') return;
+    async (patch: {
+      model?: string | null;
+      reasoningEffort?: string | null;
+      serviceTier?: string | null;
+    }): Promise<boolean> => {
+      if (!resolvedAgent || agentNodeOffline || resolvedAgent.status === 'archived') return false;
       if (liveStatus === 'busy') {
         setRuntimeError('正在处理任务，完成后可切换');
-        return;
+        return false;
       }
       setUpdatingRuntime(true);
       setRuntimeError(null);
@@ -478,6 +482,12 @@ export function ChatAgentQuickCard({
               : (patch.reasoningEffort !== undefined
                   ? patch.reasoningEffort
                   : (prev?.reasoningEffort ?? resolvedAgent.reasoningEffort ?? null)),
+          serviceTier:
+            updated?.serviceTier !== undefined
+              ? updated.serviceTier
+              : (patch.serviceTier !== undefined
+                  ? patch.serviceTier
+                  : (prev?.serviceTier ?? resolvedAgent.serviceTier ?? null)),
         }));
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
@@ -486,6 +496,7 @@ export function ChatAgentQuickCard({
             }),
           );
         }
+        return true;
       } catch (err: unknown) {
         const maybeApiErr = err as { status?: number; code?: string; message?: string } | null;
         if (maybeApiErr?.status === 409 || maybeApiErr?.code === 'AGENT_BUSY') {
@@ -493,6 +504,7 @@ export function ChatAgentQuickCard({
         } else {
           setRuntimeError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
         }
+        return false;
       } finally {
         setUpdatingRuntime(false);
       }

@@ -299,13 +299,14 @@ describe('v3.5.20 Track 3: AgentRuntimeControlCard all-engine history, linked pr
     expect(screen.queryByTestId('agent-drawer-mega-badge')).toBeNull();
     expect(screen.getByTestId('agent-drawer-runtime-model').parentElement?.className).not.toContain('flex-1');
 
-    // Row 2 shows current session on left and always-clickable `历史会话` button on right.
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 · 250a47');
+    // Row 1 shows current session on left and always-clickable `历史会话` + `+ 新建会话` buttons on right.
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 250a47');
     const historyBtn = screen.getByTestId('agent-drawer-runtime-history') as HTMLButtonElement;
     expect(historyBtn.disabled).toBe(false);
     expect(historyBtn.textContent).toContain('历史会话');
+    expect(screen.getByTestId('agent-drawer-runtime-new-session-btn').textContent).toContain('新建会话');
 
-    // Open all-engine history popover (must omit provider filter so backend returns all engines).
+    // Open all-engine history popover (must omit provider filter so backend returns all engines; duplicate new-session footer removed).
     fireEvent.click(historyBtn);
     await waitFor(() => {
       expect(mockAgentsSessionHistory).toHaveBeenCalledWith('agent-bulbasaur', undefined);
@@ -319,7 +320,7 @@ describe('v3.5.20 Track 3: AgentRuntimeControlCard all-engine history, linked pr
     const invalidRow = within(menu).getByTestId('agent-drawer-runtime-history-invalid-hist-expired-1');
     expect(invalidRow.textContent).toContain('已失效');
     expect(invalidRow.textContent).toContain('底层会话文件已不存在');
-    expect(within(menu).getByTestId('agent-drawer-runtime-history-new-session').textContent).toContain('用 Claude Code 新建会话');
+    expect(within(menu).queryByTestId('agent-drawer-runtime-history-new-session')).toBeNull();
 
     // Search filters by preview / session ID / engine.
     const searchInput = within(menu).getByTestId('agent-drawer-runtime-history-search');
@@ -327,13 +328,13 @@ describe('v3.5.20 Track 3: AgentRuntimeControlCard all-engine history, linked pr
     expect(within(menu).getByTestId('agent-drawer-runtime-history-option-hist-codex-1')).toBeTruthy();
     expect(within(menu).queryByTestId('agent-drawer-runtime-history-option-hist-claude-old')).toBeNull();
 
-    // Pick cross-engine Codex history -> auto-links Row 1 to Codex + default model/effort, opens Confirm Strip without mutating yet.
+    // Pick cross-engine Codex history -> auto-links engine to Codex + default model/effort, opens Confirm Strip without mutating yet.
     fireEvent.click(within(menu).getByTestId('agent-drawer-runtime-history-option-hist-codex-1'));
     expect(screen.queryByTestId('agent-drawer-runtime-history-menu')).toBeNull();
     expect(card.getAttribute('data-switch-pending')).toBe('true');
     expect(screen.getByTestId('agent-drawer-runtime-engine').getAttribute('data-value')).toBe('codex');
     expect(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('gpt-6.3-astra');
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('待切换 · aa11bb');
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('待切换 aa11bb');
     expect(screen.getByTestId('agent-drawer-runtime-confirm-target').textContent).toContain('排查 Codex 串号隔离');
     expect(screen.getByTestId('agent-drawer-runtime-confirm-current').textContent).toContain('仍在使用 Claude Code · 250a47');
     expect(mockAgentsSwitchProvider).not.toHaveBeenCalled();
@@ -342,7 +343,7 @@ describe('v3.5.20 Track 3: AgentRuntimeControlCard all-engine history, linked pr
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-cancel'));
     expect(card.getAttribute('data-switch-pending')).toBe('false');
     expect(screen.getByTestId('agent-drawer-runtime-engine').getAttribute('data-value')).toBe('claude');
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 · 250a47');
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 250a47');
     expect(mockAgentsSwitchProvider).not.toHaveBeenCalled();
 
     // Re-open history -> pick same-engine Claude history -> Confirm sends resumeHistoryId with targetProvider='claude'
@@ -350,7 +351,7 @@ describe('v3.5.20 Track 3: AgentRuntimeControlCard all-engine history, linked pr
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-history'));
     const menu2 = await screen.findByTestId('agent-drawer-runtime-history-menu');
     fireEvent.click(within(menu2).getByTestId('agent-drawer-runtime-history-option-hist-claude-old'));
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('待切换 · cc22dd');
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('待切换 cc22dd');
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
     await waitFor(() => {
       expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(1);
@@ -362,13 +363,13 @@ describe('v3.5.20 Track 3: AgentRuntimeControlCard all-engine history, linked pr
       resumeHistoryId: 'hist-claude-old',
     });
 
-    // Re-open history -> click `+ 用 Claude Code 新建会话` -> Confirm sends createNewSession: true
-    // without cross-engine handoff (acts as clean escape hatch even if old transcript is missing).
-    fireEvent.click(screen.getByTestId('agent-drawer-runtime-history'));
-    const menu3 = await screen.findByTestId('agent-drawer-runtime-history-menu');
-    fireEvent.click(within(menu3).getByTestId('agent-drawer-runtime-history-new-session'));
-    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('待切换 · 新建会话');
-    expect(screen.getByTestId('agent-drawer-runtime-confirm-target').textContent).toContain('用 Claude Code 新建会话');
+    // Click Row 1 `+ 新建会话` -> enters new-session draft mode (`新建会话` + `仍在使用 250a47` + `原会话保留在历史里` + `新建并切换`)
+    // -> Confirm sends createNewSession: true without cross-engine handoff.
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-new-session-btn'));
+    expect(screen.getByTestId('agent-drawer-runtime-session-label').textContent).toBe('新建会话');
+    expect(screen.getByTestId('agent-drawer-runtime-new-session-current').textContent).toBe('仍在使用 250a47');
+    expect(screen.getByTestId('agent-drawer-runtime-confirm-target').textContent).toContain('原会话保留在历史里');
+    expect(screen.getByTestId('agent-drawer-runtime-switch-confirm').textContent).toBe('新建并切换');
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-confirm'));
     await waitFor(() => {
       expect(mockAgentsSwitchProvider).toHaveBeenCalledTimes(2);

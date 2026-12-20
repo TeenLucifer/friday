@@ -1,6 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Check, ChevronDown, History, Lock, Plus, RefreshCw, Search, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  History,
+  Lock,
+  MessageSquareText,
+  Plus,
+  RefreshCw,
+  Search,
+  SquarePen,
+  X,
+  Zap,
+} from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -9,9 +21,13 @@ import {
 } from '@/modules/agents/components/heroMegaTheme';
 import {
   AgentProviderSwitchError,
+  formatServiceTierLabel,
+  isAcceleratedServiceTier,
   isSupportedAgentProvider,
+  normalizeServiceTier,
   resolveDefaultEffortForModel,
   resolveDefaultModelForProvider,
+  resolveDefaultServiceTierForModel,
   resolveEffectiveAgentRuntime,
   resolveProviderSelectableModels,
   type AgentHeroMegaForm,
@@ -19,6 +35,7 @@ import {
   type AgentRecord,
   type AgentSessionHistoryEntry,
   type AvailableProviderInfo,
+  type ProviderServiceTierOption,
   type SupportedAgentProvider,
   type SwitchAgentProviderInput,
   type SwitchAgentProviderResult,
@@ -27,7 +44,6 @@ import {
   __resetAvailableProvidersCacheForTests,
   filterPanelHistoryEntries,
   filterResumableEntries,
-  formatCurrentSessionLabel,
   formatHistoryModelSummary,
   formatHistoryPreviewTitle,
   formatHistoryShortTime,
@@ -63,7 +79,22 @@ import {
 
 export { __resetAvailableProvidersCacheForTests };
 
-type PendingSwitchIntent = 'none' | 'engine' | 'history' | 'new';
+type PendingSwitchIntent = 'none' | 'params' | 'engine' | 'history' | 'new';
+
+type DraftSnapshot = {
+  provider: SupportedAgentProvider;
+  model: string;
+  effort: string;
+  serviceTier: string;
+};
+
+type DiffItem = {
+  key: string;
+  label: string;
+  from: string;
+  to: string;
+  toAccent: 'blue' | 'gold';
+};
 
 type PopoverGeometry = {
   left: number;
@@ -86,11 +117,12 @@ export type AgentRuntimeControlCardProps = {
   isShiny?: boolean;
   /** Prefix for data-testid attributes (defaults to `agent-drawer`). */
   testIdPrefix?: 'agent-drawer' | 'team-hero' | 'chat-quick-card' | (string & {});
-  /** Same-engine model / reasoning effort updater (`PATCH /api/agents/:id`, preserving sessionId). */
+  /** Same-engine model / reasoning effort / speed tier updater (`PATCH /api/agents/:id`, preserving sessionId). */
   onUpdateRuntime?: (patch: {
     model?: string | null;
     reasoningEffort?: string | null;
-  }) => void | Promise<void>;
+    serviceTier?: string | null;
+  }) => boolean | void | Promise<boolean | void>;
   /** True while a same-engine runtime PATCH is in flight. */
   isUpdatingRuntime?: boolean;
   /** External inline error surfaced from host same-engine runtime PATCH (e.g. 409 AGENT_BUSY / draft active). */
@@ -100,6 +132,9 @@ export type AgentRuntimeControlCardProps = {
   /** Callback invoked after an engine/session switch succeeds. */
   onSwitched?: (result: SwitchAgentProviderResult) => void;
 };
+
+const DIRTY_SELECT_CLASS =
+  '[box-shadow:inset_0_0_0_1.5px_var(--gba-blue)] bg-[color-mix(in_srgb,var(--gba-blue)_10%,var(--surface-bubble))] dark:bg-[color-mix(in_srgb,var(--gba-blue)_14%,var(--surface-bubble))]';
 
 function toManagedProvider(raw?: string | null): SupportedAgentProvider {
   const clean = (raw ?? '').trim().toLowerCase();
@@ -129,18 +164,55 @@ function buildEntryDisplayTitle(
   return topic;
 }
 
+function formatServiceTierBadge(description?: string | null): string | undefined {
+  const clean = typeof description === 'string' ? description.trim() : '';
+  if (!clean) return undefined;
+  const firstClause = clean.split(/[,，]/)[0]?.trim() || clean;
+  return firstClause.length <= 24 ? firstClause : `${firstClause.slice(0, 23)}…`;
+}
+
+function getModelDisplayLabel(
+  probe: AvailableProviderInfo | null | undefined,
+  modelId: string,
+): string {
+  const clean = modelId.trim();
+  if (!clean) return '—';
+  const matched = resolveProviderSelectableModels(probe).find((entry) => entry.id === clean);
+  return matched?.label?.trim() || clean;
+}
+
+function formatSpeedDiffValue(
+  tier: string,
+  supportedTiers?: readonly ProviderServiceTierOption[] | null,
+): string {
+  const clean = normalizeServiceTier(tier);
+  if (!clean) return '无';
+  const label = formatServiceTierLabel(clean, supportedTiers);
+  return isAcceleratedServiceTier(clean) ? `⚡ ${label}` : label;
+}
+
+function resolveValidServiceTierSet(
+  tiers: readonly ProviderServiceTierOption[] | undefined,
+): ReadonlySet<string> {
+  if (!tiers || tiers.length === 0) return new Set<string>();
+  const set = new Set<string>(['default']);
+  for (const tier of tiers) {
+    const id = normalizeServiceTier(tier.id);
+    if (id) set.add(id);
+  }
+  return set;
+}
+
 /**
- * Clean two-row Runtime Control Card shared by `AgentDetailDrawer` and `ChatAgentQuickCard`.
- * - Row 1 (Engine bar): Engine selector + trailing Refresh button.
- * - Row 2 (Session block):
- *   - Top sub-row: Current / Pending session readout + always-accessible `历史会话 ▾` trigger (or lock copy when busy/offline/archived).
- *   - Bottom sub-row (indented under session label): Session-scoped Model [· Effort] selectors.
- * - Expanding `历史会话 ▾` opens a searchable all-engine history popover showing each session's
- *   remembered `model · reasoningEffort`, current session `使用中 ✓`, resumable entries,
- *   unresumable `已失效 🔒`, and `+ 用 <引擎> 新建会话`.
- * - Selecting any history entry auto-backfills its remembered model/effort (without overwriting
- *   explicit user edits); selecting new session resets to target engine defaults; confirming sends
- *   the selected model and effort (explicitly passing `reasoningEffort: null` when cleared).
+ * Unified Runtime Control Card (`v3.5.22`) shared by `AgentDetailDrawer` and `ChatAgentQuickCard`.
+ * - Top header bar: Current/Pending/New session readout + `历史会话` + `+ 新建会话` + `↻` refresh
+ *   (or `新建会话` + `仍在使用 <shortId>` in new-session draft mode).
+ * - Middle labeled 2×2 parameter grid (`引擎` / `模型` / `推理强度` / `速度`):
+ *   - `速度` renders ONLY when the selected model advertises `supportedServiceTiers` (never forged for AGY/Claude/API accounts).
+ *   - Modified fields highlight with a blue inset border; accelerated speed (`Fast`) renders with warm-gold ⚡ icon & label.
+ * - Unified bottom diff preview & confirmation bar:
+ *   - ALL parameter edits, engine changes, history picks, and new-session selections stay strictly in local draft with 0 eager requests.
+ *   - Clicking `取消` reverts all local edits; clicking `应用更改` or `新建并切换` executes the single atomic PATCH or switch-provider call.
  */
 export function AgentRuntimeControlCard({
   agent,
@@ -215,7 +287,7 @@ export function AgentRuntimeControlCard({
   const [internalUpdatingRuntime, setInternalUpdatingRuntime] = useState(false);
   const [internalRuntimeError, setInternalRuntimeError] = useState<string | null>(null);
 
-  // Pending switch preview state (cross-engine, same-engine history, or explicit new session).
+  // Unified draft state for all edits: same-engine params, cross-engine switch, history resume, or new session.
   const [pendingIntent, setPendingIntent] = useState<PendingSwitchIntent>('none');
   const pendingIntentRef = useRef<PendingSwitchIntent>('none');
   pendingIntentRef.current = pendingIntent;
@@ -228,10 +300,15 @@ export function AgentRuntimeControlCard({
   const [draftEffort, setDraftEffort] = useState<string>('');
   const draftEffortRef = useRef<string>('');
   draftEffortRef.current = draftEffort;
+  const [draftServiceTier, setDraftServiceTier] = useState<string>('');
+  const draftServiceTierRef = useRef<string>('');
+  draftServiceTierRef.current = draftServiceTier;
+  const newSessionBaselineRef = useRef<DraftSnapshot | null>(null);
   const userEditedModelRef = useRef(false);
   const userEditedEffortRef = useRef(false);
+  const userEditedServiceTierRef = useRef(false);
 
-  // Target-engine history state (used when switching engine directly in Row 1).
+  // Target-engine history state (used when switching engine directly in the `引擎` selector).
   const [sessionHistory, setSessionHistory] = useState<AgentSessionHistoryEntry[]>([]);
   const sessionHistoryRef = useRef<AgentSessionHistoryEntry[]>([]);
   const [loadedHistoryKey, setLoadedHistoryKey] = useState<string | null>(null);
@@ -243,7 +320,7 @@ export function AgentRuntimeControlCard({
   const selectedHistoryChoiceRef = useRef<SelectedHistoryChoice>({ kind: 'auto' });
   const [pickedHistoryEntry, setPickedHistoryEntry] = useState<AgentSessionHistoryEntry | null>(null);
 
-  // All-engine history popover state (opened by clicking `历史会话 ▾`).
+  // All-engine history popover state (opened by clicking `历史会话`).
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [allHistoryEntries, setAllHistoryEntries] = useState<AgentSessionHistoryEntry[]>([]);
@@ -265,6 +342,8 @@ export function AgentRuntimeControlCard({
   const submitSeqRef = useRef(0);
 
   const isSwitchPending = pendingIntent !== 'none' && draftProvider !== null;
+  const isParamsOnlyPending = pendingIntent === 'params' && draftProvider === currentProvider;
+  const isSessionOrEnginePending = isSwitchPending && !isParamsOnlyPending;
   const isCrossEngine = isSwitchPending && draftProvider !== currentProvider;
   const isEngineInitiatedPending = pendingIntent === 'engine' && isCrossEngine;
   const effectiveUpdatingRuntime = isUpdatingRuntime || internalUpdatingRuntime;
@@ -275,18 +354,23 @@ export function AgentRuntimeControlCard({
     draftProviderRef.current = null;
     draftModelRef.current = '';
     draftEffortRef.current = '';
+    draftServiceTierRef.current = '';
+    newSessionBaselineRef.current = null;
     userEditedModelRef.current = false;
     userEditedEffortRef.current = false;
+    userEditedServiceTierRef.current = false;
     selectedHistoryChoiceRef.current = { kind: 'auto' };
     setPendingIntent('none');
     setDraftProvider(null);
     setDraftModel('');
     setDraftEffort('');
+    setDraftServiceTier('');
     setPickedHistoryEntry(null);
     setHistoryError(null);
     setConfirmedNewOnHistoryError(false);
     setSelectedHistoryChoice({ kind: 'auto' });
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
   }, []);
 
@@ -299,14 +383,18 @@ export function AgentRuntimeControlCard({
     draftProviderRef.current = null;
     draftModelRef.current = '';
     draftEffortRef.current = '';
+    draftServiceTierRef.current = '';
+    newSessionBaselineRef.current = null;
     userEditedModelRef.current = false;
     userEditedEffortRef.current = false;
+    userEditedServiceTierRef.current = false;
     selectedHistoryChoiceRef.current = { kind: 'auto' };
     sessionHistoryRef.current = [];
     setPendingIntent('none');
     setDraftProvider(null);
     setDraftModel('');
     setDraftEffort('');
+    setDraftServiceTier('');
     setPickedHistoryEntry(null);
     setSessionHistory([]);
     setAllHistoryEntries([]);
@@ -345,6 +433,29 @@ export function AgentRuntimeControlCard({
 
   const currentProbe = probeById.get(currentProvider) ?? null;
   const resolvedCurrentRuntime = resolveEffectiveAgentRuntime(agent, currentProbe);
+  const currentQuotaApiLocked = currentProbe?.quotaAccountKind === 'api';
+  const currentQuotaLockedModel = currentQuotaApiLocked
+    ? (currentProbe?.quotaLockedModel?.trim() || currentProbe?.defaultModel?.trim() || null)
+    : null;
+
+  const liveModel = currentQuotaApiLocked
+    ? (currentQuotaLockedModel ?? '')
+    : (resolvedCurrentRuntime.model ?? '');
+  const liveEffort = currentQuotaApiLocked
+    ? ''
+    : (resolvedCurrentRuntime.reasoningEffort ?? '');
+  const currentModelOption = useMemo(() => {
+    if (currentQuotaApiLocked || !liveModel) return null;
+    return resolveProviderSelectableModels(currentProbe).find((entry) => entry.id === liveModel) ?? null;
+  }, [currentProbe, currentQuotaApiLocked, liveModel]);
+  const currentSupportedServiceTiers = useMemo<readonly ProviderServiceTierOption[]>(
+    () => (currentQuotaApiLocked ? [] : (currentModelOption?.supportedServiceTiers ?? [])),
+    [currentModelOption, currentQuotaApiLocked],
+  );
+  const liveServiceTier = currentQuotaApiLocked || currentSupportedServiceTiers.length === 0
+    ? ''
+    : (resolvedCurrentRuntime.effectiveServiceTier ?? 'default');
+
   const activeProvider: SupportedAgentProvider = isSwitchPending && draftProvider ? draftProvider : currentProvider;
   const activeProbe = probeById.get(activeProvider) ?? null;
   const isQuotaApiLocked = activeProbe?.quotaAccountKind === 'api';
@@ -368,6 +479,7 @@ export function AgentRuntimeControlCard({
         return {
           model: matchedProbe.quotaLockedModel?.trim() || matchedProbe.defaultModel?.trim() || '',
           effort: '',
+          serviceTier: '',
         };
       }
       const nextModel = resolveDefaultModelForProvider(matchedProbe);
@@ -375,6 +487,7 @@ export function AgentRuntimeControlCard({
         return {
           model: nextModel,
           effort: resolveDefaultEffortForModel(matchedProbe, nextModel),
+          serviceTier: resolveDefaultServiceTierForModel(matchedProbe, nextModel),
         };
       }
       if (provider === currentProvider) {
@@ -382,16 +495,17 @@ export function AgentRuntimeControlCard({
         return {
           model: resolved.model ?? '',
           effort: resolved.reasoningEffort ?? '',
+          serviceTier: resolved.effectiveServiceTier ?? '',
         };
       }
-      return { model: '', effort: '' };
+      return { model: '', effort: '', serviceTier: '' };
     },
     [agent, currentProvider],
   );
 
   const resolveDraftForHistoryEntry = useCallback(
     (
-      entry: Pick<AgentSessionHistoryEntry, 'model' | 'reasoningEffort'>,
+      entry: Pick<AgentSessionHistoryEntry, 'model' | 'reasoningEffort' | 'serviceTier'>,
       provider: SupportedAgentProvider,
       probesList: readonly AgentProviderProbeWithModels[],
     ) => {
@@ -400,38 +514,52 @@ export function AgentRuntimeControlCard({
         return {
           model: matchedProbe.quotaLockedModel?.trim() || matchedProbe.defaultModel?.trim() || '',
           effort: '',
+          serviceTier: '',
         };
       }
       const selectable = resolveProviderSelectableModels(matchedProbe);
       const savedModel = typeof entry.model === 'string' ? entry.model.trim() : '';
       const savedEffort = typeof entry.reasoningEffort === 'string' ? entry.reasoningEffort.trim() : '';
+      const savedTier = normalizeServiceTier(entry.serviceTier) ?? '';
+
+      const resolveTierForModel = (modelId: string): string => {
+        const matchedOpt = selectable.find((candidate) => candidate.id === modelId) ?? null;
+        const supportedTiers = matchedOpt?.supportedServiceTiers ?? [];
+        if (supportedTiers.length === 0) return '';
+        const validIds = resolveValidServiceTierSet(supportedTiers);
+        if (savedTier && validIds.has(savedTier)) return savedTier;
+        return resolveDefaultServiceTierForModel(matchedProbe, modelId);
+      };
 
       if (savedModel) {
         const matchedModelOpt = selectable.find((candidate) => candidate.id === savedModel) ?? null;
         const supported = matchedModelOpt?.supportedReasoningEfforts ?? [];
-        if (supported.length > 0) {
-          const effort =
-            savedEffort && supported.includes(savedEffort)
+        const effort = supported.length > 0
+          ? (savedEffort && supported.includes(savedEffort)
               ? savedEffort
-              : resolveDefaultEffortForModel(matchedProbe, savedModel);
-          return { model: savedModel, effort };
-        }
-        // Preserve remembered effort when model isn't in probe list or probe returned no effort tiers.
-        return { model: savedModel, effort: savedEffort };
+              : resolveDefaultEffortForModel(matchedProbe, savedModel))
+          : savedEffort;
+        return {
+          model: savedModel,
+          effort,
+          serviceTier: resolveTierForModel(savedModel),
+        };
       }
 
       // Legacy history row without recorded model: smoothly fall back to target engine defaults.
       const fallback = resolveDefaultDraftForProvider(provider, probesList);
-      if (savedEffort) {
-        const fallbackOpt = selectable.find((candidate) => candidate.id === fallback.model) ?? null;
-        const supported = fallbackOpt?.supportedReasoningEfforts ?? [];
-        const effort =
-          supported.length > 0
+      const fallbackOpt = selectable.find((candidate) => candidate.id === fallback.model) ?? null;
+      const supported = fallbackOpt?.supportedReasoningEfforts ?? [];
+      const effort = savedEffort
+        ? (supported.length > 0
             ? (supported.includes(savedEffort) ? savedEffort : fallback.effort)
-            : savedEffort;
-        return { model: fallback.model, effort };
-      }
-      return fallback;
+            : savedEffort)
+        : fallback.effort;
+      return {
+        model: fallback.model,
+        effort,
+        serviceTier: resolveTierForModel(fallback.model),
+      };
     },
     [resolveDefaultDraftForProvider],
   );
@@ -441,29 +569,43 @@ export function AgentRuntimeControlCard({
       if (draftProviderRef.current !== forProvider || pendingIntentRef.current === 'none') {
         return;
       }
-      if (userEditedModelRef.current) {
-        return;
-      }
       const matchedProbe = probesRef.current.find((candidate) => candidate.provider === forProvider) ?? null;
       if (matchedProbe?.quotaAccountKind === 'api') {
         return;
       }
       const resolved = resolveDraftForHistoryEntry(entry, forProvider, probesRef.current);
-      if (userEditedEffortRef.current) {
-        const keptEffort = draftEffortRef.current.trim();
-        const selectable = resolveProviderSelectableModels(matchedProbe);
+      const selectable = resolveProviderSelectableModels(matchedProbe);
+
+      let nextModel = draftModelRef.current.trim();
+      let modelWasBackfilled = false;
+      if (!userEditedModelRef.current) {
         const resolvedOpt = selectable.find((candidate) => candidate.id === resolved.model) ?? null;
-        const supported = resolvedOpt?.supportedReasoningEfforts ?? [];
-        if (!keptEffort || !resolvedOpt || supported.includes(keptEffort)) {
-          draftModelRef.current = resolved.model;
-          setDraftModel(resolved.model);
+        const supportedEfforts = resolvedOpt?.supportedReasoningEfforts ?? [];
+        const supportedTierIds = resolveValidServiceTierSet(resolvedOpt?.supportedServiceTiers);
+        const keptEffort = draftEffortRef.current.trim();
+        const keptTier = normalizeServiceTier(draftServiceTierRef.current) ?? '';
+        const effortCompatible = !userEditedEffortRef.current || !keptEffort || !resolvedOpt || supportedEfforts.includes(keptEffort);
+        const tierCompatible =
+          !userEditedServiceTierRef.current
+          || !keptTier
+          || (supportedTierIds.size > 0 && supportedTierIds.has(keptTier));
+        if (effortCompatible && tierCompatible) {
+          nextModel = resolved.model;
+          modelWasBackfilled = true;
+          draftModelRef.current = nextModel;
+          setDraftModel(nextModel);
         }
-        return;
       }
-      draftModelRef.current = resolved.model;
-      draftEffortRef.current = resolved.effort;
-      setDraftModel(resolved.model);
-      setDraftEffort(resolved.effort);
+
+      if (!userEditedEffortRef.current && (modelWasBackfilled || nextModel === resolved.model)) {
+        draftEffortRef.current = resolved.effort;
+        setDraftEffort(resolved.effort);
+      }
+
+      if (!userEditedServiceTierRef.current && (modelWasBackfilled || nextModel === resolved.model)) {
+        draftServiceTierRef.current = resolved.serviceTier;
+        setDraftServiceTier(resolved.serviceTier);
+      }
     },
     [resolveDraftForHistoryEntry],
   );
@@ -516,8 +658,10 @@ export function AgentRuntimeControlCard({
             const locked = matchedProbe.quotaLockedModel?.trim() || matchedProbe.defaultModel?.trim() || '';
             draftModelRef.current = locked;
             draftEffortRef.current = '';
+            draftServiceTierRef.current = '';
             setDraftModel(locked);
             setDraftEffort('');
+            setDraftServiceTier('');
           } else {
             const selectable = resolveProviderSelectableModels(matchedProbe);
             const prevModel = draftModelRef.current.trim();
@@ -532,10 +676,19 @@ export function AgentRuntimeControlCard({
                     ? prevEffort
                     : resolveDefaultEffortForModel(matchedProbe, nextModel))
                 : prevEffort;
+            const validTierIds = resolveValidServiceTierSet(nextModelOpt?.supportedServiceTiers);
+            const prevTier = normalizeServiceTier(draftServiceTierRef.current) ?? '';
+            const nextServiceTier = !nextModel || validTierIds.size === 0
+              ? ''
+              : prevTier && validTierIds.has(prevTier)
+                ? prevTier
+                : resolveDefaultServiceTierForModel(matchedProbe, nextModel);
             draftModelRef.current = nextModel;
             draftEffortRef.current = nextEffort;
+            draftServiceTierRef.current = nextServiceTier;
             setDraftModel(nextModel);
             setDraftEffort(nextEffort);
+            setDraftServiceTier(nextServiceTier);
           }
         }
       } catch (err) {
@@ -567,7 +720,7 @@ export function AgentRuntimeControlCard({
     }
   }, [hasParentProvidedProbes, loadAvailableProviders, nodeOffline, targetNode]);
 
-  // Scoped single-provider history fetch (used when user switches Engine directly in Row 1).
+  // Scoped single-provider history fetch (used when user switches Engine directly in the 2×2 grid).
   const loadSessionHistory = useCallback(
     async (forProvider: SupportedAgentProvider, options?: { silent?: boolean }) => {
       const silent = Boolean(options?.silent);
@@ -747,7 +900,7 @@ export function AgentRuntimeControlCard({
     [agent.id, agent.sessionId, agent.updatedAt, applyHistoryDraftBackfill, currentProvider, loadSessionHistory, nodeOffline, selfPeerId, targetNode],
   );
 
-  // All-engine history fetch (no `provider` filter) when opening the `历史会话 ▾` panel directly.
+  // All-engine history fetch (no `provider` filter) when opening the `历史会话` panel directly.
   const loadAllSessionHistory = useCallback(
     async (options?: { forceFresh?: boolean; silent?: boolean }) => {
       const silent = Boolean(options?.silent);
@@ -906,7 +1059,7 @@ export function AgentRuntimeControlCard({
     };
   }, [historyOpen]);
 
-  // Row 1 Segment 1: Engine options.
+  // Field 1: Engine options.
   const engineOptions = useMemo<FridaySelectOption[]>(() => {
     return MANAGED_AGENT_PROVIDER_ORDER.map((providerId) => {
       const probe = probeById.get(providerId) ?? null;
@@ -929,7 +1082,7 @@ export function AgentRuntimeControlCard({
     });
   }, [currentProvider, hasProbesLoaded, loadingProbes, probeById]);
 
-  // Session-scoped Model options for the active (same or pending) engine.
+  // Field 2: Model options for the active (live or draft) engine.
   const activeSelectableModels = useMemo(
     () => (isQuotaApiLocked
       ? (quotaLockedModel ? [{ id: quotaLockedModel, label: quotaLockedModel }] : [])
@@ -941,7 +1094,7 @@ export function AgentRuntimeControlCard({
     ? (quotaLockedModel ?? '')
     : isSwitchPending
       ? draftModel.trim()
-      : (resolvedCurrentRuntime.model ?? '');
+      : liveModel;
 
   const modelOptions = useMemo<FridaySelectOption[]>(() => {
     if (isQuotaApiLocked) {
@@ -969,7 +1122,7 @@ export function AgentRuntimeControlCard({
     return activeSelectableModels.find((entry) => entry.id === clean) ?? null;
   }, [activeModelValue, activeSelectableModels, isQuotaApiLocked]);
 
-  // Session-scoped Reasoning Effort options scoped to the selected model.
+  // Field 3: Reasoning Effort options scoped to the selected model.
   const activeSupportedEfforts = useMemo(
     () => (isQuotaApiLocked ? [] : (activeModelOption?.supportedReasoningEfforts ?? [])),
     [activeModelOption, isQuotaApiLocked],
@@ -983,7 +1136,7 @@ export function AgentRuntimeControlCard({
               ? draftEffort.trim()
               : '')
           : '')
-      : (resolvedCurrentRuntime.reasoningEffort ?? '');
+      : liveEffort;
 
   const effortOptions = useMemo<FridaySelectOption[]>(() => {
     if (isQuotaApiLocked) return [];
@@ -998,10 +1151,55 @@ export function AgentRuntimeControlCard({
     return list;
   }, [activeEffortValue, activeSupportedEfforts, isQuotaApiLocked]);
 
+  // Field 4: Speed / Service Tier options (STRICTLY rendered only when selected model advertises supportedServiceTiers).
+  const activeSupportedServiceTiers = useMemo<readonly ProviderServiceTierOption[]>(
+    () => (isQuotaApiLocked ? [] : (activeModelOption?.supportedServiceTiers ?? [])),
+    [activeModelOption, isQuotaApiLocked],
+  );
+
+  const activeServiceTierValue = useMemo(() => {
+    if (isQuotaApiLocked || activeSupportedServiceTiers.length === 0) return '';
+    const validIds = resolveValidServiceTierSet(activeSupportedServiceTiers);
+    if (isSwitchPending) {
+      const cleanDraft = normalizeServiceTier(draftServiceTier);
+      if (cleanDraft && validIds.has(cleanDraft)) return cleanDraft;
+      return resolveDefaultServiceTierForModel(activeProbe, activeModelValue) || 'default';
+    }
+    const cleanLive = normalizeServiceTier(liveServiceTier);
+    return cleanLive && validIds.has(cleanLive) ? cleanLive : 'default';
+  }, [
+    activeModelValue,
+    activeProbe,
+    activeSupportedServiceTiers,
+    draftServiceTier,
+    isQuotaApiLocked,
+    isSwitchPending,
+    liveServiceTier,
+  ]);
+
+  const speedOptions = useMemo<FridaySelectOption[]>(() => {
+    if (isQuotaApiLocked || activeSupportedServiceTiers.length === 0) return [];
+    const list: FridaySelectOption[] = [{ value: 'default', label: '标准' }];
+    for (const tier of activeSupportedServiceTiers) {
+      const id = normalizeServiceTier(tier.id);
+      if (!id || id === 'default') continue;
+      const badge = formatServiceTierBadge(tier.description);
+      list.push({
+        value: id,
+        label: tier.label?.trim() || formatServiceTierLabel(id),
+        icon: <Zap aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-300" />,
+        ...(badge ? { badge } : {}),
+      });
+    }
+    return list;
+  }, [activeSupportedServiceTiers, isQuotaApiLocked]);
+
   const showModelControl = loadingProbes || Boolean(activeModelValue) || modelOptions.length > 0;
   const showEffortControl = !isQuotaApiLocked && (effortOptions.length > 0 || Boolean(activeEffortValue));
+  const showSpeedControl = !isQuotaApiLocked && activeSupportedServiceTiers.length > 0;
+  const isSpeedAccelerated = showSpeedControl && isAcceleratedServiceTier(activeServiceTierValue);
 
-  // Target-engine history resolution & fail-closed guards (when engine changed directly in Row 1).
+  // Target-engine history resolution & fail-closed guards (when engine changed directly in the 2×2 grid).
   const currentHistoryKey =
     isEngineInitiatedPending && !nodeOffline && draftProvider
       ? getHistoryCacheKey(targetNode, agent.id, draftProvider)
@@ -1054,7 +1252,7 @@ export function AgentRuntimeControlCard({
   const historyBlocksSubmit = Boolean(activeHistoryError && !confirmedNewOnHistoryError);
 
   const effectiveSelectedHistoryValue = useMemo(() => {
-    if (!isSwitchPending) return '__current__';
+    if (!isSessionOrEnginePending) return '__current__';
     if (pendingIntent === 'new') return '';
     if (pendingIntent === 'history') {
       return pickedHistoryEntry?.id ?? (selectedHistoryChoice.kind === 'history' ? selectedHistoryChoice.id : '');
@@ -1073,7 +1271,7 @@ export function AgentRuntimeControlCard({
     activeHistoryError,
     confirmedNewOnHistoryError,
     isHistoryPendingForTarget,
-    isSwitchPending,
+    isSessionOrEnginePending,
     pendingIntent,
     pickedHistoryEntry,
     resumableEntriesForTarget,
@@ -1081,7 +1279,7 @@ export function AgentRuntimeControlCard({
   ]);
 
   const effectiveResumeHistoryId =
-    isSwitchPending
+    isSessionOrEnginePending
     && !isHistoryPendingForTarget
     && effectiveSelectedHistoryValue
     && effectiveSelectedHistoryValue !== '__stale__'
@@ -1099,6 +1297,27 @@ export function AgentRuntimeControlCard({
     );
   }, [allHistoryEntries, effectiveResumeHistoryId, pickedHistoryEntry, resumableEntriesForTarget]);
 
+  const hasSameEngineParamDiff =
+    activeModelValue !== liveModel
+    || activeEffortValue !== liveEffort
+    || activeServiceTierValue !== liveServiceTier;
+
+  const newBaseline = pendingIntent === 'new' ? newSessionBaselineRef.current : null;
+  const isProviderChanged = isSwitchPending && (
+    newBaseline ? activeProvider !== newBaseline.provider : activeProvider !== currentProvider
+  );
+  const isModelChanged = isSwitchPending && (
+    newBaseline ? activeModelValue !== newBaseline.model : activeModelValue !== liveModel
+  );
+  const isEffortChanged = isSwitchPending && (
+    newBaseline ? activeEffortValue !== newBaseline.effort : activeEffortValue !== liveEffort
+  );
+  const isServiceTierChanged = isSwitchPending && showSpeedControl && (
+    newBaseline
+      ? activeServiceTierValue !== newBaseline.serviceTier
+      : activeServiceTierValue !== liveServiceTier
+  );
+
   const canUpdateSameEngine = Boolean(
     onUpdateRuntime || (agentsCtx && agent.status !== 'archived'),
   );
@@ -1110,7 +1329,7 @@ export function AgentRuntimeControlCard({
     && !effectiveUpdatingRuntime
     && !loadingProbes
     && modelOptions.length > 0
-    && (isSwitchPending || canUpdateSameEngine);
+    && (isSessionOrEnginePending || canUpdateSameEngine);
   const canSelectEffort =
     !runtimeLockReason
     && !isQuotaApiLocked
@@ -1118,29 +1337,53 @@ export function AgentRuntimeControlCard({
     && !effectiveUpdatingRuntime
     && !loadingProbes
     && effortOptions.length > 0
-    && (isSwitchPending || canUpdateSameEngine);
-  const canOpenHistory = !runtimeLockReason && !submitting && !effectiveUpdatingRuntime;
-  const canConfirmSwitch =
-    isSwitchPending
-    && !runtimeLockReason
+    && (isSessionOrEnginePending || canUpdateSameEngine);
+  const canSelectSpeed =
+    !runtimeLockReason
+    && !isQuotaApiLocked
     && !submitting
+    && !effectiveUpdatingRuntime
     && !loadingProbes
-    && !isHistoryPendingForTarget
-    && !silentRefreshingHistory
-    && !historyBlocksSubmit
-    && (!hasProbesLoaded || isActiveProviderUsable);
+    && speedOptions.length > 0
+    && (isSessionOrEnginePending || canUpdateSameEngine);
+  const canOpenHistory = !runtimeLockReason && !submitting && !effectiveUpdatingRuntime;
+  const canClickNewSession = !runtimeLockReason && !submitting && !effectiveUpdatingRuntime;
+  const canConfirmSwitch = isParamsOnlyPending
+    ? (
+        !runtimeLockReason
+        && !submitting
+        && !effectiveUpdatingRuntime
+        && !loadingProbes
+        && canUpdateSameEngine
+        && hasSameEngineParamDiff
+      )
+    : (
+        isSessionOrEnginePending
+        && !runtimeLockReason
+        && !submitting
+        && !loadingProbes
+        && !isHistoryPendingForTarget
+        && !silentRefreshingHistory
+        && !historyBlocksSubmit
+        && (!hasProbesLoaded || isActiveProviderUsable)
+      );
 
   const applySameEngineUpdate = useCallback(
-    async (patch: { model?: string | null; reasoningEffort?: string | null }) => {
+    async (patch: {
+      model?: string | null;
+      reasoningEffort?: string | null;
+      serviceTier?: string | null;
+    }): Promise<boolean> => {
       if (onUpdateRuntime) {
-        await onUpdateRuntime(patch);
-        return;
+        const result = await onUpdateRuntime(patch);
+        return result !== false;
       }
-      if (!agentsCtx || nodeOffline || isArchived) return;
+      if (!agentsCtx || nodeOffline || isArchived) return false;
       setInternalUpdatingRuntime(true);
       setInternalRuntimeError(null);
       try {
         await agentsCtx.updateAgent(agent.id, patch, targetNode);
+        return true;
       } catch (err: unknown) {
         const maybeApiErr = err as { status?: number; code?: string; message?: string } | null;
         if (maybeApiErr?.status === 409 || maybeApiErr?.code === 'AGENT_BUSY') {
@@ -1148,6 +1391,7 @@ export function AgentRuntimeControlCard({
         } else {
           setInternalRuntimeError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
         }
+        return false;
       } finally {
         setInternalUpdatingRuntime(false);
       }
@@ -1165,30 +1409,60 @@ export function AgentRuntimeControlCard({
     setHistoryOpen(false);
     onClearExternalError?.();
 
+    const nextProbe = probeById.get(nextProvider) ?? null;
+    if (
+      nextProvider !== currentProvider
+      && hasProbesLoaded
+      && !(nextProbe && nextProbe.installed && nextProbe.supportsManagedAgent)
+    ) {
+      return;
+    }
+
+    // In explicit `new` session mode, changing engine keeps the `new` intent and loads the target engine's defaults.
+    if (pendingIntentRef.current === 'new') {
+      if (draftProviderRef.current === nextProvider) return;
+      const { model: nextModel, effort: nextEffort, serviceTier: nextTier } =
+        resolveDefaultDraftForProvider(nextProvider, effectiveProbes);
+      draftProviderRef.current = nextProvider;
+      draftModelRef.current = nextModel;
+      draftEffortRef.current = nextEffort;
+      draftServiceTierRef.current = nextTier;
+      userEditedModelRef.current = false;
+      userEditedEffortRef.current = false;
+      userEditedServiceTierRef.current = false;
+      setDraftProvider(nextProvider);
+      setDraftModel(nextModel);
+      setDraftEffort(nextEffort);
+      setDraftServiceTier(nextTier);
+      if (!hasProbesLoaded && nextProvider !== currentProvider) {
+        void loadAvailableProviders(false, nextProvider);
+      }
+      return;
+    }
+
     if (nextProvider === currentProvider) {
+      if (pendingIntentRef.current === 'params') return;
       resetPendingSwitch();
       return;
     }
 
-    const nextProbe = probeById.get(nextProvider) ?? null;
-    if (hasProbesLoaded && !(nextProbe && nextProbe.installed && nextProbe.supportsManagedAgent)) {
-      return;
-    }
-    const { model: nextModel, effort: nextEffort } = resolveDefaultDraftForProvider(
-      nextProvider,
-      effectiveProbes,
-    );
+    const { model: nextModel, effort: nextEffort, serviceTier: nextTier } =
+      resolveDefaultDraftForProvider(nextProvider, effectiveProbes);
     pendingIntentRef.current = 'engine';
     draftProviderRef.current = nextProvider;
     draftModelRef.current = nextModel;
     draftEffortRef.current = nextEffort;
+    draftServiceTierRef.current = nextTier;
+    newSessionBaselineRef.current = null;
     userEditedModelRef.current = false;
     userEditedEffortRef.current = false;
+    userEditedServiceTierRef.current = false;
     selectedHistoryChoiceRef.current = { kind: 'auto' };
     setPendingIntent('engine');
     setDraftProvider(nextProvider);
     setDraftModel(nextModel);
     setDraftEffort(nextEffort);
+    setDraftServiceTier(nextTier);
     setPickedHistoryEntry(null);
     setSelectedHistoryChoice({ kind: 'auto' });
     setConfirmedNewOnHistoryError(false);
@@ -1209,36 +1483,54 @@ export function AgentRuntimeControlCard({
     onClearExternalError?.();
 
     const nextModelOpt = activeSelectableModels.find((entry) => entry.id === trimmed);
-    const nextSupported = nextModelOpt?.supportedReasoningEfforts ?? [];
+    const nextSupportedEfforts = nextModelOpt?.supportedReasoningEfforts ?? [];
+    const nextValidTierIds = resolveValidServiceTierSet(nextModelOpt?.supportedServiceTiers);
 
-    if (isSwitchPending) {
+    const prevEffort = (isSwitchPending ? draftEffortRef.current : liveEffort).trim();
+    const nextEffort =
+      nextSupportedEfforts.length === 0
+        ? ''
+        : prevEffort && nextSupportedEfforts.includes(prevEffort)
+          ? prevEffort
+          : resolveDefaultEffortForModel(activeProbe, trimmed);
+
+    const prevTier = normalizeServiceTier(isSwitchPending ? draftServiceTierRef.current : liveServiceTier) ?? '';
+    const nextServiceTier =
+      nextValidTierIds.size === 0
+        ? ''
+        : prevTier && nextValidTierIds.has(prevTier)
+          ? prevTier
+          : resolveDefaultServiceTierForModel(activeProbe, trimmed);
+
+    if (isSessionOrEnginePending) {
       userEditedModelRef.current = true;
       draftModelRef.current = trimmed;
-      setDraftModel(trimmed);
-      const currentDraftEffort = draftEffortRef.current.trim();
-      const nextEffort =
-        nextSupported.length === 0
-          ? ''
-          : currentDraftEffort && nextSupported.includes(currentDraftEffort)
-            ? currentDraftEffort
-            : resolveDefaultEffortForModel(activeProbe, trimmed);
       draftEffortRef.current = nextEffort;
+      draftServiceTierRef.current = nextServiceTier;
+      setDraftModel(trimmed);
       setDraftEffort(nextEffort);
+      setDraftServiceTier(nextServiceTier);
       return;
     }
 
-    if (trimmed === (resolvedCurrentRuntime.model ?? '')) return;
-    const currentEffort = resolvedCurrentRuntime.reasoningEffort?.trim() || '';
-    const nextEffort: string | null =
-      nextSupported.length === 0
-        ? null
-        : currentEffort && nextSupported.includes(currentEffort)
-          ? currentEffort
-          : resolveDefaultEffortForModel(currentProbe, trimmed) || null;
-    void applySameEngineUpdate({
-      model: trimmed,
-      reasoningEffort: nextEffort,
-    });
+    if (trimmed === liveModel && nextEffort === liveEffort && nextServiceTier === liveServiceTier) {
+      if (pendingIntentRef.current === 'params') {
+        resetPendingSwitch();
+      }
+      return;
+    }
+
+    pendingIntentRef.current = 'params';
+    draftProviderRef.current = currentProvider;
+    draftModelRef.current = trimmed;
+    draftEffortRef.current = nextEffort;
+    draftServiceTierRef.current = nextServiceTier;
+    newSessionBaselineRef.current = null;
+    setPendingIntent('params');
+    setDraftProvider(currentProvider);
+    setDraftModel(trimmed);
+    setDraftEffort(nextEffort);
+    setDraftServiceTier(nextServiceTier);
   };
 
   const handleSelectEffort = (nextEffort: string) => {
@@ -1250,19 +1542,75 @@ export function AgentRuntimeControlCard({
     setResumeFailedHint(false);
     onClearExternalError?.();
 
-    if (isSwitchPending) {
+    if (isSessionOrEnginePending) {
       userEditedEffortRef.current = true;
       draftEffortRef.current = trimmed;
       setDraftEffort(trimmed);
       return;
     }
 
-    if (trimmed === (resolvedCurrentRuntime.reasoningEffort ?? '')) return;
-    const effectiveModel = agent.model?.trim() || resolvedCurrentRuntime.model?.trim() || null;
-    void applySameEngineUpdate({
-      ...(effectiveModel ? { model: effectiveModel } : {}),
-      reasoningEffort: trimmed,
-    });
+    const baseModel = (isSwitchPending ? draftModelRef.current : liveModel).trim();
+    const baseServiceTier = normalizeServiceTier(
+      isSwitchPending ? draftServiceTierRef.current : liveServiceTier,
+    ) ?? '';
+
+    if (baseModel === liveModel && trimmed === liveEffort && baseServiceTier === liveServiceTier) {
+      if (pendingIntentRef.current === 'params') {
+        resetPendingSwitch();
+      }
+      return;
+    }
+
+    pendingIntentRef.current = 'params';
+    draftProviderRef.current = currentProvider;
+    draftModelRef.current = baseModel;
+    draftEffortRef.current = trimmed;
+    draftServiceTierRef.current = baseServiceTier;
+    newSessionBaselineRef.current = null;
+    setPendingIntent('params');
+    setDraftProvider(currentProvider);
+    setDraftModel(baseModel);
+    setDraftEffort(trimmed);
+    setDraftServiceTier(baseServiceTier);
+  };
+
+  const handleSelectSpeed = (nextSpeed: string) => {
+    if (!canSelectSpeed) return;
+    const trimmed = normalizeServiceTier(nextSpeed) ?? '';
+    if (!trimmed) return;
+    setSwitchError(null);
+    setInternalRuntimeError(null);
+    setResumeFailedHint(false);
+    onClearExternalError?.();
+
+    if (isSessionOrEnginePending) {
+      userEditedServiceTierRef.current = true;
+      draftServiceTierRef.current = trimmed;
+      setDraftServiceTier(trimmed);
+      return;
+    }
+
+    const baseModel = (isSwitchPending ? draftModelRef.current : liveModel).trim();
+    const baseEffort = (isSwitchPending ? draftEffortRef.current : liveEffort).trim();
+
+    if (baseModel === liveModel && baseEffort === liveEffort && trimmed === liveServiceTier) {
+      if (pendingIntentRef.current === 'params') {
+        resetPendingSwitch();
+      }
+      return;
+    }
+
+    pendingIntentRef.current = 'params';
+    draftProviderRef.current = currentProvider;
+    draftModelRef.current = baseModel;
+    draftEffortRef.current = baseEffort;
+    draftServiceTierRef.current = trimmed;
+    newSessionBaselineRef.current = null;
+    setPendingIntent('params');
+    setDraftProvider(currentProvider);
+    setDraftModel(baseModel);
+    setDraftEffort(baseEffort);
+    setDraftServiceTier(trimmed);
   };
 
   const handleToggleHistoryPopover = () => {
@@ -1301,28 +1649,30 @@ export function AgentRuntimeControlCard({
       return;
     }
 
-    const { model: nextModel, effort: nextEffort } = resolveDraftForHistoryEntry(
-      entry,
-      entryProvider,
-      effectiveProbes,
-    );
+    const { model: nextModel, effort: nextEffort, serviceTier: nextServiceTier } =
+      resolveDraftForHistoryEntry(entry, entryProvider, effectiveProbes);
     const nextChoice: SelectedHistoryChoice = { kind: 'history', id: entry.id };
     pendingIntentRef.current = 'history';
     draftProviderRef.current = entryProvider;
     draftModelRef.current = nextModel;
     draftEffortRef.current = nextEffort;
+    draftServiceTierRef.current = nextServiceTier;
+    newSessionBaselineRef.current = null;
     userEditedModelRef.current = false;
     userEditedEffortRef.current = false;
+    userEditedServiceTierRef.current = false;
     selectedHistoryChoiceRef.current = nextChoice;
     setPendingIntent('history');
     setDraftProvider(entryProvider);
     setDraftModel(nextModel);
     setDraftEffort(nextEffort);
+    setDraftServiceTier(nextServiceTier);
     setPickedHistoryEntry(entry);
     setSelectedHistoryChoice(nextChoice);
     setHistoryError(null);
     setConfirmedNewOnHistoryError(false);
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
     setHistoryOpen(false);
     if (!hasProbesLoaded && entryProvider !== currentProvider) {
@@ -1331,50 +1681,51 @@ export function AgentRuntimeControlCard({
   };
 
   const handlePickNewSession = () => {
+    if (!canClickNewSession) return;
     const targetProvider = activeProvider;
-    const wasPreviewingHistory =
-      pendingIntent === 'history'
-      || (pendingIntent === 'engine' && effectiveResumeHistoryId !== null);
-    const shouldKeepExistingNewDraft =
-      !wasPreviewingHistory
-      && isSwitchPending
-      && draftProvider === targetProvider
-      && (userEditedModelRef.current || userEditedEffortRef.current);
-    const { model: nextModel, effort: nextEffort } = shouldKeepExistingNewDraft
-      ? { model: draftModelRef.current, effort: draftEffortRef.current }
-      : resolveDefaultDraftForProvider(targetProvider, effectiveProbes);
-    if (!shouldKeepExistingNewDraft) {
-      userEditedModelRef.current = false;
-      userEditedEffortRef.current = false;
-    }
+    const { model: nextModel, effort: nextEffort, serviceTier: nextServiceTier } =
+      resolveDefaultDraftForProvider(targetProvider, effectiveProbes);
+    userEditedModelRef.current = false;
+    userEditedEffortRef.current = false;
+    userEditedServiceTierRef.current = false;
+    newSessionBaselineRef.current = {
+      provider: targetProvider,
+      model: nextModel,
+      effort: nextEffort,
+      serviceTier: nextServiceTier,
+    };
     const nextChoice: SelectedHistoryChoice = { kind: 'new', explicit: true };
     pendingIntentRef.current = 'new';
     draftProviderRef.current = targetProvider;
     draftModelRef.current = nextModel;
     draftEffortRef.current = nextEffort;
+    draftServiceTierRef.current = nextServiceTier;
     selectedHistoryChoiceRef.current = nextChoice;
     setPendingIntent('new');
     setDraftProvider(targetProvider);
     setDraftModel(nextModel);
     setDraftEffort(nextEffort);
+    setDraftServiceTier(nextServiceTier);
     setPickedHistoryEntry(null);
     setSelectedHistoryChoice(nextChoice);
     setHistoryError(null);
     setConfirmedNewOnHistoryError(false);
     setSwitchError(null);
+    setInternalRuntimeError(null);
     setResumeFailedHint(false);
     setHistoryOpen(false);
+    onClearExternalError?.();
   };
 
   const handleCancelSwitch = () => {
-    if (submitting) return;
+    if (submitting || effectiveUpdatingRuntime) return;
     setHistoryOpen(false);
     resetPendingSwitch();
     onClearExternalError?.();
   };
 
   const handleManualRefresh = () => {
-    if (runtimeLockReason || loadingProbes || submitting) return;
+    if (runtimeLockReason || loadingProbes || submitting || effectiveUpdatingRuntime) return;
     setSwitchError(null);
     setInternalRuntimeError(null);
     setResumeFailedHint(false);
@@ -1393,16 +1744,63 @@ export function AgentRuntimeControlCard({
   const handleConfirmSwitch = async () => {
     if (!canConfirmSwitch || !draftProvider) return;
     const seq = ++submitSeqRef.current;
+
+    if (isParamsOnlyPending) {
+      const modelChanged = activeModelValue !== liveModel;
+      const effortChanged = activeEffortValue !== liveEffort;
+      const serviceTierChanged = activeServiceTierValue !== liveServiceTier;
+      const effectiveModel = activeModelValue || agent.model?.trim() || resolvedCurrentRuntime.model?.trim() || null;
+      const patch: {
+        model?: string | null;
+        reasoningEffort?: string | null;
+        serviceTier?: string | null;
+      } = {};
+      if (modelChanged) {
+        patch.model = activeModelValue || null;
+        patch.reasoningEffort = activeSupportedEfforts.length === 0 ? null : (activeEffortValue || null);
+      } else if (effortChanged) {
+        if (effectiveModel) patch.model = effectiveModel;
+        patch.reasoningEffort = activeEffortValue || null;
+      }
+      if (serviceTierChanged) {
+        if (effectiveModel && patch.model === undefined) patch.model = effectiveModel;
+        patch.serviceTier = activeSupportedServiceTiers.length === 0 ? null : (activeServiceTierValue || null);
+      } else if (modelChanged && activeSupportedServiceTiers.length === 0 && agent.serviceTier) {
+        patch.serviceTier = null;
+      }
+
+      setSubmitting(true);
+      setSwitchError(null);
+      setInternalRuntimeError(null);
+      setResumeFailedHint(false);
+      setHistoryOpen(false);
+
+      try {
+        const ok = await applySameEngineUpdate(patch);
+        if (submitSeqRef.current !== seq) return;
+        if (ok) {
+          resetPendingSwitch();
+        }
+      } finally {
+        if (submitSeqRef.current === seq) {
+          setSubmitting(false);
+        }
+      }
+      return;
+    }
+
     const submittedAgentId = agent.id;
     const submittedNode = targetNode;
     const boundModel = activeModelValue.trim();
     const boundEffort = activeEffortValue.trim();
+    const boundServiceTier = activeServiceTierValue.trim();
     const boundResumeId = effectiveResumeHistoryId;
     const isSameProviderSwitch = draftProvider === currentProvider;
-    const isSameEngineNewSession =
-      !boundResumeId
-      && isSameProviderSwitch
-      && pendingIntent === 'new';
+    const isNewSessionSwitch = !boundResumeId && pendingIntent === 'new';
+
+    const shouldSendServiceTier =
+      (activeSupportedServiceTiers.length > 0 && Boolean(boundServiceTier))
+      || (activeSupportedServiceTiers.length === 0 && Boolean(agent.serviceTier || resolvedPendingHistoryEntry?.serviceTier));
 
     setSubmitting(true);
     setSwitchError(null);
@@ -1421,9 +1819,12 @@ export function AgentRuntimeControlCard({
         : boundModel
           ? { reasoningEffort: null }
           : {}),
+      ...(shouldSendServiceTier
+        ? { serviceTier: activeSupportedServiceTiers.length > 0 ? boundServiceTier : null }
+        : {}),
       ...(isSameProviderSwitch ? {} : { generateHandoff: true, wakeForHandoff: true }),
       ...(boundResumeId ? { resumeHistoryId: boundResumeId } : {}),
-      ...(isSameEngineNewSession ? { createNewSession: true } : {}),
+      ...(isNewSessionSwitch ? { createNewSession: true } : {}),
     };
 
     try {
@@ -1489,13 +1890,14 @@ export function AgentRuntimeControlCard({
     [historySearch, panelSourceEntries],
   );
 
-  const currentQuotaApiLocked = currentProbe?.quotaAccountKind === 'api';
-  const currentQuotaLockedModel = currentQuotaApiLocked
-    ? (currentProbe?.quotaLockedModel?.trim() || currentProbe?.defaultModel?.trim() || null)
-    : null;
   const currentSessionModelSummary = currentQuotaApiLocked
     ? (currentQuotaLockedModel ?? '')
     : formatHistoryModelSummary(resolvedCurrentRuntime.model, resolvedCurrentRuntime.reasoningEffort);
+  const currentSessionHasFastBadge =
+    !currentQuotaApiLocked && isAcceleratedServiceTier(resolvedCurrentRuntime.effectiveServiceTier);
+  const currentSessionSpeedLabel = currentSessionHasFastBadge
+    ? formatServiceTierLabel(resolvedCurrentRuntime.effectiveServiceTier, currentSupportedServiceTiers)
+    : '';
 
   const currentShortId = shortSessionCode(agent.sessionId);
   const currentSessionMatchesSearch = useMemo(() => {
@@ -1509,6 +1911,7 @@ export function AgentRuntimeControlCard({
         preview: '当前会话 使用中',
         model: currentQuotaApiLocked ? currentQuotaLockedModel : resolvedCurrentRuntime.model,
         reasoningEffort: currentQuotaApiLocked ? null : resolvedCurrentRuntime.reasoningEffort,
+        serviceTier: currentQuotaApiLocked ? null : resolvedCurrentRuntime.effectiveServiceTier,
         unavailableReason: null,
       },
       historySearch,
@@ -1520,6 +1923,7 @@ export function AgentRuntimeControlCard({
     currentQuotaLockedModel,
     historySearch,
     isEngineInitiatedPending,
+    resolvedCurrentRuntime.effectiveServiceTier,
     resolvedCurrentRuntime.model,
     resolvedCurrentRuntime.reasoningEffort,
   ]);
@@ -1536,25 +1940,106 @@ export function AgentRuntimeControlCard({
         .join(' · ');
   const inlineErrorText = switchError || probeError || internalRuntimeError || externalError || null;
 
-  const sameEngineSessionLabel = formatCurrentSessionLabel(agent.sessionId);
   const pendingTargetShortId = resolvedPendingHistoryEntry
     ? shortSessionCode(resolvedPendingHistoryEntry.sessionId, resolvedPendingHistoryEntry.id)
     : '';
-  const pendingSessionRowLabel = isHistoryPendingForTarget
-    ? '检测历史会话中…'
-    : effectiveResumeHistoryId
-      ? `待切换 · ${pendingTargetShortId || effectiveResumeHistoryId}`
-      : '待切换 · 新建会话';
 
-  const confirmTargetHeadline = isHistoryPendingForTarget
-    ? `正在检查 ${getProviderDisplayLabel(activeProvider)} 历史会话…`
-    : resolvedPendingHistoryEntry
-      ? buildEntryDisplayTitle(resolvedPendingHistoryEntry, duplicatePanelTitleSet)
-      : `用 ${getProviderDisplayLabel(activeProvider)} 新建会话`;
+  // Structured diff tokens for the unified bottom confirmation bar.
+  const paramDiffItems = useMemo<DiffItem[]>(() => {
+    if (!isSwitchPending || pendingIntent === 'new') return [];
+    const items: DiffItem[] = [];
+    if (activeProvider !== currentProvider) {
+      items.push({
+        key: 'provider',
+        label: '引擎',
+        from: getProviderDisplayLabel(currentProvider),
+        to: getProviderDisplayLabel(activeProvider),
+        toAccent: 'blue',
+      });
+    }
+    if (resolvedPendingHistoryEntry) {
+      items.push({
+        key: 'session',
+        label: '会话',
+        from: currentShortId || '未绑定',
+        to: pendingTargetShortId || resolvedPendingHistoryEntry.id,
+        toAccent: 'blue',
+      });
+    }
+    if (isParamsOnlyPending || activeProvider === currentProvider) {
+      if (activeModelValue !== liveModel) {
+        items.push({
+          key: 'model',
+          label: '模型',
+          from: getModelDisplayLabel(currentProbe, liveModel),
+          to: getModelDisplayLabel(activeProbe, activeModelValue),
+          toAccent: 'blue',
+        });
+      }
+      if (activeEffortValue !== liveEffort) {
+        items.push({
+          key: 'effort',
+          label: '推理强度',
+          from: liveEffort || '无',
+          to: activeEffortValue || '无',
+          toAccent: 'blue',
+        });
+      }
+      if (activeServiceTierValue !== liveServiceTier) {
+        items.push({
+          key: 'speed',
+          label: '速度',
+          from: formatSpeedDiffValue(liveServiceTier, currentSupportedServiceTiers),
+          to: formatSpeedDiffValue(activeServiceTierValue, activeSupportedServiceTiers),
+          toAccent: isAcceleratedServiceTier(activeServiceTierValue) ? 'gold' : 'blue',
+        });
+      }
+    } else if (showSpeedControl && isAcceleratedServiceTier(activeServiceTierValue)) {
+      items.push({
+        key: 'speed',
+        label: '速度',
+        from: formatSpeedDiffValue(liveServiceTier, currentSupportedServiceTiers),
+        to: formatSpeedDiffValue(activeServiceTierValue, activeSupportedServiceTiers),
+        toAccent: 'gold',
+      });
+    }
+    return items;
+  }, [
+    activeEffortValue,
+    activeModelValue,
+    activeProbe,
+    activeProvider,
+    activeServiceTierValue,
+    activeSupportedServiceTiers,
+    currentProbe,
+    currentProvider,
+    currentShortId,
+    currentSupportedServiceTiers,
+    isParamsOnlyPending,
+    isSwitchPending,
+    liveEffort,
+    liveModel,
+    liveServiceTier,
+    pendingIntent,
+    pendingTargetShortId,
+    resolvedPendingHistoryEntry,
+    showSpeedControl,
+  ]);
 
-  const confirmCurrentReassurance = `仍在使用 ${getProviderDisplayLabel(currentProvider)}${
-    currentShortId ? ` · ${currentShortId}` : ''
-  }`;
+  const confirmTopicHeadline = resolvedPendingHistoryEntry
+    ? buildEntryDisplayTitle(resolvedPendingHistoryEntry, duplicatePanelTitleSet)
+    : null;
+
+  const confirmCurrentReassurance =
+    isSessionOrEnginePending && pendingIntent !== 'new'
+      ? `仍在使用 ${getProviderDisplayLabel(currentProvider)}${currentShortId ? ` · ${currentShortId}` : ''}`
+      : null;
+
+  const confirmPrimaryLabel = pendingIntent === 'new'
+    ? (submitting ? '创建中…' : '新建并切换')
+    : isParamsOnlyPending
+      ? (effectiveUpdatingRuntime || submitting ? '应用中…' : '应用更改')
+      : (submitting ? '切换中…' : '应用更改');
 
   const historyPopoverNode = historyOpen && popoverGeom ? (
     <div
@@ -1608,7 +2093,7 @@ export function AgentRuntimeControlCard({
             data-testid={`${testIdPrefix}-runtime-history-search`}
             value={historySearch}
             onChange={(event) => setHistorySearch(event.target.value)}
-            placeholder="搜索内容、会话 ID、引擎或模型"
+            placeholder="搜索内容、会话 ID、引擎、模型或速度"
             className="friday-gba-input h-8 w-full pl-8 pr-2.5 text-[12px] text-foreground placeholder:text-muted-foreground/65"
           />
         </div>
@@ -1645,6 +2130,15 @@ export function AgentRuntimeControlCard({
                       {currentSessionModelSummary}
                     </span>
                   </>
+                )}
+                {currentSessionHasFastBadge && (
+                  <span
+                    data-testid={`${testIdPrefix}-runtime-history-current-speed`}
+                    className="inline-flex items-center gap-0.5 rounded-[2px] bg-[var(--gba-warm)] px-1 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:bg-[color-mix(in_srgb,#f59e0b_16%,transparent)] dark:text-amber-300"
+                  >
+                    <Zap aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                    <span>{currentSessionSpeedLabel}</span>
+                  </span>
                 )}
               </div>
             </div>
@@ -1700,6 +2194,8 @@ export function AgentRuntimeControlCard({
             const displayTitle = buildEntryDisplayTitle(entry, duplicatePanelTitleSet);
             const shortId = shortSessionCode(entry.sessionId, entry.id);
             const entryModelSummary = formatHistoryModelSummary(entry.model, entry.reasoningEffort);
+            const entryHasFastBadge = isAcceleratedServiceTier(entry.serviceTier);
+            const entrySpeedLabel = entryHasFastBadge ? formatServiceTierLabel(entry.serviceTier) : '';
             const timeLabel = formatHistoryShortTime(entry.endedAt);
             const reasonText = isExpired
               ? (entry.unavailableReason?.trim() || '会话记录已不可续接')
@@ -1737,6 +2233,15 @@ export function AgentRuntimeControlCard({
                             {entryModelSummary}
                           </span>
                         </>
+                      )}
+                      {entryHasFastBadge && (
+                        <span
+                          data-testid={`${testIdPrefix}-runtime-history-speed-${entry.id}`}
+                          className="inline-flex items-center gap-0.5 rounded-[2px] bg-[var(--gba-warm)] px-1 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:bg-[color-mix(in_srgb,#f59e0b_16%,transparent)] dark:text-amber-300"
+                        >
+                          <Zap aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                          <span>{entrySpeedLabel}</span>
+                        </span>
                       )}
                       <span>·</span>
                       <span>{timeLabel}</span>
@@ -1789,6 +2294,15 @@ export function AgentRuntimeControlCard({
                         </span>
                       </>
                     )}
+                    {entryHasFastBadge && (
+                      <span
+                        data-testid={`${testIdPrefix}-runtime-history-speed-${entry.id}`}
+                        className="inline-flex items-center gap-0.5 rounded-[2px] bg-[var(--gba-warm)] px-1 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:bg-[color-mix(in_srgb,#f59e0b_16%,transparent)] dark:text-amber-300"
+                      >
+                        <Zap aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                        <span>{entrySpeedLabel}</span>
+                      </span>
+                    )}
                     <span>·</span>
                     <span>{timeLabel}</span>
                   </div>
@@ -1801,21 +2315,6 @@ export function AgentRuntimeControlCard({
           })
         )}
       </div>
-
-      {/* Footer: Create New Session with Active Engine */}
-      <div className="shrink-0 border-t border-[var(--surface-hairline)] p-1.5">
-        <button
-          type="button"
-          role="option"
-          aria-selected={pendingIntent === 'new' || (isEngineInitiatedPending && effectiveResumeHistoryId === null)}
-          data-testid={`${testIdPrefix}-runtime-history-new-session`}
-          onClick={handlePickNewSession}
-          className="flex w-full items-center gap-1.5 rounded-[2px] px-2.5 py-1.5 text-left text-[12px] font-medium text-primary transition-colors hover:bg-[var(--surface-hover)]"
-        >
-          <Plus className="h-3.5 w-3.5 shrink-0" />
-          <span>用 {getProviderDisplayLabel(activeProvider)} 新建会话</span>
-        </button>
-      </div>
     </div>
   ) : null;
 
@@ -1823,237 +2322,385 @@ export function AgentRuntimeControlCard({
     <div
       ref={cardRef}
       role="group"
-      aria-label="引擎、模型、推理强度与历史会话控制"
+      aria-label="会话、引擎、模型、推理强度与速度控制"
       data-testid={`${testIdPrefix}-runtime-control-card`}
       data-mega-theme={megaTheme}
       data-shiny-active={activeShiny ? 'true' : 'false'}
       data-runtime-locked={runtimeLockReason ? 'true' : 'false'}
       data-quota-api-locked={isQuotaApiLocked ? 'true' : 'false'}
       data-switch-pending={isSwitchPending ? 'true' : 'false'}
-      className={`w-full p-[1px] transition-colors [clip-path:var(--gba-cut)] ${
+      data-pending-intent={pendingIntent}
+      className={`w-full p-px transition-colors [clip-path:var(--gba-cut)] ${
         isSwitchPending
           ? 'bg-primary/75 dark:bg-primary/80'
           : 'bg-[var(--surface-hairline)] dark:bg-[#3c4553]'
       }`}
     >
       <div className="flex w-full flex-col bg-[var(--surface-card)] text-[12px] [clip-path:var(--gba-cut)]">
-        {/* Row 1: Engine Bar (Engine Selector + Trailing Refresh Only) */}
+        <span data-testid={`${testIdPrefix}-provider-badge`} className="sr-only">
+          {resolvedCurrentRuntime.provider}
+        </span>
+        {modelSummary && (
+          <span data-testid={`${testIdPrefix}-model-badge`} className="sr-only">
+            {modelSummary}
+          </span>
+        )}
+
+        {/* Row 1: Session Header Bar */}
         <div
-          data-testid={`${testIdPrefix}-runtime-row-primary`}
-          className={`flex min-h-[38px] items-center justify-between gap-2 px-2.5 py-1.5 ${
+          data-testid={`${testIdPrefix}-runtime-row-header`}
+          className={`flex min-h-[38px] items-center justify-between gap-2 border-b border-[var(--surface-hairline)] px-3 py-1.5 ${
             runtimeLockReason ? 'text-muted-foreground' : ''
           }`}
         >
-          <span data-testid={`${testIdPrefix}-provider-badge`} className="sr-only">
-            {resolvedCurrentRuntime.provider}
-          </span>
-          {modelSummary && (
-            <span data-testid={`${testIdPrefix}-model-badge`} className="sr-only">
-              {modelSummary}
-            </span>
-          )}
+          {pendingIntent === 'new' ? (
+            <>
+              <div
+                data-testid={`${testIdPrefix}-runtime-session-label`}
+                className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold text-foreground"
+              >
+                <SquarePen aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-primary dark:text-[var(--gba-blue)]" />
+                <span className="truncate">新建会话</span>
+              </div>
+              {currentShortId && (
+                <span
+                  data-testid={`${testIdPrefix}-runtime-new-session-current`}
+                  className="shrink-0 text-[11.5px] text-muted-foreground"
+                >
+                  仍在使用 <span className="font-mono">{currentShortId}</span>
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              <div
+                data-testid={`${testIdPrefix}-runtime-session-label`}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-[12px]"
+              >
+                <MessageSquareText
+                  aria-hidden="true"
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    isSessionOrEnginePending
+                      ? 'text-primary dark:text-[var(--gba-blue)]'
+                      : 'text-muted-foreground/80'
+                  }`}
+                />
+                {isSessionOrEnginePending ? (
+                  isHistoryPendingForTarget ? (
+                    <span className="truncate font-medium text-primary dark:text-[var(--gba-blue)]">
+                      检测历史会话中…
+                    </span>
+                  ) : effectiveResumeHistoryId ? (
+                    <span className="flex min-w-0 items-center gap-1.5 truncate font-medium text-primary dark:text-[var(--gba-blue)]">
+                      <span className="shrink-0">待切换</span>
+                      {' '}
+                      <span className="truncate font-mono text-[11.5px]">
+                        {pendingTargetShortId || effectiveResumeHistoryId}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="truncate font-medium text-primary dark:text-[var(--gba-blue)]">
+                      待切换 · 新建会话
+                    </span>
+                  )
+                ) : (
+                  <span className="flex min-w-0 items-center gap-1.5 truncate">
+                    <span className="shrink-0 font-semibold text-foreground">当前会话</span>
+                    {' '}
+                    <span className="truncate font-mono text-[11.5px] text-muted-foreground">
+                      {currentShortId || '未绑定'}
+                    </span>
+                  </span>
+                )}
+              </div>
 
-          {/* Engine Select */}
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid={`${testIdPrefix}-runtime-history`}
+                  data-value={effectiveSelectedHistoryValue === '__stale__' ? '' : effectiveSelectedHistoryValue}
+                  aria-haspopup="listbox"
+                  aria-expanded={historyOpen}
+                  disabled={!canOpenHistory}
+                  title={runtimeLockReason ?? '查看并切换历史会话'}
+                  onClick={handleToggleHistoryPopover}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+                    runtimeLockReason
+                      ? 'cursor-not-allowed text-muted-foreground/80'
+                      : historyOpen
+                        ? 'bg-[var(--surface-hover)] font-medium text-foreground'
+                        : 'font-medium text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                  }`}
+                >
+                  {lockInlineCopy ? (
+                    <>
+                      <Lock aria-hidden="true" className="h-3 w-3 shrink-0" />
+                      <span data-testid={`${testIdPrefix}-runtime-lock-hint`}>{lockInlineCopy}</span>
+                    </>
+                  ) : (
+                    <>
+                      <History aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                      <span>历史会话</span>
+                    </>
+                  )}
+                </button>
+
+                {!lockInlineCopy && (
+                  <>
+                    <span aria-hidden="true" className="h-3 w-px bg-[var(--surface-hairline)]" />
+                    <button
+                      type="button"
+                      data-testid={`${testIdPrefix}-runtime-new-session-btn`}
+                      disabled={!canClickNewSession}
+                      title="新建会话（可先调整引擎、模型与参数再确认）"
+                      onClick={handlePickNewSession}
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded-[2px] px-1.5 py-0.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-45 dark:text-[var(--gba-blue)]"
+                    >
+                      <Plus aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                      <span>新建会话</span>
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  data-testid={`${testIdPrefix}-runtime-refresh-btn`}
+                  disabled={Boolean(runtimeLockReason) || loadingProbes || submitting || effectiveUpdatingRuntime}
+                  onClick={handleManualRefresh}
+                  aria-label="刷新引擎与模型探测"
+                  title={runtimeLockReason ?? '重新探测当前节点的可用引擎与模型'}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+                >
+                  <RefreshCw
+                    aria-hidden="true"
+                    className={`h-3 w-3 ${loadingProbes || silentRefreshing ? 'animate-spin' : ''}`}
+                  />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Row 2: Labeled 2×2 Parameter Grid (Engine / Model / Reasoning Effort / Speed) */}
+        <div
+          data-testid={`${testIdPrefix}-runtime-params-grid`}
+          className={`grid grid-cols-2 gap-2 px-3 py-2.5 ${runtimeLockReason ? 'text-muted-foreground' : ''}`}
+        >
+          {/* Field 1: Engine */}
           <div
-            className={`shrink-0 rounded-[2px] transition-colors ${
-              isCrossEngine
-                ? 'bg-[color-mix(in_srgb,var(--gba-blue)_14%,transparent)] ring-1 ring-primary/35'
-                : ''
-            }`}
+            data-testid={`${testIdPrefix}-runtime-field-engine`}
+            data-changed={isProviderChanged ? 'true' : 'false'}
+            className="flex min-w-0 flex-col gap-1"
           >
+            <span className="text-[11px] font-medium leading-none text-muted-foreground">引擎</span>
             <FridaySelect
-              variant="inline"
-              size="xs"
+              variant="default"
+              size="sm"
               data-testid={`${testIdPrefix}-runtime-engine`}
               ariaLabel="选择底层引擎"
               title={
                 runtimeLockReason
-                  ?? `当前引擎 ${getProviderDisplayLabel(activeProvider)}（选择其他引擎进入行内切换确认）`
+                  ?? `当前引擎 ${getProviderDisplayLabel(activeProvider)}（修改后在底部确认生效）`
               }
               value={activeProvider}
               options={engineOptions}
               disabled={!canSelectEngine}
               onChange={handleSelectEngine}
-              className={`font-semibold ${isCrossEngine ? 'text-primary dark:text-[var(--gba-blue)]' : 'text-foreground'}`}
-            />
-          </div>
-
-          {/* Trailing Refresh Button */}
-          <button
-            type="button"
-            data-testid={`${testIdPrefix}-runtime-refresh-btn`}
-            disabled={Boolean(runtimeLockReason) || loadingProbes || submitting}
-            onClick={handleManualRefresh}
-            aria-label="刷新引擎与模型探测"
-            title={runtimeLockReason ?? '重新探测当前节点的可用引擎与模型'}
-            className="ml-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[2px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-          >
-            <RefreshCw
-              aria-hidden="true"
-              className={`h-3 w-3 ${loadingProbes || silentRefreshing ? 'animate-spin' : ''}`}
-            />
-          </button>
-        </div>
-
-        {/* Row 2: Session Block (Top: Current / Pending Session + History Trigger; Bottom: Indented Session Model & Effort) */}
-        <div
-          data-testid={`${testIdPrefix}-runtime-row-history`}
-          className="flex min-h-[36px] flex-col justify-center gap-1 border-t border-[var(--surface-hairline)] px-2.5 py-1.5"
-        >
-          <div className="flex min-h-[24px] items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <History aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground/80" />
-              <span
-                data-testid={`${testIdPrefix}-runtime-session-label`}
-                className={`truncate text-[11.5px] ${
-                  isSwitchPending
-                    ? 'font-medium text-primary dark:text-[var(--gba-blue)]'
-                    : 'text-muted-foreground'
-                }`}
-              >
-                {isSwitchPending ? pendingSessionRowLabel : sameEngineSessionLabel}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              data-testid={`${testIdPrefix}-runtime-history`}
-              data-value={effectiveSelectedHistoryValue === '__stale__' ? '' : effectiveSelectedHistoryValue}
-              aria-haspopup="listbox"
-              aria-expanded={historyOpen}
-              disabled={!canOpenHistory}
-              title={runtimeLockReason ?? '查看并切换历史会话或新建会话'}
-              onClick={handleToggleHistoryPopover}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
-                runtimeLockReason
-                  ? 'cursor-not-allowed text-muted-foreground/80'
-                  : historyOpen
-                    ? 'bg-[var(--surface-hover)] font-medium text-foreground'
-                    : 'font-medium text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+              className={`w-full font-medium ${
+                isProviderChanged
+                  ? `${DIRTY_SELECT_CLASS} text-primary dark:text-[var(--gba-blue)]`
+                  : 'text-foreground'
               }`}
-            >
-              {lockInlineCopy ? (
-                <>
-                  <Lock aria-hidden="true" className="h-3 w-3 shrink-0" />
-                  <span data-testid={`${testIdPrefix}-runtime-lock-hint`}>{lockInlineCopy}</span>
-                </>
-              ) : (
-                <>
-                  <span>历史会话</span>
-                  <ChevronDown
-                    aria-hidden="true"
-                    className={`h-3 w-3 shrink-0 transition-transform ${historyOpen ? 'rotate-180' : ''}`}
-                  />
-                </>
-              )}
-            </button>
+            />
           </div>
 
-          {(showModelControl || showEffortControl) && (
+          {/* Field 2: Model */}
+          {showModelControl && (
             <div
-              data-testid={`${testIdPrefix}-runtime-session-model-row`}
-              className={`flex flex-wrap items-center gap-1 pl-5 ${
-                runtimeLockReason ? 'text-muted-foreground' : ''
-              }`}
+              data-testid={`${testIdPrefix}-runtime-field-model`}
+              data-changed={isModelChanged ? 'true' : 'false'}
+              className="flex min-w-0 flex-col gap-1"
             >
-              {/* Session Model Select */}
-              {showModelControl && (
-                <div className="min-w-0 max-w-full">
-                  <FridaySelect
-                    variant="inline"
-                    size="xs"
-                    data-testid={`${testIdPrefix}-runtime-model`}
-                    ariaLabel="选择模型"
-                    title={
-                      runtimeLockReason
-                        ?? quotaLockNotice
-                        ?? (loadingProbes
-                          ? '正在检测可用模型…'
-                          : modelOptions.length === 0
-                            ? '当前引擎无可选模型'
-                            : isSwitchPending
-                              ? `目标模型 ${activeModelValue || '—'}`
-                              : `当前模型 ${activeModelValue || '—'}（选择即生效）`)
-                    }
-                    placeholder={loadingProbes ? '检测中…' : activeModelValue || '—'}
-                    value={activeModelValue}
-                    options={modelOptions}
-                    disabled={!canSelectModel}
-                    onChange={handleSelectModel}
-                    className="max-w-full font-mono text-[11.5px] text-foreground/90"
-                  />
-                </div>
-              )}
+              <span className="text-[11px] font-medium leading-none text-muted-foreground">模型</span>
+              <FridaySelect
+                variant="default"
+                size="sm"
+                data-testid={`${testIdPrefix}-runtime-model`}
+                ariaLabel="选择模型"
+                title={
+                  runtimeLockReason
+                    ?? quotaLockNotice
+                    ?? (loadingProbes
+                      ? '正在检测可用模型…'
+                      : modelOptions.length === 0
+                        ? '当前引擎无可选模型'
+                        : `模型 ${activeModelValue || '—'}（修改后在底部确认生效）`)
+                }
+                placeholder={loadingProbes ? '检测中…' : activeModelValue || '—'}
+                value={activeModelValue}
+                options={modelOptions}
+                disabled={!canSelectModel}
+                onChange={handleSelectModel}
+                className={`w-full font-mono text-[11.5px] ${
+                  isModelChanged
+                    ? `${DIRTY_SELECT_CLASS} text-primary dark:text-[var(--gba-blue)]`
+                    : 'text-foreground/95'
+                }`}
+              />
+            </div>
+          )}
 
-              {/* Session Reasoning Effort Select */}
-              {showModelControl && showEffortControl && (
-                <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">·</span>
-              )}
-              {showEffortControl && (
-                <div className="shrink-0">
-                  <FridaySelect
-                    variant="inline"
-                    size="xs"
-                    data-testid={`${testIdPrefix}-runtime-effort`}
-                    ariaLabel="选择推理强度"
-                    title={
-                      runtimeLockReason
-                        ?? quotaLockNotice
-                        ?? (loadingProbes
-                          ? '正在检测推理强度…'
-                          : isSwitchPending
-                            ? `目标推理强度 ${activeEffortValue || '—'}`
-                            : `当前推理强度 ${activeEffortValue || '—'}（选择即生效）`)
-                    }
-                    placeholder={activeEffortValue || '—'}
-                    value={activeEffortValue}
-                    options={effortOptions}
-                    disabled={!canSelectEffort}
-                    onChange={handleSelectEffort}
-                    className={`font-mono text-[11.5px] ${
-                      activeShiny && effectiveMegaForm
-                        ? 'font-semibold text-amber-700 dark:text-amber-300'
-                        : activeEffortValue
-                          ? 'font-medium text-foreground/85'
-                          : 'text-muted-foreground'
-                    }`}
-                  />
-                </div>
-              )}
+          {/* Field 3: Reasoning Effort */}
+          {showEffortControl && (
+            <div
+              data-testid={`${testIdPrefix}-runtime-field-effort`}
+              data-changed={isEffortChanged ? 'true' : 'false'}
+              className="flex min-w-0 flex-col gap-1"
+            >
+              <span className="text-[11px] font-medium leading-none text-muted-foreground">推理强度</span>
+              <FridaySelect
+                variant="default"
+                size="sm"
+                data-testid={`${testIdPrefix}-runtime-effort`}
+                ariaLabel="选择推理强度"
+                title={
+                  runtimeLockReason
+                    ?? quotaLockNotice
+                    ?? (loadingProbes
+                      ? '正在检测推理强度…'
+                      : `推理强度 ${activeEffortValue || '—'}（修改后在底部确认生效）`)
+                }
+                placeholder={activeEffortValue || '—'}
+                value={activeEffortValue}
+                options={effortOptions}
+                disabled={!canSelectEffort}
+                onChange={handleSelectEffort}
+                className={`w-full font-mono text-[11.5px] ${
+                  isEffortChanged
+                    ? `${DIRTY_SELECT_CLASS} font-semibold text-primary dark:text-[var(--gba-blue)]`
+                    : activeShiny && effectiveMegaForm
+                      ? 'font-semibold text-amber-700 dark:text-amber-300'
+                      : activeEffortValue
+                        ? 'font-medium text-foreground/90'
+                        : 'text-muted-foreground'
+                }`}
+              />
+            </div>
+          )}
+
+          {/* Field 4: Speed / Service Tier (ONLY shown when selected model advertises supportedServiceTiers) */}
+          {showSpeedControl && (
+            <div
+              data-testid={`${testIdPrefix}-runtime-field-speed`}
+              data-changed={isServiceTierChanged ? 'true' : 'false'}
+              data-accelerated={isSpeedAccelerated ? 'true' : 'false'}
+              className="flex min-w-0 flex-col gap-1"
+            >
+              <span className="text-[11px] font-medium leading-none text-muted-foreground">速度</span>
+              <FridaySelect
+                variant="default"
+                size="sm"
+                data-testid={`${testIdPrefix}-runtime-speed`}
+                ariaLabel="选择响应速度"
+                title={
+                  runtimeLockReason
+                    ?? `速度 ${formatSpeedDiffValue(activeServiceTierValue, activeSupportedServiceTiers)}（修改后在底部确认生效）`
+                }
+                value={activeServiceTierValue}
+                options={speedOptions}
+                disabled={!canSelectSpeed}
+                onChange={handleSelectSpeed}
+                className={`w-full text-[11.5px] ${
+                  isServiceTierChanged ? DIRTY_SELECT_CLASS : ''
+                } ${
+                  isSpeedAccelerated
+                    ? 'font-semibold text-amber-600 dark:text-amber-300'
+                    : isServiceTierChanged
+                      ? 'font-semibold text-primary dark:text-[var(--gba-blue)]'
+                      : 'text-foreground/90'
+                }`}
+              />
             </div>
           )}
         </div>
 
-        {/* Inline Confirmation Strip (mandatory before executing any engine/session switch) */}
+        {/* Row 3: Unified Bottom Diff Preview & Confirmation Bar */}
         {isSwitchPending && (
           <div
             data-testid={`${testIdPrefix}-runtime-confirm-strip`}
-            className="flex flex-wrap items-center justify-between gap-2 border-t border-primary/25 bg-[color-mix(in_srgb,var(--gba-blue)_8%,var(--surface-card))] px-2.5 py-2"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-[color:color-mix(in_srgb,var(--gba-blue)_28%,var(--surface-hairline))] bg-[color-mix(in_srgb,var(--gba-blue)_7%,var(--surface-card))] px-3 py-2"
           >
             <div className="min-w-0 flex-1">
               <div
                 data-testid={`${testIdPrefix}-runtime-confirm-target`}
-                className="truncate text-[11.5px] font-medium text-foreground"
-                title={confirmTargetHeadline}
+                className="text-[11.5px] leading-snug text-foreground"
               >
-                {confirmTargetHeadline}
+                {pendingIntent === 'new' ? (
+                  <span>
+                    {activeProvider !== currentProvider
+                      ? `引擎 ${getProviderDisplayLabel(currentProvider)} → ${getProviderDisplayLabel(activeProvider)} · `
+                      : ''}
+                    {currentShortId ? '原会话保留在历史里' : '将创建全新会话'}
+                  </span>
+                ) : isHistoryPendingForTarget ? (
+                  <span>正在检查 {getProviderDisplayLabel(activeProvider)} 历史会话…</span>
+                ) : (
+                  <div className="flex flex-col gap-0.5">
+                    {paramDiffItems.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        {paramDiffItems.map((item, idx) => (
+                          <Fragment key={item.key}>
+                            {idx > 0 && <span aria-hidden="true" className="text-muted-foreground/60">·</span>}
+                            <span className="inline-flex items-center gap-1">
+                              <span className="text-muted-foreground">{item.label}</span>
+                              <span className="font-medium text-foreground/85">{item.from}</span>
+                              <span aria-hidden="true" className="text-muted-foreground">→</span>
+                              <span
+                                className={`font-semibold ${
+                                  item.toAccent === 'gold'
+                                    ? 'text-amber-600 dark:text-amber-300'
+                                    : 'text-primary dark:text-[var(--gba-blue)]'
+                                }`}
+                              >
+                                {item.to}
+                              </span>
+                            </span>
+                          </Fragment>
+                        ))}
+                      </div>
+                    ) : (
+                      <span>用 {getProviderDisplayLabel(activeProvider)} 新建会话</span>
+                    )}
+                    {confirmTopicHeadline && (
+                      <div
+                        className="truncate text-[11px] font-medium text-foreground/90"
+                        title={confirmTopicHeadline}
+                      >
+                        {confirmTopicHeadline}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <div
-                data-testid={`${testIdPrefix}-runtime-confirm-current`}
-                className="mt-0.5 truncate text-[10.5px] text-muted-foreground"
-              >
-                {confirmCurrentReassurance}
-              </div>
+
+              {confirmCurrentReassurance && (
+                <div
+                  data-testid={`${testIdPrefix}-runtime-confirm-current`}
+                  className="mt-0.5 truncate text-[10.5px] text-muted-foreground"
+                >
+                  {confirmCurrentReassurance}
+                </div>
+              )}
             </div>
+
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
                 data-testid={`${testIdPrefix}-runtime-switch-cancel`}
-                disabled={submitting}
+                disabled={submitting || effectiveUpdatingRuntime}
                 onClick={handleCancelSwitch}
-                className="friday-gba-btn-secondary inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <X aria-hidden="true" className="h-3 w-3" />
                 <span>取消</span>
               </button>
               <button
@@ -2061,10 +2708,9 @@ export function AgentRuntimeControlCard({
                 data-testid={`${testIdPrefix}-runtime-switch-confirm`}
                 disabled={!canConfirmSwitch}
                 onClick={() => void handleConfirmSwitch()}
-                className="friday-gba-btn-primary inline-flex h-6 items-center gap-1 px-2.5 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                className="friday-gba-btn-primary inline-flex h-7 items-center gap-1 px-3 text-[11.5px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <Check aria-hidden="true" className="h-3 w-3" />
-                <span>{submitting ? '切换中…' : '确认切换'}</span>
+                <span>{confirmPrimaryLabel}</span>
               </button>
             </div>
           </div>
@@ -2074,7 +2720,7 @@ export function AgentRuntimeControlCard({
         {quotaLockNotice && (
           <div
             data-testid={`${testIdPrefix}-runtime-quota-lock`}
-            className="flex items-center gap-1.5 border-t border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            className="flex items-center gap-1.5 border-t border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-1.5 text-[11px] text-muted-foreground"
           >
             <Lock aria-hidden="true" className="h-3 w-3 shrink-0" />
             <span className="min-w-0 truncate" title={quotaLockNotice}>
@@ -2088,7 +2734,7 @@ export function AgentRuntimeControlCard({
           <div
             role="alert"
             data-testid={`${testIdPrefix}-runtime-history-error`}
-            className="flex flex-col gap-1.5 border-t border-amber-500/25 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+            className="flex flex-col gap-1.5 border-t border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
           >
             <div className="flex items-start justify-between gap-2">
               <span className="inline-flex items-start gap-1.5 leading-snug">
@@ -2137,7 +2783,7 @@ export function AgentRuntimeControlCard({
           <div
             role="alert"
             data-testid={`${testIdPrefix}-runtime-error`}
-            className="flex flex-col gap-0.5 border-t border-destructive/25 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive"
+            className="flex flex-col gap-0.5 border-t border-destructive/25 bg-destructive/10 px-3 py-2 text-[11px] text-destructive"
           >
             <span className="inline-flex items-start gap-1.5 leading-snug">
               <AlertTriangle aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -2145,7 +2791,7 @@ export function AgentRuntimeControlCard({
             </span>
             {resumeFailedHint && (
               <span data-testid={`${testIdPrefix}-runtime-resume-hint`} className="pl-5 text-[10.5px] opacity-85">
-                未静默新建会话，请重试或在历史会话中手动选择「新建会话」。
+                未静默新建会话，请重试或点击「+ 新建会话」。
               </span>
             )}
           </div>

@@ -920,6 +920,7 @@ fi`,
       assert.deepEqual(codexFallback, {
         defaultModel: 'gpt-6.3-astra',
         defaultReasoningEffort: 'medium',
+        defaultServiceTier: null,
       });
 
       // 2) AGY missing settings.json falls back to `agy models` first aggregated family + default tier
@@ -939,7 +940,9 @@ fi`,
       const emptyHome = path.join(tmpDir, 'empty-home');
       fs.mkdirSync(emptyHome, { recursive: true });
       const emptyEnv: NodeJS.ProcessEnv = { HOME: emptyHome, XDG_CONFIG_HOME: path.join(emptyHome, '.config') };
-      for (const id of ['codex', 'claude', 'pi', 'opencode', 'gemini'] as const) {
+      const codexEmpty = await getProviderAdapter('codex')!.probeDefaults!({ env: emptyEnv, homeDir: emptyHome });
+      assert.deepEqual(codexEmpty, { defaultModel: null, defaultReasoningEffort: null, defaultServiceTier: null });
+      for (const id of ['claude', 'pi', 'opencode', 'gemini'] as const) {
         const res = await getProviderAdapter(id)!.probeDefaults!({ env: emptyEnv, homeDir: emptyHome });
         assert.deepEqual(res, { defaultModel: null, defaultReasoningEffort: null }, `${id} empty defaults`);
       }
@@ -1441,6 +1444,7 @@ fi`,
       assert.deepEqual(apiDefaults, {
         defaultModel: 'deepseek-chat',
         defaultReasoningEffort: null,
+        defaultServiceTier: null,
         quotaAccountKind: 'api',
         quotaLockedModel: 'deepseek-chat',
       });
@@ -1481,6 +1485,7 @@ fi`,
       assert.deepEqual(officialDefaults, {
         defaultModel: 'gpt-6.3-astra',
         defaultReasoningEffort: 'high',
+        defaultServiceTier: null,
         quotaAccountKind: 'official',
         quotaLockedModel: null,
       });
@@ -1497,9 +1502,116 @@ fi`,
       assert.deepEqual(keyringApiDefaults, {
         defaultModel: 'gpt-6.1-sol',
         defaultReasoningEffort: null,
+        defaultServiceTier: null,
         quotaAccountKind: 'api',
         quotaLockedModel: 'gpt-6.1-sol',
       });
+    } finally {
+      clearAvailableProvidersCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v3.5.22: parses Codex service_tiers & config.toml service_tier, omits tiers for API/non-Codex, and emits -c service_tier only for Codex', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v3522-codex-tiers-'));
+    try {
+      const homeDir = path.join(tmpDir, 'home');
+      const codexHome = path.join(homeDir, '.codex');
+      fs.mkdirSync(codexHome, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(codexHome, 'models_cache.json'),
+        JSON.stringify({
+          models: [
+            {
+              slug: 'gpt-6.3-astra',
+              display_name: 'GPT-6.3-Astra',
+              visibility: 'list',
+              default_reasoning_level: 'high',
+              supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }],
+              service_tiers: [
+                { id: 'priority', name: 'Fast', description: '2x speed, increased usage' },
+              ],
+            },
+            {
+              slug: 'gpt-6-sol',
+              display_name: 'GPT-6-Sol',
+              visibility: 'list',
+              default_reasoning_level: 'medium',
+              default_service_tier: 'priority',
+              service_tiers: [
+                { id: 'priority', name: 'Fast', description: '1.5x speed' },
+              ],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ tokens: { access_token: 'oauth-tok-1' } }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\n',
+        'utf8',
+      );
+
+      const env = { HOME: homeDir, CODEX_HOME: codexHome };
+      const codexAdapter = getProviderAdapter('codex')!;
+
+      // 1. Official models carry supportedServiceTiers + optional defaultServiceTier.
+      const models = await codexAdapter.probeModels!({ env, homeDir, platform: 'linux' });
+      assert.deepEqual(models[0]?.supportedServiceTiers, [
+        { id: 'priority', label: 'Fast', description: '2x speed, increased usage' },
+      ]);
+      assert.equal(models[0]?.defaultServiceTier, undefined);
+      assert.equal(models[1]?.defaultServiceTier, 'priority');
+
+      // 2. config.toml top-level service_tier takes precedence in probeDefaults.
+      const defaultsFromConfig = await codexAdapter.probeDefaults!({ env, homeDir, discoveredModels: models });
+      assert.equal(defaultsFromConfig.defaultServiceTier, 'priority');
+
+      // 3. Missing config.toml service_tier falls back to matched model's defaultServiceTier (`gpt-6-sol` -> `priority`).
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model = "gpt-6-sol"\n', 'utf8');
+      const defaultsFromModel = await codexAdapter.probeDefaults!({ env, homeDir, discoveredModels: models });
+      assert.equal(defaultsFromModel.defaultServiceTier, 'priority');
+
+      // 4. API key lock never exposes supportedServiceTiers and sets defaultServiceTier to null.
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        'model = "deepseek-chat"\nopenai_base_url = "https://api.deepseek.com/v1"\nservice_tier = "priority"\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ OPENAI_API_KEY: 'sk-test-only', auth_mode: 'apikey' }),
+        'utf8',
+      );
+      const apiModels = await codexAdapter.probeModels!({ env, homeDir, platform: 'linux' });
+      assert.equal(apiModels[0]?.supportedServiceTiers, undefined);
+      assert.equal(apiModels[0]?.defaultServiceTier, undefined);
+      const apiDefaults = await codexAdapter.probeDefaults!({ env, homeDir, discoveredModels: apiModels });
+      assert.equal(apiDefaults.defaultServiceTier, null);
+
+      // 5. Launch args: only Codex emits `-c service_tier=<tier>`, and null/invalid values emit nothing.
+      assert.deepEqual(
+        buildProviderModelLaunchArgs('codex', { model: 'gpt-6.3-astra', reasoningEffort: 'high', serviceTier: 'Priority' }),
+        ['-m', 'gpt-6.3-astra', '-c', 'model_reasoning_effort=high', '-c', 'service_tier=priority'],
+      );
+      assert.deepEqual(
+        buildProviderModelLaunchArgs('codex', { model: 'gpt-6.3-astra', reasoningEffort: null, serviceTier: null }),
+        ['-m', 'gpt-6.3-astra'],
+      );
+      assert.deepEqual(
+        buildProviderModelLaunchArgs('codex', { model: null, reasoningEffort: null, serviceTier: '--inject;rm' }),
+        [],
+      );
+      for (const nonCodex of ['claude', 'agy', 'pi', 'opencode', 'gemini'] as const) {
+        const flags = buildProviderModelLaunchArgs(nonCodex, { model: 'demo-model', reasoningEffort: null, serviceTier: 'priority' });
+        assert.equal(flags.some((f) => f.includes('service_tier')), false, `${nonCodex} must never emit service_tier`);
+      }
     } finally {
       clearAvailableProvidersCache();
       fs.rmSync(tmpDir, { recursive: true, force: true });

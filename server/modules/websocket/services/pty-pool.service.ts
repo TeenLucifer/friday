@@ -37,6 +37,7 @@ import {
   resolvePiSessionFilePath,
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
+  sanitizeSafeServiceTier,
   SUPPORTED_AGENT_PROVIDERS,
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
@@ -652,6 +653,7 @@ export type VerifiedShellAgent = {
   workspaceDir: string;
   model: string | null;
   reasoningEffort: string | null;
+  serviceTier: string | null;
 };
 
 export type VerifyShellAgentResult =
@@ -760,6 +762,7 @@ export function verifyAgentIdentityForShellInit(options: {
       workspaceDir: path.resolve(workspaceDir),
       model: agentRecord.model?.trim() || null,
       reasoningEffort: agentRecord.reasoningEffort?.trim() || null,
+      serviceTier: agentRecord.serviceTier?.trim() || null,
     },
   };
 }
@@ -1149,6 +1152,7 @@ export function resolveAuthoritativeAgentForShell(options: {
   provider?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   isSyntheticTaskFallback?: boolean;
 } | null {
   const peerId = options.peerId?.trim() || resolveLocalSelfPeerIdForPty();
@@ -1173,6 +1177,7 @@ export function resolveAuthoritativeAgentForShell(options: {
           provider: custom.provider ?? null,
           model: custom.model ?? null,
           reasoningEffort: custom.reasoningEffort ?? null,
+          serviceTier: custom.serviceTier ?? null,
         };
       }
     } catch {
@@ -1250,6 +1255,7 @@ function resolveActorIdentityForManagedPty(options: {
   provider?: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   isSyntheticTaskFallback?: boolean;
 } | null {
   const peerId = resolveLocalSelfPeerIdForPty();
@@ -1368,10 +1374,12 @@ function probeCodex(command: string[], args: string[]): string {
 type OfficialCodexCatalogEntry = {
   slug: string;
   supportedEfforts: string[] | null;
+  supportedServiceTiers: string[] | null;
 };
 
 export type ManagedCodexLaunchOptions = {
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   codexHome?: string;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -1413,16 +1421,46 @@ function mergeOfficialCodexCatalogEntries(
           supportedEfforts = efforts;
         }
       }
+      let supportedServiceTiers: string[] | null = null;
+      if (Array.isArray(item.service_tiers)) {
+        const tiers: string[] = [];
+        const seenTiers = new Set<string>();
+        for (const tierItem of item.service_tiers) {
+          const rawTier =
+            typeof tierItem === 'string'
+              ? tierItem
+              : tierItem && typeof tierItem === 'object'
+                ? (tierItem as Record<string, unknown>).id
+                : null;
+          const clean = sanitizeSafeServiceTier(rawTier);
+          if (clean && !seenTiers.has(clean)) {
+            seenTiers.add(clean);
+            tiers.push(clean);
+          }
+        }
+        supportedServiceTiers = tiers;
+      }
       const existing = target.get(slug);
       if (!existing) {
-        target.set(slug, { slug, supportedEfforts });
-      } else if (supportedEfforts) {
-        if (!existing.supportedEfforts) {
-          existing.supportedEfforts = supportedEfforts;
-        } else {
-          const merged = new Set(existing.supportedEfforts);
-          for (const effort of supportedEfforts) merged.add(effort);
-          existing.supportedEfforts = [...merged];
+        target.set(slug, { slug, supportedEfforts, supportedServiceTiers });
+      } else {
+        if (supportedEfforts) {
+          if (!existing.supportedEfforts) {
+            existing.supportedEfforts = supportedEfforts;
+          } else {
+            const merged = new Set(existing.supportedEfforts);
+            for (const effort of supportedEfforts) merged.add(effort);
+            existing.supportedEfforts = [...merged];
+          }
+        }
+        if (supportedServiceTiers) {
+          if (!existing.supportedServiceTiers) {
+            existing.supportedServiceTiers = supportedServiceTiers;
+          } else {
+            const mergedTiers = new Set(existing.supportedServiceTiers);
+            for (const tier of supportedServiceTiers) mergedTiers.add(tier);
+            existing.supportedServiceTiers = [...mergedTiers];
+          }
         }
       }
     }
@@ -1497,7 +1535,8 @@ export function prepareManagedCodexLaunch(
   resume: boolean,
   resolveCommand = resolveCodexCommandLine,
   options?: ManagedCodexLaunchOptions,
-): { command: string[]; model: string | null; reasoningEffort: string | null } {
+  agentServiceTier?: string | null,
+): { command: string[]; model: string | null; reasoningEffort: string | null; serviceTier: string | null } {
   const { accountId, identityKey, kind, model } = patch;
   if (!accountId?.trim() || !identityKey?.trim() || (kind !== 'api' && kind !== 'official')) {
     throw new Error('Codex 号池身份不完整，请重新确认当前账号。');
@@ -1517,13 +1556,18 @@ export function prepareManagedCodexLaunch(
   const safePatchModel = sanitizeSafeModelId(model);
   const safeAgentModel = sanitizeSafeModelId(agentModel);
   const safeAgentEffort = sanitizeSafeReasoningEffort(options?.reasoningEffort);
+  const safeAgentServiceTier = sanitizeSafeServiceTier(
+    agentServiceTier !== undefined ? agentServiceTier : options?.serviceTier,
+  );
 
   let target: string | null;
   let reasoningEffort: string | null = safeAgentEffort;
+  let serviceTier: string | null = safeAgentServiceTier;
 
   if (kind === 'api') {
     // Strictly pin third-party API accounts to the account's own model to prevent cross-account leakage.
     target = safePatchModel;
+    serviceTier = null;
     if (!target) {
       throw new Error('请在额度页编辑 Codex API 账号并填写有效模型，或切回原账号后重试。');
     }
@@ -1541,9 +1585,10 @@ export function prepareManagedCodexLaunch(
       throw new Error('无法确认 Codex 官方模型，请在人员设置中选择官方模型，或切回原账号后重试。');
     }
 
+    const targetEntry = target ? (officialCatalog.get(target) ?? null) : null;
+    const fellBackFromAgentModel = Boolean(safeAgentModel && target !== safeAgentModel);
+
     if (reasoningEffort) {
-      const targetEntry = target ? (officialCatalog.get(target) ?? null) : null;
-      const fellBackFromAgentModel = Boolean(safeAgentModel && target !== safeAgentModel);
       if (fellBackFromAgentModel) {
         reasoningEffort = null;
       } else if (!safeAgentModel && target && !targetEntry) {
@@ -1552,9 +1597,22 @@ export function prepareManagedCodexLaunch(
         reasoningEffort = null;
       }
     }
+
+    if (serviceTier) {
+      if (fellBackFromAgentModel) {
+        serviceTier = null;
+      } else if (!safeAgentModel && target && !targetEntry) {
+        serviceTier = null;
+      } else if (targetEntry) {
+        const allowedTiers = ['default', ...(targetEntry.supportedServiceTiers ?? [])];
+        if (!allowedTiers.includes(serviceTier)) {
+          serviceTier = null;
+        }
+      }
+    }
   }
 
-  return { command: [...command, '--no-daemon'], model: target, reasoningEffort };
+  return { command: [...command, '--no-daemon'], model: target, reasoningEffort, serviceTier };
 }
 
 export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
@@ -1631,9 +1689,11 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
         effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
       }
       effectiveTaskId = effectiveTaskId || actorIdentity.agentId;
-      // Resolve persisted model & reasoningEffort for this agent (only when provider matches).
+      // Resolve persisted model, reasoningEffort & serviceTier for this agent (only when provider matches).
       try {
-        const persistedAgent = workbenchAgentsDb.getAgent(actorIdentity.agentId);
+        const persistedAgent = dependencies.getAgentById
+          ? dependencies.getAgentById(actorIdentity.agentId)
+          : workbenchAgentsDb.getAgent(actorIdentity.agentId);
         const matchesProvider =
           !persistedAgent?.provider
           || persistedAgent.provider.trim().toLowerCase() === provider.trim().toLowerCase();
@@ -1643,6 +1703,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
           }
           if (persistedAgent.reasoningEffort) {
             internalBuildOptions.reasoningEffort = persistedAgent.reasoningEffort;
+          }
+          if (persistedAgent.serviceTier) {
+            internalBuildOptions.serviceTier = persistedAgent.serviceTier;
           }
         }
       } catch {
@@ -1657,6 +1720,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
         }
         if (!internalBuildOptions.reasoningEffort && actorIdentity.reasoningEffort) {
           internalBuildOptions.reasoningEffort = actorIdentity.reasoningEffort;
+        }
+        if (!internalBuildOptions.serviceTier && actorIdentity.serviceTier) {
+          internalBuildOptions.serviceTier = actorIdentity.serviceTier;
         }
       }
       try {
@@ -1680,6 +1746,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
             sessionId: effectivePiSessionId,
             model: internalBuildOptions.model ?? null,
             reasoningEffort: internalBuildOptions.reasoningEffort ?? null,
+            serviceTier: internalBuildOptions.serviceTier ?? null,
             bypassPermissions: readBoolean(message.bypassPermissions),
             colorScheme,
             platform: os.platform(),
@@ -1762,6 +1829,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       dependencies.resolveCodexCommandLine,
       {
         reasoningEffort: internalBuildOptions.reasoningEffort,
+        serviceTier: internalBuildOptions.serviceTier,
         codexHome: dependencies.codexHome,
         homeDir: dependencies.sessionDiscoveryHomeDir,
         env: dependencies.sessionDiscoveryEnv,
@@ -1769,6 +1837,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     );
     internalBuildOptions.model = launch.model;
     internalBuildOptions.reasoningEffort = launch.reasoningEffort;
+    internalBuildOptions.serviceTier = launch.serviceTier;
     launchDependencies.resolveCodexCommandLine = () => launch.command;
   }
   const hasInternalBuildOptions = Boolean(
@@ -1777,7 +1846,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     || internalBuildOptions.piExtensionPath
     || internalBuildOptions.piSessionFilePath
     || internalBuildOptions.model
-    || internalBuildOptions.reasoningEffort,
+    || internalBuildOptions.reasoningEffort
+    || internalBuildOptions.serviceTier,
   );
   const {
     command: shellCommand,

@@ -59,6 +59,8 @@ export type ShellBuildInternalOptions = {
   model?: string | null;
   /** Server-resolved persisted agent reasoning effort override (`NULL` = follow CLI default). */
   reasoningEffort?: string | null;
+  /** Server-resolved persisted agent service tier override (Codex only; `NULL` = follow CLI default). */
+  serviceTier?: string | null;
 };
 
 export type ShellColorScheme = 'light' | 'dark';
@@ -100,6 +102,7 @@ export type ShellWebSocketDependencies = {
     provider?: string | null;
     model?: string | null;
     reasoningEffort?: string | null;
+    serviceTier?: string | null;
   } | null;
   /** Resolves this server node's authoritative peerId for `/shell` init identity checks (overrideable in tests). */
   getLocalNodeId?: () => string;
@@ -114,6 +117,7 @@ export type ShellWebSocketDependencies = {
     isCoordinator?: boolean;
     model?: string | null;
     reasoningEffort?: string | null;
+    serviceTier?: string | null;
   } | null;
   /** Optional pending-handoff repository override for `/shell` interactive handoff tests. */
   handoffAgentsRepository?: {
@@ -531,12 +535,16 @@ function buildAddDirFlags(addDirs: unknown): string {
 
 function buildModelShellFlags(provider: string, internalOptions?: ShellBuildInternalOptions): string {
   const normalized = normalizeSupportedAgentProvider(provider);
-  if (!normalized || (!internalOptions?.model && !internalOptions?.reasoningEffort)) {
+  if (
+    !normalized
+    || (!internalOptions?.model && !internalOptions?.reasoningEffort && !internalOptions?.serviceTier)
+  ) {
     return '';
   }
   const argTokens = buildProviderModelLaunchArgs(normalized, {
     model: internalOptions.model,
     reasoningEffort: internalOptions.reasoningEffort,
+    serviceTier: internalOptions.serviceTier,
   });
   if (argTokens.length === 0) return '';
   const parts: string[] = [];

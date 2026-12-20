@@ -17,6 +17,7 @@ import type {
   ProviderMcpInjectionPlan,
   ProviderModelOption,
   ProviderModelProbeOptions,
+  ProviderServiceTierOption,
 } from '@/modules/providers/adapter.types.js';
 import {
   buildProviderModelLaunchArgs,
@@ -28,6 +29,7 @@ import {
   sanitizeAddDirs,
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
+  sanitizeSafeServiceTier,
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
 import { resolveCodexCommandLine } from '@/modules/providers/list/codex/codex-cli.js';
@@ -44,6 +46,7 @@ export const CODEX_DISPATCH_PROFILE = {
 type CodexTopLevelConfig = {
   model: string | null;
   reasoningEffort: string | null;
+  serviceTier: string | null;
   modelProvider: string | null;
   hasOpenaiBaseUrl: boolean;
 };
@@ -62,6 +65,7 @@ function readCodexTopLevelConfig(configPath: string): CodexTopLevelConfig {
   const empty: CodexTopLevelConfig = {
     model: null,
     reasoningEffort: null,
+    serviceTier: null,
     modelProvider: null,
     hasOpenaiBaseUrl: false,
   };
@@ -84,6 +88,7 @@ function readCodexTopLevelConfig(configPath: string): CodexTopLevelConfig {
       return {
         model: sanitizeSafeModelId(parsedTopLevel.model),
         reasoningEffort: sanitizeSafeReasoningEffort(parsedTopLevel.model_reasoning_effort),
+        serviceTier: sanitizeSafeServiceTier(parsedTopLevel.service_tier),
         modelProvider: hasNonEmptyString(parsedTopLevel.model_provider)
           ? String(parsedTopLevel.model_provider).trim().toLowerCase()
           : null,
@@ -100,11 +105,13 @@ function readCodexTopLevelConfig(configPath: string): CodexTopLevelConfig {
     const rootSection = rootLines.join('\n');
     const modelMatch = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
     const effortMatch = /^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
+    const serviceTierMatch = /^\s*service_tier\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
     const providerMatch = /^\s*model_provider\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
     const baseUrlMatch = /^\s*openai_base_url\s*=\s*["']([^"'\r\n]+)["']/m.exec(rootSection);
     return {
       model: sanitizeSafeModelId(modelMatch?.[1]),
       reasoningEffort: sanitizeSafeReasoningEffort(effortMatch?.[1]),
+      serviceTier: sanitizeSafeServiceTier(serviceTierMatch?.[1]),
       modelProvider: providerMatch?.[1]?.trim().toLowerCase() || null,
       hasOpenaiBaseUrl: Boolean(baseUrlMatch?.[1]?.trim()),
     };
@@ -294,11 +301,40 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
               }
             }
           }
+          const defaultServiceTier = sanitizeSafeServiceTier(rec.default_service_tier);
+          const serviceTiers: ProviderServiceTierOption[] = [];
+          const serviceTierSet = new Set<string>();
+          if (Array.isArray(rec.service_tiers)) {
+            for (const tierItem of rec.service_tiers) {
+              if (!tierItem || typeof tierItem !== 'object') continue;
+              const tierRec = tierItem as Record<string, unknown>;
+              const tierId = sanitizeSafeServiceTier(tierRec.id);
+              if (!tierId || serviceTierSet.has(tierId)) continue;
+              serviceTierSet.add(tierId);
+              const tierLabel =
+                typeof tierRec.name === 'string' && tierRec.name.trim()
+                  ? tierRec.name.trim()
+                  : typeof tierRec.label === 'string' && tierRec.label.trim()
+                    ? tierRec.label.trim()
+                    : tierId;
+              const tierDescription =
+                typeof tierRec.description === 'string' && tierRec.description.trim()
+                  ? tierRec.description.trim()
+                  : undefined;
+              serviceTiers.push({
+                id: tierId,
+                label: tierLabel,
+                ...(tierDescription ? { description: tierDescription } : {}),
+              });
+            }
+          }
           models.push({
             id,
             label,
             ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
             ...(efforts.length > 0 ? { supportedReasoningEfforts: efforts } : {}),
+            ...(defaultServiceTier ? { defaultServiceTier } : {}),
+            ...(serviceTiers.length > 0 ? { supportedServiceTiers: serviceTiers } : {}),
           });
         }
       } catch {
@@ -372,6 +408,7 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
       return {
         defaultModel: lock.lockedModel ?? null,
         defaultReasoningEffort: null,
+        defaultServiceTier: null,
         quotaAccountKind: 'api',
         quotaLockedModel: lock.lockedModel ?? null,
       };
@@ -379,21 +416,28 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
 
     let defaultModel: string | null = lock.config.model;
     let defaultReasoningEffort: string | null = lock.config.reasoningEffort;
+    let defaultServiceTier: string | null = lock.config.serviceTier;
 
-    if (!defaultModel || !defaultReasoningEffort) {
+    if (!defaultModel || !defaultReasoningEffort || !defaultServiceTier) {
       const models = options?.discoveredModels ?? (await this.probeModels(options));
       if (!defaultModel) {
         defaultModel = sanitizeSafeModelId(models[0]?.id);
       }
-      if (!defaultReasoningEffort && defaultModel) {
+      if (defaultModel) {
         const matched = models.find((item) => item.id === defaultModel);
-        defaultReasoningEffort = sanitizeSafeReasoningEffort(matched?.defaultReasoningEffort);
+        if (!defaultReasoningEffort) {
+          defaultReasoningEffort = sanitizeSafeReasoningEffort(matched?.defaultReasoningEffort);
+        }
+        if (!defaultServiceTier) {
+          defaultServiceTier = sanitizeSafeServiceTier(matched?.defaultServiceTier);
+        }
       }
     }
 
     return {
       defaultModel: defaultModel ?? null,
       defaultReasoningEffort: defaultReasoningEffort ?? null,
+      defaultServiceTier: defaultServiceTier ?? null,
       ...(lock.kind ? { quotaAccountKind: lock.kind, quotaLockedModel: null } : {}),
     };
   }

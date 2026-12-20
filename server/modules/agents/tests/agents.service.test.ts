@@ -3051,6 +3051,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         provider: 'codex',
         model: 'gpt-5.4',
         reasoningEffort: 'high',
+        serviceTier: 'priority',
         sessionId: 'c3c30000-0000-4000-8000-000000000001',
         skipSessionBootstrap: true,
       });
@@ -3060,6 +3061,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(resetResult.agent.sessionId, null);
       assert.equal(resetResult.agent.model, 'gpt-5.4');
       assert.equal(resetResult.agent.reasoningEffort, 'high');
+      assert.equal(resetResult.agent.serviceTier, 'priority');
 
       const dbRows = env.agentsRepository.listAgentSessionHistory({
         agentId: created.id,
@@ -3070,15 +3072,143 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(dbRows[0].sessionId, 'c3c30000-0000-4000-8000-000000000001');
       assert.equal(dbRows[0].model, 'gpt-5.4');
       assert.equal(dbRows[0].reasoningEffort, 'high');
+      assert.equal(dbRows[0].serviceTier, 'priority');
 
       const publicHistory = await service.listAgentSessionHistory(created.id);
       assert.equal(publicHistory.history.length, 1);
       assert.equal(publicHistory.history[0].switchReason, 'manual_reset');
       assert.equal(publicHistory.history[0].model, 'gpt-5.4');
       assert.equal(publicHistory.history[0].reasoningEffort, 'high');
+      assert.equal(publicHistory.history[0].serviceTier, 'priority');
     } finally {
       env.db.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('v3.5.22: serviceTier PATCH enforces busy 409 guard, recycles idle PTY, resets on provider change, and syncs across peers', async () => {
+    const winRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-tier-sync-win-'));
+    const macRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-tier-sync-mac-'));
+    const winEnv = createMemoryRepos('node-win');
+    const macEnv = createMemoryRepos('node-mac');
+    try {
+      let busy = true;
+      const stopped: Array<{ agentId: string; closeReason?: string | null }> = [];
+      const winService = createAgentsService({
+        workbenchRoot: winRoot,
+        nodeId: 'node-win',
+        agentsRepository: winEnv.agentsRepository,
+        tasksRepository: winEnv.tasksRepository,
+        syncService: winEnv.syncService,
+        listAllPtySnapshots: () => [
+          {
+            taskId: null,
+            agentId: 'codex-tier-sync',
+            provider: 'codex',
+            sessionId: 'sess-tier-1',
+            ptyKey: 'codex::sess-tier-1',
+            cwd: winRoot,
+            alive: true,
+            attachedClients: 0,
+            busy,
+            state: busy ? 'running' : 'idle',
+            turnCompleted: !busy,
+            recentOutput: '',
+            lastOutputAt: null,
+            lastDispatchedAt: null,
+            userTypingActive: false,
+            externalLockDetected: false,
+            agySummary: null,
+          },
+        ],
+        stopManagedPtysForAgent: async (input) => {
+          stopped.push({ agentId: input.agentId, closeReason: input.closeReason });
+          return { stoppedCount: 1, ptyKeys: ['codex::sess-tier-1'] };
+        },
+        broadcast: () => undefined,
+      });
+      const macService = createAgentsService({
+        workbenchRoot: macRoot,
+        nodeId: 'node-mac',
+        agentsRepository: macEnv.agentsRepository,
+        tasksRepository: macEnv.tasksRepository,
+        syncService: macEnv.syncService,
+        listAllPtySnapshots: () => [],
+        broadcast: () => undefined,
+      });
+
+      const created = await winService.createAgent({
+        id: 'codex-tier-sync',
+        name: '极速水箭龟',
+        provider: 'codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        serviceTier: 'default',
+        sessionId: 'sess-tier-1',
+        skipSessionBootstrap: true,
+      });
+      assert.equal(created.serviceTier, 'default');
+
+      // 1. Busy PTY rejects serviceTier-only PATCH with 409 AGENT_BUSY.
+      await assert.rejects(
+        () => winService.updateAgent(created.id, { serviceTier: 'priority' }),
+        (err: unknown) => (err as { code?: string; statusCode?: number })?.code === 'AGENT_BUSY'
+          && (err as { statusCode?: number })?.statusCode === 409,
+      );
+
+      // 2. Idle PTY allows serviceTier PATCH, preserves sessionId, recycles PTY, and emits sync op.
+      busy = false;
+      const seqBefore = winEnv.syncRepo.getLocalChangeSeq();
+      const updated = await winService.updateAgent(created.id, { serviceTier: 'priority' });
+      assert.equal(updated.serviceTier, 'priority');
+      assert.equal(updated.sessionId, 'sess-tier-1');
+      assert.equal(stopped.length, 1);
+      assert.equal(stopped[0]?.closeReason, 'runtime_config_updated');
+
+      const ops = winEnv.syncService.getChangesSince(seqBefore, { limit: 20 }).ops;
+      macEnv.syncService.applySyncOps(ops, { isReplay: false });
+      const repOnMac = macEnv.syncRepo.getReplicatedAgent('node-win', created.id);
+      assert.equal(repOnMac?.serviceTier, 'priority');
+      const hydratedRemote = await macService.getAgent(created.id, 'node-win');
+      assert.equal(hydratedRemote?.serviceTier, 'priority');
+
+      // 3. Legacy peer op omitting serviceTier preserves existing replicated serviceTier.
+      const nextRev = (repOnMac?.rev ?? 1) + 1;
+      macEnv.syncService.applySyncOps(
+        [
+          {
+            originPeerId: 'node-win',
+            originEpoch: 'legacy-epoch',
+            originSeq: 1,
+            hlc: '1800000000900_0000_node-win',
+            domain: 'agent',
+            entityKey: `node-win:${created.id}`,
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'node-win',
+              agentId: created.id,
+              name: '极速水箭龟',
+              provider: 'codex',
+              model: 'gpt-6.3-astra',
+              reasoningEffort: 'high',
+              rev: nextRev,
+              deletedAt: null,
+            },
+          },
+        ],
+        { isReplay: false },
+      );
+      assert.equal(macEnv.syncRepo.getReplicatedAgent('node-win', created.id)?.serviceTier, 'priority');
+
+      // 4. Changing provider without explicit serviceTier resets serviceTier to null.
+      const switchedProvider = await winService.updateAgent(created.id, { provider: 'claude' });
+      assert.equal(switchedProvider.provider, 'claude');
+      assert.equal(switchedProvider.serviceTier, null);
+    } finally {
+      winEnv.db.close();
+      macEnv.db.close();
+      fs.rmSync(winRoot, { recursive: true, force: true });
+      fs.rmSync(macRoot, { recursive: true, force: true });
     }
   });
 });

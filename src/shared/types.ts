@@ -6,6 +6,13 @@ export type LLMProvider = 'claude' | 'cursor' | 'codex' | 'opencode' | 'agy' | '
 /** Canonical set of 6 coding-agent CLI engines supported for FRIDAY v3.3.0 managed Agents. */
 export type SupportedAgentProvider = 'agy' | 'claude' | 'codex' | 'opencode' | 'pi' | 'gemini';
 
+/** Single selectable speed / service tier advertised by a CLI model (e.g. Codex `priority` -> `Fast`). */
+export type ProviderServiceTierOption = {
+  id: string;
+  label: string;
+  description?: string;
+};
+
 /** Result entry returned by `GET /api/providers/available` for a single CLI engine on a node. */
 export type ProviderInstallProbe = {
   provider: SupportedAgentProvider;
@@ -16,6 +23,7 @@ export type ProviderInstallProbe = {
   diagnostics?: string;
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  defaultServiceTier?: string | null;
   /** Active quota-pool account kind on this node when known (`'official' | 'api'`). */
   quotaAccountKind?: 'official' | 'api' | null;
   /** Locked model enforced by an active third-party API quota account (e.g. Codex API account `model`). */

@@ -20,6 +20,7 @@ import type {
   GroupMemberPtyState,
   LLMProvider,
   ProviderInstallProbe,
+  ProviderServiceTierOption,
   SupportedAgentProvider,
 } from '@/shared/types';
 import { MANAGED_AGENT_PROVIDER_ORDER } from '@/shared/ui';
@@ -29,6 +30,7 @@ export type {
   PokemonEvolutionEdge,
   PokemonEvolutionTrigger,
   ProviderInstallProbe,
+  ProviderServiceTierOption,
   SupportedAgentProvider,
 };
 
@@ -38,13 +40,19 @@ export type ProviderModelOption = {
   label?: string;
   defaultReasoningEffort?: string | null;
   supportedReasoningEfforts?: string[];
+  defaultServiceTier?: string | null;
+  supportedServiceTiers?: ProviderServiceTierOption[];
 };
 
-/** Provider probe entry enriched with optional dynamically discovered models & default model/effort metadata. */
+/** Alias exposing the canonical per-model probe option type. */
+export type AgentProviderModelOption = ProviderModelOption;
+
+/** Provider probe entry enriched with optional dynamically discovered models & default model/effort/speed metadata. */
 export type AgentProviderProbeWithModels = ProviderInstallProbe & {
   models?: ProviderModelOption[];
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
+  defaultServiceTier?: string | null;
 };
 
 /** Alias exposing the canonical available-provider info contract consumed across Agent UI components. */
@@ -67,12 +75,22 @@ export type AgentHeroMegaForm = {
   src?: string;
 };
 
-/** Resolved effective runtime engine, model, reasoning effort, and max-tier flag for display & Mega detection. */
+/** Source that supplied an Agent's resolved effective speed / service tier. */
+export type ServiceTierSource =
+  | 'agent'
+  | 'probe_default'
+  | 'model_default'
+  | 'standard_fallback'
+  | 'unsupported';
+
+/** Resolved effective runtime engine, model, reasoning effort, speed tier, and max-tier flag for display & Mega detection. */
 export type ResolvedAgentRuntime = {
   provider: string;
   model: string | null;
   reasoningEffort: string | null;
   isMaxTier: boolean;
+  effectiveServiceTier: string | null;
+  serviceTierSource: ServiceTierSource;
 };
 
 /**
@@ -150,15 +168,76 @@ export function resolveDefaultEffortForModel(
   return supported[0] ?? '';
 }
 
+/** Trims and lowercases a raw service tier ID, returning `null` when empty. */
+export function normalizeServiceTier(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const clean = value.trim().toLowerCase();
+  return clean || null;
+}
+
+/** Returns true when a service tier represents an accelerated tier (e.g. Codex `priority` / Fast). */
+export function isAcceleratedServiceTier(tier: string | null | undefined): boolean {
+  const clean = normalizeServiceTier(tier);
+  return Boolean(clean && clean !== 'default');
+}
+
+/** Formats a service tier ID into a concise UI label (`default` -> `标准`, `priority` -> `Fast`). */
+export function formatServiceTierLabel(
+  tier: string | null | undefined,
+  supportedTiers?: readonly ProviderServiceTierOption[] | null,
+): string {
+  const clean = normalizeServiceTier(tier);
+  if (!clean || clean === 'default') return '标准';
+  const matched = supportedTiers?.find((entry) => normalizeServiceTier(entry.id) === clean);
+  if (matched?.label?.trim()) return matched.label.trim();
+  if (clean === 'priority') return 'Fast';
+  return tier?.trim() || clean;
+}
+
 /**
- * Resolves an Agent's effective `(provider, model, reasoningEffort, isMaxTier)` via
- * `@shared/pokemonMega`'s `resolveEffectiveAgentModelAndEffort` for 100% server-client parity.
+ * Resolves the real preselected service tier for `(probe, modelId)`:
+ * 1. Returns `''` when the provider is API-locked or the model advertises no `supportedServiceTiers`.
+ * 2. Prefers `probe.defaultServiceTier` if valid for the model;
+ * 3. Else `model.defaultServiceTier` if valid for the model;
+ * 4. Else `'default'` (Standard).
+ */
+export function resolveDefaultServiceTierForModel(
+  probe: AvailableProviderInfo | null | undefined,
+  modelId: string,
+): string {
+  if (!probe || probe.quotaAccountKind === 'api') return '';
+  const cleanModel = modelId.trim();
+  if (!cleanModel) return '';
+  const selectable = resolveProviderSelectableModels(probe);
+  const matched = selectable.find((entry) => entry.id === cleanModel);
+  const supported = matched?.supportedServiceTiers ?? [];
+  if (supported.length === 0) return '';
+
+  const validIds = new Set<string>([
+    'default',
+    ...supported.map((entry) => normalizeServiceTier(entry.id)).filter((id): id is string => Boolean(id)),
+  ]);
+  const probeDefault = normalizeServiceTier(probe.defaultServiceTier);
+  if (probeDefault && validIds.has(probeDefault)) {
+    return probeDefault;
+  }
+  const modelDefault = normalizeServiceTier(matched?.defaultServiceTier);
+  if (modelDefault && validIds.has(modelDefault)) {
+    return modelDefault;
+  }
+  return 'default';
+}
+
+/**
+ * Resolves an Agent's effective `(provider, model, reasoningEffort, isMaxTier, effectiveServiceTier, serviceTierSource)`
+ * via `@shared/pokemonMega`'s `resolveEffectiveAgentModelAndEffort` for 100% server-client parity.
  */
 export function resolveEffectiveAgentRuntime(
   agent: {
     provider?: string | null;
     model?: string | null;
     reasoningEffort?: string | null;
+    serviceTier?: string | null;
   },
   probe?: AvailableProviderInfo | null,
 ): ResolvedAgentRuntime {
@@ -171,11 +250,55 @@ export function resolveEffectiveAgentRuntime(
     models: probe?.models ?? null,
   });
 
+  let effectiveServiceTier: string | null = null;
+  let serviceTierSource: ServiceTierSource = 'unsupported';
+
+  if (probe?.quotaAccountKind !== 'api') {
+    const agentTier = normalizeServiceTier(agent.serviceTier);
+    const probeDefaultTier = normalizeServiceTier(probe?.defaultServiceTier);
+    const selectable = resolveProviderSelectableModels(probe);
+    const matchedModel = resolved.model
+      ? selectable.find((entry) => entry.id === resolved.model) ?? null
+      : null;
+
+    if (matchedModel) {
+      const supported = matchedModel.supportedServiceTiers ?? [];
+      if (supported.length > 0) {
+        const validIds = new Set<string>([
+          'default',
+          ...supported.map((entry) => normalizeServiceTier(entry.id)).filter((id): id is string => Boolean(id)),
+        ]);
+        const modelDefaultTier = normalizeServiceTier(matchedModel.defaultServiceTier);
+        if (agentTier && validIds.has(agentTier)) {
+          effectiveServiceTier = agentTier;
+          serviceTierSource = 'agent';
+        } else if (probeDefaultTier && validIds.has(probeDefaultTier)) {
+          effectiveServiceTier = probeDefaultTier;
+          serviceTierSource = 'probe_default';
+        } else if (modelDefaultTier && validIds.has(modelDefaultTier)) {
+          effectiveServiceTier = modelDefaultTier;
+          serviceTierSource = 'model_default';
+        } else {
+          effectiveServiceTier = 'default';
+          serviceTierSource = 'standard_fallback';
+        }
+      }
+    } else if (agentTier) {
+      effectiveServiceTier = agentTier;
+      serviceTierSource = 'agent';
+    } else if (probeDefaultTier) {
+      effectiveServiceTier = probeDefaultTier;
+      serviceTierSource = 'probe_default';
+    }
+  }
+
   return {
     provider,
     model: resolved.model,
     reasoningEffort: resolved.reasoningEffort,
     isMaxTier: resolved.isMaxTier,
+    effectiveServiceTier,
+    serviceTierSource,
   };
 }
 
@@ -262,6 +385,7 @@ export type AgentRecord = AgentProgressionFields & {
   provider: string;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   sessionId: string | null;
   avatarPokemonId: number | null;
   workspaceDir: string;
@@ -340,6 +464,7 @@ export type CreateAgentInput = {
   provider: LLMProvider;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   avatarPokemonId?: number | null;
   initialProjects?: Array<{
     projectId: string;
@@ -355,6 +480,7 @@ export type UpdateAgentInput = {
   provider?: LLMProvider;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
   everstone?: boolean;
@@ -526,6 +652,7 @@ export type SwitchAgentProviderInput = {
   targetProvider: SupportedAgentProvider;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   generateHandoff?: boolean;
   wakeForHandoff?: boolean;
   forceInterrupt?: boolean;
@@ -567,6 +694,7 @@ export type AgentSessionHistoryEntry = {
   sessionId: string | null;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   hasHandoff: boolean;
   canResume?: boolean;
   unavailableReason?: string | null;
@@ -609,7 +737,34 @@ export function isSupportedAgentProvider(value: unknown): value is SupportedAgen
   return typeof value === 'string' && SUPPORTED_AGENT_PROVIDER_SET.has(value.trim().toLowerCase());
 }
 
-function normalizeProviderModels(rawModels: unknown): ProviderModelOption[] | undefined {
+function normalizeServiceTierOptions(raw: unknown): ProviderServiceTierOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const result: ProviderServiceTierOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim().toLowerCase() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof rec.label === 'string' && rec.label.trim()
+      ? rec.label.trim()
+      : typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : id;
+    const description = typeof rec.description === 'string' && rec.description.trim()
+      ? rec.description.trim()
+      : undefined;
+    result.push({
+      id,
+      label,
+      ...(description ? { description } : {}),
+    });
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function normalizeProviderModels(rawModels: unknown, stripServiceTiers = false): ProviderModelOption[] | undefined {
   if (!Array.isArray(rawModels)) return undefined;
   const models: ProviderModelOption[] = [];
   const seen = new Set<string>();
@@ -652,11 +807,25 @@ function normalizeProviderModels(rawModels: unknown): ProviderModelOption[] | un
       }
     }
 
+    const rawDefaultServiceTier = rec.defaultServiceTier ?? rec.default_service_tier;
+    const defaultServiceTier = stripServiceTiers
+      ? null
+      : typeof rawDefaultServiceTier === 'string' && rawDefaultServiceTier.trim()
+        ? rawDefaultServiceTier.trim().toLowerCase()
+        : null;
+    const supportedServiceTiers = stripServiceTiers
+      ? undefined
+      : normalizeServiceTierOptions(
+          rec.supportedServiceTiers ?? rec.service_tiers ?? rec.supported_service_tiers,
+        );
+
     models.push({
       id,
       ...(label ? { label } : {}),
       ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
       ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
+      ...(defaultServiceTier ? { defaultServiceTier } : {}),
+      ...(supportedServiceTiers ? { supportedServiceTiers } : {}),
     });
   }
   return models;
@@ -687,7 +856,24 @@ export function normalizeProviderProbeList(payload: unknown): {
     const rawProvider = typeof rec.provider === 'string' ? rec.provider.trim().toLowerCase() : '';
     if (!isSupportedAgentProvider(rawProvider) || seen.has(rawProvider)) continue;
     seen.add(rawProvider);
-    const models = normalizeProviderModels(rec.models);
+    const rawQuotaAccountKind =
+      'quotaAccountKind' in rec ? rec.quotaAccountKind : rec.quota_account_kind;
+    const quotaAccountKind =
+      typeof rawQuotaAccountKind === 'string' && (rawQuotaAccountKind.trim().toLowerCase() === 'official' || rawQuotaAccountKind.trim().toLowerCase() === 'api')
+        ? (rawQuotaAccountKind.trim().toLowerCase() as 'official' | 'api')
+        : rawQuotaAccountKind === null
+          ? null
+          : undefined;
+    const rawQuotaLockedModel =
+      'quotaLockedModel' in rec ? rec.quotaLockedModel : rec.quota_locked_model;
+    const quotaLockedModel =
+      typeof rawQuotaLockedModel === 'string' && rawQuotaLockedModel.trim()
+        ? rawQuotaLockedModel.trim()
+        : rawQuotaLockedModel === null
+          ? null
+          : undefined;
+    const isApiQuota = quotaAccountKind === 'api';
+    const models = normalizeProviderModels(rec.models, isApiQuota);
     const rawDefaultModel =
       'defaultModel' in rec ? rec.defaultModel : rec.default_model;
     const defaultModel =
@@ -706,6 +892,17 @@ export function normalizeProviderProbeList(payload: unknown): {
         : rawDefaultEffort === null
           ? null
           : undefined;
+    const rawDefaultServiceTier =
+      'defaultServiceTier' in rec
+        ? rec.defaultServiceTier
+        : rec.default_service_tier;
+    const defaultServiceTier = isApiQuota
+      ? null
+      : typeof rawDefaultServiceTier === 'string' && rawDefaultServiceTier.trim()
+        ? rawDefaultServiceTier.trim().toLowerCase()
+        : rawDefaultServiceTier === null
+          ? null
+          : undefined;
     probes.push({
       provider: rawProvider,
       installed: Boolean(rec.installed),
@@ -716,6 +913,9 @@ export function normalizeProviderProbeList(payload: unknown): {
       ...(models !== undefined ? { models } : {}),
       ...(defaultModel !== undefined ? { defaultModel } : {}),
       ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+      ...(defaultServiceTier !== undefined ? { defaultServiceTier } : {}),
+      ...(quotaAccountKind !== undefined ? { quotaAccountKind } : {}),
+      ...(quotaLockedModel !== undefined ? { quotaLockedModel } : {}),
     });
   }
 
@@ -803,6 +1003,14 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
         : rawReasoningEffort === null
           ? null
           : undefined;
+    const rawServiceTier =
+      rec.serviceTier !== undefined ? rec.serviceTier : rec.service_tier;
+    const serviceTier =
+      typeof rawServiceTier === 'string'
+        ? (rawServiceTier.trim().toLowerCase() || null)
+        : rawServiceTier === null
+          ? null
+          : undefined;
     entries.push({
       id,
       agentId: typeof rec.agentId === 'string' ? rec.agentId : '',
@@ -811,6 +1019,7 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
       sessionId,
       ...(model !== undefined ? { model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
       hasHandoff,
       ...(canResume !== undefined ? { canResume } : {}),
       ...(unavailableReason !== undefined ? { unavailableReason } : {}),

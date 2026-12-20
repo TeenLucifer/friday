@@ -269,7 +269,7 @@ describe('session-model-binding: types & search helpers', () => {
 });
 
 describe('session-model-binding: AgentRuntimeControlCard layout, backfill, search & guards', () => {
-  test('places model and reasoning effort inside runtime-row-history (indented session sub-row) and keeps runtime-row-primary engine + refresh only', () => {
+  test('renders v3.5.22 session header (当前会话 + 历史会话 + + 新建会话 + ↻) and labeled 2×2 parameter grid (引擎/模型/推理强度/速度)', () => {
     const { rerender } = render(
       <AgentRuntimeControlCard
         agent={makeAgent()}
@@ -278,27 +278,25 @@ describe('session-model-binding: AgentRuntimeControlCard layout, backfill, searc
       />,
     );
 
-    const rowPrimary = screen.getByTestId('agent-drawer-runtime-row-primary');
-    const rowHistory = screen.getByTestId('agent-drawer-runtime-row-history');
-    const sessionModelRow = screen.getByTestId('agent-drawer-runtime-session-model-row');
+    const rowHeader = screen.getByTestId('agent-drawer-runtime-row-header');
+    const paramsGrid = screen.getByTestId('agent-drawer-runtime-params-grid');
 
-    // Row 1 holds Engine + Refresh only; Model & Effort MUST NOT live inside Row 1.
-    expect(within(rowPrimary).getByTestId('agent-drawer-runtime-engine')).toBeTruthy();
-    expect(within(rowPrimary).getByTestId('agent-drawer-runtime-refresh-btn')).toBeTruthy();
-    expect(within(rowPrimary).queryByTestId('agent-drawer-runtime-model')).toBeNull();
-    expect(within(rowPrimary).queryByTestId('agent-drawer-runtime-effort')).toBeNull();
-    expect(within(rowPrimary).queryByTestId('agent-drawer-runtime-session-model-row')).toBeNull();
+    // Header holds session readout + 历史会话 + + 新建会话 + ↻ refresh.
+    expect(within(rowHeader).getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 42f178');
+    expect(within(rowHeader).getByTestId('agent-drawer-runtime-history')).toBeTruthy();
+    expect(within(rowHeader).getByTestId('agent-drawer-runtime-new-session-btn')).toBeTruthy();
+    expect(within(rowHeader).getByTestId('agent-drawer-runtime-refresh-btn')).toBeTruthy();
+    expect(within(rowHeader).queryByTestId('agent-drawer-runtime-engine')).toBeNull();
+    expect(within(rowHeader).queryByTestId('agent-drawer-runtime-model')).toBeNull();
 
-    // Row 2 holds session readout + history button on top, and indented flex-wrap model/effort sub-row below.
-    expect(within(rowHistory).getByTestId('agent-drawer-runtime-session-label').textContent).toBe('当前会话 · 42f178');
-    expect(within(rowHistory).getByTestId('agent-drawer-runtime-history')).toBeTruthy();
-    expect(rowHistory.contains(sessionModelRow)).toBe(true);
-    expect(sessionModelRow.className).toContain('pl-5');
-    expect(sessionModelRow.className).toContain('flex-wrap');
-    expect(within(sessionModelRow).getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('gpt-6.3-astra');
-    expect(within(sessionModelRow).getByTestId('agent-drawer-runtime-effort').getAttribute('data-value')).toBe('high');
+    // Middle labeled 2×2 grid holds Engine, Model, Reasoning Effort (and Speed only when model advertises supportedServiceTiers).
+    expect(paramsGrid.className).toContain('grid-cols-2');
+    expect(within(paramsGrid).getByTestId('agent-drawer-runtime-engine').getAttribute('data-value')).toBe('codex');
+    expect(within(paramsGrid).getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('gpt-6.3-astra');
+    expect(within(paramsGrid).getByTestId('agent-drawer-runtime-effort').getAttribute('data-value')).toBe('high');
+    expect(within(paramsGrid).queryByTestId('agent-drawer-runtime-speed')).toBeNull();
 
-    // When active engine has no models and no configured model, the indented model sub-row is not rendered.
+    // When active engine has no models and no configured model, model/effort/speed fields are hidden cleanly.
     const emptyModelProbes: AvailableProviderInfo[] = [
       {
         provider: 'codex',
@@ -318,7 +316,9 @@ describe('session-model-binding: AgentRuntimeControlCard layout, backfill, searc
         liveStatus="idle"
       />,
     );
-    expect(screen.queryByTestId('agent-drawer-runtime-session-model-row')).toBeNull();
+    expect(screen.queryByTestId('agent-drawer-runtime-model')).toBeNull();
+    expect(screen.queryByTestId('agent-drawer-runtime-effort')).toBeNull();
+    expect(screen.queryByTestId('agent-drawer-runtime-speed')).toBeNull();
   });
 
   test('displays model · reasoningEffort in history popover, searches by model/effort, backfills on history pick, preserves unprobed models, and resets to engine default on new session', async () => {
@@ -407,16 +407,18 @@ describe('session-model-binding: AgentRuntimeControlCard layout, backfill, searc
     expect(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('gpt-5.4');
     expect(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value')).toBe('low');
 
-    // 4. Before confirming, pick `+ 用 Codex 新建会话` -> MUST reset back to Codex default (gpt-6.3-astra · high), not leak gpt-5.4 · low!
-    fireEvent.click(screen.getByTestId('agent-drawer-runtime-history'));
-    const menu2 = await screen.findByTestId('agent-drawer-runtime-history-menu');
-    fireEvent.click(within(menu2).getByTestId('agent-drawer-runtime-history-new-session'));
+    // 4. Before confirming, click Row 1 `+ 新建会话` -> MUST reset back to Codex default (gpt-6.3-astra · high), not leak gpt-5.4 · low!
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-new-session-btn'));
     expect(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('gpt-6.3-astra');
     expect(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value')).toBe('high');
+    expect(screen.getByTestId('agent-drawer-runtime-switch-confirm').textContent).toBe('新建并切换');
+    // Cancel out of new-session draft to open history again.
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-switch-cancel'));
 
     // 5. Pick cross-engine history with an unprobed archived model (`claude-3-7-sonnet-archived` + `max`) -> kept visible & forwarded on confirm!
     fireEvent.click(screen.getByTestId('agent-drawer-runtime-history'));
     const menu3 = await screen.findByTestId('agent-drawer-runtime-history-menu');
+    expect(within(menu3).queryByTestId('agent-drawer-runtime-history-new-session')).toBeNull();
     fireEvent.click(within(menu3).getByTestId('agent-drawer-runtime-history-option-hist-claude-custom'));
     expect(screen.getByTestId('agent-drawer-runtime-engine').getAttribute('data-value')).toBe('claude');
     expect(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('claude-3-7-sonnet-archived');
@@ -653,7 +655,7 @@ describe('session-model-binding: AgentRuntimeControlCard layout, backfill, searc
   });
 
   test('preserves manual effort-only draft edits across async history resolution, normalizes incompatible stored efforts, and resets custom live session to engine default on new session', async () => {
-    // 1. Live session runs non-default gpt-5.4 · low -> picking `+ 用 Codex 新建会话` resets to engine default (gpt-6.3-astra · high).
+    // 1. Live session runs non-default gpt-5.4 · low -> clicking Row 1 `+ 新建会话` resets to engine default (gpt-6.3-astra · high).
     mockAgentsSessionHistory.mockImplementation(async () => jsonResponse({ history: [] }));
     const { rerender } = render(
       <AgentRuntimeControlCard
@@ -662,9 +664,7 @@ describe('session-model-binding: AgentRuntimeControlCard layout, backfill, searc
         liveStatus="idle"
       />,
     );
-    fireEvent.click(screen.getByTestId('agent-drawer-runtime-history'));
-    const menu = await screen.findByTestId('agent-drawer-runtime-history-menu');
-    fireEvent.click(within(menu).getByTestId('agent-drawer-runtime-history-new-session'));
+    fireEvent.click(screen.getByTestId('agent-drawer-runtime-new-session-btn'));
     expect(screen.getByTestId('agent-drawer-runtime-model').getAttribute('data-value')).toBe('gpt-6.3-astra');
     expect(screen.getByTestId('agent-drawer-runtime-effort').getAttribute('data-value')).toBe('high');
 

@@ -481,6 +481,9 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         id?: string;
         name: string;
         provider: string;
+        model?: string | null;
+        reasoningEffort?: string | null;
+        serviceTier?: string | null;
         avatarPokemonId?: number | null;
         initialProjects?: Array<{ projectId: string; projectNodeId?: string; memberRole?: string }>;
         customAgentsMd?: string;
@@ -492,6 +495,9 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       payload: {
         name?: string;
         provider?: string;
+        model?: string | null;
+        reasoningEffort?: string | null;
+        serviceTier?: string | null;
         sessionId?: string | null;
         avatarPokemonId?: number | null;
         status?: 'active' | 'archived';
@@ -512,6 +518,7 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         targetProvider: string;
         model?: string | null;
         reasoningEffort?: string | null;
+        serviceTier?: string | null;
         generateHandoff?: boolean;
         wakeForHandoff?: boolean;
         forceInterrupt?: boolean;

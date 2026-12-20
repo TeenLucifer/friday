@@ -20,6 +20,7 @@ import { writeFileAtomicallySync } from '@/shared/fs-utils.js';
 export const SAFE_ADAPTER_SESSION_ID_PATTERN = /^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9_.\-:]{0,127}$/;
 export const SAFE_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+\-[\]]{0,159}$/;
 export const SAFE_REASONING_EFFORT_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const SAFE_SERVICE_TIER_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const MANAGED_RULES_MIRROR_HEADER = '<!-- friday:managed-rules-mirror:AGENTS.md -->';
 
 const VERSION_PROBE_TIMEOUT_MS = 2_500;
@@ -85,6 +86,15 @@ export function sanitizeSafeReasoningEffort(raw: unknown): string | null {
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed || trimmed.startsWith('-')) return null;
   if (!SAFE_REASONING_EFFORT_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** Validates a service tier identifier passed to Codex CLI flags (lowercased canonical slug, e.g. `default`, `priority`). */
+export function sanitizeSafeServiceTier(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.startsWith('-')) return null;
+  if (!SAFE_SERVICE_TIER_PATTERN.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -265,9 +275,9 @@ export function resolveAgyModelLaunchArgs(
 }
 
 /**
- * Single source of truth for verified per-provider CLI model & reasoning-effort launch flags.
+ * Single source of truth for verified per-provider CLI model, reasoning-effort, and service-tier launch flags.
  * Only emits flags verified against each CLI's real `--help` contract — never guesses unsupported flags.
- * - `codex`: `-m <model>` & `-c model_reasoning_effort=<effort>`
+ * - `codex`: `-m <model>`, `-c model_reasoning_effort=<effort>`, and `-c service_tier=<tier>`
  * - `claude`: `--model <model>` & `--effort <effort>`
  * - `agy`: `--model <base>-<effort>` for suffixed variant families, or `--model <model> --effort <effort>` for non-suffixed models
  * - `opencode`: `--model <model>` (interactive TUI has no verified effort flag)
@@ -276,16 +286,18 @@ export function resolveAgyModelLaunchArgs(
  */
 export function buildProviderModelLaunchArgs(
   provider: SupportedAgentProvider,
-  options: { model?: string | null; reasoningEffort?: string | null },
+  options: { model?: string | null; reasoningEffort?: string | null; serviceTier?: string | null },
 ): string[] {
   const safeModel = sanitizeSafeModelId(options.model);
   const safeEffort = sanitizeSafeReasoningEffort(options.reasoningEffort);
+  const safeServiceTier = sanitizeSafeServiceTier(options.serviceTier);
   const args: string[] = [];
 
   switch (provider) {
     case 'codex':
       if (safeModel) args.push('-m', safeModel);
       if (safeEffort) args.push('-c', `model_reasoning_effort=${safeEffort}`);
+      if (safeServiceTier) args.push('-c', `service_tier=${safeServiceTier}`);
       break;
     case 'claude':
       if (safeModel) args.push('--model', safeModel);

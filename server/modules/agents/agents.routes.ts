@@ -79,6 +79,10 @@ export function createAgentsRouter(service: AgentsService): express.Router {
         body.reasoningEffort === null
           ? null
           : (typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined),
+      serviceTier:
+        body.serviceTier === null
+          ? null
+          : (typeof body.serviceTier === 'string' ? body.serviceTier : undefined),
       sessionId: body.sessionId === null ? null : (typeof body.sessionId === 'string' ? body.sessionId : undefined),
       avatarPokemonId: body.avatarPokemonId === null
         ? null
@@ -125,6 +129,10 @@ export function createAgentsRouter(service: AgentsService): express.Router {
         body.reasoningEffort === null
           ? null
           : (typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined),
+      serviceTier:
+        body.serviceTier === null
+          ? null
+          : (typeof body.serviceTier === 'string' ? body.serviceTier : undefined),
       sessionId: body.sessionId === null ? null : (typeof body.sessionId === 'string' ? body.sessionId : undefined),
       avatarPokemonId: body.avatarPokemonId === null
         ? null
@@ -190,6 +198,10 @@ export function createAgentsRouter(service: AgentsService): express.Router {
         body.reasoningEffort === null
           ? null
           : (typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined),
+      serviceTier:
+        body.serviceTier === null
+          ? null
+          : (typeof body.serviceTier === 'string' ? body.serviceTier : undefined),
       generateHandoff: typeof body.generateHandoff === 'boolean' ? body.generateHandoff : undefined,
       wakeForHandoff: typeof body.wakeForHandoff === 'boolean' ? body.wakeForHandoff : undefined,
       forceInterrupt: typeof body.forceInterrupt === 'boolean' ? body.forceInterrupt : undefined,

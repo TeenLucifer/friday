@@ -1491,6 +1491,7 @@ export type WorkbenchAgentDbRecord = {
   provider: string;
   model?: string | null;
   reasoningEffort?: string | null;
+  serviceTier?: string | null;
   sessionId: string | null;
   avatarPokemonId: number | null;
   expTokens?: number;

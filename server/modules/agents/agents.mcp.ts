@@ -284,6 +284,11 @@ export function createAgentsMcpServer(
           .nullable()
           .optional()
           .describe('Optional reasoning effort level supported by the selected provider/model (null/omitted follows default).'),
+        serviceTier: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('Optional Codex service tier override (e.g. `"default"`, `"priority"`; null/omitted follows CLI default).'),
         sessionId: z
           .string()
           .optional()
@@ -318,6 +323,7 @@ export function createAgentsMcpServer(
           provider: args.provider,
           model: args.model,
           reasoningEffort: args.reasoningEffort,
+          serviceTier: args.serviceTier,
           sessionId: args.sessionId,
           avatarPokemonId: args.avatarPokemonId,
           extraInstructions: args.extraInstructions,

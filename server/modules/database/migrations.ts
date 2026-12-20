@@ -1688,6 +1688,7 @@ export const runMigrations = (db: Database) => {
       const agentCols = getTableInfo(db, 'workbench_agents').map((col) => col.name);
       addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'model', 'TEXT');
       addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'reasoning_effort', 'TEXT');
+      addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'service_tier', 'TEXT');
       addColumnToTableIfNotExists(db, 'workbench_agents', agentCols, 'pending_handoff_path', 'TEXT');
       addColumnToTableIfNotExists(
         db,
@@ -1699,6 +1700,7 @@ export const runMigrations = (db: Database) => {
       const historyCols = getTableInfo(db, 'agent_session_history').map((col) => col.name);
       addColumnToTableIfNotExists(db, 'agent_session_history', historyCols, 'model', 'TEXT');
       addColumnToTableIfNotExists(db, 'agent_session_history', historyCols, 'reasoning_effort', 'TEXT');
+      addColumnToTableIfNotExists(db, 'agent_session_history', historyCols, 'service_tier', 'TEXT');
     }
     addGroupMessagesAgentIdColumn(db);
     addGroupMessagesAvatarPokemonIdColumn(db);
@@ -1721,8 +1723,40 @@ export const runMigrations = (db: Database) => {
     db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
     {
       const repAgentCols = getTableInfo(db, 'replicated_agents').map((col) => col.name);
+      const addedServiceTier = !repAgentCols.includes('service_tier');
       addColumnToTableIfNotExists(db, 'replicated_agents', repAgentCols, 'model', 'TEXT');
       addColumnToTableIfNotExists(db, 'replicated_agents', repAgentCols, 'reasoning_effort', 'TEXT');
+      addColumnToTableIfNotExists(db, 'replicated_agents', repAgentCols, 'service_tier', 'TEXT');
+      if (addedServiceTier && tableExists(db, 'sync_ops')) {
+        // Backfill newly added `replicated_agents.service_tier` from the latest local `sync_ops`
+        // agent upsert frame to avoid upgrade-order gaps when producer upgraded before consumer.
+        const rowsToBackfill = db
+          .prepare('SELECT owner_peer_id, agent_id FROM replicated_agents WHERE service_tier IS NULL')
+          .all() as Array<{ owner_peer_id: string; agent_id: string }>;
+        const selectLatestOp = db.prepare(
+          `SELECT payload_json FROM sync_ops
+           WHERE domain = 'agent' AND entity_key = ? AND op_type = 'upsert'
+           ORDER BY hlc DESC, local_change_seq DESC
+           LIMIT 1`,
+        );
+        const updateTier = db.prepare(
+          'UPDATE replicated_agents SET service_tier = ? WHERE owner_peer_id = ? AND agent_id = ? AND service_tier IS NULL',
+        );
+        for (const row of rowsToBackfill) {
+          const opRow = selectLatestOp.get(`${row.owner_peer_id}:${row.agent_id}`) as
+            | { payload_json: string }
+            | undefined;
+          if (!opRow?.payload_json) continue;
+          try {
+            const parsed = JSON.parse(opRow.payload_json) as Record<string, unknown>;
+            if (typeof parsed.serviceTier === 'string' && parsed.serviceTier.trim()) {
+              updateTier.run(parsed.serviceTier.trim().toLowerCase(), row.owner_peer_id, row.agent_id);
+            }
+          } catch {
+            // Ignore malformed historical sync_ops payloads.
+          }
+        }
+      }
     }
     recalculateReplicatedAgentsProgression(db);
 

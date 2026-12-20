@@ -49,6 +49,7 @@ export {
   type ProviderMcpInjectionPlan,
   type ProviderModelOption,
   type ProviderModelProbeOptions,
+  type ProviderServiceTierOption,
   type SupportedAgentProvider,
 } from './adapter.types.js';
 
@@ -81,11 +82,13 @@ export {
   SAFE_ADAPTER_SESSION_ID_PATTERN,
   SAFE_MODEL_ID_PATTERN,
   SAFE_REASONING_EFFORT_PATTERN,
+  SAFE_SERVICE_TIER_PATTERN,
   sanitizeAddDirs,
   sanitizeAgentIdForFilename,
   sanitizeSafeCliPath,
   sanitizeSafeModelId,
   sanitizeSafeReasoningEffort,
+  sanitizeSafeServiceTier,
   stripAnsiAndSpinnerFrames,
   stripJsoncComments,
   syncManagedRulesMirror,

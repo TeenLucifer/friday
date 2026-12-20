@@ -338,7 +338,11 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         prevByKey.set(`${normalizePeerId(prevAgent.nodeId, selfPeerIdRef.current)}:${prevAgent.id}`, prevAgent);
       }
       const preservedList = rawList.map((incoming) => {
-        if (incoming.model !== undefined && incoming.reasoningEffort !== undefined) {
+        if (
+          incoming.model !== undefined
+          && incoming.reasoningEffort !== undefined
+          && incoming.serviceTier !== undefined
+        ) {
           return incoming;
         }
         const prev = prevByKey.get(`${normalizePeerId(incoming.nodeId, selfPeerIdRef.current)}:${incoming.id}`);
@@ -347,13 +351,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         }
         const keepModel = incoming.model === undefined && prev.model !== undefined;
         const keepEffort = incoming.reasoningEffort === undefined && prev.reasoningEffort !== undefined;
-        if (!keepModel && !keepEffort) {
+        const keepServiceTier = incoming.serviceTier === undefined && prev.serviceTier !== undefined;
+        if (!keepModel && !keepEffort && !keepServiceTier) {
           return incoming;
         }
         return {
           ...incoming,
           ...(keepModel ? { model: prev.model } : {}),
           ...(keepEffort ? { reasoningEffort: prev.reasoningEffort } : {}),
+          ...(keepServiceTier ? { serviceTier: prev.serviceTier } : {}),
         };
       });
       const list = mergePendingPatchesIntoRoster(preservedList, seq);
@@ -864,11 +870,14 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         const resolvedModel = updated.model !== undefined ? updated.model : patch.model;
         const resolvedEffort =
           updated.reasoningEffort !== undefined ? updated.reasoningEffort : patch.reasoningEffort;
+        const resolvedServiceTier =
+          updated.serviceTier !== undefined ? updated.serviceTier : patch.serviceTier;
         const normalizedUpdated: AgentRecord = {
           ...updated,
           nodeId: targetNode,
           ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
           ...(resolvedEffort !== undefined ? { reasoningEffort: resolvedEffort } : {}),
+          ...(resolvedServiceTier !== undefined ? { serviceTier: resolvedServiceTier } : {}),
         };
         recordPendingAgentPatch(targetNode, updated.id, normalizedUpdated);
         setRawAgents((prev) => {
@@ -880,6 +889,9 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
                   ...(normalizedUpdated.model === undefined && item.model !== undefined ? { model: item.model } : {}),
                   ...(normalizedUpdated.reasoningEffort === undefined && item.reasoningEffort !== undefined
                     ? { reasoningEffort: item.reasoningEffort }
+                    : {}),
+                  ...(normalizedUpdated.serviceTier === undefined && item.serviceTier !== undefined
+                    ? { serviceTier: item.serviceTier }
                     : {}),
                   nodeId: targetNode,
                   nodeName: updated.nodeName || item.nodeName,
@@ -1045,6 +1057,9 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
                   ...(updated.model === undefined && item.model !== undefined ? { model: item.model } : {}),
                   ...(updated.reasoningEffort === undefined && item.reasoningEffort !== undefined
                     ? { reasoningEffort: item.reasoningEffort }
+                    : {}),
+                  ...(updated.serviceTier === undefined && item.serviceTier !== undefined
+                    ? { serviceTier: item.serviceTier }
                     : {}),
                   nodeId: targetNode,
                   nodeName: updated.nodeName || item.nodeName,

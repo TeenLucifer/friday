@@ -607,6 +607,7 @@ export function handleShellConnection(
                 provider: verifiedAgent.provider,
                 model: verifiedAgent.model,
                 reasoningEffort: verifiedAgent.reasoningEffort,
+                serviceTier: verifiedAgent.serviceTier,
               }
             : resolveAuthoritativeAgentForShell({
                 provider,

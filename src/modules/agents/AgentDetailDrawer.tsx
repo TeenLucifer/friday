@@ -593,6 +593,9 @@ function AgentDetailDrawerContent({
             ...(liveAgentFromContext.reasoningEffort !== undefined
               ? { reasoningEffort: liveAgentFromContext.reasoningEffort }
               : {}),
+            ...(liveAgentFromContext.serviceTier !== undefined
+              ? { serviceTier: liveAgentFromContext.serviceTier }
+              : {}),
             status: liveAgentFromContext.status,
             avatarPokemonId: liveAgentFromContext.avatarPokemonId,
             sessionId: liveAgentFromContext.sessionId,
@@ -703,11 +706,15 @@ function AgentDetailDrawerContent({
   };
 
   const handleUpdateRuntime = useCallback(
-    async (patch: { model?: string | null; reasoningEffort?: string | null }) => {
-      if (!agentsCtx || agentNodeOffline || displayAgent.status === 'archived') return;
+    async (patch: {
+      model?: string | null;
+      reasoningEffort?: string | null;
+      serviceTier?: string | null;
+    }): Promise<boolean> => {
+      if (!agentsCtx || agentNodeOffline || displayAgent.status === 'archived') return false;
       if (liveStatus === 'busy') {
         setRuntimeError('正在处理任务，完成后可切换');
-        return;
+        return false;
       }
       setUpdatingRuntime(true);
       setRuntimeError(null);
@@ -726,7 +733,14 @@ function AgentDetailDrawerContent({
               : (patch.reasoningEffort !== undefined
                   ? patch.reasoningEffort
                   : (prev?.reasoningEffort ?? displayAgent.reasoningEffort ?? null)),
+          serviceTier:
+            updated.serviceTier !== undefined
+              ? updated.serviceTier
+              : (patch.serviceTier !== undefined
+                  ? patch.serviceTier
+                  : (prev?.serviceTier ?? displayAgent.serviceTier ?? null)),
         }));
+        return true;
       } catch (err: unknown) {
         const maybeApiErr = err as { status?: number; code?: string; message?: string } | null;
         if (maybeApiErr?.status === 409 || maybeApiErr?.code === 'AGENT_BUSY') {
@@ -734,6 +748,7 @@ function AgentDetailDrawerContent({
         } else {
           setRuntimeError(err instanceof Error ? err.message : '更新模型或推理强度失败，请重试');
         }
+        return false;
       } finally {
         setUpdatingRuntime(false);
       }
@@ -951,6 +966,7 @@ function AgentDetailDrawerContent({
                       provider: result.agent.provider,
                       model: result.agent.model ?? null,
                       reasoningEffort: result.agent.reasoningEffort ?? null,
+                      serviceTier: result.agent.serviceTier ?? null,
                       sessionId: result.agent.sessionId ?? null,
                       alive: result.agent.alive ?? false,
                       busy: result.agent.busy ?? false,

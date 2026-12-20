@@ -30,6 +30,10 @@ type BlobReadyLogEntry = {
   channelIds: string[];
 };
 
+export type SyncReplicatedAgentRecord = ReplicatedAgentRecord & {
+  serviceTier: string | null;
+};
+
 export type ApplySyncOpsOptions = {
   isReplay: boolean;
   /** Optional callback to register missing sha256 blobs discovered in applied message attachments. */
@@ -441,9 +445,9 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     if (!ownerPeerId || !agentId) return false;
     const rev = Math.max(1, asInt(p.rev, 1));
     const existing = db
-      .prepare('SELECT rev, model, reasoning_effort FROM replicated_agents WHERE owner_peer_id = ? AND agent_id = ?')
+      .prepare('SELECT rev, model, reasoning_effort, service_tier FROM replicated_agents WHERE owner_peer_id = ? AND agent_id = ?')
       .get(ownerPeerId, agentId) as
-      | { rev: number; model: string | null; reasoning_effort: string | null }
+      | { rev: number; model: string | null; reasoning_effort: string | null; service_tier: string | null }
       | undefined;
     if (existing && existing.rev >= rev) {
       return false;
@@ -468,20 +472,25 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const status = p.status === 'archived' ? 'archived' : 'active';
     const boundSessionId = asNullableString(p.boundSessionId);
     const provider = asNonEmptyString(p.provider, 'agy');
-    // Backwards-compatible with legacy peers (e.g. v3.5.13) that omit `model` / `reasoningEffort`:
+    // Backwards-compatible with legacy peers (e.g. v3.5.13..v3.5.21) that omit `model` / `reasoningEffort` / `serviceTier`:
     // preserve existing column values on update (NULL on new insert), while honoring explicit string or null.
     const hasModelField = Object.prototype.hasOwnProperty.call(p, 'model') && p.model !== undefined;
     const hasReasoningEffortField =
       Object.prototype.hasOwnProperty.call(p, 'reasoningEffort') && p.reasoningEffort !== undefined;
+    const hasServiceTierField =
+      Object.prototype.hasOwnProperty.call(p, 'serviceTier') && p.serviceTier !== undefined;
     const model = hasModelField ? asNullableString(p.model) : (existing?.model ?? null);
     const reasoningEffort = hasReasoningEffortField
       ? asNullableString(p.reasoningEffort)
       : (existing?.reasoning_effort ?? null);
+    const serviceTier = hasServiceTierField
+      ? asNullableString(p.serviceTier)
+      : (existing?.service_tier ?? null);
     db.prepare(
       `INSERT INTO replicated_agents (
          owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-         everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         everstone, status, bound_session_id, provider, model, reasoning_effort, service_tier, rev, deleted_at, updated_hlc
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(owner_peer_id, agent_id) DO UPDATE SET
          name = excluded.name,
          is_coordinator = excluded.is_coordinator,
@@ -495,6 +504,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
          provider = excluded.provider,
          model = excluded.model,
          reasoning_effort = excluded.reasoning_effort,
+         service_tier = excluded.service_tier,
          rev = excluded.rev,
          deleted_at = excluded.deleted_at,
          updated_hlc = excluded.updated_hlc`,
@@ -513,6 +523,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       provider,
       model,
       reasoningEffort,
+      serviceTier,
       rev,
       deletedAt,
       op.hlc,
@@ -1428,7 +1439,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     ownerPeerIds?: readonly string[];
     includeDeleted?: boolean;
     includeArchived?: boolean;
-  } = {}): ReplicatedAgentRecord[] {
+  } = {}): SyncReplicatedAgentRecord[] {
     const db = resolveDb();
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -1447,7 +1458,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const rows = db
       .prepare(
         `SELECT owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-                everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
+                everstone, status, bound_session_id, provider, model, reasoning_effort, service_tier, rev, deleted_at, updated_hlc
          FROM replicated_agents
          ${whereSql}
          ORDER BY owner_peer_id ASC, agent_id ASC`,
@@ -1467,6 +1478,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         provider: string;
         model: string | null;
         reasoning_effort: string | null;
+        service_tier: string | null;
         rev: number;
         deleted_at: string | null;
         updated_hlc: string;
@@ -1486,18 +1498,19 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       provider: row.provider,
       model: row.model ?? null,
       reasoningEffort: row.reasoning_effort ?? null,
+      serviceTier: row.service_tier ?? null,
       rev: row.rev,
       deletedAt: row.deleted_at,
       updatedHlc: row.updated_hlc,
     }));
   }
 
-  function getReplicatedAgent(ownerPeerId: string, agentId: string): ReplicatedAgentRecord | null {
+  function getReplicatedAgent(ownerPeerId: string, agentId: string): SyncReplicatedAgentRecord | null {
     const db = resolveDb();
     const row = db
       .prepare(
         `SELECT owner_peer_id, agent_id, name, is_coordinator, avatar_pokemon_id, level, exp, total_tokens,
-                everstone, status, bound_session_id, provider, model, reasoning_effort, rev, deleted_at, updated_hlc
+                everstone, status, bound_session_id, provider, model, reasoning_effort, service_tier, rev, deleted_at, updated_hlc
          FROM replicated_agents
          WHERE owner_peer_id = ? AND agent_id = ?`,
       )
@@ -1516,6 +1529,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         provider: string;
         model: string | null;
         reasoning_effort: string | null;
+        service_tier: string | null;
         rev: number;
         deleted_at: string | null;
         updated_hlc: string;
@@ -1536,6 +1550,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
       provider: row.provider,
       model: row.model ?? null,
       reasoningEffort: row.reasoning_effort ?? null,
+      serviceTier: row.service_tier ?? null,
       rev: row.rev,
       deletedAt: row.deleted_at,
       updatedHlc: row.updated_hlc,

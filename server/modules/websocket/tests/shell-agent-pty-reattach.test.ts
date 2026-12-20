@@ -10,6 +10,7 @@ import { WebSocket } from 'ws';
 import {
   bindIndexedCodexShellSession,
   bindProviderSession,
+  prepareManagedCodexLaunch,
   spawnManagedPtyEntry,
   ptySessionsMap,
   shutdownManagedPtys,
@@ -223,7 +224,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
     const handoffRepo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']> = {
       getHandoffSource: () => ({
         id: 1, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'old-agy',
-        model: null, reasoningEffort: null,
+        model: null, reasoningEffort: null, serviceTier: null,
         transcriptPath, handoffPath: handoffFile, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
       }),
       getPendingHandoff: () => ({
@@ -1289,7 +1290,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
             getPendingHandoff: () => ({ pendingHandoffPath: handoffPath, pendingHandoffAttempts: handoffClaimed }),
             getHandoffSource: () => ({
               id: 2, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'queued',
-              model: null, reasoningEffort: null,
+              model: null, reasoningEffort: null, serviceTier: null,
               transcriptPath: queuedSource, handoffPath, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
             }),
             clearPendingHandoff: () => true,
@@ -1539,7 +1540,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
     const handoffRepo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']> = {
       getHandoffSource: () => ({
         id: 1, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'old-agy',
-        model: null, reasoningEffort: null,
+        model: null, reasoningEffort: null, serviceTier: null,
         transcriptPath, handoffPath: handoffFile, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
       }),
       getPendingHandoff: () => ({
@@ -1763,5 +1764,168 @@ describe('fresh managed Codex first binding', () => {
     a.title(fresh);
     await poll();
     a.check(old);
+  });
+
+  it('v3.5.22: validates Codex serviceTier in prepareManagedCodexLaunch and emits -c service_tier only for Codex', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v3522-codex-tier-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const fakeCodexScript = path.join(tmpDir, 'fake-codex.cjs');
+    fs.writeFileSync(
+      fakeCodexScript,
+      [
+        'const args = process.argv.slice(2);',
+        'if (args.includes("--help")) {',
+        '  process.stdout.write("Usage: codex --no-daemon -m <MODEL>\\n");',
+        '  process.exit(0);',
+        '}',
+        'if (args.includes("debug") && args.includes("models") && args.includes("--bundled")) {',
+        '  process.stdout.write(JSON.stringify({',
+        '    models: [',
+        '      {',
+        '        slug: "gpt-6.3-astra",',
+        '        visibility: "list",',
+        '        supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }],',
+        '        service_tiers: [{ id: "priority", name: "Fast", description: "2x speed" }],',
+        '      },',
+        '      {',
+        '        slug: "gpt-legacy-no-fast",',
+        '        visibility: "list",',
+        '        supported_reasoning_levels: [{ effort: "medium" }],',
+        '        service_tiers: [],',
+        '      },',
+        '    ],',
+        '  }));',
+        '  process.exit(0);',
+        '}',
+        'process.exit(0);',
+      ].join('\n'),
+      'utf8',
+    );
+    const resolveCmd = () => [process.execPath, fakeCodexScript];
+
+    // 1. Official account + supported tier (`priority` / `default`) is preserved.
+    const officialPatch = {
+      accountId: 'acc-official-1',
+      identityKey: 'id-official-1',
+      kind: 'official' as const,
+      model: 'gpt-6.3-astra',
+      revision: 1,
+      set: {},
+      unset: [],
+    };
+    const fastLaunch = prepareManagedCodexLaunch(
+      officialPatch,
+      'gpt-6.3-astra',
+      false,
+      resolveCmd,
+      { reasoningEffort: 'high', serviceTier: 'priority', codexHome: tmpDir },
+    );
+    assert.equal(fastLaunch.model, 'gpt-6.3-astra');
+    assert.equal(fastLaunch.reasoningEffort, 'high');
+    assert.equal(fastLaunch.serviceTier, 'priority');
+
+    const standardLaunch = prepareManagedCodexLaunch(
+      officialPatch,
+      'gpt-6.3-astra',
+      false,
+      resolveCmd,
+      { codexHome: tmpDir },
+      'default',
+    );
+    assert.equal(standardLaunch.serviceTier, 'default');
+
+    // 2. Unsupported tier or model with empty service_tiers clears serviceTier to null.
+    const unsupportedTier = prepareManagedCodexLaunch(
+      officialPatch,
+      'gpt-6.3-astra',
+      false,
+      resolveCmd,
+      { serviceTier: 'turbo', codexHome: tmpDir },
+    );
+    assert.equal(unsupportedTier.serviceTier, null);
+
+    const legacyModelLaunch = prepareManagedCodexLaunch(
+      officialPatch,
+      'gpt-legacy-no-fast',
+      false,
+      resolveCmd,
+      { serviceTier: 'priority', codexHome: tmpDir },
+    );
+    assert.equal(legacyModelLaunch.model, 'gpt-legacy-no-fast');
+    assert.equal(legacyModelLaunch.serviceTier, null);
+
+    // 3. API Key account always clears serviceTier to null.
+    const apiLaunch = prepareManagedCodexLaunch(
+      {
+        accountId: 'acc-api-1',
+        identityKey: 'id-api-1',
+        kind: 'api',
+        model: 'deepseek-chat',
+        revision: 2,
+        set: {},
+        unset: [],
+      },
+      'deepseek-chat',
+      false,
+      resolveCmd,
+      { serviceTier: 'priority', codexHome: tmpDir },
+    );
+    assert.equal(apiLaunch.model, 'deepseek-chat');
+    assert.equal(apiLaunch.serviceTier, null);
+
+    // 4. End-to-end PTY launch command includes `-c 'service_tier=priority'` for Codex even when only serviceTier is set,
+    //    and never leaks `-c service_tier=...` for non-Codex providers.
+    const launchedCommands: string[] = [];
+    const workspaceDir = path.join(tmpDir, 'ws');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const fakeAgent = {
+      id: 'codex-fast-worker',
+      nodeId: 'node-local-qa',
+      status: 'active',
+      provider: 'codex',
+      sessionId: null,
+      workspaceDir,
+      isCoordinator: false,
+      model: null,
+      reasoningEffort: null,
+      serviceTier: 'priority',
+    };
+    const deps: ShellWebSocketDependencies = {
+      resolveProviderSessionId: (sid) => sid,
+      resolveCodexCommandLine: () => ['codex'],
+      getLocalNodeId: () => 'node-local-qa',
+      getAgentById: (id) => (id === fakeAgent.id ? fakeAgent : null),
+      resolveAgentForShell: () => fakeAgent,
+      ensureCodexProjectTrusted: () => true,
+      spawnPty: ((_shell: string, args: string[]) => {
+        launchedCommands.push(Array.isArray(args) ? args.join(' ') : String(args));
+        return createFakePty() as never;
+      }) as ShellWebSocketDependencies['spawnPty'],
+    };
+
+    const ws = createFakeSocket();
+    try {
+      handleShellConnection(ws as unknown as WebSocket, deps);
+      ws.emit(
+        'message',
+        JSON.stringify({
+          type: 'init',
+          provider: 'codex',
+          projectPath: workspaceDir,
+          agentId: fakeAgent.id,
+          cols: 120,
+          rows: 30,
+        }),
+      );
+      assert.equal(launchedCommands.length, 1);
+      assert.match(launchedCommands[0]!, /-c ['"]?service_tier=priority['"]?/);
+    } finally {
+      for (const [key, entry] of [...ptySessionsMap.entries()]) {
+        if (entry.agentId === fakeAgent.id) {
+          ptySessionsMap.delete(key);
+        }
+      }
+    }
   });
 });
