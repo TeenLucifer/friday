@@ -8,6 +8,7 @@ import {
   useGroupChatOptional,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { FolderPickerModal } from '@/modules/tasks/components/FolderPickerModal';
 import { TaskArtifactsSection } from '@/modules/tasks/components/TaskArtifactsSection';
 import { TaskFooterActions } from '@/modules/tasks/components/TaskFooterActions';
 import { TaskMembersSection } from '@/modules/tasks/components/TaskMembersSection';
@@ -30,10 +31,12 @@ import {
   fetchAllAgents,
   fetchTaskMembers,
   formatAgentNodeGroup,
+  getRepoDisplayLabel,
   makeMemberCompositeKey,
   normalizeBoardTaskStatus,
   parseMemberCompositeKey,
   resolveAssigneeCompositeValue,
+  resolveTaskFolders,
   unbindTaskMember,
   type BoardTaskStatus,
   type CloseTaskResult,
@@ -197,6 +200,7 @@ export default function TaskDetailDrawer({
 
   const [editingRepos, setEditingRepos] = useState(false);
   const [savingRepos, setSavingRepos] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
 
   const memberSourceTaskId = isTopLevelProject
     ? task.id
@@ -299,7 +303,7 @@ export default function TaskDetailDrawer({
         setMoreMenuOpen(false);
         return;
       }
-      if (avatarPickerOpen) return;
+      if (avatarPickerOpen || folderPickerOpen) return;
       if (editingDescription) {
         event.preventDefault();
         event.stopPropagation();
@@ -324,6 +328,7 @@ export default function TaskDetailDrawer({
     descriptionDiscardConfirm,
     descriptionDraft,
     editingDescription,
+    folderPickerOpen,
     handleBackAction,
     hidden,
     moreMenuOpen,
@@ -934,7 +939,50 @@ export default function TaskDetailDrawer({
     try {
       await onUpdateTask(task.id, { repos: nextRepos });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : '更新关联仓库失败');
+      setActionError(err instanceof Error ? err.message : '更新关联文件夹失败');
+    } finally {
+      setSavingRepos(false);
+    }
+  };
+
+  const resolvedLinkedFolders = useMemo(
+    () => resolveTaskFolders(task, availableRepos, workbenchRoot),
+    [availableRepos, task, workbenchRoot],
+  );
+
+  const handleAddFolderPath = async (folderPath: string) => {
+    const trimmed = folderPath.trim();
+    if (!trimmed) return;
+    const norm = (value: string) => {
+      const clean = value.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+      return /^[a-z]:|^\/\//i.test(clean) ? clean.toLowerCase() : clean;
+    };
+    const normTarget = norm(trimmed);
+    const alreadyExists = resolvedLinkedFolders.some(
+      (folder) => norm(folder.path) === normTarget || norm(folder.repoValue) === normTarget,
+    );
+    if (alreadyExists) {
+      throw new Error('该文件夹已关联至当前项目');
+    }
+    const nextRepos = [...task.repos, trimmed];
+    setSavingRepos(true);
+    setActionError('');
+    try {
+      await onUpdateTask(task.id, { repos: nextRepos });
+    } finally {
+      setSavingRepos(false);
+    }
+  };
+
+  const handleRemoveFolderValue = async (repoValue: string) => {
+    if (savingRepos) return;
+    const nextRepos = task.repos.filter((item) => item !== repoValue);
+    setSavingRepos(true);
+    setActionError('');
+    try {
+      await onUpdateTask(task.id, { repos: nextRepos });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '移除关联文件夹失败');
     } finally {
       setSavingRepos(false);
     }
@@ -1420,14 +1468,21 @@ export default function TaskDetailDrawer({
                     </div>
 
                     <div className="flex min-h-[42px] items-center justify-between gap-2 py-1.5">
-                      <span className="text-muted-foreground">仓库</span>
+                      <span className="shrink-0 text-muted-foreground">文件夹</span>
                       <button
                         type="button"
+                        data-testid="drawer-meta-folders-btn"
                         onClick={() => setActiveTab('artifacts')}
                         className="min-w-0 truncate font-mono text-[13px] text-foreground transition-colors hover:text-primary"
-                        title={task.repos.join(', ') || '未关联仓库'}
+                        title={
+                          resolvedLinkedFolders.length > 0
+                            ? resolvedLinkedFolders.map((folder) => folder.path).join('\n')
+                            : '未关联文件夹'
+                        }
                       >
-                        {task.repos.length > 0 ? task.repos.join(', ') : '—'}
+                        {resolvedLinkedFolders.length > 0
+                          ? resolvedLinkedFolders.map((folder) => folder.name || getRepoDisplayLabel(folder.repoValue)).join(', ')
+                          : '—'}
                       </button>
                     </div>
 
@@ -1894,6 +1949,8 @@ export default function TaskDetailDrawer({
                     workspaceActions={workspaceActions}
                     onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
                     onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
+                    onOpenAddFolder={() => setFolderPickerOpen(true)}
+                    onRemoveFolder={(repoValue) => void handleRemoveFolderValue(repoValue)}
                     onOpenRepoByName={(repoName) => {
                       onOpenRepoByName(repoName);
                       onClose();
@@ -1935,6 +1992,20 @@ export default function TaskDetailDrawer({
           </div>
         </div>
       </div>
+
+      {folderPickerOpen && (
+        <FolderPickerModal
+          mode="attach"
+          nodeId={taskNodeId}
+          nodeLabel={nodes.length > 1 ? nodeLabel : undefined}
+          selfPeerId={selfPeerId}
+          existingPaths={resolvedLinkedFolders.map((folder) => folder.path)}
+          onClose={() => setFolderPickerOpen(false)}
+          onConfirm={async ({ folderPath }) => {
+            await handleAddFolderPath(folderPath);
+          }}
+        />
+      )}
 
       {isTopLevelProject && (
         <PokemonAvatarPickerModal

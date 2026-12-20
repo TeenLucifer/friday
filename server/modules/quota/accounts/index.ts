@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -9,7 +10,12 @@ import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import {
   QuotaControlError, type QuotaAccountVaultOptions, type QuotaAccountVaultPort, type QuotaLaunchEnvPatch,
 } from '@/modules/quota/quota.vault-port.js';
-import { systemRing, type RingFactory } from '@/modules/quota/accounts/keyring.js';
+import { linuxAgy, systemRing, type RingFactory } from '@/modules/quota/accounts/keyring.js';
+import {
+  createIsolatedAuthTempDir,
+  isAgyLinuxIsolationAvailable,
+  startAgyLoginBox,
+} from '@/modules/quota/accounts/agy-login-linux.js';
 import { openNative } from '@/modules/quota/accounts/native.js';
 import { openLedger } from '@/modules/quota/accounts/ledger.js';
 import { hasLedger, withVaultLock } from '@/modules/quota/accounts/private-files.js';
@@ -31,6 +37,7 @@ type RecordEntry = {
 };
 
 type Ledger = {
+  selectionRevision?: number;
   revision: number;
   accounts: RecordEntry[];
   recent: Array<{ key: string; accountId: string; revision: number }>;
@@ -90,7 +97,8 @@ function label(raw: string, profile: NativeProfile) {
 export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, keyring: RingFactory = systemRing): QuotaAccountVaultPort {
   const home = options.homeDir ?? os.homedir();
   const env = options.env ?? process.env;
-  const root = path.resolve(options.dataDir ?? resolveFridayDataDir({ homeDir: home, env }), 'quota-accounts');
+  const dataDir = path.resolve(options.dataDir ?? resolveFridayDataDir({ homeDir: home, env }));
+  const root = path.join(dataDir, 'quota-accounts');
   const now = () => (options.now?.() ?? new Date()).toISOString();
   const ring = checkedRing(keyring);
 
@@ -164,6 +172,7 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
     function poolSnapshot(activeEntry: RecordEntry | undefined = active) {
       return {
         revision: data.revision,
+        ...(data.selectionRevision !== undefined ? { selectionRevision: data.selectionRevision } : {}),
         activeAccountId: activeEntry?.id ?? null,
         activeIdentityKey: key,
         activeKind: live?.kind ?? null,
@@ -213,9 +222,9 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
       data.accounts.push(entry);
       return entry;
     }
-    function save(target?: RecordEntry) {
+    function save(target?: RecordEntry, standbyOnly = false) {
       let previous = active;
-      if (target && live && target !== active) {
+      if (target && live && target !== active && identity(target.profile) !== key) {
         // Stash an unregistered login as a selectable rollback target unless the user
         // explicitly deleted its vault copy while it remained continuously active.
         if (!isDismissedLive(key)) {
@@ -228,6 +237,8 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
         target.lastActivatedAt = now();
         clearDismissal();
       }
+      if (standbyOnly) data.selectionRevision ??= data.revision;
+      else delete data.selectionRevision;
       data.revision++;
       const commit = vault.prepare();
       if (target) native.activate(target.profile, commit);
@@ -252,6 +263,65 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
     },
     async resolveActiveCollectorTarget(provider) {
       return run(provider, s => s.collectorTarget());
+    },
+    async withIsolatedAgyUsage(input, collect) {
+      const targetPlatform = options.platform ?? process.platform;
+      if (!isAgyLinuxIsolationAvailable(targetPlatform)) {
+        throw new QuotaControlError('QUOTA_STANDBY_REFRESH_UNSUPPORTED', 'AGY 官方备用号需切到该号后才能查最新额度');
+      }
+      const profile = run('agy', s => {
+        s.check(input.expectedRevision);
+        const entry = s.find(input.accountId);
+        if (entry === s.active || entry.profile.kind !== 'official') {
+          throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '账号已变化，请刷新。');
+        }
+        return entry.profile;
+      });
+      const base: NodeJS.ProcessEnv = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+      for (const [k, v] of Object.entries(env)) {
+        if (/^(PATH|LANG|LC_ALL|HOME|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|SSL_CERT_FILE|SSL_CERT_DIR)$/i.test(k) && v) base[k] = v;
+      }
+      const dir = createIsolatedAuthTempDir({
+        dataDir,
+        prefix: 'agy-usage-',
+        requireShortDbusSocket: true,
+      });
+      let box: Awaited<ReturnType<typeof startAgyLoginBox>> | undefined;
+      try {
+        box = await startAgyLoginBox(dir, base);
+        const source = box.env;
+        if (source.DBUS_SESSION_BUS_ADDRESS === env.DBUS_SESSION_BUS_ADDRESS || source.HOME !== dir) {
+          throw new QuotaControlError('QUOTA_STANDBY_REFRESH_UNSUPPORTED', '无法独立查询此账号。');
+        }
+        fs.mkdirSync(path.join(dir, '.gemini', 'config'), { mode: 0o700, recursive: true });
+        const open = () => openNative('agy', dir, source, (_, name) => linuxAgy(name, source), 'linux');
+        const isolated = open();
+        if (isolated.profile) throw new Error('EXTERNAL_CONFIG');
+        isolated.activate(profile, () => {});
+        const result = await collect(source);
+        // The CLI may rotate its own tokens during usage. Keep the newest
+        // state only for this exact standby identity and ledger generation.
+        const refreshed = open().profile;
+        if (!refreshed || refreshed.kind !== 'official' || fingerprint('agy', refreshed) !== fingerprint('agy', profile)) {
+          throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '账号已变化，请刷新。');
+        }
+        run('agy', s => {
+          s.check(input.expectedRevision);
+          const entry = s.find(input.accountId);
+          if (s.active === entry || JSON.stringify(entry.profile) !== JSON.stringify(profile)) {
+            throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '账号已变化，请刷新。');
+          }
+          if (JSON.stringify(refreshed.auth) !== JSON.stringify(profile.auth)) {
+            entry.profile = { ...entry.profile, auth: refreshed.auth, agyStorage: refreshed.agyStorage };
+            entry.updatedAt = now();
+            s.prepare()();
+          }
+        });
+        return result;
+      } finally {
+        box?.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     },
     async resolveAccountCollectorTarget(input) {
       return run(input.provider, s => {
@@ -426,7 +496,7 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
           entry.profile = s.live;
           s.clearDismissal();
         }
-        s.save(input.activate && !same ? entry : undefined);
+        s.save(input.activate && !same ? entry : undefined, !input.activate && !same);
         const activated = Boolean(input.activate || same);
         return { account: s.summary(entry, activated), activated, revision: s.data.revision };
       });
@@ -457,7 +527,7 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
           item.cachedQuota = undefined;
         }
         item.updatedAt = now();
-        s.save(isActive && edit ? item : undefined);
+        s.save(isActive && edit ? item : undefined, !(isActive && edit));
         return { account: s.summary(item, isActive), isActive, revision: s.data.revision };
       });
     },
@@ -471,8 +541,9 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
           s.data.dismissed = [s.key];
           s.data.lastObservedLiveKey = s.key;
         }
-        s.save();
-        return { deletedAccountId: input.accountId, revision: s.data.revision };
+        // Removing a list entry leaves the native account unchanged.
+        s.save(undefined, true);
+        return { deletedAccountId: input.accountId, revision: s.data.revision, wasActive };
       });
     },
     async activateAccount(input) {
@@ -515,24 +586,62 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
     async importOfficialProfile(input) {
       return run(input.provider, s => {
         s.check(input.expectedRevision);
-        const isolated = openNative(input.provider, home, input.sourceEnv, ring, options.platform);
+        const source = input.sourceEnv;
+        const isolatedAgy = input.provider === 'agy' && input.addOnly;
+        const targetPlatform = options.platform ?? process.platform;
+        if (isolatedAgy && (!source.HOME || source.HOME === home || !source.DBUS_SESSION_BUS_ADDRESS
+          || source.DBUS_SESSION_BUS_ADDRESS === env.DBUS_SESSION_BUS_ADDRESS || targetPlatform !== 'linux')) {
+          throw new QuotaControlError('QUOTA_LOGIN_UNAVAILABLE', 'AGY 登录环境未隔离，已停止导入。');
+        }
+        const isolated = isolatedAgy
+          ? openNative('agy', source.HOME!, source, (_, account) => linuxAgy(account, source), 'linux')
+          : openNative(input.provider, home, source, ring, options.platform);
         if (!isolated.profile || isolated.profile.kind !== 'official') {
           throw new QuotaControlError('QUOTA_UNMANAGED_CAPTURE_UNAVAILABLE', '未能读取到新的官方登录凭证，请重试。');
         }
+        // Inspect the live CLI inside the vault lock. Existing standby entries are not a default.
+        const chooseDefault = Boolean(input.activateIfUnconfigured && !s.live && !s.active);
         const importedKey = fingerprint(input.provider, isolated.profile);
         let target = s.data.accounts.find(x => fingerprint(input.provider, x.profile) === importedKey);
+        const sameLive = Boolean(s.key && s.key === importedKey);
+        // The isolated Codex login carries no routing settings. Keep a returning
+        // account's own preferences, without copying credentials into the child.
+        if (input.provider === 'codex') {
+          const previous = (target && target === s.active) || sameLive ? s.live : target?.profile;
+          if (previous?.kind === 'official') {
+            isolated.profile.settings = { ...previous.settings };
+          } else if (!target && s.live) {
+            // Keep the selected model only when it is already known as an
+            // official preference. Never carry an API endpoint or key across.
+            const model = s.live.settings.model;
+            const knownOfficial = s.live.kind === 'official' ? s.live : s.data.accounts
+              .find(a => a.profile.kind === 'official' && a.profile.settings.model === model)?.profile;
+            if (knownOfficial && typeof model === 'string' && !knownOfficial.settings.openai_base_url
+                && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,149}$/.test(model) && redactMaterial(s.live, model) === model) {
+              isolated.profile.settings.model = model;
+              const effort = s.live.kind === 'official' ? s.live.settings.model_reasoning_effort : null;
+              if (typeof effort === 'string') isolated.profile.settings.model_reasoning_effort = effort;
+            }
+          }
+        }
         if (target) {
           target.profile = isolated.profile;
+          target.cachedQuota = undefined;
           target.updatedAt = now();
         } else {
           target = s.add(isolated.profile);
         }
-        const previous = s.save(target);
+        // Adding a different account only changes the encrypted pool. Renewing
+        // the current live identity (even if previously unmanaged/dismissed) updates disk credentials in place.
+        const renewedInPlace = s.active === target || sameLive;
+        const useNow = !input.addOnly || chooseDefault || renewedInPlace;
+        const previous = s.save(useNow ? target : undefined, Boolean(input.addOnly && !chooseDefault));
         return {
-          account: s.summary(target, true),
+          account: s.summary(target, useNow),
           previousAccountId: previous?.id ?? null,
           previousAccountLabel: previous ? s.displayLabel(previous) : null,
           revision: s.data.revision,
+          ...(renewedInPlace ? { renewedInPlace: true } : {}),
         };
       });
     },

@@ -79,6 +79,8 @@ type AgentSessionHistoryRow = {
   node_id: string;
   provider: string;
   session_id: string;
+  model?: string | null;
+  reasoning_effort?: string | null;
   transcript_path: string | null;
   handoff_path: string | null;
   exp_tokens: number;
@@ -93,6 +95,8 @@ export type AgentSessionHistoryDbRecord = {
   nodeId: string;
   provider: string;
   sessionId: string;
+  model: string | null;
+  reasoningEffort: string | null;
   transcriptPath: string | null;
   handoffPath: string | null;
   expTokens: number;
@@ -106,6 +110,8 @@ export type InsertAgentSessionHistoryInput = {
   nodeId?: string;
   provider: string;
   sessionId: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
   transcriptPath?: string | null;
   handoffPath?: string | null;
   expTokens?: number;
@@ -270,6 +276,8 @@ function mapAgentSessionHistoryRow(row: AgentSessionHistoryRow): AgentSessionHis
     nodeId: row.node_id,
     provider: row.provider,
     sessionId: row.session_id,
+    model: normalizeOptionalText(row.model),
+    reasoningEffort: normalizeOptionalText(row.reasoning_effort),
     transcriptPath: row.transcript_path ?? null,
     handoffPath: row.handoff_path ?? null,
     expTokens: normalizeNonNegativeInt(row.exp_tokens),
@@ -1200,19 +1208,24 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     const startedAt = input.startedAt?.trim() || null;
     const expTokens = normalizeNonNegativeInt(input.expTokens);
     const switchReason = input.switchReason?.trim() || 'engine_switch';
+    const model = normalizeOptionalText(input.model);
+    const reasoningEffort = normalizeOptionalText(input.reasoningEffort);
     const info = db
       .prepare(
         `INSERT INTO agent_session_history (
           agent_id, node_id, provider, session_id,
+          model, reasoning_effort,
           transcript_path, handoff_path, exp_tokens,
           switch_reason, started_at, ended_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.agentId.trim(),
         nId,
         input.provider.trim(),
         input.sessionId.trim(),
+        model,
+        reasoningEffort,
         input.transcriptPath?.trim() || null,
         input.handoffPath?.trim() || null,
         expTokens,

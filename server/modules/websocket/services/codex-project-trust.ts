@@ -450,7 +450,7 @@ export function ensureCodexProjectTrusted(
   );
 
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(tempPath, finalOutput, {
       encoding: 'utf8',
       mode: CODEX_CONFIG_FILE_MODE,

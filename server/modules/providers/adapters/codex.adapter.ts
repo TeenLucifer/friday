@@ -21,6 +21,7 @@ import type {
 import {
   buildProviderModelLaunchArgs,
   collectTokensViaCollector,
+  findExecutableInPath,
   probeCliProviderBinary,
   resolveTranscriptViaCollector,
   runRegisteredHandoffExtractor,
@@ -170,6 +171,26 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
   readonly displayName = 'Codex';
   readonly rulesFileKind = 'AGENTS.md' as const;
 
+  private async withTempCodexProbeHome<T>(run: (tempCodexHome: string | null) => Promise<T>): Promise<T> {
+    let tempCodexHome: string | null = null;
+    try {
+      tempCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-codex-probe-'));
+    } catch {
+      tempCodexHome = null;
+    }
+    try {
+      return await run(tempCodexHome);
+    } finally {
+      if (tempCodexHome) {
+        try {
+          fs.rmSync(tempCodexHome, { recursive: true, force: true });
+        } catch {
+          // Ignore best-effort temp probe directory cleanup errors.
+        }
+      }
+    }
+  }
+
   async probeInstalled(env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform): Promise<ProviderInstallProbe> {
     const direct = await probeCliProviderBinary({
       provider: this.id,
@@ -187,28 +208,31 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
       const bundledCmd = resolveCodexCommandLine();
       if (bundledCmd && bundledCmd.length > 0) {
         const [bin, ...baseArgs] = bundledCmd;
-        const version = await new Promise<string | null>((resolve) => {
-          try {
-            const child = execFile(
-              bin,
-              [...baseArgs, '--version'],
-              {
-                timeout: 2_500,
-                maxBuffer: 256 * 1024,
-                windowsHide: true,
-                env: buildAugmentedCliEnv(),
-              },
-              (_err, stdout, stderr) => {
-                const combined = `${typeof stdout === 'string' ? stdout : ''} ${typeof stderr === 'string' ? stderr : ''}`;
-                const match = /\b\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\b/.exec(combined);
-                resolve(match ? match[0] : null);
-              },
-            );
-            child.stdin?.end();
-          } catch {
-            resolve(null);
-          }
-        });
+        const version = await this.withTempCodexProbeHome((tempCodexHome) =>
+          new Promise<string | null>((resolve) => {
+            try {
+              const probeEnv = buildAugmentedCliEnv();
+              const child = execFile(
+                bin,
+                [...baseArgs, '--version'],
+                {
+                  timeout: 2_500,
+                  maxBuffer: 256 * 1024,
+                  windowsHide: true,
+                  env: tempCodexHome ? { ...probeEnv, CODEX_HOME: tempCodexHome } : probeEnv,
+                },
+                (_err, stdout, stderr) => {
+                  const combined = `${typeof stdout === 'string' ? stdout : ''} ${typeof stderr === 'string' ? stderr : ''}`;
+                  const match = /\b\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?\b/.exec(combined);
+                  resolve(match ? match[0] : null);
+                },
+              );
+              child.stdin?.end();
+            } catch {
+              resolve(null);
+            }
+          }),
+        );
         return {
           provider: this.id,
           installed: true,
@@ -235,10 +259,9 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
     const models: ProviderModelOption[] = [];
     const seen = new Set<string>();
 
-    try {
-      const stat = fs.statSync(cachePath);
-      if (stat.isFile() && stat.size > 0 && stat.size <= 4 * 1024 * 1024) {
-        const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { models?: unknown };
+    const addCatalog = (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as { models?: unknown };
         const rawList = Array.isArray(parsed?.models) ? parsed.models : [];
         for (const item of rawList) {
           if (!item || typeof item !== 'object') continue;
@@ -278,9 +301,58 @@ export class CodexProviderAdapter implements AgentProviderAdapter {
             ...(efforts.length > 0 ? { supportedReasoningEfforts: efforts } : {}),
           });
         }
+      } catch {
+        // Ignore incomplete or unreadable model catalogs.
+      }
+    };
+
+    try {
+      const stat = fs.statSync(cachePath);
+      if (stat.isFile() && stat.size > 0 && stat.size <= 4 * 1024 * 1024) {
+        addCatalog(fs.readFileSync(cachePath, 'utf8'));
       }
     } catch {
-      // Missing or unreadable models_cache.json falls through to config.toml fallback.
+      // Fresh profiles have no models_cache.json yet.
+    }
+
+    if (!models.length && lock.kind === 'official') {
+      // Ask the installed CLI for its local bundled catalog on all platforms (no model call, no fabricated cache).
+      const platform = options?.platform ?? process.platform;
+      const cliEnv = buildAugmentedCliEnv({ env, platform });
+      const resolvedPath = findExecutableInPath(['codex'], env, platform);
+      const commandSpec: [string, ...string[]] | null = resolvedPath
+        ? [resolvedPath]
+        : (!options?.env && !options?.platform
+          ? (resolveCodexCommandLine() as [string, ...string[]] | null)
+          : null);
+      if (commandSpec && commandSpec.length > 0) {
+        const [bin, ...baseArgs] = commandSpec;
+        const useShell = platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
+        const raw = await this.withTempCodexProbeHome((tempCodexHome) =>
+          new Promise<string>((resolve) => {
+            try {
+              const child = execFile(
+                bin,
+                [...baseArgs, 'debug', 'models', '--bundled'],
+                {
+                  env: tempCodexHome ? { ...cliEnv, CODEX_HOME: tempCodexHome } : cliEnv,
+                  cwd: os.tmpdir(),
+                  timeout: 3500,
+                  maxBuffer: 4 * 1024 * 1024,
+                  windowsHide: true,
+                  shell: useShell,
+                  encoding: 'utf8',
+                },
+                (error, stdout) => resolve(error ? '' : stdout),
+              );
+              child.stdin?.end();
+            } catch {
+              resolve('');
+            }
+          }),
+        );
+        if (raw) addCatalog(raw);
+      }
     }
 
     if (models.length === 0 && lock.config.model) {

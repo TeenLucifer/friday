@@ -1,5 +1,6 @@
 import { cloneElement, memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from 'react';
+import { Settings } from 'lucide-react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
@@ -161,20 +162,6 @@ function PixelRailFilesIcon({ className = 'h-6 w-6 shrink-0' }: { className?: st
       <path d="M2 7h12v5H2V7z" fill="#E8A236" />
       <path d="M2 12h12v1H2v-1z" fill="#B8741E" />
       <rect x="3" y="8" width="2" height="1" fill="#FFE8A3" />
-    </svg>
-  );
-}
-
-function PixelSettingsIcon({ className = 'h-4 w-4 shrink-0' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 16 16"
-      fill="currentColor"
-      shapeRendering="crispEdges"
-      aria-hidden="true"
-      className={className}
-    >
-      <path d="M7 1h2v2H7zM7 13h2v2H7zM1 7h2v2H1zM13 7h2v2h-2zM3 3h2v2H3zM11 3h2v2h-2zM3 11h2v2H3zM11 11h2v2h-2zM5 4h6v2H5zM4 5h2v6H4zM10 5h2v6h-2zM5 10h6v2H5z" />
     </svg>
   );
 }
@@ -474,12 +461,9 @@ function SidebarActivityRail({
       {/* Top 40px unified FRIDAY Poké Ball brand mark + Node Switcher */}
       <SidebarNodeSwitcherMenu variant="rail-brand" />
 
-      <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />
-
       <RailNavigation entries={entries} />
 
       {/* Lower utility dock: Settings only */}
-      <div aria-hidden="true" className="h-px w-5 shrink-0 bg-[var(--surface-hairline)]" />
       <div className="flex w-full shrink-0 flex-col items-center gap-1 py-2">
         <button
           type="button"
@@ -490,7 +474,7 @@ function SidebarActivityRail({
           className="flex h-8 w-8 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground active:translate-y-px"
           style={{ clipPath: 'var(--gba-cut-sm)' }}
         >
-          <PixelSettingsIcon className="h-4 w-4" />
+          <Settings className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
     </nav>

@@ -371,3 +371,97 @@ test('GET /api/git/file-gutter covers clean, modified, added, deleted/top-delete
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test('getGitFileGutter enforces ~/.friday/{tasks,agents} isolation and dynamic mounted project folder roots', async () => {
+  const tmpBase = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'friday-git-gutter-v3521-')));
+  const homeDir = path.join(tmpBase, 'home');
+  const fridayDir = path.join(homeDir, '.friday');
+  const tasksDir = path.join(fridayDir, 'tasks', 'demo');
+  const shopDir = path.join(homeDir, 'Code', 'shop');
+  const authDb = path.join(fridayDir, 'auth.db');
+  const escapeLink = path.join(tasksDir, 'escape.md');
+  const shopFile = path.join(shopDir, 'app.ts');
+
+  fs.mkdirSync(tasksDir, { recursive: true });
+  fs.mkdirSync(shopDir, { recursive: true });
+  fs.writeFileSync(authDb, 'secret', 'utf8');
+  fs.symlinkSync(authDb, escapeLink, 'file');
+  fs.writeFileSync(shopFile, 'export const v = 1;\n', 'utf8');
+
+  runRealGitSync(shopDir, ['init']);
+  runRealGitSync(shopDir, ['add', 'app.ts']);
+  runRealGitSync(shopDir, ['commit', '-m', 'init']);
+  fs.writeFileSync(shopFile, 'export const v = 2;\n', 'utf8');
+
+  let dynamicRoots: string[] = [];
+  const runGit = createSpawnRunner();
+
+  try {
+    // Before mount: shopFile is outside allowed roots -> 403
+    await assert.rejects(
+      () => getGitFileGutter(shopFile, {
+        runGit,
+        homeDir,
+        workbenchRoot: fridayDir,
+        isLegacyWorkbench: false,
+        fridayDataDir: fridayDir,
+        getExtraAllowedRoots: () => dynamicRoots,
+      }),
+      /outside allowed node roots/i,
+    );
+
+    // Mount shopDir dynamically -> git gutter works immediately
+    dynamicRoots = [shopDir];
+    const gutter = await getGitFileGutter(shopFile, {
+      runGit,
+      homeDir,
+      workbenchRoot: fridayDir,
+      isLegacyWorkbench: false,
+      fridayDataDir: fridayDir,
+      getExtraAllowedRoots: () => dynamicRoots,
+    });
+    assert.equal(gutter.isGitRepo, true);
+    assert.equal(gutter.status, 'modified');
+    assert.deepEqual(gutter.modifiedLines, [1]);
+
+    // ~/.friday/auth.db and symlink escape inside ~/.friday/tasks/ remain strictly blocked
+    await assert.rejects(
+      () => getGitFileGutter(authDb, {
+        runGit,
+        homeDir,
+        workbenchRoot: fridayDir,
+        isLegacyWorkbench: false,
+        fridayDataDir: fridayDir,
+        getExtraAllowedRoots: () => dynamicRoots,
+      }),
+      /sensitive/i,
+    );
+    await assert.rejects(
+      () => getGitFileGutter(escapeLink, {
+        runGit,
+        homeDir,
+        workbenchRoot: fridayDir,
+        isLegacyWorkbench: false,
+        fridayDataDir: fridayDir,
+        getExtraAllowedRoots: () => dynamicRoots,
+      }),
+      /sensitive/i,
+    );
+
+    // Unmount -> immediately blocked again
+    dynamicRoots = [];
+    await assert.rejects(
+      () => getGitFileGutter(shopFile, {
+        runGit,
+        homeDir,
+        workbenchRoot: fridayDir,
+        isLegacyWorkbench: false,
+        fridayDataDir: fridayDir,
+        getExtraAllowedRoots: () => dynamicRoots,
+      }),
+      /outside allowed node roots/i,
+    );
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});

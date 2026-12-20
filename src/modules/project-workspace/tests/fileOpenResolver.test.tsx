@@ -91,3 +91,39 @@ test('surrounding whitespace never reaches the API as part of the path', async (
   await waitFor(() => assert.equal(second.onFileOpen.mock.calls.length, 1));
   assert.equal(second.onFileOpen.mock.calls[0][0], 'nope.ts');
 });
+
+test('resolves partial references across extra mounted folder projects while preserving absolute-path shortcut', async () => {
+  const mountedRoot = '/Users/dev/Code/shop';
+  const extraProject: Project = { projectId: 'proj-shop', displayName: 'shop', fullPath: mountedRoot };
+  getFiles.mockReset();
+  getFiles.mockImplementation(async (projectId: string) => {
+    if (projectId === 'p1') return { ok: true, json: async () => tree };
+    if (projectId === 'proj-shop') {
+      return {
+        ok: true,
+        json: async () => [
+          {
+            type: 'directory',
+            name: 'pages',
+            path: `${mountedRoot}/pages`,
+            children: [{ type: 'file', name: 'cart.tsx', path: `${mountedRoot}/pages/cart.tsx` }],
+          },
+        ],
+      };
+    }
+    return { ok: false, json: async () => [] };
+  });
+
+  const onFileOpen = vi.fn();
+  const { result } = renderHook(() => useFileOpenResolver(project, onFileOpen, [extraProject]));
+  result.current('pages/cart.tsx');
+  await waitFor(() => assert.equal(onFileOpen.mock.calls.length, 1));
+  assert.equal(onFileOpen.mock.calls[0][0], `${mountedRoot}/pages/cart.tsx`);
+
+  // Absolute path still bypasses getFiles completely.
+  getFiles.mockClear();
+  result.current('/etc/hosts');
+  await waitFor(() => assert.equal(onFileOpen.mock.calls.length, 2));
+  assert.equal(onFileOpen.mock.calls[1][0], '/etc/hosts');
+  assert.equal(getFiles.mock.calls.length, 0);
+});

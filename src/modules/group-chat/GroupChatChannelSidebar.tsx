@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArchiveRestore,
   CheckCheck,
   ChevronDown,
   ChevronRight,
@@ -32,9 +31,7 @@ import {
   stripMarkdownForPreview,
 } from '@/modules/group-chat/channelDisplay';
 import {
-  ChatConfirmActionModal,
   dispatchOpenWorkbenchDetail,
-  type ChatConfirmActionSpec,
 } from '@/modules/group-chat/ChatContextActionModals';
 import {
   captureComposerFocusSnapshot,
@@ -450,7 +447,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     capturedAt: number;
   } | null>(null);
   const [pickerHighlightedIndex, setPickerHighlightedIndex] = useState(0);
-  const [pendingConfirmAction, setPendingConfirmAction] = useState<ChatConfirmActionSpec | null>(null);
 
   useEffect(() => {
     if (!channelContextMenu.state) {
@@ -503,13 +499,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [pickerQuery, setPickerQuery] = useState('');
   // Tracks which target key is currently opening a DM channel.
   const [startingKey, setStartingKey] = useState<string | null>(null);
-  // Tracks manual expansion of the flat "已归档" section (collapsed by default).
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
   // Collapsible "员工协作（旁观）" footer for agent-to-agent DMs (pinned to bottom, collapsed by default).
   const [oversightExpanded, setOversightExpanded] = useState<boolean>(false);
   const [trackedOversightChannelId, setTrackedOversightChannelId] = useState<string | null>(null);
-  // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档".
-  const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -804,9 +796,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const selectedChannel = activeChannelId
     ? channels.find((ch) => ch.id === activeChannelId)
     : undefined;
-  const activeArchivedChannel =
-    selectedChannel && isArchivedProjectChannel(selectedChannel) ? selectedChannel : null;
-  const activeArchivedChannelId = activeArchivedChannel?.id ?? null;
   const activeOversightChannelId =
     selectedChannel && isAgentToAgentDmChannel(selectedChannel) ? selectedChannel.id : null;
 
@@ -814,13 +803,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     setTrackedOversightChannelId(activeOversightChannelId);
     if (activeOversightChannelId) {
       setOversightExpanded(true);
-    }
-  }
-
-  if (trackedActiveChannelId !== activeArchivedChannelId) {
-    setTrackedActiveChannelId(activeArchivedChannelId);
-    if (activeArchivedChannel) {
-      setArchivedExpanded(true);
     }
   }
 
@@ -848,9 +830,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     return tags;
   }, [channels, effectiveNodes, selfPeerId, workbenchNodes]);
 
-  const { flatActiveChannels, archivedChannels, oversightDmChannels } = useMemo<{
+  const { flatActiveChannels, oversightDmChannels } = useMemo<{
     flatActiveChannels: GroupChannelSummary[];
-    archivedChannels: GroupChannelSummary[];
     oversightDmChannels: GroupChannelSummary[];
   }>(() => {
     const hasDraftForChannel = (channelId: string): boolean => {
@@ -865,13 +846,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     const activeFlat: GroupChannelSummary[] = [];
     const rawOversightDms: GroupChannelSummary[] = [];
-    const rawArchived: GroupChannelSummary[] = [];
 
     for (const ch of filteredChannels) {
+      // Archived project groups are intentionally omitted from the left message list;
+      // users can still open them read-only from the Projects -> Archived view.
       if (isArchivedProjectChannel(ch)) {
-        if (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)) {
-          rawArchived.push(ch);
-        }
         continue;
       }
       if (!normalizedSearch && isChannelHidden(ch, hiddenMap)) {
@@ -910,7 +889,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     return {
       flatActiveChannels: sortChannelBucket(activeFlat),
-      archivedChannels: sortChannelBucket(rawArchived),
       oversightDmChannels: sortChannelBucket(rawOversightDms),
     };
   }, [
@@ -1046,81 +1024,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     [activeChannelId, selfPeerId, tasksCtx],
   );
 
-  const handleRestoreProjectFromChannel = useCallback(
-    (channel: GroupChannelSummary) => {
-      const target = resolveProjectChannelTarget(channel);
-      if (!target) return;
-      const display = resolveChannelDisplay(channel, agentAvatarIndex);
-      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
-      setPendingConfirmAction({
-        kind: 'restore-project',
-        title: '取消归档',
-        headline: `确认取消归档项目「${display.title}」？`,
-        description: '取消归档后该项目将重新回到活跃项目与项目群列表。',
-        confirmLabel: '确认恢复',
-        danger: false,
-        onConfirm: async () => {
-          if (tasksCtx?.updateTask) {
-            await tasksCtx.updateTask(target.taskId, { status: 'in_progress' }, nodeId);
-          } else if (api.tasks?.update) {
-            await api.tasks.update(target.taskId, { status: 'in_progress' }, nodeId);
-          }
-          await Promise.allSettled([
-            tasksCtx?.refreshTasks?.(nodeId) ?? Promise.resolve(),
-            groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
-          ]);
-        },
-      });
-    },
-    [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
-  );
-
-  // Locked v3.4.2 channel context menus (strictly NO channel/chat delete anywhere):
+  // Locked channel context menus (strictly NO channel/chat delete anywhere):
   // - Main group: 置顶 / 标为已读 (if unread) / 不显示
   // - Active project group: 置顶 / 标为已读 (if unread) / 项目详情 / 不显示
-  // - Archived project group: 项目详情 / 取消归档 / 不显示
   // - DM (1v1 & oversight): 置顶 / 标为已读 (if unread & non-oversight) / 不显示
   const channelContextMenuItems = useMemo<ContextMenuItem[]>(() => {
     const channel = channelContextMenu.state?.data;
     if (!channel) return [];
 
-    const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
     const isProjectGroup = isProjectGroupChannel(channel);
-    const isArchivedProject = isArchivedProjectChannel(channel);
     const isPinned = pinnedSet.has(channel.id);
     const hasUnread = (channel.unreadCount ?? 0) > 0;
-    const ownerNodeId = resolveChannelOwnerNodeId(channel);
-    const isNodeOffline =
-      !isMainGroup
-      && (
-        isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds)
-        || Boolean(tasksCtx?.snapshotsByNode?.[ownerNodeId]?.isOffline)
-        || Boolean(tasksCtx?.getNodeSnapshot?.(ownerNodeId)?.isOffline)
-      );
-
-    if (isArchivedProject) {
-      return [
-        {
-          id: 'open-project-detail',
-          label: '项目详情',
-          icon: <Info className="h-3.5 w-3.5" />,
-          onSelect: () => handleOpenProjectDetailFromChannel(channel),
-        },
-        {
-          id: 'restore-project',
-          label: '取消归档',
-          icon: <ArchiveRestore className="h-3.5 w-3.5" />,
-          disabled: isNodeOffline,
-          onSelect: () => handleRestoreProjectFromChannel(channel),
-        },
-        {
-          id: 'hide-channel',
-          label: '不显示',
-          icon: <EyeOff className="h-3.5 w-3.5" />,
-          onSelect: () => handleHideChannelRow(channel),
-        },
-      ];
-    }
 
     if (isProjectGroup) {
       const items: ContextMenuItem[] = [
@@ -1189,10 +1103,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     handleHideChannelRow,
     handleMarkChannelRead,
     handleOpenProjectDetailFromChannel,
-    handleRestoreProjectFromChannel,
-    offlineRemoteNodeIds,
     pinnedSet,
-    tasksCtx,
     togglePin,
   ]);
 
@@ -1613,11 +1524,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     </Dialog>
   );
 
-  const isArchivedOpen = archivedExpanded || (Boolean(normalizedSearch) && archivedChannels.length > 0);
   const isOversightOpen = oversightExpanded || (Boolean(normalizedSearch) && oversightDmChannels.length > 0);
   const oversightPausedCount = oversightDmChannels.filter((ch) => Boolean(ch.autoWakePausedAt)).length;
   const hasVisibleMatchedChannels =
-    flatActiveChannels.length > 0 || archivedChannels.length > 0 || oversightDmChannels.length > 0;
+    flatActiveChannels.length > 0 || oversightDmChannels.length > 0;
 
   return (
     <aside
@@ -1727,35 +1637,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         ) : (
           <div data-testid="chat-flat-channel-list" className="space-y-0.5">
             {flatActiveChannels.map((channel) => renderChannelItem(channel))}
-
-            {archivedChannels.length > 0 && (
-              <div
-                data-testid="chat-archived-section"
-                className="mt-2 border-t border-[var(--surface-hairline)] pt-1.5"
-              >
-                <button
-                  type="button"
-                  data-testid="chat-archived-toggle"
-                  aria-expanded={isArchivedOpen}
-                  onClick={() => setArchivedExpanded((prev) => !prev)}
-                  className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] font-medium text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
-                >
-                  <span className="truncate">
-                    已归档 ({archivedChannels.length})
-                  </span>
-                  {isArchivedOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
-                  )}
-                </button>
-                {isArchivedOpen && (
-                  <div className="mt-0.5 space-y-0.5">
-                    {archivedChannels.map((channel) => renderChannelItem(channel))}
-                  </div>
-                )}
-              </div>
-            )}
           </div>
         )}
 
@@ -1876,11 +1757,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         onClose={channelContextMenu.close}
         ariaLabel="频道操作菜单"
         testId="chat-channel-context-menu"
-      />
-
-      <ChatConfirmActionModal
-        action={pendingConfirmAction}
-        onClose={() => setPendingConfirmAction(null)}
       />
     </aside>
   );

@@ -12,6 +12,7 @@ import type { EditorSyncService } from '@/modules/editor-sync/editor-sync.servic
 import type {
   ActiveEditorKind,
   EditorBridgeConnectionState,
+  EditorSelectionResult,
   EditorSyncServerMessage,
 } from '@/modules/editor-sync/editor-sync.types.js';
 import { NvimRpcClient, NvimRpcTimeoutError } from '@/modules/editor-sync/nvim-rpc-client.js';
@@ -21,6 +22,9 @@ const CONNECT_MAX_WAIT_MS = 12_000;
 const PREVIEW_JUMP_ECHO_WINDOW_MS = 350;
 const JUMP_TIMEOUT_MS = 4000;
 const MODE_PROBE_TIMEOUT_MS = 750;
+const READ_SELECTION_MODE_TIMEOUT_MS = 350;
+const READ_SELECTION_TOTAL_TIMEOUT_MS = 1000;
+const MAX_SELECTION_CHARS = 1_048_576;
 // Expire the editor operation slightly before the RPC timer, including coarse OS clocks.
 const JUMP_REPLY_MARGIN_MS = 50;
 
@@ -45,6 +49,9 @@ end
  */
 const NVIM_SYNC_LUA_HOOK = `
 local ch = ...
+-- Disable Neovim's built-in right-click PopUp menu so FRIDAY's terminal context menu
+-- never overlaps a second TUI popup menu.
+pcall(function() vim.o.mousemodel = 'extend' end)
 local group = vim.api.nvim_create_augroup('FridayEditorSync', { clear = true })
 -- Keep the exact viewport and column when a tree click returns to a hidden buffer.
 vim.api.nvim_create_autocmd('BufLeave', {
@@ -150,6 +157,133 @@ if vim.api.nvim_buf_is_valid(buf) then vim.bo[buf].autoread = autoread end
 if vim.api.nvim_get_current_buf() == buf then vim.fn.winrestview(view) end
 return ok
 `;
+
+/**
+ * Reads the active Visual/Select-mode selection directly from Neovim without leaving Visual mode
+ * or modifying registers. Prefers `vim.fn.getregion()` on Neovim >= 0.10 and falls back to
+ * UTF-8-aware buffer slicing on older Neovim (< 0.10) for `v` / `V` / `^V`.
+ */
+export const NVIM_READ_SELECTION_LUA = `
+local force_fallback = ...
+local m = vim.api.nvim_get_mode().mode
+local rtype = nil
+if m == 'v' or m == 's' then
+  rtype = 'v'
+elseif m == 'V' or m == 'S' then
+  rtype = 'V'
+elseif m == '\\22' or m == '\\19' then
+  rtype = '\\22'
+end
+if not rtype then
+  return { active = false, mode = m, text = '', bufName = '', buftype = '' }
+end
+
+local buf = vim.api.nvim_get_current_buf()
+local bufName = vim.api.nvim_buf_get_name(buf)
+local buftype = vim.bo[buf].buftype
+
+if not force_fallback and vim.fn.exists('*getregion') == 1 then
+  local ok, lines = pcall(vim.fn.getregion, vim.fn.getpos('v'), vim.fn.getpos('.'), { type = rtype })
+  if ok and type(lines) == 'table' then
+    return {
+      active = true,
+      mode = m,
+      text = table.concat(lines, '\\n'),
+      bufName = bufName,
+      buftype = buftype,
+    }
+  end
+end
+
+local p1 = vim.fn.getpos('v')
+local p2 = vim.fn.getpos('.')
+local l1, c1 = p1[2], p1[3]
+local l2, c2 = p2[2], p2[3]
+if l1 <= 0 or l2 <= 0 then
+  return { active = false, mode = m, text = '', bufName = bufName, buftype = buftype }
+end
+
+if rtype == 'V' then
+  if l1 > l2 then l1, l2 = l2, l1 end
+  local lines = vim.api.nvim_buf_get_lines(buf, l1 - 1, l2, false)
+  return {
+    active = true,
+    mode = m,
+    text = table.concat(lines, '\\n'),
+    bufName = bufName,
+    buftype = buftype,
+  }
+end
+
+if rtype == '\\22' then
+  local vc1 = vim.fn.virtcol('v')
+  local vc2 = vim.fn.virtcol('.')
+  if l1 > l2 then l1, l2 = l2, l1 end
+  if vc1 > vc2 then vc1, vc2 = vc2, vc1 end
+  local lines = vim.api.nvim_buf_get_lines(buf, l1 - 1, l2, false)
+  local exclusive = vim.o.selection == 'exclusive'
+  local out = {}
+  for _, line in ipairs(lines) do
+    local chars = vim.fn.split(line, '\\\\zs')
+    local seg = {}
+    local col = 1
+    for _, ch in ipairs(chars) do
+      local w = math.max(1, vim.fn.strdisplaywidth(ch))
+      local ch_end = col + w - 1
+      local in_range = exclusive and (col >= vc1 and col < vc2) or (ch_end >= vc1 and col <= vc2)
+      if in_range then
+        table.insert(seg, ch)
+      end
+      col = col + w
+    end
+    table.insert(out, table.concat(seg, ''))
+  end
+  return {
+    active = true,
+    mode = m,
+    text = table.concat(out, '\\n'),
+    bufName = bufName,
+    buftype = buftype,
+  }
+end
+
+if l1 > l2 or (l1 == l2 and c1 > c2) then
+  l1, c1, l2, c2 = l2, c2, l1, c1
+end
+local lines = vim.api.nvim_buf_get_lines(buf, l1 - 1, l2, false)
+if #lines == 0 then
+  return { active = true, mode = m, text = '', bufName = bufName, buftype = buftype }
+end
+
+local exclusive = vim.o.selection == 'exclusive'
+local end_line = lines[#lines]
+local end_byte = c2
+if exclusive then
+  end_byte = math.max(0, c2 - 1)
+elseif c2 <= #end_line then
+  local char_idx = vim.fn.charidx(end_line, c2 - 1)
+  local next_byte = char_idx >= 0 and vim.fn.byteidx(end_line, char_idx + 1) or -1
+  end_byte = next_byte > 0 and next_byte or #end_line
+else
+  end_byte = #end_line
+end
+
+if #lines == 1 then
+  lines[1] = string.sub(lines[1], c1, end_byte)
+else
+  lines[1] = string.sub(lines[1], c1)
+  lines[#lines] = string.sub(lines[#lines], 1, end_byte)
+end
+return {
+  active = true,
+  mode = m,
+  text = table.concat(lines, '\\n'),
+  bufName = bufName,
+  buftype = buftype,
+}
+`;
+
+const VISUAL_MODE_CODES = new Set(['v', 'V', '\x16', 's', 'S', '\x13']);
 
 export type EditorSyncSubscriber = (message: EditorSyncServerMessage) => void;
 
@@ -388,6 +522,94 @@ export class EditorSyncBridge {
     if (!result.valid || session.disposed || !session.client || session.client.isClosed) return false;
     const refreshed = await session.client.request('nvim_exec_lua', [NVIM_REFRESH_LUA, [result.resolvedPath]]);
     return refreshed === true;
+  }
+
+  /**
+   * Reads the currently active Visual/Select-mode selection from a connected Neovim session
+   * without leaving Visual mode or mutating registers. Never throws or disconnects the bridge.
+   */
+  async readSelection(
+    rawSyncSessionId: string,
+    options?: { forceFallback?: boolean },
+  ): Promise<EditorSelectionResult> {
+    const inactive = (mode = 'n'): EditorSelectionResult => ({ active: false, mode, text: '' });
+    const syncSessionId = sanitizeSyncSessionId(rawSyncSessionId);
+    if (!syncSessionId) return inactive();
+
+    const session = this.activeSessions.get(syncSessionId);
+    if (
+      !session
+      || session.disposed
+      || session.editor !== 'nvim'
+      || session.state !== 'connected'
+      || !session.client
+      || session.client.isClosed
+    ) {
+      return inactive();
+    }
+
+    const client = session.client;
+    const startedAt = Date.now();
+    try {
+      const modeInfo = await client.request('nvim_get_mode', [], READ_SELECTION_MODE_TIMEOUT_MS);
+      const mode =
+        modeInfo && typeof modeInfo === 'object' && 'mode' in modeInfo && typeof modeInfo.mode === 'string'
+          ? modeInfo.mode
+          : 'n';
+      const blocking =
+        modeInfo && typeof modeInfo === 'object' && 'blocking' in modeInfo
+          ? Boolean(modeInfo.blocking)
+          : true;
+      if (blocking || !VISUAL_MODE_CODES.has(mode)) {
+        return inactive(mode);
+      }
+
+      const remaining = READ_SELECTION_TOTAL_TIMEOUT_MS - (Date.now() - startedAt);
+      if (remaining <= 50 || session.disposed || session.client !== client || client.isClosed) {
+        return inactive(mode);
+      }
+
+      const raw = await client.request(
+        'nvim_exec_lua',
+        [NVIM_READ_SELECTION_LUA, [Boolean(options?.forceFallback)]],
+        remaining,
+      );
+      if (!raw || typeof raw !== 'object') {
+        return inactive(mode);
+      }
+
+      const record = raw as {
+        active?: unknown;
+        mode?: unknown;
+        text?: unknown;
+        bufName?: unknown;
+        buftype?: unknown;
+      };
+      const resolvedMode = typeof record.mode === 'string' && record.mode ? record.mode : mode;
+      if (record.active !== true || typeof record.text !== 'string') {
+        return inactive(resolvedMode);
+      }
+
+      const bufName = typeof record.bufName === 'string' ? record.bufName : '';
+      const buftype = typeof record.buftype === 'string' ? record.buftype : '';
+      if (buftype === '' && bufName) {
+        const validation = await validateEditorSyncPath(bufName, this.pathPolicy);
+        if (!validation.valid || session.disposed) {
+          return inactive('n');
+        }
+      }
+
+      const text = record.text.length > MAX_SELECTION_CHARS
+        ? record.text.slice(0, MAX_SELECTION_CHARS)
+        : record.text;
+      return {
+        active: true,
+        mode: resolvedMode,
+        text,
+      };
+    } catch {
+      return inactive();
+    }
   }
 
   disposeAll(): void {

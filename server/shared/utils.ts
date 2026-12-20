@@ -825,12 +825,17 @@ function parseCliVersion(output: string): string | null {
  * status (`installed` and `installedVersion`) and by the providers module's
  * CLI update service (the version before and after an update).
  */
-export function probeCliVersion(command: string, args: string[] = ['--version']): CliVersionProbe {
+export function probeCliVersion(
+  command: string,
+  args: string[] = ['--version'],
+  options?: { env?: NodeJS.ProcessEnv },
+): CliVersionProbe {
   const result = spawn.sync(command, args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 5000,
     windowsHide: true,
+    ...(options?.env ? { env: options.env } : {}),
   });
 
   if (result.error) {

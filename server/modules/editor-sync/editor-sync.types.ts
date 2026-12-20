@@ -35,10 +35,17 @@ export type EditorSyncSessionRecord = {
   createdAt: number;
 };
 
+export type EditorSelectionResult = {
+  active: boolean;
+  mode: string;
+  text: string;
+};
+
 export type EditorSyncClientMessage =
   | { type: 'attach'; syncSessionId: string; filePath?: string }
   | { type: 'jump'; filePath: string; line: number; origin?: 'preview'; rev?: string | number }
   | { type: 'refresh'; filePath: string }
+  | { type: 'read-selection'; requestId: string }
   | { type: 'preview-subscribe'; subscriptionId: string; filePath: string }
   | { type: 'preview-unsubscribe'; subscriptionId: string }
   | { type: 'detach' };
@@ -87,6 +94,7 @@ export type EditorSyncServerMessage =
       message: string;
     }
   | { type: 'jumped'; rev: number | string; filePath: string; line: number }
+  | { type: 'selection-result'; requestId: string; active: boolean; mode: string; text: string }
   | {
       type: 'error';
       code: string;

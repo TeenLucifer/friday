@@ -2,6 +2,15 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react';
 
 import { isNodeOnline, useNodes } from '@/modules/nodes';
+import { FolderPickerModal } from '@/modules/tasks/components/FolderPickerModal';
+import {
+  FRIDAY_OPEN_FOLDER_PICKER_EVENT,
+  type MountedFolderSummary,
+  type OpenFolderPickerEventDetail,
+  type OpenFolderResult,
+  type TaskFolderRecord,
+  type WorkbenchTasksLayoutPayload,
+} from '@/modules/tasks/types';
 import { requestRevealWorkspaceDirectory } from '@/shared/filesWorkspaceNav';
 import {
   getRepoDisplayLabel,
@@ -31,7 +40,6 @@ import type {
   WorkbenchTaskPriority,
   WorkbenchTaskSessionBinding,
   WorkbenchTaskStatus,
-  WorkbenchTasksPayload,
 } from '@/shared/types';
 
 export type TaskDirectoryTarget = {
@@ -53,6 +61,10 @@ export type NodeTaskSnapshot = {
   availableRepos: WorkbenchRepoInfo[];
   workbenchRoot: string;
   workbenchProjectId: string | null;
+  isLegacyWorkbench: boolean;
+  tasksRoot: string;
+  agentsRoot: string;
+  mountedFolders: MountedFolderSummary[];
   repoGitSummaries: Record<string, RepoGitSummary>;
   isLoading: boolean;
   error: string | null;
@@ -98,6 +110,10 @@ export type TasksContextValue = {
   availableRepos: WorkbenchRepoInfo[];
   workbenchRoot: string;
   workbenchProjectId: string | null;
+  isLegacyWorkbench: boolean;
+  tasksRoot: string;
+  agentsRoot: string;
+  mountedFolders: MountedFolderSummary[];
   selectedTaskId: string | null;
   setSelectedTaskId: (taskId: string | null) => void;
   setFocusedTask: (taskId: string | null, nodeId?: string) => void;
@@ -129,6 +145,11 @@ export type TasksContextValue = {
     },
     nodeId?: string,
   ) => Promise<WorkbenchTask>;
+  openFolder: (
+    payload: { folderPath: string; title?: string },
+    nodeId?: string,
+  ) => Promise<OpenFolderResult>;
+  requestOpenFolderPicker: (options?: OpenFolderPickerEventDetail) => void;
   updateTask: (
     taskId: string,
     patch: {
@@ -195,6 +216,10 @@ const EMPTY_SNAPSHOT: NodeTaskSnapshot = {
   availableRepos: [],
   workbenchRoot: '',
   workbenchProjectId: null,
+  isLegacyWorkbench: true,
+  tasksRoot: '',
+  agentsRoot: '',
+  mountedFolders: [],
   repoGitSummaries: {},
   isLoading: true,
   error: null,
@@ -264,6 +289,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const [focusedNodeId, setFocusedNodeId] = useState<string>(activeNodeId);
   const [includeArchived, setIncludeArchived] = useState(true);
   const [isLoadingArchived, setIsLoadingArchived] = useState(false);
+  const [globalFolderPicker, setGlobalFolderPicker] = useState<{
+    nodeId: string;
+    initialPath?: string;
+  } | null>(null);
 
   const actionsRef = useRef<TaskWorkspaceActions>(DEFAULT_ACTIONS);
   const selfPeerIdRef = useRef(selfPeerId);
@@ -333,15 +362,19 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     remoteMetaFetchedRef.current.add(targetPeerId);
     try {
       const response = await api.tasks.listForNode(targetPeerId);
-      const payload = await readApiJson<WorkbenchTasksPayload>(response);
+      const payload = await readApiJson<WorkbenchTasksLayoutPayload>(response);
       let hydrated: NodeTaskSnapshot | null = null;
       setSnapshotsByNode((previous) => {
         const existing = previous[targetPeerId] ?? { ...EMPTY_SNAPSHOT, isLoading: false };
         const nextSnap: NodeTaskSnapshot = {
           ...existing,
           availableRepos: Array.isArray(payload.availableRepos) ? payload.availableRepos : existing.availableRepos,
-          workbenchRoot: payload.workbenchRoot || existing.workbenchRoot,
-          workbenchProjectId: payload.workbenchProjectId ?? existing.workbenchProjectId,
+          workbenchRoot: typeof payload.workbenchRoot === 'string' ? payload.workbenchRoot : existing.workbenchRoot,
+          workbenchProjectId: payload.workbenchProjectId !== undefined ? payload.workbenchProjectId : existing.workbenchProjectId,
+          isLegacyWorkbench: typeof payload.isLegacyWorkbench === 'boolean' ? payload.isLegacyWorkbench : existing.isLegacyWorkbench,
+          tasksRoot: typeof payload.tasksRoot === 'string' ? payload.tasksRoot : existing.tasksRoot,
+          agentsRoot: typeof payload.agentsRoot === 'string' ? payload.agentsRoot : existing.agentsRoot,
+          mountedFolders: Array.isArray(payload.mountedFolders) ? payload.mountedFolders : existing.mountedFolders,
         };
         hydrated = nextSnap;
         snapshotsRef.current = { ...snapshotsRef.current, [targetPeerId]: nextSnap };
@@ -361,7 +394,20 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     const targetNodeId = normalizePeerId(nodeId ?? activeNodeIdRef.current, selfId);
     const peerNode = nodesRef.current.find((n) => n.id === targetNodeId);
     if (peerNode && !isNodeOnline(peerNode)) return;
+    const normKey = trimmed.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     const revealFromSnapshot = (snapshot: NodeTaskSnapshot): boolean => {
+      const mountedMatch = (snapshot.mountedFolders ?? []).find((folder) => {
+        const folderNorm = folder.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        return folderNorm === normKey || folder.name.toLowerCase() === normKey;
+      });
+      if (mountedMatch?.path) {
+        requestRevealWorkspaceDirectory({
+          name: mountedMatch.name || getRepoDisplayLabel(mountedMatch.path),
+          path: mountedMatch.path,
+          nodeId: targetNodeId,
+        });
+        return true;
+      }
       const targetPath = resolveRepoPath(trimmed, snapshot.availableRepos, snapshot.workbenchRoot);
       if (!targetPath) return false;
       const matched = snapshot.availableRepos.find((repo) => repo.name.toLowerCase() === trimmed.toLowerCase());
@@ -420,7 +466,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         scope: 'all',
         ...(shouldIncludeArchived ? { includeArchived: true } : {}),
       });
-      const payload = await readApiJson<WorkbenchTasksPayload>(response);
+      const payload = await readApiJson<WorkbenchTasksLayoutPayload>(response);
       if (fetchAllSeqRef.current !== requestSeq) {
         return;
       }
@@ -491,6 +537,18 @@ export function TasksProvider({ children }: { children: ReactNode }) {
           workbenchProjectId: isLocalBucket
             ? (payload.workbenchProjectId ?? null)
             : (previousSnap?.workbenchProjectId ?? null),
+          isLegacyWorkbench: isLocalBucket
+            ? (typeof payload.isLegacyWorkbench === 'boolean' ? payload.isLegacyWorkbench : true)
+            : (previousSnap?.isLegacyWorkbench ?? true),
+          tasksRoot: isLocalBucket
+            ? (payload.tasksRoot ?? '')
+            : (previousSnap?.tasksRoot ?? ''),
+          agentsRoot: isLocalBucket
+            ? (payload.agentsRoot ?? '')
+            : (previousSnap?.agentsRoot ?? ''),
+          mountedFolders: isLocalBucket
+            ? (Array.isArray(payload.mountedFolders) ? payload.mountedFolders : [])
+            : (previousSnap?.mountedFolders ?? []),
           repoGitSummaries: previousSnap?.repoGitSummaries ?? {},
           isLoading: false,
           error: null,
@@ -737,13 +795,21 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     return Boolean(node && !isNodeOnline(node));
   }, [nodes, normalizedFocusedNodeId, selfPeerId]);
 
-  // Periodically polls lightweight Git status counts for repos referenced by the focused ONLINE node's tasks.
+  // Periodically polls lightweight Git status counts for repos/folders referenced by the focused ONLINE node's tasks.
   useEffect(() => {
     const targetNodeId = normalizedFocusedNodeId;
     const wbProjectId = focusedSnapshot.workbenchProjectId;
     const wbRoot = focusedSnapshot.workbenchRoot;
     const availRepos = focusedSnapshot.availableRepos;
-    if (!targetNodeId || !wbProjectId || !focusedLinkedRepoKey || focusedSnapshot.isOffline || isFocusedNodeOfflineByRegistry) {
+    const mountedFolders = focusedSnapshot.mountedFolders;
+    const taskFolders: TaskFolderRecord[] = focusedSnapshot.tasks.flatMap((task) => {
+      const folders = (task as WorkbenchTask & { folders?: TaskFolderRecord[] }).folders;
+      return Array.isArray(folders) ? folders : [];
+    });
+    if (!targetNodeId || !focusedLinkedRepoKey || focusedSnapshot.isOffline || isFocusedNodeOfflineByRegistry) {
+      return;
+    }
+    if (!wbProjectId && mountedFolders.length === 0 && taskFolders.length === 0) {
       return;
     }
     let disposed = false;
@@ -751,14 +817,37 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     const FOCUS_COOLDOWN_MS = 3_000;
     const repoNames = focusedLinkedRepoKey.split('\n').filter(Boolean);
 
+    const resolveGitTarget = (repoName: string): { projectId: string; repoPath: string } | null => {
+      const repoPath = resolveRepoPath(repoName, availRepos, wbRoot);
+      const normKey = (repoPath || repoName).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      const matchedMounted = mountedFolders.find((folder) => {
+        const fNorm = folder.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        return fNorm === normKey || folder.name.toLowerCase() === repoName.toLowerCase();
+      });
+      if (matchedMounted?.projectId && matchedMounted.path) {
+        return { projectId: matchedMounted.projectId, repoPath: matchedMounted.path };
+      }
+      const matchedTaskFolder = taskFolders.find((folder) => {
+        const fNorm = folder.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        return fNorm === normKey || folder.name.toLowerCase() === repoName.toLowerCase();
+      });
+      if (matchedTaskFolder?.projectId && matchedTaskFolder.path) {
+        return { projectId: matchedTaskFolder.projectId, repoPath: matchedTaskFolder.path };
+      }
+      if (wbProjectId && repoPath) {
+        return { projectId: wbProjectId, repoPath };
+      }
+      return null;
+    };
+
     const fetchCounts = async () => {
       const updates: Record<string, RepoGitSummary> = {};
       await Promise.all(
         repoNames.map(async (repoName) => {
-          const repoPath = resolveRepoPath(repoName, availRepos, wbRoot);
-          if (!repoPath) return;
+          const target = resolveGitTarget(repoName);
+          if (!target) return;
           try {
-            const status = await fetchDeduplicatedGitStatus(wbProjectId, repoPath, targetNodeId, {
+            const status = await fetchDeduplicatedGitStatus(target.projectId, target.repoPath, targetNodeId, {
               statusFetcher: api.git.status,
             });
             if (!status || status.error || status.notGitRepository) return;
@@ -816,6 +905,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     focusedLinkedRepoKey,
     focusedSnapshot.availableRepos,
     focusedSnapshot.isOffline,
+    focusedSnapshot.mountedFolders,
+    focusedSnapshot.tasks,
     focusedSnapshot.workbenchProjectId,
     focusedSnapshot.workbenchRoot,
     isFocusedNodeOfflineByRegistry,
@@ -858,6 +949,42 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     setFocusedTask(normalized.id, targetNode);
     return normalized;
   }, [resolveSelfPeerId, setFocusedTask, upsertTaskState]);
+
+  const openFolder = useCallback<TasksContextValue['openFolder']>(async (payload, nodeId) => {
+    const selfId = resolveSelfPeerId();
+    const targetNode = normalizePeerId(nodeId ?? activeNodeIdRef.current, selfId);
+    const data = await readApiJson<OpenFolderResult>(await api.tasks.openFolder(payload, targetNode));
+    const normalized = normalizeWorkbenchTask(data.task, targetNode);
+    upsertTaskState(normalized, targetNode);
+    setFocusedTask(normalized.id, targetNode);
+    void fetchAllTasks({ silent: true });
+    if (isRemoteNode(targetNode, selfId)) {
+      remoteMetaFetchedRef.current.delete(targetNode);
+      void hydrateRemoteWorkbenchMetadata(targetNode);
+    }
+    return {
+      ...data,
+      task: normalized as OpenFolderResult['task'],
+    };
+  }, [fetchAllTasks, hydrateRemoteWorkbenchMetadata, resolveSelfPeerId, setFocusedTask, upsertTaskState]);
+
+  const requestOpenFolderPicker = useCallback<TasksContextValue['requestOpenFolderPicker']>((options) => {
+    const selfId = resolveSelfPeerId();
+    const targetNode = normalizePeerId(options?.nodeId ?? activeNodeIdRef.current, selfId);
+    setGlobalFolderPicker({
+      nodeId: targetNode,
+      ...(options?.initialPath ? { initialPath: options.initialPath } : {}),
+    });
+  }, [resolveSelfPeerId]);
+
+  useEffect(() => {
+    const handleOpenFolderPicker = (event: Event) => {
+      const detail = (event as CustomEvent<OpenFolderPickerEventDetail | undefined>).detail;
+      requestOpenFolderPicker(detail);
+    };
+    window.addEventListener(FRIDAY_OPEN_FOLDER_PICKER_EVENT, handleOpenFolderPicker);
+    return () => window.removeEventListener(FRIDAY_OPEN_FOLDER_PICKER_EVENT, handleOpenFolderPicker);
+  }, [requestOpenFolderPicker]);
 
   const updateTask = useCallback<TasksContextValue['updateTask']>(async (taskId, patch, nodeId) => {
     const targetNode = normalizePeerId(nodeId ?? activeNodeIdRef.current, resolveSelfPeerId());
@@ -908,12 +1035,20 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.update(taskId, apiPatch, targetNode));
       const normalized = normalizeWorkbenchTask(data.task, targetNode);
       upsertTaskState(normalized, targetNode);
+      if (patch.repos !== undefined) {
+        const selfId = resolveSelfPeerId();
+        void fetchAllTasks({ silent: true });
+        if (isRemoteNode(targetNode, selfId)) {
+          remoteMetaFetchedRef.current.delete(targetNode);
+          void hydrateRemoteWorkbenchMetadata(targetNode);
+        }
+      }
       return normalized;
     } catch (err) {
       void fetchAllTasks({ silent: true });
       throw err;
     }
-  }, [fetchAllTasks, resolveSelfPeerId, upsertTaskState]);
+  }, [fetchAllTasks, hydrateRemoteWorkbenchMetadata, resolveSelfPeerId, upsertTaskState]);
 
   const updateTaskStatus = useCallback<TasksContextValue['updateTaskStatus']>(
     async (taskId, status, nodeId) => updateTask(taskId, { status }, nodeId),
@@ -1108,6 +1243,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     availableRepos: activeSnapshot.availableRepos,
     workbenchRoot: activeSnapshot.workbenchRoot,
     workbenchProjectId: activeSnapshot.workbenchProjectId,
+    isLegacyWorkbench: activeSnapshot.isLegacyWorkbench,
+    tasksRoot: activeSnapshot.tasksRoot,
+    agentsRoot: activeSnapshot.agentsRoot,
+    mountedFolders: activeSnapshot.mountedFolders,
     selectedTaskId,
     setSelectedTaskId,
     setFocusedTask,
@@ -1124,6 +1263,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     loadArchivedTasks,
     loadAllArchivedTasks,
     createTask,
+    openFolder,
+    requestOpenFolderPicker,
     updateTask,
     updateTaskStatus,
     renameSession,
@@ -1153,6 +1294,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     loadArchivedTasks,
     loadAllArchivedTasks,
     createTask,
+    openFolder,
+    requestOpenFolderPicker,
     updateTask,
     updateTaskStatus,
     renameSession,
@@ -1166,7 +1309,34 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     registerWorkspaceActions,
   ]);
 
-  return <TasksContext.Provider value={value}>{children}</TasksContext.Provider>;
+  const globalPickerNodeLabel = useMemo(() => {
+    if (!globalFolderPicker) return undefined;
+    const matched = nodes.find((n) => normalizePeerId(n.id, resolvedSelfKey) === globalFolderPicker.nodeId);
+    if (matched) return matched.displayName?.trim() || matched.name?.trim() || matched.id;
+    return isLocalNode(globalFolderPicker.nodeId, resolvedSelfKey) ? '本机' : globalFolderPicker.nodeId;
+  }, [globalFolderPicker, nodes, resolvedSelfKey]);
+
+  return (
+    <TasksContext.Provider value={value}>
+      {children}
+      {globalFolderPicker && (
+        <FolderPickerModal
+          mode="open-project"
+          nodeId={globalFolderPicker.nodeId}
+          nodeLabel={nodes.length > 1 ? globalPickerNodeLabel : undefined}
+          selfPeerId={resolvedSelfKey}
+          initialPath={globalFolderPicker.initialPath}
+          onClose={() => setGlobalFolderPicker(null)}
+          onConfirm={async ({ folderPath, title }) => {
+            await openFolder(
+              { folderPath, ...(title ? { title } : {}) },
+              globalFolderPicker.nodeId,
+            );
+          }}
+        />
+      )}
+    </TasksContext.Provider>
+  );
 }
 
 /** Provides access to local-first synced workbench tasks, per-node snapshots and dockview workspace actions. */

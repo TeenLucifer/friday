@@ -165,10 +165,25 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
               ? `已切至 ${targetLabel}，已自动重开 ${autoReopen.summary.reopened} 位空闲员工`
               : `已自动重开 ${autoReopen.summary.reopened} 位空闲员工`,
           });
+        } else if (change.action === 'activate') {
+          const selected = result.snapshot.accountPool?.accounts.find((a) => a.id === change.id);
+          setNotice({
+            revision: result.revision,
+            text: `已切换到「${selected?.label || '所选账号'}」`,
+            rollback: pool.activeAccountId,
+          });
+        } else if (change.action === 'add') {
+          setNotice({
+            revision: result.revision,
+            text: 'account' in result && result.account?.isActive
+              ? '已添加并启用 API 账号'
+              : '已保存 API 账号，当前选择保持不变。',
+          });
         } else {
           setNotice(null);
         }
-        await reload(result.snapshot);
+        // Release mutation lock immediately after local snapshot commits so slow upstream quota queries never freeze the card.
+        void reload(result.snapshot).catch(() => undefined);
       }
     } catch (e) {
       if (controller.signal.aborted) return;
@@ -178,6 +193,8 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
         setEditor(null);
         setNotice({ text: message, revision: -1 });
         await reload();
+      } else if (!editor && change.action === 'activate') {
+        setNotice({ text: message, revision: -1 });
       } else {
         setError(message);
       }

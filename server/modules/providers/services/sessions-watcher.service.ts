@@ -317,7 +317,7 @@ export async function initializeSessionsWatcher(
     }
 
     try {
-      await fsPromises.mkdir(rootPath, { recursive: true });
+      await fsPromises.mkdir(rootPath, { recursive: true, mode: 0o700 });
 
       const watcher = chokidar.watch(rootPath, {
         ignored: createWatcherIgnoredMatcher(rootPath),

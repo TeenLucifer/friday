@@ -8,16 +8,8 @@ import SettingsRow from '@/modules/settings/SettingsRow';
 import SettingsSection from '@/modules/settings/SettingsSection';
 import SettingsToggle from '@/modules/settings/SettingsToggle';
 
-type AppearanceSettingsTabProps = {
-  claudeSkipPermissions: boolean;
-  onClaudeSkipPermissionsChange: (value: boolean) => void;
-};
-
-/** Rendered by Settings for the "appearance" tab, covering theme, reduced motion and terminal preferences. */
-export default function AppearanceSettingsTab({
-  claudeSkipPermissions,
-  onClaudeSkipPermissionsChange,
-}: AppearanceSettingsTabProps) {
+/** Rendered by Settings for the "appearance" tab, covering theme and reduced motion preferences. */
+export default function AppearanceSettingsTab() {
   const { t } = useTranslation('settings');
   const { themeMode, setThemeMode, reducedMotion, setReducedMotion } = useTheme();
 
@@ -52,23 +44,6 @@ export default function AppearanceSettingsTab({
               checked={reducedMotion}
               onChange={setReducedMotion}
               ariaLabel={t('appearanceSettings.reducedMotion.label', { defaultValue: '减少动态效果' })}
-            />
-          </SettingsRow>
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title={t('terminalSettings.title', { defaultValue: '终端' })}>
-        <SettingsCard>
-          <SettingsRow
-            label={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI 跳过权限确认' })}
-            description={t('terminalSettings.skipPermissions.description', {
-              defaultValue: '附带 --dangerously-skip-permissions 启动',
-            })}
-          >
-            <SettingsToggle
-              checked={claudeSkipPermissions}
-              onChange={onClaudeSkipPermissionsChange}
-              ariaLabel={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI 跳过权限确认' })}
             />
           </SettingsRow>
         </SettingsCard>

@@ -10,7 +10,6 @@ import { sendSocketMessage } from '@/modules/shell/utils/socket';
 import type { TerminalFileLinkTarget } from '@/modules/shell/utils/terminalLinks';
 import { ConfirmDialog, PixelBusyMatrix } from '@/shared/ui';
 import { getSessionTitle, resolveSessionProvider } from '@/shared/utils';
-import { readUserPreference } from '@/shared/userSettings';
 import ShellConnectionOverlay from '@/modules/shell/ShellConnectionOverlay';
 import ShellEmptyState from '@/modules/shell/ShellEmptyState';
 import ShellMinimalView from '@/modules/shell/ShellMinimalView';
@@ -44,6 +43,8 @@ type ShellProps = {
   isActive?: boolean;
   /** When false (default), activating the terminal does not steal focus from active chat drafts. */
   autoFocusOnActivate?: boolean;
+  /** Optional async fallback selection reader when a mouse-mode TUI (e.g. Neovim Visual) owns selection. */
+  readFallbackSelection?: () => Promise<string | null>;
 };
 
 /** Exported through the shell barrel: the standalone-shell module renders it as a full-page terminal. */
@@ -64,13 +65,12 @@ export default function Shell({
   autoConnect = false,
   isActive = true,
   autoFocusOnActivate = false,
+  readFallbackSelection,
 }: ShellProps) {
   const { t } = useTranslation('chat');
   const [forceLockConfirmOpen, setForceLockConfirmOpen] = useState(false);
-  // Keep the persisted Claude permission setting for this CLI launch.
-  const [bypassPermissions] = useState(
-    () => Boolean(readUserPreference<{ skipPermissions?: boolean }>('claudePermissions', {}).skipPermissions),
-  );
+  // Claude CLI terminals launch with --dangerously-skip-permissions enabled by default.
+  const bypassPermissions = true;
   const [cliPromptOptions, setCliPromptOptions] = useState<CliPromptOption[] | null>(null);
   const promptCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onOutputRef = useRef<(() => void) | null>(null);
@@ -107,6 +107,7 @@ export default function Shell({
     isRestarting: false,
     isActive,
     onOpenFile,
+    readFallbackSelection,
     onProcessComplete,
     onOutputRef,
   });
@@ -356,6 +357,7 @@ export default function Shell({
             containerRef={terminalContainerRef}
             terminalRef={terminalRef}
             sessionKey={pasteSessionKey}
+            readFallbackSelection={readFallbackSelection}
           />
         )}
         {isActive && (
@@ -377,6 +379,7 @@ export default function Shell({
           containerRef={terminalContainerRef}
           terminalRef={terminalRef}
           sessionKey={pasteSessionKey}
+          readFallbackSelection={readFallbackSelection}
         />
       )}
       {imageStatus.error && (

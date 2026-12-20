@@ -1705,3 +1705,287 @@ it('v3.5.20 supports same-provider resume/new-session, guards SAME_SESSION/SAME_
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+it('per-session model & reasoningEffort binding: archives, auto-restores, honors overrides, and handles legacy rows', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-session-model-binding-'));
+  const { db, agentsRepository, tasksRepository } = createTestEnvDb();
+  const { CODEX_HOME, ANTIGRAVITY_CLI_DIR } = process.env;
+  process.env.CODEX_HOME = path.join(root, 'codex-home');
+  process.env.ANTIGRAVITY_CLI_DIR = path.join(root, 'agy-home');
+
+  const agentId = 'session-model-worker';
+  const nodeId = 'node-local-test';
+  const codexSidA = 'a1a10000-0000-4000-8000-000000000001';
+  const codexSidB = 'a1a10000-0000-4000-8000-000000000002';
+  const codexSidNoEffort = 'a1a10000-0000-4000-8000-000000000003';
+  const codexSidLegacy = 'a1a10000-0000-4000-8000-000000000004';
+  const agySid1 = 'b2b20000-0000-4000-8000-000000000001';
+  const agySidLegacy = 'b2b20000-0000-4000-8000-000000000002';
+
+  const service = createAgentsService({
+    workbenchRoot: root,
+    nodeId,
+    agentsRepository,
+    tasksRepository,
+    switchFlushDelayMs: 0,
+    listAllPtySnapshots: () => [],
+    broadcast: () => undefined,
+    isProviderInstalled: (provider) => provider === 'codex' || provider === 'agy',
+    collectSessionTokens: async () => 500,
+    stopManagedPtysForAgent: async () => ({ stoppedCount: 1, ptyKeys: ['fake-pty'] }),
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/agents', createAgentsRouter(service));
+  const http = await startServer(app);
+  const apiBase = `${http.baseUrl}/api/agents/${agentId}`;
+
+  const writeCodexRollout = async (sessionId: string, topic: string) => {
+    const dir = path.join(process.env.CODEX_HOME!, 'sessions');
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, `rollout-${sessionId}.jsonl`);
+    await fs.writeFile(
+      filePath,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: sessionId } }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: topic }] },
+        }),
+      ].join('\n'),
+    );
+    return filePath;
+  };
+
+  const writeAgyTranscript = async (sessionId: string, topic: string) => {
+    const dir = path.join(process.env.ANTIGRAVITY_CLI_DIR!, 'brain', sessionId, '.system_generated', 'logs');
+    await fs.mkdir(dir, { recursive: true });
+    const filePath = path.join(dir, 'transcript.jsonl');
+    await fs.writeFile(filePath, JSON.stringify({ type: 'USER_INPUT', content: topic }));
+    return filePath;
+  };
+
+  type SwitchResponse = {
+    ok: boolean;
+    historyRecord: { id: string; sessionId: string; model: string | null; reasoningEffort: string | null } | null;
+    agent: { provider: string; sessionId: string | null; model: string | null; reasoningEffort: string | null };
+  };
+
+  const postSwitch = async (body: Record<string, unknown>): Promise<SwitchResponse> => {
+    const res = await fetch(`${apiBase}/switch-provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, `expected 200 from switch-provider for ${JSON.stringify(body)}`);
+    return await res.json() as SwitchResponse;
+  };
+
+  try {
+    await writeCodexRollout(codexSidA, 'Codex A 主线任务');
+    const pathCodexB = await writeCodexRollout(codexSidB, 'Codex B 调研分支');
+    const pathCodexNoEffort = await writeCodexRollout(codexSidNoEffort, 'Codex C 无强度模型会话');
+    const pathCodexLegacy = await writeCodexRollout(codexSidLegacy, 'Codex Legacy 历史记录');
+    const pathAgy1 = await writeAgyTranscript(agySid1, 'AGY 架构讨论');
+    const pathAgyLegacy = await writeAgyTranscript(agySidLegacy, 'AGY Legacy 历史记录');
+
+    await service.createAgent({
+      id: agentId,
+      name: '工程 1 号',
+      provider: 'codex',
+      model: 'gpt-5.4',
+      reasoningEffort: 'xhigh',
+      sessionId: codexSidA,
+      skipSessionBootstrap: true,
+    });
+
+    const histCodexB = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSidB,
+      model: 'o3', reasoningEffort: 'medium',
+      transcriptPath: pathCodexB, endedAt: '2026-12-19T10:00:00Z',
+    });
+    const histCodexNoEffort = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSidNoEffort,
+      model: 'gpt-5.3-codex', reasoningEffort: null,
+      transcriptPath: pathCodexNoEffort, endedAt: '2026-12-19T10:05:00Z',
+    });
+    const histCodexLegacy = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'codex', sessionId: codexSidLegacy,
+      transcriptPath: pathCodexLegacy, endedAt: '2026-12-19T10:10:00Z',
+    });
+    const histAgy1 = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'agy', sessionId: agySid1,
+      model: 'gemini-4-carbon', reasoningEffort: 'high',
+      transcriptPath: pathAgy1, endedAt: '2026-12-19T10:15:00Z',
+    });
+    const histAgyLegacy = agentsRepository.insertAgentSessionHistory({
+      agentId, nodeId, provider: 'agy', sessionId: agySidLegacy,
+      transcriptPath: pathAgyLegacy, endedAt: '2026-12-19T10:20:00Z',
+    });
+
+    // 1. Same-engine switch A -> B archives A's model/effort and auto-restores B's model/effort.
+    const toB = await postSwitch({ targetProvider: 'codex', resumeHistoryId: String(histCodexB.id) });
+    assert.equal(toB.historyRecord?.sessionId, codexSidA);
+    assert.equal(toB.historyRecord?.model, 'gpt-5.4');
+    assert.equal(toB.historyRecord?.reasoningEffort, 'xhigh');
+    assert.equal(toB.agent.sessionId, codexSidB);
+    assert.equal(toB.agent.model, 'o3');
+    assert.equal(toB.agent.reasoningEffort, 'medium');
+    const archivedAId = toB.historyRecord!.id;
+
+    // 2. Both unfiltered and provider-filtered GET /session-history expose model & reasoningEffort.
+    const unfilteredHistory = await (await fetch(`${apiBase}/session-history`)).json() as Awaited<
+      ReturnType<typeof service.listAgentSessionHistory>
+    >;
+    const archivedAItem = unfilteredHistory.history.find((item) => item.id === archivedAId);
+    assert.equal(archivedAItem?.model, 'gpt-5.4');
+    assert.equal(archivedAItem?.reasoningEffort, 'xhigh');
+
+    const codexHistory = await (await fetch(`${apiBase}/session-history?provider=codex`)).json() as Awaited<
+      ReturnType<typeof service.listAgentSessionHistory>
+    >;
+    const codexAItem = codexHistory.history.find((item) => item.id === archivedAId);
+    assert.equal(codexAItem?.model, 'gpt-5.4');
+    assert.equal(codexAItem?.reasoningEffort, 'xhigh');
+
+    // 3. Same-engine switch B -> A auto-restores A's model/effort and archives B without cross-contamination.
+    const backToA = await postSwitch({ targetProvider: 'codex', resumeHistoryId: archivedAId });
+    assert.equal(backToA.historyRecord?.sessionId, codexSidB);
+    assert.equal(backToA.historyRecord?.model, 'o3');
+    assert.equal(backToA.historyRecord?.reasoningEffort, 'medium');
+    assert.equal(backToA.agent.sessionId, codexSidA);
+    assert.equal(backToA.agent.model, 'gpt-5.4');
+    assert.equal(backToA.agent.reasoningEffort, 'xhigh');
+    const archivedBId = backToA.historyRecord!.id;
+
+    // 4. Resuming a new-format row that saved a model with reasoningEffort: null does NOT leak current session's effort.
+    const toNoEffort = await postSwitch({ targetProvider: 'codex', resumeHistoryId: String(histCodexNoEffort.id) });
+    assert.equal(toNoEffort.agent.sessionId, codexSidNoEffort);
+    assert.equal(toNoEffort.agent.model, 'gpt-5.3-codex');
+    assert.equal(toNoEffort.agent.reasoningEffort, null);
+    const archivedA2Id = toNoEffort.historyRecord!.id;
+
+    // 5. Cross-engine resume (codex -> agy with saved model/effort) restores AGY's model/effort,
+    //    and cross-engine resume back (agy -> codex A) restores Codex A's model/effort.
+    const toAgy = await postSwitch({
+      targetProvider: 'agy',
+      resumeHistoryId: String(histAgy1.id),
+      generateHandoff: false,
+    });
+    assert.equal(toAgy.historyRecord?.sessionId, codexSidNoEffort);
+    assert.equal(toAgy.historyRecord?.model, 'gpt-5.3-codex');
+    assert.equal(toAgy.historyRecord?.reasoningEffort, null);
+    assert.equal(toAgy.agent.provider, 'agy');
+    assert.equal(toAgy.agent.sessionId, agySid1);
+    assert.equal(toAgy.agent.model, 'gemini-4-carbon');
+    assert.equal(toAgy.agent.reasoningEffort, 'high');
+
+    const crossBackToA = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: archivedA2Id,
+      generateHandoff: false,
+    });
+    assert.equal(crossBackToA.historyRecord?.sessionId, agySid1);
+    assert.equal(crossBackToA.historyRecord?.model, 'gemini-4-carbon');
+    assert.equal(crossBackToA.historyRecord?.reasoningEffort, 'high');
+    assert.equal(crossBackToA.agent.provider, 'codex');
+    assert.equal(crossBackToA.agent.sessionId, codexSidA);
+    assert.equal(crossBackToA.agent.model, 'gpt-5.4');
+    assert.equal(crossBackToA.agent.reasoningEffort, 'xhigh');
+    const archivedAgyId = crossBackToA.historyRecord!.id;
+
+    // 6. Explicit overrides on resume:
+    // 6a. Switching to a DIFFERENT explicit model without reasoningEffort clears effort to null (no stale mismatch).
+    const overrideModelOnly = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: archivedBId,
+      model: 'gpt-5.4',
+    });
+    assert.equal(overrideModelOnly.agent.sessionId, codexSidB);
+    assert.equal(overrideModelOnly.agent.model, 'gpt-5.4');
+    assert.equal(overrideModelOnly.agent.reasoningEffort, null);
+    const archivedA3Id = overrideModelOnly.historyRecord!.id;
+
+    // 6b. Passing the SAME model as resume without reasoningEffort preserves resume's reasoningEffort.
+    const overrideSameModel = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: archivedA3Id,
+      model: 'gpt-5.4',
+    });
+    assert.equal(overrideSameModel.agent.sessionId, codexSidA);
+    assert.equal(overrideSameModel.agent.model, 'gpt-5.4');
+    assert.equal(overrideSameModel.agent.reasoningEffort, 'xhigh');
+
+    // 6c. Explicit reasoningEffort: null clears resumed session's effort while keeping its model.
+    const archivedB2Id = overrideSameModel.historyRecord!.id;
+    const clearEffortOverride = await postSwitch({
+      targetProvider: 'agy',
+      resumeHistoryId: archivedAgyId,
+      reasoningEffort: null,
+      generateHandoff: false,
+    });
+    assert.equal(clearEffortOverride.agent.provider, 'agy');
+    assert.equal(clearEffortOverride.agent.sessionId, agySid1);
+    assert.equal(clearEffortOverride.agent.model, 'gemini-4-carbon');
+    assert.equal(clearEffortOverride.agent.reasoningEffort, null);
+
+    // 6d. Explicit model + reasoningEffort override both values.
+    const overrideBoth = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: archivedB2Id,
+      model: 'o3',
+      reasoningEffort: 'low',
+      generateHandoff: false,
+    });
+    assert.equal(overrideBoth.agent.provider, 'codex');
+    assert.equal(overrideBoth.agent.sessionId, codexSidB);
+    assert.equal(overrideBoth.agent.model, 'o3');
+    assert.equal(overrideBoth.agent.reasoningEffort, 'low');
+
+    // 7. Legacy rows (model: null, reasoning_effort: null):
+    // 7a. Same-engine resume falls back to existing model/effort smoothly.
+    const legacySameEngine = await postSwitch({
+      targetProvider: 'codex',
+      resumeHistoryId: String(histCodexLegacy.id),
+    });
+    assert.equal(legacySameEngine.agent.sessionId, codexSidLegacy);
+    assert.equal(legacySameEngine.agent.model, 'o3');
+    assert.equal(legacySameEngine.agent.reasoningEffort, 'low');
+
+    // 7b. Cross-engine resume of legacy row falls back to null/null cleanly.
+    const legacyCrossEngine = await postSwitch({
+      targetProvider: 'agy',
+      resumeHistoryId: String(histAgyLegacy.id),
+      generateHandoff: false,
+    });
+    assert.equal(legacyCrossEngine.agent.provider, 'agy');
+    assert.equal(legacyCrossEngine.agent.sessionId, agySidLegacy);
+    assert.equal(legacyCrossEngine.agent.model, null);
+    assert.equal(legacyCrossEngine.agent.reasoningEffort, null);
+
+    // 8. Creating a new session preserves archived history rows intact and applies explicit values.
+    const createNew = await postSwitch({
+      targetProvider: 'agy',
+      createNewSession: true,
+      model: 'gemini-4-neon',
+      reasoningEffort: null,
+    });
+    assert.equal(createNew.agent.sessionId, null);
+    assert.equal(createNew.agent.model, 'gemini-4-neon');
+    assert.equal(createNew.agent.reasoningEffort, null);
+    const archivedAgyLatest = agentsRepository
+      .listAgentSessionHistory({ agentId, nodeId, limit: 50 })
+      .find((row) => String(row.id) === archivedAgyId);
+    assert.equal(archivedAgyLatest?.model, 'gemini-4-carbon');
+    assert.equal(archivedAgyLatest?.reasoningEffort, 'high');
+  } finally {
+    await http.close();
+    if (CODEX_HOME === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = CODEX_HOME;
+    if (ANTIGRAVITY_CLI_DIR === undefined) delete process.env.ANTIGRAVITY_CLI_DIR;
+    else process.env.ANTIGRAVITY_CLI_DIR = ANTIGRAVITY_CLI_DIR;
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

@@ -1904,8 +1904,27 @@ async function collectCodexQuotaInternal(ctx: QuotaCollectorContext): Promise<Pr
       }
       primaryError = 'Codex 额度响应格式异常';
     } else if (res.statusCode === 401 || res.statusCode === 403) {
-      primaryAuthExpired = true;
-      primaryError = 'Codex 登录态已过期';
+      const detail = asRecord(res.body);
+      const code = asRecord(detail?.error)?.code ?? detail?.code;
+      const revoked = code === 'token_revoked';
+      primaryAuthExpired = revoked || res.statusCode === 401;
+      primaryError = revoked
+        ? '该账号的授权已撤销，请通过「添加官方号」重新授权。'
+        : res.statusCode === 403
+          ? '该账号无权查看额度，请检查账号权限。'
+          : '登录凭据无效或已过期，请重新授权。';
+      if (revoked || activeTarget) {
+        return attachOfficialMeta({
+          ...base,
+          status: primaryAuthExpired ? 'auth_expired' : 'error',
+          endpoint: endpointHost,
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          ...(accountFingerprint ? { accountFingerprint } : {}),
+          errorMessage: primaryError,
+        });
+      }
     } else {
       primaryError = formatHttpFailureMessage('Codex', res, [accessToken]);
     }

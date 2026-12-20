@@ -371,6 +371,10 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       },
       nodeId?: string,
     ) => post(withNodeApiPrefix('/api/tasks', nodeId), payload),
+    openFolder: (
+      payload: { folderPath: string; title?: string },
+      nodeId?: string,
+    ) => post(withNodeApiPrefix('/api/tasks/open-folder', nodeId), payload),
     update: (
       taskId: string,
       patchBody: {
@@ -694,7 +698,7 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
             const { id: _id, ...fields } = data;
             return patch(route(account), fields, options);
           }
-          return post(route('accounts'), { ...data, activate: false }, options);
+          return post(route('accounts'), { ...data, activate: data.activate === true }, options);
         }
         case 'remove': return del(route(account + query(version)), undefined, options);
         case 'activate': return post(route(account + '/activate'), { ...version, idempotencyKey: change.idempotencyKey }, options);

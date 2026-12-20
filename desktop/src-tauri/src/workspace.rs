@@ -4,7 +4,10 @@ use std::path::Path;
 
 use chrono::Utc;
 
-use crate::config::{config_dir, desktop_config_path};
+use crate::config::{
+    config_dir, desktop_config_path, resolve_effective_workspace_mode, DesktopConfig,
+    EffectiveWorkspaceMode,
+};
 
 /// Result of idempotent workspace initialization.
 #[derive(Debug, Default)]
@@ -58,6 +61,67 @@ pub fn initialize_workspace(workspace_dir: &Path, port: u16) -> Result<InitSumma
     }
 
     Ok(summary)
+}
+
+/// Idempotently initializes fresh-install `~/.friday/tasks/_friday/` and `~/.friday/agents/`
+/// without requiring a separate fixed workbench directory or creating a root `AGENTS.md` inside `~/.friday`.
+pub fn initialize_friday_data_workspace(data_dir: &Path, port: u16) -> Result<InitSummary, String> {
+    let mut summary = InitSummary::default();
+
+    let friday_dir = data_dir.join("tasks").join("_friday");
+    let agents_dir = data_dir.join("agents");
+
+    fs::create_dir_all(&friday_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", friday_dir.display()))?;
+    fs::create_dir_all(&agents_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", agents_dir.display()))?;
+
+    let display_root = data_dir.to_string_lossy().to_string();
+    let now_iso = Utc::now().to_rfc3339();
+
+    let task_yaml = format!(
+        "id: _friday\n\
+         title: 星期五\n\
+         status: in_progress\n\
+         priority: high\n\
+         repos: []\n\
+         sessions: []\n\
+         createdAt: '{now_iso}'\n\
+         updatedAt: '{now_iso}'\n"
+    );
+
+    if write_if_missing(&friday_dir.join("task.yaml"), &task_yaml)? {
+        summary.created_files.push("tasks/_friday/task.yaml".to_string());
+    }
+
+    let friday_agents = build_friday_agents_template(&display_root, port);
+    if write_if_missing(&friday_dir.join("AGENTS.md"), &friday_agents)? {
+        summary.created_files.push("tasks/_friday/AGENTS.md".to_string());
+    }
+
+    let friday_memory = build_friday_memory_template(&display_root);
+    if write_if_missing(&friday_dir.join("memory.md"), &friday_memory)? {
+        summary.created_files.push("tasks/_friday/memory.md".to_string());
+    }
+
+    Ok(summary)
+}
+
+/// Initializes whichever workspace layout is active for `cfg` (fresh `~/.friday/{tasks,agents}` or
+/// explicit/legacy workbench) without blocking on any first-run modal.
+pub fn ensure_effective_workspace_initialized(
+    cfg: &DesktopConfig,
+) -> Result<(EffectiveWorkspaceMode, InitSummary), String> {
+    let mode = resolve_effective_workspace_mode(cfg);
+    let summary = match &mode {
+        EffectiveWorkspaceMode::DefaultFridayDataDir(data_dir) => {
+            initialize_friday_data_workspace(data_dir, cfg.port)?
+        }
+        EffectiveWorkspaceMode::ExplicitOrLegacy(ws_dir) => {
+            initialize_workspace(ws_dir, cfg.port)?
+        }
+    };
+    Ok((mode, summary))
 }
 
 fn write_if_missing(path: &Path, content: &str) -> Result<bool, String> {
@@ -186,5 +250,40 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn initialize_friday_data_workspace_creates_tasks_and_agents_without_root_agents_md() {
+        let unique = format!(
+            "friday-dataws-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let data_dir = std::env::temp_dir().join(unique).join(".friday");
+
+        let summary = initialize_friday_data_workspace(&data_dir, 3001)
+            .expect("initialize friday data workspace");
+        assert_eq!(summary.created_files.len(), 3);
+        assert!(data_dir.join("tasks").join("_friday").join("AGENTS.md").is_file());
+        assert!(data_dir.join("tasks").join("_friday").join("memory.md").is_file());
+        assert!(data_dir.join("tasks").join("_friday").join("task.yaml").is_file());
+        assert!(data_dir.join("agents").is_dir());
+        assert!(
+            !data_dir.join("AGENTS.md").exists(),
+            "fresh ~/.friday mode must NOT write root AGENTS.md directly in ~/.friday"
+        );
+
+        // Idempotent second run never overwrites customized files.
+        fs::write(data_dir.join("tasks/_friday/memory.md"), "# custom memory")
+            .expect("write custom memory");
+        let second = initialize_friday_data_workspace(&data_dir, 3001)
+            .expect("second initialize friday data workspace");
+        assert!(second.created_files.is_empty());
+        assert_eq!(
+            fs::read_to_string(data_dir.join("tasks/_friday/memory.md")).expect("read memory"),
+            "# custom memory"
+        );
+
+        let _ = fs::remove_dir_all(data_dir.parent().unwrap());
     }
 }

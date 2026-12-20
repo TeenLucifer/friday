@@ -153,11 +153,11 @@ export function createDarwinSecurityRing(runner: SecurityCommandRunner = default
 
 // go-keyring's Secret Service attribute pair differs from the Rust keyring
 // default. These are the CLI's two well-known slots, never a collection scan.
-function linuxAgy(account: string) {
+export function linuxAgy(account: string, env?: NodeJS.ProcessEnv) {
   const run = (action: 'lookup' | 'store' | 'clear', input?: string) => {
     const args = action === 'store' ? [action, '--label=Antigravity CLI'] : [action];
     const result = spawnSync('/usr/bin/secret-tool', [...args, 'service', 'gemini', 'username', account], {
-      encoding: 'utf8', input: input ?? '', timeout: 4000, maxBuffer: 512 * 1024, windowsHide: true,
+      encoding: 'utf8', env, input: input ?? '', timeout: 4000, maxBuffer: 512 * 1024, windowsHide: true,
     });
     if (action === 'lookup' && result.status === 1 && !result.stderr && !result.stdout) return null;
     if (result.status !== 0) throw new Error('STORE_UNAVAILABLE');

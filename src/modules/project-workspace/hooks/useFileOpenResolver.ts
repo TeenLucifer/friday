@@ -59,46 +59,64 @@ const findBestMatch = (files: FlatFile[], ref: string): string | null => {
 
 /**
  * Wraps an `onFileOpen` handler so a possibly bare/partial file reference is
- * resolved against the project's file tree (cached per project) before the file
- * is opened in the in-app editor.
+ * resolved against the active project's (and any mounted folder roots') file tree
+ * (cached per root set) before the file is opened in the in-app editor.
  */
 export function useFileOpenResolver(
   selectedProject: Project | null | undefined,
   onFileOpen: OnFileOpen,
+  extraProjects?: readonly Project[],
 ): OnFileOpen {
-  const projectId = selectedProject?.projectId;
-  const cacheRef = useRef<{ projectId?: string; files: Promise<FlatFile[]> | null }>({
-    projectId: undefined,
+  const projectIds = [
+    selectedProject?.projectId,
+    ...(extraProjects ?? []).map((proj) => proj?.projectId),
+  ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+  const uniqueProjectIds = Array.from(new Set(projectIds));
+  const cacheKey = uniqueProjectIds.join('|');
+
+  const cacheRef = useRef<{ cacheKey: string; files: Promise<FlatFile[]> | null }>({
+    cacheKey: '',
     files: null,
   });
 
   const loadFiles = useCallback((): Promise<FlatFile[]> => {
-    if (!projectId) {
+    if (!cacheKey) {
       return Promise.resolve([]);
     }
-    if (cacheRef.current.projectId === projectId && cacheRef.current.files) {
+    if (cacheRef.current.cacheKey === cacheKey && cacheRef.current.files) {
       return cacheRef.current.files;
     }
 
+    const idsToFetch = cacheKey.split('|').filter(Boolean);
     const filesPromise = (async () => {
-      try {
-        const response = await api.getFiles(projectId);
-        if (!response.ok) {
-          return [];
-        }
-        const data = await response.json();
-        const tree: FileNode[] = Array.isArray(data) ? data : [];
-        const flat: FlatFile[] = [];
-        flatten(tree, flat);
-        return flat;
-      } catch {
-        return [];
-      }
+      const flat: FlatFile[] = [];
+      const seenPaths = new Set<string>();
+      await Promise.all(
+        idsToFetch.map(async (projectId) => {
+          try {
+            const response = await api.getFiles(projectId);
+            if (!response.ok) return;
+            const data = await response.json();
+            const tree: FileNode[] = Array.isArray(data) ? data : [];
+            const branch: FlatFile[] = [];
+            flatten(tree, branch);
+            for (const entry of branch) {
+              const key = normalize(entry.path).toLowerCase();
+              if (seenPaths.has(key)) continue;
+              seenPaths.add(key);
+              flat.push(entry);
+            }
+          } catch {
+            // One unreadable mounted root must not block resolving against the other roots.
+          }
+        }),
+      );
+      return flat;
     })();
 
-    cacheRef.current = { projectId, files: filesPromise };
+    cacheRef.current = { cacheKey, files: filesPromise };
     return filesPromise;
-  }, [projectId]);
+  }, [cacheKey]);
 
   return useCallback(
     (filePath: string, diffInfo?: any, line?: number | null) => {

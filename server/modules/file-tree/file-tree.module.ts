@@ -10,13 +10,43 @@ import { projectsDb } from '@/modules/database/index.js';
 import { createFileTreeRouter } from '@/modules/file-tree/file-tree.routes.js';
 import { createFileTreeService } from '@/modules/file-tree/file-tree.service.js';
 import { createFileTreeWatchSubscription } from '@/modules/file-tree/file-tree-watch.service.js';
+import {
+  isSensitiveFridayOrSystemPath,
+  listAllowedWorkspaceDocRoots,
+  resolveWorkbenchLayout,
+  type WorkbenchLayout,
+} from '@/shared/cli-paths.js';
 import type {
   FileTreeFileSystem,
   FileTreeLogger,
   FileTreeProjectGateway,
   FileTreeWorkspaceGateway,
 } from '@/shared/types.js';
-import { WORKSPACES_ROOT, resolveReadOnlyRootPath, validateWorkspacePath } from '@/shared/utils.js';
+import { resolveReadOnlyRootPath, validateWorkspacePath } from '@/shared/utils.js';
+
+type FileTreeRuntimeConfig = {
+  getWorkbenchLayout?: () => WorkbenchLayout;
+  listDynamicAllowedRoots?: () => readonly string[];
+};
+
+let fileTreeRuntimeConfig: FileTreeRuntimeConfig = {};
+
+/**
+ * Registers runtime workbench layout & dynamic mounted project folder roots from `server/index.ts`
+ * so File Tree read/reveal/browse checks stay synchronized with active task folder mounts without
+ * restarting the server.
+ */
+export function configureFileTreeRuntime(config: FileTreeRuntimeConfig): void {
+  fileTreeRuntimeConfig = config;
+}
+
+function getActiveWorkbenchLayout(): WorkbenchLayout {
+  return fileTreeRuntimeConfig.getWorkbenchLayout?.() ?? resolveWorkbenchLayout();
+}
+
+function getDynamicAllowedRoots(): readonly string[] {
+  return fileTreeRuntimeConfig.listDynamicAllowedRoots?.() ?? [];
+}
 
 const MAXIMUM_UPLOAD_SIZE_MEGABYTES = 200;
 const MAXIMUM_UPLOAD_SIZE_BYTES = MAXIMUM_UPLOAD_SIZE_MEGABYTES * 1024 * 1024;
@@ -73,7 +103,10 @@ const fileTreeProjects: FileTreeProjectGateway = {
  * the path policy explicit for every service instance.
  */
 const fileTreeWorkspace: FileTreeWorkspaceGateway = {
-  rootPath: WORKSPACES_ROOT,
+  get rootPath() {
+    const layout = getActiveWorkbenchLayout();
+    return layout.isLegacyWorkbench ? layout.workbenchRoot : os.homedir();
+  },
   validatePath: (candidatePath) => validateWorkspacePath(candidatePath),
   resolveReadOnlyRootPath: (candidatePath) => resolveReadOnlyRootPath(candidatePath),
 };
@@ -86,7 +119,21 @@ const fileTreeServices = createFileTreeService({
   fileSystem: fileTreeFileSystem,
   projects: fileTreeProjects,
   workspace: fileTreeWorkspace,
-  listProjectRoots: () => projectsDb.getProjectPaths().map((row) => row.project_path),
+  getWorkbenchLayout: getActiveWorkbenchLayout,
+  listDynamicAllowedRoots: getDynamicAllowedRoots,
+  listProjectRoots: () => {
+    const layout = getActiveWorkbenchLayout();
+    const docRoots = listAllowedWorkspaceDocRoots(layout);
+    const dynamicRoots = Array.from(getDynamicAllowedRoots());
+    if (!layout.isLegacyWorkbench) {
+      return [...docRoots, ...dynamicRoots];
+    }
+    return [
+      ...docRoots,
+      ...dynamicRoots,
+      ...projectsDb.getProjectPaths().map((row) => row.project_path),
+    ];
+  },
   resolveMimeType: (filePath) => mime.lookup(filePath) || 'application/octet-stream',
   fileSystemConcurrency: readFileSystemConcurrency(),
   logger: fileTreeLogger,
@@ -135,7 +182,15 @@ export const subscribeFileTreeChanges = (onChange: (paths: string[]) => void) =>
       return { valid: false, error: 'Path must be absolute' };
     }
     try {
-      const resolvedPath = await fsPromises.realpath(path.resolve(expanded));
+      const lexicalPath = path.resolve(expanded);
+      const resolvedPath = await fsPromises.realpath(lexicalPath);
+      const layout = getActiveWorkbenchLayout();
+      if (
+        isSensitiveFridayOrSystemPath(lexicalPath, { fridayDataDir: layout.fridayDataDir, allowFridayDocs: true, allowAssets: true })
+        || isSensitiveFridayOrSystemPath(resolvedPath, { fridayDataDir: layout.fridayDataDir, allowFridayDocs: true, allowAssets: true })
+      ) {
+        return { valid: false, error: 'Access to sensitive path is forbidden' };
+      }
       return { valid: true, resolvedPath };
     } catch {
       return { valid: false, error: 'Path not accessible' };

@@ -1100,6 +1100,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                 isActive={visible && isActive}
                 autoFocusOnActivate
                 showHeader={false}
+                readFallbackSelection={() => editor.readSelection(pane.nodeId, pane.id)}
                 onComplete={() => editor.exit(pane.nodeId, pane.id)}
               />
             </Suspense>

@@ -27,6 +27,7 @@ type UseShellRuntimeOptions = {
   isRestarting: boolean;
   isActive?: boolean;
   onOpenFile?: (target: TerminalFileLinkTarget) => void;
+  readFallbackSelection?: () => Promise<string | null>;
   onProcessComplete?: ((exitCode: number) => void) | null;
   onOutputRef?: MutableRefObject<(() => void) | null>;
 };
@@ -69,6 +70,7 @@ export function useShellRuntime({
   isRestarting,
   isActive = true,
   onOpenFile,
+  readFallbackSelection,
   onProcessComplete,
   onOutputRef,
 }: UseShellRuntimeOptions): UseShellRuntimeResult {
@@ -149,6 +151,7 @@ export function useShellRuntime({
     isRestarting,
     isActive,
     onOpenFile,
+    readFallbackSelection,
     closeSocket,
   });
 

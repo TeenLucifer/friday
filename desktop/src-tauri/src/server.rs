@@ -12,8 +12,10 @@ use serde::Deserialize;
 
 use crate::config::{
     append_app_log, check_unmigrated_legacy_data_dir, config_dir, database_path,
-    dispatch_token_path, logs_dir, server_log_path, DesktopConfig,
+    dispatch_token_path, logs_dir, resolve_effective_workspace_mode, server_log_path,
+    DesktopConfig, EffectiveWorkspaceMode,
 };
+use crate::workspace::{initialize_friday_data_workspace, initialize_workspace};
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -342,16 +344,25 @@ impl ServerManager {
             return Ok(ServiceRunState::RunningExternal);
         }
 
-        let workspace_dir = cfg
-            .workspace_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "尚未设置工作目录".to_string())?;
-
         if let Err(msg) = check_unmigrated_legacy_data_dir() {
             self.last_error = Some(msg.clone());
             return Err(msg);
+        }
+
+        let workspace_mode = resolve_effective_workspace_mode(cfg);
+        match &workspace_mode {
+            EffectiveWorkspaceMode::DefaultFridayDataDir(data_dir) => {
+                if let Err(msg) = initialize_friday_data_workspace(data_dir, cfg.port) {
+                    self.last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            }
+            EffectiveWorkspaceMode::ExplicitOrLegacy(ws_dir) => {
+                if let Err(msg) = initialize_workspace(ws_dir, cfg.port) {
+                    self.last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            }
         }
 
         let (node_bin, app_root, entry_script) = self.resolve_runtime(cfg)?;
@@ -372,12 +383,20 @@ impl ServerManager {
             "\n==================== [FRIDAY {ts}] Starting server (port={}, devMode={}) ====================",
             cfg.port, cfg.dev_mode
         );
+        let workspace_log_label = match &workspace_mode {
+            EffectiveWorkspaceMode::DefaultFridayDataDir(dir) => {
+                format!("default-friday:{}", dir.display())
+            }
+            EffectiveWorkspaceMode::ExplicitOrLegacy(dir) => {
+                format!("legacy-or-explicit:{}", dir.display())
+            }
+        };
         let _ = writeln!(
             log_file,
             "node={} entry={} workspace={}",
             node_bin.display(),
             entry_script.display(),
-            workspace_dir
+            workspace_log_label
         );
         let log_err = log_file
             .try_clone()
@@ -388,20 +407,18 @@ impl ServerManager {
             let _ = fs::create_dir_all(parent);
         }
 
-        let active_data_dir = config_dir().to_string_lossy().to_string();
+        let active_data_dir = config_dir();
         let mut cmd = Command::new(&node_bin);
         cmd.arg(&entry_script)
             .current_dir(&app_root)
-            .env("WORKSPACES_ROOT", workspace_dir)
-            .env("WORKBENCH_ROOT", workspace_dir)
             .env("SERVER_PORT", cfg.port.to_string())
             .env("HOST", &cfg.host)
             .env("DATABASE_PATH", db_path.to_string_lossy().to_string())
-            .env("FRIDAY_DATA_DIR", &active_data_dir)
             .env("PATH", build_augmented_path(node_bin.parent()))
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        apply_workspace_env(&mut cmd, &workspace_mode, &active_data_dir);
 
         if !cfg.dev_mode {
             cmd.env("NODE_ENV", "production");
@@ -702,6 +719,20 @@ pub fn probe_active_sessions(cfg: &DesktopConfig) -> usize {
     probe_active_sessions_at(cfg.port, &token)
 }
 
+fn apply_workspace_env(cmd: &mut Command, mode: &EffectiveWorkspaceMode, data_dir: &Path) {
+    cmd.env("FRIDAY_DATA_DIR", data_dir);
+    match mode {
+        EffectiveWorkspaceMode::ExplicitOrLegacy(ws_dir) => {
+            cmd.env("WORKSPACES_ROOT", ws_dir);
+            cmd.env("WORKBENCH_ROOT", ws_dir);
+        }
+        EffectiveWorkspaceMode::DefaultFridayDataDir(_) => {
+            cmd.env_remove("WORKSPACES_ROOT");
+            cmd.env_remove("WORKBENCH_ROOT");
+        }
+    }
+}
+
 fn rotate_log_if_needed(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() >= MAX_LOG_BYTES {
@@ -882,5 +913,57 @@ mod tests {
 
         assert_eq!(probe_active_sessions_at(port, "bad-token"), 0);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn apply_workspace_env_uses_default_friday_without_workbench_vars_and_sets_vars_for_legacy() {
+        let data_dir = PathBuf::from("/tmp/friday-env-test/.friday");
+        let legacy_dir = PathBuf::from("/tmp/friday-env-test/workbench");
+
+        let mut fresh_cmd = Command::new("node");
+        apply_workspace_env(
+            &mut fresh_cmd,
+            &EffectiveWorkspaceMode::DefaultFridayDataDir(data_dir.clone()),
+            &data_dir,
+        );
+        let fresh_envs: Vec<(String, Option<String>)> = fresh_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert!(fresh_envs.contains(&(
+            "FRIDAY_DATA_DIR".to_string(),
+            Some(data_dir.to_string_lossy().to_string())
+        )));
+        assert!(fresh_envs.contains(&("WORKBENCH_ROOT".to_string(), None)));
+        assert!(fresh_envs.contains(&("WORKSPACES_ROOT".to_string(), None)));
+
+        let mut legacy_cmd = Command::new("node");
+        apply_workspace_env(
+            &mut legacy_cmd,
+            &EffectiveWorkspaceMode::ExplicitOrLegacy(legacy_dir.clone()),
+            &data_dir,
+        );
+        let legacy_envs: Vec<(String, Option<String>)> = legacy_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert!(legacy_envs.contains(&(
+            "WORKBENCH_ROOT".to_string(),
+            Some(legacy_dir.to_string_lossy().to_string())
+        )));
+        assert!(legacy_envs.contains(&(
+            "WORKSPACES_ROOT".to_string(),
+            Some(legacy_dir.to_string_lossy().to_string())
+        )));
     }
 }

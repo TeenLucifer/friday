@@ -612,7 +612,7 @@ function ensureClaudeThemeSettingsFile(theme: string): string | null {
   try {
     const filePath = path.join(resolveFridayDataDir(), `claude-shell-theme-${theme}.json`);
     if (readRegularConfigFile(filePath) !== contents) {
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
       tempPath = `${filePath}.${process.pid}.tmp`;
       fs.writeFileSync(tempPath, contents);
       fs.renameSync(tempPath, filePath);

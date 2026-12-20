@@ -44,6 +44,7 @@ export {
   writeFileAtomically,
   writeFileAtomicallySync,
   type WriteFileAtomicallyOptions,
+  type WriteFileAtomicallySyncOptions,
 } from './fs-utils.js';
 export {
   DEFAULT_HTTP_MAX_BYTES,

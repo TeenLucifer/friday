@@ -12,6 +12,7 @@ import {
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
+  FolderOpen,
   Trash2,
 } from 'lucide-react';
 
@@ -22,6 +23,11 @@ import {
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { isNodeOnline, NodePillSwitcher, useNodes } from '@/modules/nodes';
+import {
+  FirstRunGuideCard,
+  readFirstRunGuideDismissed,
+} from '@/modules/tasks/components/FirstRunGuideCard';
+import { FolderPickerModal } from '@/modules/tasks/components/FolderPickerModal';
 import { requestRevealWorkspaceDirectory } from '@/shared/filesWorkspaceNav';
 import { useTasks, type TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import {
@@ -45,7 +51,7 @@ import {
   type ProjectBoardStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { subscribeAgentsSnapshot } from '@/shared/api';
+import { api, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
@@ -557,6 +563,7 @@ export default function KanbanBoard({
     getNodeSnapshot,
     availableRepos,
     workbenchRoot,
+    isLegacyWorkbench = true,
     setSelectedTaskId,
     setFocusedTask,
     openRepoByName,
@@ -568,6 +575,7 @@ export default function KanbanBoard({
     refreshTasks,
     loadArchivedTasks,
     createTask,
+    openFolder,
     updateTask,
     updateTaskStatus,
     deleteTask,
@@ -634,6 +642,9 @@ export default function KanbanBoard({
     nodeId?: string;
   } | null>(null);
   const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState<boolean>(() => readFirstRunGuideDismissed());
+  const [openFolderNotice, setOpenFolderNotice] = useState<string | null>(null);
   const [optimisticStatuses, setOptimisticStatuses] = useState<Record<string, BoardTaskStatus>>({});
   const [availableAgents, setAvailableAgents] = useState<TaskAgentRecord[]>([]);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<ProjectPendingConfirmAction | null>(null);
@@ -1203,24 +1214,119 @@ export default function KanbanBoard({
 
   const hasFilterActive = effectiveQuery.trim().length > 0 || (!embedded && memberFilter !== 'all');
 
-  const createProjectButton = (
-    <button
-      type="button"
-      disabled={isCreateTargetOffline}
-      title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : undefined}
-      onClick={() => {
-        setDrawerTarget(null);
-        setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
-      }}
-      className="friday-gba-btn-primary inline-flex h-10 items-center justify-center gap-1.5 px-4 text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
-    >
-      <PixelPlusIcon className="h-3.5 w-3.5" />
-      <span>新建项目</span>
-    </button>
+  const createModalNodeLabel = useMemo(() => {
+    const matched = orderedPairedNodes.find((n) => n.id === createModalNodeId);
+    if (matched) return matched.displayName?.trim() || matched.name?.trim() || matched.id;
+    return createModalNodeId;
+  }, [createModalNodeId, orderedPairedNodes]);
+
+  const handleOpenFolderConfirm = useCallback(
+    async ({ folderPath, title }: { folderPath: string; title?: string }) => {
+      const payload = { folderPath, ...(title ? { title } : {}) };
+      const result = typeof openFolder === 'function'
+        ? await openFolder(payload, createModalNodeId)
+        : await readApiJson<{ ok: boolean; created: boolean; task: WorkbenchTask }>(
+            await api.tasks.openFolder(payload, createModalNodeId),
+          );
+      if (result?.task?.id) {
+        const taskNode = normalizePeerId(result.task.nodeId ?? createModalNodeId, selfPeerId);
+        if (typeof setFocusedTask === 'function') {
+          setFocusedTask(result.task.id, taskNode);
+        } else {
+          setSelectedTaskId(result.task.id);
+        }
+        setDrawerTarget({ taskId: result.task.id, nodeId: taskNode });
+        if (result.created === false) {
+          setOpenFolderNotice(`该文件夹已有对应项目「${result.task.title}」，已为你打开`);
+        } else {
+          setOpenFolderNotice(null);
+        }
+      }
+    },
+    [createModalNodeId, openFolder, selfPeerId, setFocusedTask, setSelectedTaskId],
+  );
+
+  const showFirstRunGuide =
+    !guideDismissed
+    && !isLoading
+    && !hasFilterActive
+    && activeProjects.length === 0
+    && (isLegacyWorkbench === false || archivedBoardTasks.length === 0);
+
+  const projectActionButtons = (
+    <div className="inline-flex items-center gap-2">
+      <button
+        type="button"
+        data-testid="kanban-open-folder-btn"
+        disabled={isCreateTargetOffline}
+        title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : '打开任意本地文件夹作为项目开工'}
+        onClick={() => {
+          setDrawerTarget(null);
+          setOpenFolderNotice(null);
+          setFolderPickerOpen(true);
+        }}
+        className="friday-gba-btn-primary inline-flex h-10 items-center justify-center gap-1.5 px-4 text-[14px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+      >
+        <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span>打开文件夹</span>
+      </button>
+      <button
+        type="button"
+        data-testid="kanban-create-empty-project-btn"
+        disabled={isCreateTargetOffline}
+        title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : '不绑定文件夹，新建空白项目'}
+        onClick={() => {
+          setDrawerTarget(null);
+          setOpenFolderNotice(null);
+          setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
+        }}
+        className="friday-gba-btn-secondary inline-flex h-10 items-center justify-center gap-1.5 px-3.5 text-[13.5px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+      >
+        <PixelPlusIcon className="h-3.5 w-3.5" />
+        <span>创建空项目</span>
+      </button>
+    </div>
   );
 
   const gridAndArchivedContent = (
     <div className="mx-auto w-full max-w-[1240px] pt-4">
+      {showFirstRunGuide && (
+        <FirstRunGuideCard
+          nodeId={createModalNodeId}
+          selfPeerId={selfPeerId}
+          disabled={isCreateTargetOffline}
+          onOpenFolder={() => {
+            setDrawerTarget(null);
+            setOpenFolderNotice(null);
+            setFolderPickerOpen(true);
+          }}
+          onCreateEmptyProject={() => {
+            setDrawerTarget(null);
+            setOpenFolderNotice(null);
+            setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
+          }}
+          onOpenGroupChat={groupChat ? () => groupChat.openGroupChat?.() : undefined}
+          onDismiss={() => setGuideDismissed(true)}
+        />
+      )}
+
+      {openFolderNotice && (
+        <div
+          role="status"
+          data-testid="kanban-open-folder-notice"
+          className="mb-3 flex items-center justify-between gap-2 rounded-sm bg-[color-mix(in_srgb,var(--gba-blue)_12%,transparent)] px-3.5 py-2 text-xs text-foreground"
+        >
+          <span>{openFolderNotice}</span>
+          <button
+            type="button"
+            onClick={() => setOpenFolderNotice(null)}
+            className="shrink-0 text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {/* Section Header: 未归档项目 N (UX-14) */}
       <div
         data-testid="kanban-embedded-header"
@@ -1234,14 +1340,29 @@ export default function KanbanBoard({
             <span data-testid="kanban-embedded-count">{filteredCards.length}</span>
           </span>
         </div>
-        {embedded && !hideEmbeddedHeader && !toolbarPortalTarget && createProjectButton}
+        {embedded && !hideEmbeddedHeader && !toolbarPortalTarget && projectActionButtons}
       </div>
 
       {isLoading && extendedTasks.length === 0 ? (
         <div className="grid min-h-[120px] place-items-center text-xs text-muted-foreground">加载中…</div>
       ) : filteredCards.length === 0 ? (
-        <div className="friday-gba-card flex min-h-[112px] flex-col items-center justify-center gap-2 px-4 py-7 text-center text-sm text-muted-foreground/75">
+        <div className="friday-gba-card flex min-h-[112px] flex-col items-center justify-center gap-2.5 px-4 py-7 text-center text-sm text-muted-foreground/75">
           <span>{hasFilterActive ? '没有符合筛选条件的项目' : '暂无活跃项目'}</span>
+          {!hasFilterActive && !showFirstRunGuide && !isCreateTargetOffline && (
+            <button
+              type="button"
+              data-testid="kanban-empty-open-folder-btn"
+              onClick={() => {
+                setDrawerTarget(null);
+                setOpenFolderNotice(null);
+                setFolderPickerOpen(true);
+              }}
+              className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 px-3.5 text-xs font-medium"
+            >
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>打开文件夹</span>
+            </button>
+          )}
         </div>
       ) : (
         <div
@@ -1466,7 +1587,7 @@ export default function KanbanBoard({
     >
       {embedded ? (
         !hideEmbeddedHeader && toolbarPortalTarget && isActiveWorkbenchTab
-          ? createPortal(createProjectButton, toolbarPortalTarget)
+          ? createPortal(projectActionButtons, toolbarPortalTarget)
           : null
       ) : (
         <div className="flex min-h-[66px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-[26px] py-2">
@@ -1509,7 +1630,7 @@ export default function KanbanBoard({
               />
             </div>
 
-            {createProjectButton}
+            {projectActionButtons}
           </div>
         </div>
       )}
@@ -1660,6 +1781,17 @@ export default function KanbanBoard({
           />
         );
       })()}
+
+      {folderPickerOpen && (
+        <FolderPickerModal
+          mode="open-project"
+          nodeId={createModalNodeId}
+          nodeLabel={orderedPairedNodes.length > 1 ? createModalNodeLabel : undefined}
+          selfPeerId={selfPeerId}
+          onClose={() => setFolderPickerOpen(false)}
+          onConfirm={handleOpenFolderConfirm}
+        />
+      )}
 
       {/* Create / Edit Project Modal */}
       {modalState && (

@@ -1,5 +1,6 @@
 import {
   sanitizeLaunchEnvPatch,
+  type ProviderQuotaSnapshot,
   type QuotaAccountPoolState,
   type QuotaAccountProtocol,
   type QuotaAccountSummary,
@@ -102,6 +103,10 @@ export type QuotaAccountVaultPort = {
    * Resolves an in-memory collector target for any saved vault account (active or standby)
    * without touching live CLI files or keychain.
    */
+  withIsolatedAgyUsage?(
+    input: { accountId: string; expectedRevision: number },
+    collect: (isolatedEnv: NodeJS.ProcessEnv) => Promise<ProviderQuotaSnapshot>,
+  ): Promise<ProviderQuotaSnapshot>;
   resolveAccountCollectorTarget?(input: {
     provider: QuotaPoolProviderId;
     accountId: string;
@@ -189,7 +194,7 @@ export type QuotaAccountVaultPort = {
     provider: QuotaPoolProviderId;
     accountId: string;
     expectedRevision?: number;
-  }): Promise<{ deletedAccountId: string; revision: number }>;
+  }): Promise<{ deletedAccountId: string; revision: number; wasActive?: boolean }>;
 
   /** Switches active account atomically with backup/rollback, idempotency, and revision mutex. */
   activateAccount(input: {
@@ -221,12 +226,16 @@ export type QuotaAccountVaultPort = {
   importOfficialProfile?(input: {
     provider: QuotaPoolProviderId;
     sourceEnv: NodeJS.ProcessEnv;
+    addOnly?: boolean;
+    /** Auto-activate only when the CLI currently has no active/unmanaged account. Saved standby entries do not count. */
+    activateIfUnconfigured?: boolean;
     expectedRevision?: number;
   }): Promise<{
     account: QuotaAccountSummary;
     previousAccountId: string | null;
     previousAccountLabel: string | null;
     revision: number;
+    renewedInPlace?: boolean;
   }>;
 
   /** Read-only pre-flight check verifying whether an existing session can resume under the current active account. */

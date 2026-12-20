@@ -1,5 +1,14 @@
 export { TasksProvider, useTasks } from '@/modules/tasks/context/TasksContext';
 export type { NodeTaskSnapshot, RepoGitSummary, TaskDirectoryTarget, TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
+export {
+  FRIDAY_OPEN_FOLDER_PICKER_EVENT,
+  type MountedFolderSummary,
+  type OpenFolderPickerEventDetail,
+  type OpenFolderResult,
+  type TaskFolderRecord,
+  type WorkbenchTaskWithFolders,
+  type WorkbenchTasksLayoutPayload,
+} from '@/modules/tasks/types';
 export { default as KanbanBoard } from '@/modules/tasks/KanbanBoard';
 export type { KanbanBoardProps } from '@/modules/tasks/KanbanBoard';
 export {

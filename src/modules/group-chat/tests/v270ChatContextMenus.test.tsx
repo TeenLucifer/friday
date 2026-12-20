@@ -930,22 +930,10 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     );
     fireEvent.keyDown(document, { key: 'Escape' });
 
-    // 4. Archived project group: 项目详情, 取消归档 (React confirm modal, zero window.confirm), 不显示.
-    fireEvent.click(screen.getByTestId('chat-archived-toggle'));
-    fireEvent.contextMenu(screen.getByTestId('chat-channel-item-project:proj-archived'), { clientX: 50, clientY: 260 });
-    const archivedMenu = screen.getByTestId('chat-channel-context-menu');
-    assert.deepEqual(
-      within(archivedMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
-      ['项目详情', '取消归档', '不显示'],
-    );
-    fireEvent.click(within(archivedMenu).getByText('取消归档'));
-    await screen.findByTestId('chat-context-confirm-modal');
-    assert.equal(testMocks.updateTask.mock.calls.length, 0);
-    fireEvent.click(screen.getByTestId('chat-context-confirm-modal-confirm'));
-    await waitFor(() => {
-      assert.equal(testMocks.updateTask.mock.calls.length, 1);
-      assert.deepEqual(testMocks.updateTask.mock.calls[0], ['proj-archived', { status: 'in_progress' }, 'local']);
-    });
+    // 4. v3.5.21: Archived project groups are omitted from the left channel sidebar (no 「已归档」 section).
+    assert.equal(screen.queryByTestId('chat-archived-section'), null);
+    assert.equal(screen.queryByTestId('chat-archived-toggle'), null);
+    assert.equal(screen.queryByTestId('chat-channel-item-project:proj-archived'), null);
     assert.equal(confirmSpy.mock.calls.length, 0);
 
     // 5. Offline remote node project group still offers 项目详情 & 不显示 without delete or remote directory actions.

@@ -10,7 +10,11 @@ import type {
 import QuotaBoardPanel from '@/modules/sidebar/QuotaBoardPanel';
 import { resolveQuotaErrorMessage } from '@/modules/sidebar/hooks/useQuotaChange';
 import { resetQuotaStoreForTests } from '@/modules/sidebar/hooks/useQuotaSnapshot';
-import { isSafeOfficialAuthUrl, OFFICIAL_LOGIN_POLL_INTERVAL_MS } from '@/modules/sidebar/utils/quotaOfficialLogin';
+import {
+  isSafeOfficialAuthUrl,
+  OFFICIAL_LOGIN_POLL_INTERVAL_MS,
+  type QuotaAccountPoolCapabilities,
+} from '@/modules/sidebar/utils/quotaOfficialLogin';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 const local = 'desk-A';
@@ -202,14 +206,16 @@ test.each(['codex', 'agy', 'claude'] as const)('%s one-click official login open
 
   try {
     render(<QuotaBoardPanel />);
-    fireEvent.click(await screen.findByTestId('quota-inactive-channels-toggle'));
+    await screen.findByTestId('quota-board-grid');
+    expect(screen.queryByTestId('quota-inactive-channels-toggle')).toBeNull();
+    expect(screen.getByTestId(`quota-add-${provider}-desk-A`).closest('details')).toBeNull();
     click('添加');
     expect(screen.queryByText('收录当前登录')).toBeNull();
     expect(screen.queryByText('暂无法收录')).toBeNull();
     menu('添加官方号');
 
     // Synchronously pre-opened popup in user gesture with opener cleared, and immediately called login/start.
-    expect(openSpy).toHaveBeenCalledWith('', '_blank');
+    expect(openSpy).toHaveBeenCalledWith('/friday-authorizing.html', '_blank');
     expect(popup.opener).toBeNull();
 
     await screen.findByTestId('quota-login-pending');
@@ -409,7 +415,7 @@ test('closing dialog while loginStart is still in-flight cancels the late pendin
     click('添加');
     menu('添加官方号');
     await screen.findByTestId('quota-login-starting');
-    click('取消登录');
+    click('取消');
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(popup.close).toHaveBeenCalledOnce();
 
@@ -427,6 +433,9 @@ test('failed login surfaces sanitized server error, offers retry, and blocks uns
   expect(isSafeOfficialAuthUrl('https://accounts.google.com/o/oauth2/v2/auth')).toBe(true);
   expect(isSafeOfficialAuthUrl('https://auth.openai.com/oauth/authorize')).toBe(true);
   expect(isSafeOfficialAuthUrl('https://claude.ai/oauth/authorize')).toBe(true);
+  expect(isSafeOfficialAuthUrl('https://claude.com/cai/oauth/authorize?client_id=test&state=s1')).toBe(true);
+  expect(isSafeOfficialAuthUrl('https://claude.com:8443/cai/oauth/authorize?state=s1')).toBe(false);
+  expect(isSafeOfficialAuthUrl('https://claude.com/other')).toBe(false);
   expect(isSafeOfficialAuthUrl('javascript:alert(1)')).toBe(false);
   expect(isSafeOfficialAuthUrl('https://evil.example.com/oauth')).toBe(false);
   expect(isSafeOfficialAuthUrl('https://user:pass@accounts.google.com/o/oauth2/auth')).toBe(false);
@@ -467,7 +476,7 @@ test('failed login surfaces sanitized server error, offers retry, and blocks uns
     await screen.findByTestId('quota-login-pending');
     // Unsafe authUrl MUST NOT render as clickable link.
     expect(screen.queryByTestId('quota-login-open-link')).toBeNull();
-    click('取消登录');
+    click('取消');
   } finally {
     openSpy.mockRestore();
   }
@@ -478,6 +487,8 @@ test.each([true, false])('currentUnmanaged (canCapture=%s) never renders capture
   const pool = items[0].accountPool!;
   pool.activeAccountId = null;
   pool.currentUnmanaged = { suggestedLabel: '本机当前号', kind: 'official', identityKey: 'live-1', canCapture };
+  // One idle live session keeps official login unblocked while exercising the switch confirmation modal.
+  pool.sessions.liveTotal = 1;
   const pendingFlow = makeLoginFlow({ provider: 'codex', nodeId: local });
   mutate = (_body, url, method) => {
     if (method === 'POST' && url.endsWith('/api/quota/login/start')) return json(pendingFlow, 201);
@@ -500,9 +511,9 @@ test.each([true, false])('currentUnmanaged (canCapture=%s) never renders capture
     menu('添加官方号');
     await screen.findByTestId('quota-login-pending');
     expect(screen.getByRole('dialog').textContent).not.toContain('收录');
-    click('取消登录');
+    click('取消');
 
-    // Switch dialog no longer mentions "先收录".
+    // Switch dialog (when a live session exists) no longer mentions "先收录".
     const row = screen.getByText('B').closest('li')!;
     fireEvent.click(within(row).getByRole('button', { name: '切换' }));
     const switchDialog = screen.getByRole('dialog', { name: '切换账号' });
@@ -628,10 +639,11 @@ test('PATCH omits a blank secret, DELETE is versioned, an error cannot reflect A
   expect('apiKey' in JSON.parse(String(edit.init.body))).toBe(false);
   click('取消');
   click('B 更多操作');
-  menu('移除副本');
+  menu('移除账号');
+  expect(screen.getByText('当前账号和历史会话不受影响。')).toBeTruthy();
   expect(writes()).toHaveLength(1);
   mutate = () => json({ error: { code: 'QUOTA_REVISION_CONFLICT' } }, 409);
-  click('移除副本');
+  click('确认移除');
   await screen.findByText(/账号已发生变化/);
   expect(writes()[1].url).toBe('/api/quota/accounts/B?provider=codex&expectedRevision=7');
   expect(writes()[1].init.method).toBe('DELETE');
@@ -700,14 +712,12 @@ test.each(['codex', 'agy', 'claude'] as const)('%s switches both ways without au
   let revision = 7;
   for (const id of ['B', 'DeepSeek', 'A', 'DeepSeek', 'B', 'A']) {
     const row = screen.getByText(id).closest('li')!;
-    fireEvent.click(within(row).getByRole('button', { name: '切换' }));
     mutate = () => {
       items = [snapshot(provider, local, id, ++revision)];
       return json({ ok: true, provider, nodeId: local, revision, activeAccountId: id, snapshot: items[0] });
     };
-    click('确认切换');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(screen.getByText(id).closest('li')).toBeNull();
+    fireEvent.click(within(row).getByRole('button', { name: '切换' }));
+    await waitFor(() => expect(screen.getByText(id).closest('li')).toBeNull());
     const call = writes().at(-1)!;
     expect(call.url).toBe('/api/quota/accounts/' + id + '/activate');
     expect(JSON.parse(String(call.init.body)).expectedRevision).toBe(revision - 1);
@@ -776,12 +786,11 @@ test('older post-activation response cannot revert the visible account, malforme
   await ready();
   const choose = () => {
     fireEvent.click(within(screen.getByText('B').closest('li')!).getByRole('button', { name: '切换' }));
-    click('确认切换');
   };
   mutate = () => json({});
   choose();
   await screen.findByText(/未能确认/);
-  click('取消');
+  expect(screen.getByText('B').closest('li')).toBeTruthy();
   mutate = () => json({ ok: true, provider: 'codex', nodeId: local, activeAccountId: 'B', revision: 8,
     snapshot: snapshot('codex', local, 'B', 8) });
   choose();
@@ -789,17 +798,26 @@ test('older post-activation response cannot revert the visible account, malforme
   expect(screen.getByText('B').closest('li')).toBeNull();
 });
 
-test('a missing node or non-pool engine cannot obtain an add form, installed inactive Codex can', async () => {
+test('an installed Codex with no accounts exposes first login without expanding uninstalled CLIs', async () => {
+  const empty = snapshot('codex');
   items = [
     { ...snapshot('agy'), installed: false, enabled: false },
     { ...snapshot('claude'), supportsAccountPool: false },
-    { ...snapshot('codex'), enabled: false, status: 'unconfigured' },
+    {
+      ...empty, enabled: false, status: 'unconfigured',
+      accountPool: { ...empty.accountPool!, accounts: [], activeAccountId: null, activeIdentityKey: null, activeKind: null },
+    },
   ];
   await ready();
   expect(screen.queryByTestId('quota-add-agy-desk-A')).toBeNull();
   expect(screen.queryByTestId('quota-add-claude-desk-A')).toBeNull();
-  fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
+  const grid = within(screen.getByTestId('quota-board-grid'));
+  expect(grid.getByTestId('quota-add-codex-desk-A')).toBeTruthy();
+  expect(grid.getByText('尚未添加账号')).toBeTruthy();
+  expect(screen.getByTestId('quota-inactive-channels').hasAttribute('open')).toBe(false);
+  expect(screen.getByTestId('quota-inactive-channels-list').childElementCount).toBe(1);
   click('添加');
+  expect(screen.getByText('添加官方号')).toBeTruthy();
   menu('添加 API');
   expect(screen.getByRole('dialog').textContent).toContain('codex');
   click('取消');
@@ -813,14 +831,12 @@ test('account activation refreshes only the changed provider instead of forcing 
 
   const codexCard = screen.getByTestId('quota-provider-section-codex-desk-A');
   const row = within(codexCard).getByText('B').closest('li')!;
-  fireEvent.click(within(row).getByRole('button', { name: '切换' }));
   mutate = () => {
     const updated = snapshot('codex', local, 'B', 8);
     items = [updated, items[1], items[2]];
     return json({ ok: true, provider: 'codex', nodeId: local, revision: 8, activeAccountId: 'B', snapshot: updated });
   };
-  click('确认切换');
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  fireEvent.click(within(row).getByRole('button', { name: '切换' }));
   await waitFor(() => {
     const getUrls = calls.filter((c) => !c.init.method).map((c) => c.url);
     expect(getUrls).toEqual([
@@ -860,14 +876,12 @@ test('in-flight background SWR response with older revision never downgrades a n
 
   // User activates codex B (rev 8) while the silent SWR fetch (started at rev 7) is still in flight.
   const codexCard = screen.getByTestId('quota-provider-section-codex-desk-A');
-  fireEvent.click(within(within(codexCard).getByText('B').closest('li')!).getByRole('button', { name: '切换' }));
   mutate = () => {
     const updated = snapshot('codex', local, 'B', 8);
     items = [updated, items[1]];
     return json({ ok: true, provider: 'codex', nodeId: local, revision: 8, activeAccountId: 'B', snapshot: updated });
   };
-  click('确认切换');
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  fireEvent.click(within(within(codexCard).getByText('B').closest('li')!).getByRole('button', { name: '切换' }));
   await waitFor(() => expect(within(codexCard).getByText('B').closest('li')).toBeNull());
 
   // Now the older silent SWR full fetch resolves with codex rev 7 (stale!) and agy fresh 81%.
@@ -939,7 +953,7 @@ test('official login opened during SWR stale refresh recovers to ready state wit
     // Open official login while card is still stale (unavailable=true, blocked=false).
     click('添加');
     menu('添加官方号');
-    const dialog = screen.getByRole('dialog', { name: '添加官方号' });
+    const dialog = screen.getByRole('dialog', { name: /添加.*官方号/ });
     expect(dialog.textContent).not.toContain('有会话正在运行');
     expect(openSpy).not.toHaveBeenCalled();
     expect(writes()).toHaveLength(0);
@@ -956,11 +970,11 @@ test('official login opened during SWR stale refresh recovers to ready state wit
     expect(dialog.textContent).not.toContain('有会话正在运行');
     fireEvent.click(screen.getByTestId('quota-login-start-btn'));
 
-    expect(openSpy).toHaveBeenCalledWith('', '_blank');
+    expect(openSpy).toHaveBeenCalledWith('/friday-authorizing.html', '_blank');
     expect(popup.opener).toBeNull();
     await screen.findByTestId('quota-login-pending');
     expect(popup.location.replace).toHaveBeenCalledWith(pendingFlow.authUrl);
-    click('取消登录');
+    click('取消');
   } finally {
     openSpy.mockRestore();
   }
@@ -1025,7 +1039,7 @@ test('completed official login commits fresh snapshot directly so adding a secon
     expect(screen.getByRole('dialog').textContent).not.toContain('有会话正在运行');
     const secondStart = writes().filter((c) => c.url === '/api/quota/login/start')[1]!;
     expect(JSON.parse(String(secondStart.init.body))).toEqual({ provider: 'codex', expectedRevision: 8, mode: 'auto' });
-    click('取消登录');
+    click('取消');
   } finally {
     openSpy.mockRestore();
   }
@@ -1033,10 +1047,11 @@ test('completed official login commits fresh snapshot directly so adding a secon
 
 test('standby compact bars support Codex/Claude/API per-account refresh while AGY official standby disables ↻ with tooltip', async () => {
   const codexSnap = snapshot('codex', local, 'A', 7);
-  // Make standby DeepSeek have no cachedQuota yet so we test the empty hint too.
+  // Make standby DeepSeek have no cachedQuota yet so we test initial auto-query / empty hint cleanly.
   codexSnap.accountPool!.accounts[2].cachedQuota = null;
 
   const agySnap = snapshot('agy', local, 'A', 5);
+  Object.assign(agySnap.accountPool!, { isolatedOfficialLogin: false, supportsStandbyOfficialRefresh: false });
   agySnap.accountPool!.accounts[1].cachedQuota = {
     status: 'ok',
     groups: [
@@ -1063,27 +1078,6 @@ test('standby compact bars support Codex/Claude/API per-account refresh while AG
     cachedQuota: null,
   });
 
-  items = [codexSnap, agySnap];
-  await ready();
-
-  // 1) AGY official standby B renders full compact bars without verbose group headings, and its ↻ button is disabled with exact tooltip.
-  const agySection = screen.getByTestId('quota-provider-section-agy-desk-A');
-  const agyStandbyB = within(agySection).getByTestId('quota-standby-item-B');
-  expect(within(agyStandbyB).queryByText('Gemini Models')).toBeNull();
-  expect(within(agyStandbyB).getByText('Gemini 5h')).toBeTruthy();
-  expect(within(agyStandbyB).getByText('93%')).toBeTruthy();
-  expect(within(agyStandbyB).getByText('Claude 周')).toBeTruthy();
-  expect(within(agyStandbyB).getByText('48%')).toBeTruthy();
-  const agyRefreshB = within(agySection).getByTestId('quota-standby-refresh-B') as HTMLButtonElement;
-  expect(agyRefreshB.disabled).toBe(true);
-  expect(agyRefreshB.title).toBe('切到这个号后才能查最新额度');
-  expect(within(agySection).getByText('切到这个号后才能查额度')).toBeTruthy();
-
-  // 2) Codex standby with null cachedQuota displays "点击右侧刷新查询额度".
-  const codexSection = screen.getByTestId('quota-provider-section-codex-desk-A');
-  expect(within(codexSection).getByText('点击右侧刷新查询额度')).toBeTruthy();
-
-  // 3) Clicking Codex standby B ↻ calls POST /api/quota/accounts/B/refresh and commits fresh standby bars without redundant GET.
   const updatedCodex = snapshot('codex', local, 'A', 7);
   updatedCodex.accountPool!.accounts[1].cachedQuota = {
     status: 'ok',
@@ -1092,7 +1086,11 @@ test('standby compact bars support Codex/Claude/API per-account refresh while AG
     lowestRemainingPercent: 84,
     capturedAt: now,
   };
+  let resolveAutoDeepSeek!: (res: Response) => void;
   mutate = (_body, url, method) => {
+    if (method === 'POST' && url === '/api/quota/accounts/DeepSeek/refresh' && _body.provider === 'codex') {
+      return new Promise<Response>((resolve) => { resolveAutoDeepSeek = resolve; });
+    }
     if (method === 'POST' && url === '/api/quota/accounts/B/refresh') {
       return json({
         ok: true,
@@ -1110,15 +1108,49 @@ test('standby compact bars support Codex/Claude/API per-account refresh while AG
     return json({ error: { code: 'QUOTA_INVALID_REQUEST' } }, 400);
   };
 
+  items = [codexSnap, agySnap];
+  await ready();
+
+  // 1) AGY official standby (supportsStandbyOfficialRefresh=false) renders compact bars, disables ↻ with tooltip, and NEVER auto-refreshes C-no-cache.
+  const agySection = screen.getByTestId('quota-provider-section-agy-desk-A');
+  const agyStandbyB = within(agySection).getByTestId('quota-standby-item-B');
+  expect(within(agyStandbyB).queryByText('Gemini Models')).toBeNull();
+  expect(within(agyStandbyB).getByText('Gemini 5h')).toBeTruthy();
+  expect(within(agyStandbyB).getByText('93%')).toBeTruthy();
+  expect(within(agyStandbyB).getByText('Claude 周')).toBeTruthy();
+  expect(within(agyStandbyB).getByText('48%')).toBeTruthy();
+  const agyRefreshB = within(agySection).getByTestId('quota-standby-refresh-B') as HTMLButtonElement;
+  expect(agyRefreshB.disabled).toBe(true);
+  expect(agyRefreshB.title).toBe('切到这个号后才能查最新额度');
+  expect(within(agySection).getByText('切到这个号后才能查额度')).toBeTruthy();
+  expect(writes().some((c) => c.url.includes('C-no-cache'))).toBe(false);
+
+  // 2) Codex API standby DeepSeek with null cachedQuota auto-queries once and displays loading hint until settled.
+  const codexSection = screen.getByTestId('quota-provider-section-codex-desk-A');
+  expect(within(codexSection).getByText('正在查询额度…')).toBeTruthy();
+  await act(async () => {
+    resolveAutoDeepSeek(json({
+      ok: true,
+      nodeId: local,
+      provider: 'codex',
+      accountId: 'DeepSeek',
+      revision: 7,
+      account: codexSnap.accountPool!.accounts[2],
+      snapshot: codexSnap,
+    }));
+  });
+  expect(within(codexSection).getByText('额度待刷新')).toBeTruthy();
+
+  // 3) Clicking Codex standby B ↻ calls POST /api/quota/accounts/B/refresh and commits fresh standby bars without redundant GET.
   const codexRefreshB = within(codexSection).getByTestId('quota-standby-refresh-B') as HTMLButtonElement;
   expect(codexRefreshB.disabled).toBe(false);
   fireEvent.click(codexRefreshB);
 
   await within(codexSection).findByText('84%');
-  expect(writes()).toHaveLength(1);
-  expect(writes()[0].url).toBe('/api/quota/accounts/B/refresh');
-  expect(new Headers(writes()[0].init.headers).get('X-Friday-Target-Node')).toBe(local);
-  expect(JSON.parse(String(writes()[0].init.body))).toEqual({ provider: 'codex', expectedRevision: 7 });
+  const bRefreshWrite = writes().find((c) => c.url === '/api/quota/accounts/B/refresh')!;
+  expect(bRefreshWrite).toBeTruthy();
+  expect(new Headers(bRefreshWrite.init.headers).get('X-Friday-Target-Node')).toBe(local);
+  expect(JSON.parse(String(bRefreshWrite.init.body))).toEqual({ provider: 'codex', expectedRevision: 7 });
   // Zero redundant GET /api/quota calls after standby refresh.
   expect(calls.filter((c) => !c.init.method)).toHaveLength(1);
 
@@ -1165,8 +1197,6 @@ test('auto-reopen shows dismissible notice without pending banner when staleCoun
     });
   };
   fireEvent.click(within(screen.getByText('B').closest('li')!).getByRole('button', { name: '切换' }));
-  click('确认切换');
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   expect(screen.queryByTestId('quota-pending-codex-desk-A')).toBeNull();
   expect((await screen.findByRole('status')).textContent).toBe('已切至 B，已自动重开 2 位空闲员工');
 
@@ -1201,9 +1231,8 @@ test('auto-reopen shows dismissible notice without pending banner when staleCoun
         autoReopen: null,
       });
     };
-    fireEvent.click(within(screen.getByText('A').closest('li')!).getByRole('button', { name: '切换' }));
     await act(async () => {
-      click('确认切换');
+      fireEvent.click(within(screen.getByText('A').closest('li')!).getByRole('button', { name: '切换' }));
       await Promise.resolve();
     });
     const pendingBar = screen.getByTestId('quota-pending-codex-desk-A');
@@ -1424,4 +1453,311 @@ test('v3.5.20 Track 3: QuotaBoardPanel aligns max-w-[1240px] without node switch
   expect(officialBadges.length).toBeGreaterThan(0);
   expect(officialBadges[0]?.className).toContain('dark:text-[var(--gba-blue)]');
   expect(officialBadges[0]?.className).toContain('color-mix(in_srgb,var(--gba-blue)_15%,transparent)');
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v3.5.21 All-Platform Official Account Pool & Capability Matrix Tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+function withCaps(
+  snap: ProviderQuotaSnapshot,
+  caps: Pick<QuotaAccountPoolCapabilities, 'isolatedOfficialLogin' | 'supportsStandbyOfficialRefresh' | 'selectionRevision'>,
+): ProviderQuotaSnapshot {
+  Object.assign(snap.accountPool as QuotaAccountPoolCapabilities, caps);
+  return snap;
+}
+
+test.each(['codex', 'agy', 'claude'] as const)('v3.5.21 %s expired current and standby share unified 登录态已过期 + 重新登录 CTA and always use mode=auto', async (provider) => {
+  const snap = withCaps(snapshot(provider), {
+    isolatedOfficialLogin: provider !== 'agy',
+    supportsStandbyOfficialRefresh: provider !== 'agy',
+  });
+  const pool = snap.accountPool!;
+  snap.status = 'auth_expired';
+  snap.errorMessage = 'revoked old error';
+  Object.assign(pool.accounts[1].cachedQuota!, { status: 'auth_expired', errorMessage: 'prior expiry' });
+  items = [snap];
+
+  const popup = { opener: null, closed: false, location: { replace: vi.fn() }, close: vi.fn() };
+  const browser = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
+  const flow = makeLoginFlow({
+    provider,
+    nodeId: local,
+    mode: provider === 'codex' ? 'browser' : 'paste_code',
+    ...(provider === 'claude' ? { authUrl: 'https://claude.com/cai/oauth/authorize?client_id=c1&state=s1' } : {}),
+  });
+  mutate = (_body, url, method) => {
+    if (method === 'POST' && url.endsWith('/api/quota/login/start')) return json(flow, 201);
+    if (method === 'DELETE') return json({ ...flow, state: 'cancelled' });
+    return json({}, 400);
+  };
+  pollLogin = () => json(flow);
+
+  try {
+    await ready();
+    expect(screen.getAllByText('登录态已过期')).toHaveLength(2);
+    expect(screen.queryByText('prior expiry')).toBeNull();
+    expect(screen.queryByText('revoked old error')).toBeNull();
+    expect(screen.getAllByRole('button', { name: '重新登录' })).toHaveLength(2);
+
+    for (const id of ['B', 'A']) {
+      fireEvent.click(within(screen.getByTestId(`quota-expired-${id}`)).getByRole('button', { name: '重新登录' }));
+      await screen.findByTestId('quota-login-pending');
+      expect(within(screen.getByRole('dialog')).getByText(id)).toBeTruthy();
+      expect(browser).toHaveBeenCalledWith('/friday-authorizing.html', '_blank');
+      expect(popup.location.replace).toHaveBeenCalledWith(flow.authUrl);
+      // Even in paste_code mode after popup opens (not blocked), lightweight reopen link stays available in case user closes the popup tab!
+      const reopenLink = screen.getByTestId('quota-login-open-link') as HTMLAnchorElement;
+      expect(reopenLink.href).toBe(flow.authUrl);
+      expect(reopenLink.textContent).toContain('重新打开登录页');
+      if (provider !== 'codex') {
+        const field = screen.getByPlaceholderText('粘贴授权码或回调地址') as HTMLInputElement;
+        expect(field.type).toBe('password');
+        expect((screen.getByTestId('quota-login-paste-submit') as HTMLButtonElement).disabled).toBe(true);
+        fireEvent.change(field, { target: { value: 'test-code' } });
+        expect((screen.getByTestId('quota-login-paste-submit') as HTMLButtonElement).disabled).toBe(false);
+      }
+      click('取消');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    }
+
+    const startCalls = writes().filter((c) => c.init.method === 'POST' && c.url.endsWith('/api/quota/login/start'));
+    expect(startCalls).toHaveLength(2);
+    // Always uses mode: 'auto' (never hard-locked by demo env vars).
+    expect(startCalls.every((c) => JSON.parse(String(c.init.body)).mode === 'auto')).toBe(true);
+    expect(writes().some((c) => c.url.includes('/activate'))).toBe(false);
+  } finally {
+    browser.mockRestore();
+  }
+});
+
+test('v3.5.21 paste_code keeps lightweight 重新打开登录页 after popup closes, promotes to primary on popup block, and locks double submit', async () => {
+  items = [withCaps(snapshot('claude'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true })];
+  const popup = { opener: null, closed: false, location: { replace: vi.fn() }, close: vi.fn(() => { popup.closed = true; }) };
+  const browser = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
+  const flow = makeLoginFlow({
+    provider: 'claude',
+    nodeId: local,
+    mode: 'paste_code',
+    authUrl: 'https://claude.com/cai/oauth/authorize?client_id=c1&state=paste1',
+  });
+  mutate = (_body, _url, method) => json(method === 'DELETE' ? { ...flow, state: 'cancelled' } : flow);
+  pollLogin = () => json(flow);
+
+  try {
+    await ready();
+    click('添加');
+    menu('添加官方号');
+    await screen.findByTestId('quota-login-pending');
+    // Simulate user closing the opened browser tab -> lightweight reopen link is still right there!
+    popup.closed = true;
+    const reopen = screen.getByTestId('quota-login-open-link') as HTMLAnchorElement;
+    expect(reopen.href).toBe(flow.authUrl);
+    expect(reopen.textContent).toContain('重新打开登录页');
+    expect(reopen.className).not.toContain('friday-gba-btn-primary');
+
+    fill('授权码或回调地址', 'code#state');
+    click('提交');
+    await waitFor(() => expect(writes().filter((c) => c.init.method === 'POST')).toHaveLength(2));
+    expect(screen.getByText('提交中…')).toBeTruthy();
+    expect((screen.getByTestId('quota-login-paste-submit') as HTMLButtonElement).disabled).toBe(true);
+    expect(input('授权码或回调地址').value).toBe('');
+    click('取消');
+
+    // Popup blocked -> link promotes to primary CTA `打开官方登录页`.
+    browser.mockReturnValue(null);
+    click('添加');
+    menu('添加官方号');
+    await screen.findByTestId('quota-login-pending');
+    const blockedLink = screen.getByTestId('quota-login-open-link') as HTMLAnchorElement;
+    expect(blockedLink.textContent).toContain('打开官方登录页');
+    expect(blockedLink.className).toContain('friday-gba-btn-primary');
+    click('取消');
+  } finally {
+    browser.mockRestore();
+  }
+});
+
+test('v3.5.21 AGY capability matrix: macOS/Windows (false/false) blocks busy official login & disables standby refresh; Linux keyring (true/true) allows both', async () => {
+  const popup = { opener: null, closed: false, location: { replace: vi.fn() }, close: vi.fn() };
+  const browser = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
+  const flow = makeLoginFlow({ provider: 'agy', nodeId: local, mode: 'paste_code' });
+
+  // 1) macOS/Windows degraded AGY: isolatedOfficialLogin=false, supportsStandbyOfficialRefresh=false
+  const macAgy = withCaps(snapshot('agy'), { isolatedOfficialLogin: false, supportsStandbyOfficialRefresh: false });
+  macAgy.accountPool!.sessions.liveTotal = 1;
+  macAgy.accountPool!.sessions.busyCount = 1;
+  macAgy.accountPool!.accounts[1].cachedQuota = null;
+  items = [macAgy];
+  mutate = (_body, _url, method) => json(method === 'DELETE' ? { ...flow, state: 'cancelled' } : flow);
+  pollLogin = () => json(flow);
+
+  try {
+    await ready();
+    // Official standby refresh disabled & never auto-queried.
+    expect((screen.getByTestId('quota-standby-refresh-B') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('切到这个号后才能查额度')).toBeTruthy();
+    expect(writes()).toHaveLength(0);
+
+    // Adding official account with busy session is blocked in guard without calling loginStart.
+    click('添加');
+    menu('添加官方号');
+    expect(screen.getByRole('dialog').textContent).toContain('有会话正在运行');
+    expect(browser).not.toHaveBeenCalled();
+    expect(writes()).toHaveLength(0);
+    click('关闭引导');
+    cleanup();
+    resetQuotaStoreForTests();
+    calls.length = 0;
+
+    // 2) Linux private-keyring AGY: isolatedOfficialLogin=true, supportsStandbyOfficialRefresh=true
+    const linuxAgy = withCaps(snapshot('agy'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true });
+    linuxAgy.accountPool!.sessions.liveTotal = 1;
+    linuxAgy.accountPool!.sessions.busyCount = 1;
+    linuxAgy.accountPool!.accounts[1].cachedQuota = null;
+    items = [linuxAgy];
+    let standbyRefreshes = 0;
+    mutate = (_body, url, method) => {
+      if (method === 'POST' && url.endsWith('/accounts/B/refresh')) {
+        standbyRefreshes += 1;
+        const after = withCaps(snapshot('agy'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true });
+        after.accountPool!.sessions.liveTotal = 1;
+        after.accountPool!.sessions.busyCount = 1;
+        items = [after];
+        return json({ ok: true, nodeId: local, provider: 'agy', accountId: 'B', revision: 7, account: after.accountPool!.accounts[1], snapshot: after });
+      }
+      if (method === 'POST' && url.endsWith('/api/quota/login/start')) return json(flow, 201);
+      if (method === 'DELETE') return json({ ...flow, state: 'cancelled' });
+      return json({}, 400);
+    };
+
+    await ready();
+    // Auto-queries newly added AGY standby once and keeps refresh button enabled!
+    await waitFor(() => expect(standbyRefreshes).toBe(1));
+    expect(screen.queryByText('切到这个号后才能查额度')).toBeNull();
+    expect((screen.getByTestId('quota-standby-refresh-B') as HTMLButtonElement).disabled).toBe(false);
+
+    // Adding AGY official account succeeds immediately even while busy session is running!
+    click('添加');
+    menu('添加官方号');
+    await screen.findByTestId('quota-login-pending');
+    expect(browser).toHaveBeenCalledWith('/friday-authorizing.html', '_blank');
+    click('取消');
+  } finally {
+    browser.mockRestore();
+  }
+});
+
+test('v3.5.21 switch with 0 running sessions saves immediately with 切回 rollback; switch with running sessions renders per-session impact modal', async () => {
+  // 1) 0 running sessions -> direct switch + 切回 A
+  items = [withCaps(snapshot('codex'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true })];
+  mutate = () => {
+    items = [withCaps(snapshot('codex', local, 'B', 8), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true })];
+    return json({ ok: true, revision: 8, activeAccountId: 'B', snapshot: items[0], nodeId: local, provider: 'codex' });
+  };
+  await ready();
+  fireEvent.click(within(screen.getByTestId('quota-standby-item-B')).getByRole('button', { name: '切换' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await screen.findByText('切回 A');
+  expect(writes()).toHaveLength(1);
+
+  cleanup();
+  resetQuotaStoreForTests();
+  calls.length = 0;
+
+  // 2) Running sessions -> opens per-session impact confirmation modal
+  const busySnap = withCaps(snapshot('codex'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true });
+  Object.assign(busySnap.accountPool!.sessions, {
+    liveTotal: 3,
+    busyCount: 1,
+    draftCount: 1,
+    sessions: [
+      { ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null, launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7, needsReopen: false, busy: true, hasDraft: false, canReopenNow: false, blockedReason: null },
+      { ptyKey: 'p-draft', agentId: 'a2', agentName: '工程 2 号', taskId: null, sessionId: 's2', cwd: null, launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7, needsReopen: false, busy: false, hasDraft: true, canReopenNow: false, blockedReason: null },
+      { ptyKey: 'p-idle', agentId: 'a3', agentName: '工程 3 号', taskId: null, sessionId: 's3', cwd: null, launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7, needsReopen: false, busy: false, hasDraft: false, canReopenNow: true, blockedReason: null },
+    ],
+  });
+  items = [busySnap];
+  await ready();
+  fireEvent.click(within(screen.getByTestId('quota-standby-item-B')).getByRole('button', { name: '切换' }));
+  const dialog = screen.getByRole('dialog', { name: '切换账号' });
+  const list = within(dialog).getByTestId('quota-activate-session-list');
+  expect(list.textContent).toContain('工程 1 号');
+  expect(list.textContent).toContain('工作中，空闲后重开');
+  expect(list.textContent).toContain('工程 2 号');
+  expect(list.textContent).toContain('有草稿，延后重开');
+  expect(list.textContent).toContain('工程 3 号');
+  expect(list.textContent).toContain('可续接时自动重开');
+  expect(writes()).toHaveLength(0);
+  click('取消');
+});
+
+test('v3.5.21 removing active account explains login retention and cancel does not write', async () => {
+  items = [withCaps(snapshot('codex'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true })];
+  await ready();
+  click('A 更多操作');
+  menu('移除账号');
+  expect(screen.getByText('当前登录仍然有效，历史会话会保留。')).toBeTruthy();
+  expect(screen.getByRole('button', { name: '确认移除' })).toBeTruthy();
+  click('取消');
+  expect(writes()).toHaveLength(0);
+});
+
+test.each([
+  { label: 'no active + 0 sessions (with standby)', active: false, busyCount: 0, draftCount: 0, liveTotal: 0, expectActivate: true },
+  { label: 'no active + idle resumable session (non-blocking)', active: false, busyCount: 0, draftCount: 0, liveTotal: 1, expectActivate: true },
+  { label: 'no active + busy session (blocking)', active: false, busyCount: 1, draftCount: 0, liveTotal: 1, expectActivate: false },
+  { label: 'active account exists', active: true, busyCount: 0, draftCount: 0, liveTotal: 0, expectActivate: false },
+])('v3.5.21 API add auto-activates only when no active account and 0 blocking sessions ($label)', async ({
+  active, busyCount, draftCount, liveTotal, expectActivate,
+}) => {
+  const snap = withCaps(snapshot('codex'), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true });
+  const pool = snap.accountPool!;
+  if (!active) {
+    Object.assign(pool, { activeAccountId: null, activeIdentityKey: null, activeKind: null });
+    pool.accounts.forEach((a) => { a.isActive = false; });
+  }
+  Object.assign(pool.sessions, { liveTotal, busyCount, draftCount });
+  items = [snap];
+
+  await ready();
+  click('添加');
+  menu('添加 API');
+  fill('名称', 'api-account');
+  fill('接口地址', 'https://unit.invalid/v1');
+  fill('密钥', 'test-secret-value');
+  click('保存');
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(JSON.parse(String(writes()[0].init.body)).activate).toBe(expectActivate);
+});
+
+test('v3.5.21 isolated device_code flow remains fully supported without hidden env flags', async () => {
+  selected = remote;
+  items = [withCaps(snapshot('codex', remote), { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true })];
+  const popup = { opener: window as unknown as Window | null, closed: false, location: { replace: vi.fn() }, close: vi.fn(() => { popup.closed = true; }) };
+  const openSpy = vi.spyOn(window, 'open').mockImplementation(() => popup as unknown as Window);
+  const deviceFlow = makeLoginFlow({
+    provider: 'codex',
+    nodeId: remote,
+    mode: 'device_code',
+    userCode: 'PROD-2026',
+    authUrl: 'https://auth.openai.com/codex/device',
+  });
+  mutate = (_body, url, method) => {
+    if (method === 'POST' && url.endsWith('/api/quota/login/start')) return json(deviceFlow, 201);
+    if (method === 'DELETE') return json({ ...deviceFlow, state: 'cancelled' });
+    return json({}, 400);
+  };
+  pollLogin = () => json(deviceFlow);
+
+  try {
+    await ready();
+    click('添加');
+    menu('添加官方号');
+    expect((await screen.findByTestId('quota-login-device-code')).textContent).toBe('PROD-2026');
+    expect(screen.getByTestId('quota-login-open-link').textContent).toContain('打开验证页');
+    click('取消');
+  } finally {
+    openSpy.mockRestore();
+  }
 });

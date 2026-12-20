@@ -13,6 +13,7 @@ import {
   PINNED_FRIDAY_TASK_ID,
   type TasksService,
 } from '@/modules/tasks/tasks.service.js';
+import { AppError } from '@/shared/utils.js';
 
 const TASKS_MCP_SERVER_NAME = 'friday-tasks';
 const TASKS_MCP_SERVER_VERSION = '2.0.0';
@@ -102,7 +103,10 @@ export function createTasksMcpServer(
             text: JSON.stringify({
               ok: true,
               workbenchRoot: payload.workbenchRoot,
+              isLegacyWorkbench: payload.isLegacyWorkbench,
               tasksRoot: payload.tasksRoot,
+              agentsRoot: payload.agentsRoot,
+              mountedFolders: payload.mountedFolders,
               total: payload.tasks.length,
               tasks: payload.tasks,
             }),
@@ -259,30 +263,50 @@ export function createTasksMcpServer(
         };
       }
 
-      const task = await service.createTask({
-        id: args.id,
-        title: args.title,
-        parentId: parentId || undefined,
-        status: args.status,
-        priority: args.priority,
-        description: args.description,
-        assigneeAgentId: args.assigneeAgentId,
-        assigneeNodeId: args.assigneeNodeId,
-        repos: args.repos,
-        members: args.members,
-      });
+      try {
+        const task = await service.createTask({
+          id: args.id,
+          title: args.title,
+          parentId: parentId || undefined,
+          status: args.status,
+          priority: args.priority,
+          description: args.description,
+          assigneeAgentId: args.assigneeAgentId,
+          assigneeNodeId: args.assigneeNodeId,
+          repos: args.repos,
+          members: args.members,
+        });
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              task,
-            }),
-          },
-        ],
-      };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                task,
+              }),
+            },
+          ],
+        };
+      } catch (error) {
+        if (error instanceof AppError) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  code: error.code,
+                  statusCode: error.statusCode,
+                  error: error.message,
+                }),
+              },
+            ],
+          };
+        }
+        throw error;
+      }
     },
   );
 
@@ -321,41 +345,61 @@ export function createTasksMcpServer(
         || args.assigneeNodeId !== undefined
         || args.repos !== undefined;
 
-      const task = hasCorePatch
-        ? await service.updateTask(args.taskId, {
-            title: args.title,
-            status: args.status,
-            priority: args.priority,
-            description: args.description,
-            assigneeAgentId: args.assigneeAgentId,
-            assigneeNodeId: args.assigneeNodeId,
-            repos: args.repos,
-          })
-        : await service.readTask(args.taskId);
+      try {
+        const task = hasCorePatch
+          ? await service.updateTask(args.taskId, {
+              title: args.title,
+              status: args.status,
+              priority: args.priority,
+              description: args.description,
+              assigneeAgentId: args.assigneeAgentId,
+              assigneeNodeId: args.assigneeNodeId,
+              repos: args.repos,
+            })
+          : await service.readTask(args.taskId);
 
-      if (!task) {
+        if (!task) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ ok: false, code: 'TASK_NOT_FOUND', error: `Task "${args.taskId}" not found` }),
+              },
+            ],
+          };
+        }
+
         return {
-          isError: true,
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ ok: false, code: 'TASK_NOT_FOUND', error: `Task "${args.taskId}" not found` }),
+              text: JSON.stringify({
+                ok: true,
+                task,
+              }),
             },
           ],
         };
+      } catch (error) {
+        if (error instanceof AppError) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  code: error.code,
+                  statusCode: error.statusCode,
+                  error: error.message,
+                }),
+              },
+            ],
+          };
+        }
+        throw error;
       }
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              task,
-            }),
-          },
-        ],
-      };
     },
   );
 

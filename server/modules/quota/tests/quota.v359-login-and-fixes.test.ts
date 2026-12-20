@@ -473,6 +473,9 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
 
     const mem = createMemoryRing();
     const priorToken = `codex-prior-${randomUUID()}`;
+    const configPath = path.join(codexDir, 'config.toml');
+    const config = 'model = "local-choice"\nmodel_reasoning_effort = "high"\n[mcp_servers.test]\ncommand = "test"\n';
+    fs.writeFileSync(configPath, config, { mode: 0o600 });
     const newToken = `codex-new-${randomUUID()}`;
     fs.writeFileSync(
       path.join(codexDir, 'auth.json'),
@@ -584,6 +587,17 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     // Verify subprocess env hygiene & browser suppression shims.
     assert.equal(spawned.length, 1);
     const req = spawned[0]!;
+    const firstLoginHome = req.env.CODEX_HOME!;
+    assert.ok(firstLoginHome && firstLoginHome !== codexDir);
+    assert.equal(path.dirname(firstLoginHome), path.join(dataDir, 'tmp-auth'));
+    assert.match(path.basename(firstLoginHome), /^codex-/);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(path.join(dataDir, 'tmp-auth')).mode & 0o077, 0);
+      assert.equal(fs.statSync(firstLoginHome).mode & 0o077, 0);
+    }
+    assert.equal(fs.existsSync(path.join(firstLoginHome, 'auth.json')), false);
+    assert.equal(env.CODEX_HOME, codexDir);
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, priorToken);
     assert.equal(req.command, 'codex');
     assert.deepEqual(req.args, ['login']);
     assert.equal(req.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
@@ -606,9 +620,9 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     assert.equal(dupRes.status, 409);
     assert.equal((dupRes.body.error as { code: string }).code, 'QUOTA_LOGIN_IN_PROGRESS');
 
-    // Simulate Codex CLI writing new official auth.json and exiting 0.
+    // Simulate Codex CLI writing new official auth.json into isolated CODEX_HOME and exiting 0.
     fs.writeFileSync(
-      path.join(codexDir, 'auth.json'),
+      path.join(firstLoginHome, 'auth.json'),
       JSON.stringify({ tokens: { account_id: 'ws-new', access_token: newToken } }),
       { mode: 0o600 },
     );
@@ -620,13 +634,71 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     assert.equal(pollRes.headers['cache-control'], 'no-store');
     const done = pollRes.body as unknown as QuotaOfficialLoginFlowSnapshot;
     assert.equal(done.state, 'completed');
-    assert.ok(done.account, 'completed flow must return active account');
+    assert.ok(done.account, 'completed flow must return imported account');
+    assert.equal(done.account?.isActive, false, 'adding a second Codex official account must preserve active login');
     assert.ok(done.snapshot, 'completed flow must return refreshed snapshot');
     assert.equal(fs.existsSync(shimDir), false, 'shim temp dir must be cleaned up');
 
-    // Prior account MUST still be preserved in the encrypted vault pool alongside the new account!
+    // Prior account MUST remain active while the new account is saved as standby in the encrypted vault!
     const pool = await vault.getProviderPoolState('codex');
     assert.equal(pool.accounts.length, 2);
+    assert.equal(fs.existsSync(firstLoginHome), false);
+    assert.match(fs.readFileSync(configPath, 'utf8'), /mcp_servers\.test/);
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, priorToken);
+
+    // Explicitly activating the newly saved standby switches credentials cleanly, and switching back restores config.
+    await vault.activateAccount({ provider: 'codex', accountId: done.account!.id });
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, newToken);
+    const priorId = pool.accounts.find((a) => a.id !== done.account!.id)!.id;
+    await vault.activateAccount({ provider: 'codex', accountId: priorId });
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, priorToken);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), config);
+
+    // Reauthorize the currently active identity in place without losing its model, effort, or MCP settings.
+    const next = await service.startOfficialLogin({ provider: 'codex' });
+    const nextHome = spawned.at(-1)!.env.CODEX_HOME!;
+    assert.notEqual(nextHome, firstLoginHome);
+    assert.equal(fs.existsSync(path.join(nextHome, 'auth.json')), false);
+    const renewedToken = randomUUID();
+    fs.writeFileSync(
+      path.join(nextHome, 'auth.json'),
+      JSON.stringify({ tokens: { account_id: 'ws-prior', access_token: renewedToken } }),
+      { mode: 0o600 },
+    );
+    activeMock.emitExit(0);
+    await new Promise((r) => setTimeout(r, 80));
+    const nextDone = service.getOfficialLoginFlow(next.flowId, 'codex');
+    assert.equal(nextDone.state, 'completed');
+    assert.equal(nextDone.account?.isActive, true);
+    assert.equal(fs.existsSync(nextHome), false);
+    assert.equal((await vault.getProviderPoolState('codex')).accounts.length, 2);
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, renewedToken);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), config);
+
+    // A successful CLI exit with no new login must never fall back to the live account.
+    const noAuth = await service.startOfficialLogin({ provider: 'codex' });
+    const emptyDir = spawned.at(-1)!.env.CODEX_HOME!;
+    activeMock.emitExit(0);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(service.getOfficialLoginFlow(noAuth.flowId, 'codex').state, 'failed');
+    assert.equal(fs.existsSync(emptyDir), false);
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, renewedToken);
+
+    // An explicit account switch while the browser is open takes precedence.
+    const racing = await service.startOfficialLogin({ provider: 'codex' });
+    const racingDir = spawned.at(-1)!.env.CODEX_HOME!;
+    await vault.activateAccount({ provider: 'codex', accountId: done.account!.id });
+    fs.writeFileSync(
+      path.join(racingDir, 'auth.json'),
+      JSON.stringify({ tokens: { account_id: 'ws-late', access_token: randomUUID() } }),
+      { mode: 0o600 },
+    );
+    activeMock.emitExit(0);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(service.getOfficialLoginFlow(racing.flowId, 'codex').state, 'failed');
+    assert.equal(fs.existsSync(racingDir), false);
+    assert.equal((await vault.getProviderPoolState('codex')).accounts.length, 2);
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, newToken);
   });
 
   it('isolates Claude login in temporary CLAUDE_CONFIG_DIR preserving live DeepSeek API config, then imports & cleans up', async (t) => {
@@ -722,6 +794,12 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
       'https://claude.ai/oauth/authorize?state=cl-state-1&redirect_uri=http%3A%2F%2Flocalhost%3A45678%2Fcallback',
     );
     assert.ok(capturedTempDir && capturedTempDir !== liveClaudeDir);
+    assert.equal(path.dirname(capturedTempDir), path.join(dataDir, 'tmp-auth'));
+    assert.match(path.basename(capturedTempDir), /^claude-/);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(path.join(dataDir, 'tmp-auth')).mode & 0o077, 0);
+      assert.equal(fs.statSync(capturedTempDir).mode & 0o077, 0);
+    }
     assert.equal(capturedEnv.ANTHROPIC_API_KEY, undefined);
     assert.equal(capturedEnv.CLAUDE_CODE_OAUTH_TOKEN, undefined);
 
@@ -749,13 +827,18 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     assert.equal(fs.existsSync(capturedTempDir), false, 'temporary CLAUDE_CONFIG_DIR must be deleted');
     assert.deepEqual(cleanedKeyrings, [capturedTempDir]);
 
-    // Pool must contain BOTH the preserved DeepSeek API account AND the newly activated Claude official account!
+    // Pool must contain BOTH the active DeepSeek API account AND the newly added standby Claude official account!
     const pool = await vault.getProviderPoolState('claude');
     assert.equal(pool.accounts.length, 2);
-    assert.equal(pool.accounts.filter((a) => a.kind === 'api').length, 1);
-    assert.equal(pool.accounts.filter((a) => a.kind === 'official' && a.isActive).length, 1);
+    assert.equal(pool.accounts.filter((a) => a.kind === 'api' && a.isActive).length, 1);
+    assert.equal(pool.accounts.filter((a) => a.kind === 'official' && !a.isActive).length, 1);
+    // Live DeepSeek settings remain completely untouched until the user explicitly switches.
+    assert.equal(fs.readFileSync(liveSettingsPath, 'utf8'), originalSettings);
+
+    // Explicitly activating the newly imported Claude official account removes DeepSeek env keys while preserving hooks.
+    const switched = await service.activateAccount(completed.account!.id, { provider: 'claude' });
+    assert.equal(switched.ok, true);
     assert.equal((await vault.resolveActiveCollectorTarget('claude')).accessToken, officialAccessToken);
-    // Live settings hooks must remain intact while DeepSeek env keys were cleanly removed on activation.
     const liveSettingsAfter = JSON.parse(fs.readFileSync(liveSettingsPath, 'utf8'));
     assert.deepEqual(liveSettingsAfter.hooks, ['keep-me']);
     assert.equal(liveSettingsAfter.env?.ANTHROPIC_AUTH_TOKEN, undefined);
@@ -913,7 +996,7 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     assert.equal(codexFlow.authUrl, 'https://auth.openai.com/codex/device');
     assert.deepEqual(spawnRequests.find((r) => r.provider === 'codex')?.args, ['login', '--device-auth']);
     fs.writeFileSync(
-      path.join(codexDir, 'auth.json'),
+      path.join(spawnRequests.find((r) => r.provider === 'codex')!.env.CODEX_HOME!, 'auth.json'),
       JSON.stringify({ tokens: { account_id: 'ws-dev', access_token: `tok-dev-${randomUUID()}` } }),
       { mode: 0o600 },
     );
@@ -1025,7 +1108,7 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     const winAgyShimDir = lastReq!.env.PATH!.split(';')[0]!;
     assert.equal(fs.existsSync(winAgyShimDir), false, 'failed flow must clean up Windows rundll32 shim dir');
 
-    // 2. Codex on Windows -> noop BROWSER env + cancel restores cleared login.
+    // 2. Codex on Windows -> isolated login, noop BROWSER, cancel leaves the original alone.
     emitMultiPlan = false;
     const origCodexToken = `orig-codex-${randomUUID()}`;
     const codexAuthFile = path.join(homeDir, '.codex', 'auth.json');
@@ -1033,12 +1116,17 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     const codexFlow = await service.startOfficialLogin({ provider: 'codex' });
     assert.equal(codexFlow.state, 'pending');
     assert.match(lastReq!.env.BROWSER ?? '', /friday-noop-browser\.exe$/);
-    // Simulate CLI clearing live auth.json mid-login before user cancels.
-    fs.unlinkSync(codexAuthFile);
+    const isolated = lastReq!.env.CODEX_HOME!;
+    assert.notEqual(isolated, env.CODEX_HOME);
+    assert.equal(fs.existsSync(path.join(isolated, 'auth.json')), false);
+    const priorStat = fs.statSync(codexAuthFile);
+    fs.writeFileSync(path.join(isolated, 'auth.json'), 'pending', { mode: 0o600 });
     const cancelled = await service.cancelOfficialLogin(codexFlow.flowId, 'codex');
     assert.equal(cancelled.state, 'cancelled');
     assert.equal(lastMock.wasKilled(), true);
-    // Original Codex login must have been restored from vault!
+    assert.equal(fs.existsSync(isolated), false);
+    assert.equal(fs.statSync(codexAuthFile).ino, priorStat.ino);
+    assert.equal(fs.statSync(codexAuthFile).mtimeMs, priorStat.mtimeMs);
     assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, origCodexToken);
 
     // 3. Flow auto-expiration (timeout) kills child tree and marks state = 'expired'.
@@ -1047,6 +1135,8 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     await new Promise((r) => setTimeout(r, 180));
     const expiredSnap = service.getOfficialLoginFlow(expiring.flowId, 'codex');
     assert.equal(expiredSnap.state, 'expired');
+    assert.equal(fs.existsSync(lastReq!.env.CODEX_HOME!), false);
+    assert.equal((await vault.resolveActiveCollectorTarget('codex')).accessToken, origCodexToken);
     assert.equal(lastMock.wasKilled(), true);
 
     // 4. Unknown flowId returns 404 QUOTA_LOGIN_NOT_FOUND.

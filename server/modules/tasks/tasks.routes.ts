@@ -117,6 +117,19 @@ export function createTasksRouter(
     response.json({ repos: await service.listAvailableRepos() });
   }));
 
+  router.post('/open-folder', asyncHandler(async (request, response) => {
+    const body = readBody(request);
+    const result = await service.openFolderTask({
+      folderPath: typeof body.folderPath === 'string' ? body.folderPath : '',
+      title: typeof body.title === 'string' ? body.title : undefined,
+    });
+    const syncOps = result.created ? service.getLastEmittedSyncOps(result.task.id) : [];
+    response.status(result.created ? 201 : 200).json({
+      ...result,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
+  }));
+
   router.get('/:taskId', asyncHandler(async (request, response) => {
     const taskId = String(request.params.taskId);
     const task = await service.readTask(taskId);

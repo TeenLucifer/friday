@@ -104,7 +104,22 @@ function FilesWorkspaceView({ onReturnToSource, isActive = true }: FilesWorkspac
           {offline ? <p>{getNodeLabel(selected)} 已离线</p> : (
             <>
               <p className="text-sm font-medium">选择一个文件开始阅读</p>
-              <p className="text-xs">从左侧文件树浏览当前节点工作台目录，或通过 ⌘K 搜索任意文件</p>
+              <p className="text-xs">从左侧文件树浏览已打开的项目文件夹，或通过 ⌘K 搜索任意文件</p>
+              <button
+                type="button"
+                data-testid="files-workspace-open-folder-btn"
+                onClick={() => {
+                  window.dispatchEvent(
+                    new CustomEvent('friday:open-folder-picker', {
+                      detail: { nodeId: selected },
+                    }),
+                  );
+                }}
+                className="friday-gba-btn-secondary mt-1 inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium text-foreground"
+              >
+                <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>打开文件夹</span>
+              </button>
             </>
           )}
         </div>

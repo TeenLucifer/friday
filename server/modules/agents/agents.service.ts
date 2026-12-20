@@ -264,6 +264,8 @@ export type AgentSessionHistoryItem = {
   nodeId: string;
   provider: string;
   sessionId: string;
+  model: string | null;
+  reasoningEffort: string | null;
   transcriptFilename: string | null;
   handoffFilename: string | null;
   hasHandoff: boolean;
@@ -1305,6 +1307,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
     nodeId: row.nodeId,
     provider: row.provider,
     sessionId: row.sessionId,
+    model: row.model ?? null,
+    reasoningEffort: row.reasoningEffort ?? null,
     transcriptFilename: row.transcriptPath ? path.basename(row.transcriptPath) : null,
     handoffFilename: row.handoffPath ? path.basename(row.handoffPath) : null,
     hasHandoff: Boolean(row.handoffPath),
@@ -2696,6 +2700,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
         nodeId: existing.nodeId,
         provider: existing.provider,
         sessionId: previousSessionId ?? '',
+        model: existing.model ?? null,
+        reasoningEffort: existing.reasoningEffort ?? null,
         transcriptPath,
         handoffPath: null,
         expTokens: previousSessionId ? settledRow.sessionTokenSnapshots?.[previousSessionId] ?? 0 : 0,
@@ -2823,14 +2829,25 @@ export function createAgentsService(options: AgentsServiceOptions) {
         throw resumeUnavailable();
       }
       const resumeId = resume?.sessionId ?? null;
+      const resumeModel = resume?.model ?? null;
+      const resumeEffort = resume?.reasoningEffort ?? null;
+      const isLegacyResumeRow = resume !== null && resumeModel === null && resumeEffort === null;
       // Validate requested target model/effort up front before stopping any live PTY.
-      // Cross-engine switch clears stale model/effort when omitted; same-engine switch preserves existing unless overridden.
+      // Resuming a historical session restores its remembered model/effort unless explicitly overridden;
+      // switching to a different explicit model without specifying effort clears effort to avoid mismatches;
+      // legacy rows (both null) fall back to existing on same-engine and null on cross-engine.
       const nextModel = input.model !== undefined
         ? normalizeAgentModelInput(input.model)
-        : (isSameProvider ? (existing.model ?? null) : null);
+        : (resume !== null
+          ? (resumeModel ?? (isSameProvider ? (existing.model ?? null) : null))
+          : (isSameProvider ? (existing.model ?? null) : null));
       const nextReasoningEffort = input.reasoningEffort !== undefined
         ? normalizeAgentReasoningEffortInput(input.reasoningEffort)
-        : (isSameProvider ? (existing.reasoningEffort ?? null) : null);
+        : (resume !== null
+          ? (input.model !== undefined && nextModel !== resumeModel
+            ? null
+            : (resumeEffort ?? (isLegacyResumeRow && isSameProvider ? (existing.reasoningEffort ?? null) : null)))
+          : (isSameProvider ? (existing.reasoningEffort ?? null) : null));
 
       const livePtys = findAgentLivePtys(safeId, existing.sessionId);
       if (livePtys.some((snap) => snap.busy) && !input.forceInterrupt) {
@@ -3029,6 +3046,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
             nodeId: existing.nodeId,
             provider: previousProvider,
             sessionId: previousSessionId,
+            model: current.model ?? null,
+            reasoningEffort: current.reasoningEffort ?? null,
             transcriptPath: resolvedTranscriptPath,
             handoffPath: persistedHandoffPath,
             expTokens: flushedExpTokens,

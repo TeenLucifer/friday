@@ -18,8 +18,15 @@ import type {
   QuotaPoolProviderId,
   QuotaSessionReopenResponse,
 } from '@shared/quota-contract.js';
+import {
+  createIsolatedAuthTempDir,
+  getProviderAccountPoolCapabilities,
+  startAgyLoginBox,
+  type AgyLoginBox,
+} from '@/modules/quota/accounts/agy-login-linux.js';
 import { REMOVE } from '@/modules/quota/accounts/index.js';
 import { systemRing } from '@/modules/quota/accounts/keyring.js';
+import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import {
   applySystemProxyToEnv,
   defaultIsCommandInstalled,
@@ -101,6 +108,10 @@ export type OfficialLoginOptions = {
 };
 
 export type OfficialLoginManagerDeps = {
+  isProviderIsolated?: (provider: QuotaPoolProviderId) => boolean;
+  canSetDefault?: (provider: QuotaPoolProviderId) => boolean;
+  onStandbyChanged?: (provider: QuotaPoolProviderId, revision: number) => void;
+  getDataDir?: () => string;
   getLocalNodeId: () => string;
   getLocalPlatform: () => string;
   homeDir: string;
@@ -143,11 +154,14 @@ type InternalFlowRecord = {
   autoReopen: QuotaSessionReopenResponse | null;
   expectedState: string | null;
   expectedCallbackPort: number | null;
+  expectedCallbackPath: string | null;
+  preLoginRevision?: number;
   preLoginAccountId: string | null;
   preLoginAccountLabel: string | null;
   handle: OfficialLoginProcessHandle | null;
   shimDir: string | null;
-  tempClaudeDir: string | null;
+  tempLoginDir: string | null;
+  agyBox: AgyLoginBox | null;
   captureFilePath: string | null;
   capturePollTimer: ReturnType<typeof setInterval> | null;
   expireTimer: ReturnType<typeof setTimeout> | null;
@@ -192,6 +206,9 @@ export function validateOfficialAuthUrl(
     return parsed.href;
   }
   if (provider === 'claude') {
+    if (host === 'claude.com' && parsed.pathname === '/cai/oauth/authorize' && !parsed.port) {
+      return parsed.href;
+    }
     if (
       host !== 'claude.ai'
       && host !== 'console.anthropic.com'
@@ -204,10 +221,44 @@ export function validateOfficialAuthUrl(
   return null;
 }
 
+function isCompletePkceAuthUrl(url: string): boolean {
+  try {
+    const p = new URL(url).searchParams;
+    return Boolean(
+      p.get('state')
+      && p.get('code_challenge')
+      && p.get('code_challenge_method') === 'S256'
+      && p.get('redirect_uri')
+      && p.getAll('state').length === 1,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function scoreAllowlistedAuthUrl(provider: QuotaPoolProviderId, url: string): number {
+  if (isCompletePkceAuthUrl(url)) return 4;
+  try {
+    const parsed = new URL(url);
+    const p = parsed.searchParams;
+    const hasSingleState = Boolean(p.get('state') && p.getAll('state').length === 1);
+    if (hasSingleState && p.get('redirect_uri')) return 3;
+    if (
+      (provider === 'codex' && parsed.pathname.includes('/codex/device'))
+      || (provider !== 'claude' && hasSingleState)
+    ) {
+      return 2;
+    }
+    return 1;
+  } catch {
+    return 0;
+  }
+}
+
 export function extractAllowlistedAuthUrl(
   provider: QuotaPoolProviderId,
   rawText: string,
-  options?: { requireTerminator?: boolean },
+  options?: { requireTerminator?: boolean; requirePkce?: boolean; minScore?: number },
 ): string | null {
   const cleaned = stripAnsiCodes(rawText);
   const pattern = options?.requireTerminator
@@ -215,11 +266,22 @@ export function extractAllowlistedAuthUrl(
     : /https:\/\/[^\s"'<>`]+/g;
   const matches = cleaned.match(pattern);
   if (!matches) return null;
+  const minScore = options?.minScore ?? 1;
+  let bestUrl: string | null = null;
+  let bestScore = -1;
   for (const candidate of matches) {
     const validated = validateOfficialAuthUrl(provider, candidate);
-    if (validated) return validated;
+    if (!validated) continue;
+    if (options?.requirePkce && !isCompletePkceAuthUrl(validated)) continue;
+    const score = scoreAllowlistedAuthUrl(provider, validated);
+    if (score < minScore) continue;
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = validated;
+      if (score >= 4) return bestUrl;
+    }
   }
-  return null;
+  return bestUrl;
 }
 
 export function extractDeviceUserCode(
@@ -663,7 +725,13 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
     }
   }
 
-  function cleanupFlowResources(flow: InternalFlowRecord, options?: { keepTempClaudeDir?: boolean }): void {
+  const isFlowIsolated = (provider: QuotaPoolProviderId): boolean => (
+    deps.isProviderIsolated
+      ? deps.isProviderIsolated(provider)
+      : getProviderAccountPoolCapabilities(provider, resolvePlatform(deps.getLocalPlatform())).isolatedOfficialLogin
+  );
+
+  function cleanupFlowResources(flow: InternalFlowRecord, options?: { keepTempLoginDir?: boolean }): void {
     clearFlowTimers(flow);
     if (flow.shimDir) {
       try {
@@ -674,13 +742,15 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
       flow.shimDir = null;
       flow.captureFilePath = null;
     }
-    if (flow.tempClaudeDir && !options?.keepTempClaudeDir) {
-      const dirToClean = flow.tempClaudeDir;
-      flow.tempClaudeDir = null;
+    if (flow.tempLoginDir && !options?.keepTempLoginDir) {
+      flow.agyBox?.close();
+      flow.agyBox = null;
+      const dirToClean = flow.tempLoginDir;
+      flow.tempLoginDir = null;
       const platform = resolvePlatform(deps.getLocalPlatform());
-      if (deps.options?.cleanupTempClaudeKeyring) {
+      if (flow.provider === 'claude' && deps.options?.cleanupTempClaudeKeyring) {
         try { deps.options.cleanupTempClaudeKeyring(dirToClean); } catch { /* ignore */ }
-      } else if (platform === 'darwin' && process.platform === 'darwin' && !hasInjectedRunner) {
+      } else if (flow.provider === 'claude' && platform === 'darwin' && process.platform === 'darwin' && !hasInjectedRunner) {
         try {
           const suffix = '-' + createHash('sha256').update(dirToClean).digest('hex').slice(0, 8);
           const slot = systemRing('Claude Code-credentials' + suffix, os.userInfo().username);
@@ -728,7 +798,7 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
   }
 
   async function restoreOriginalLoginIfCleared(flow: InternalFlowRecord): Promise<void> {
-    if (flow.provider === 'claude' || !flow.preLoginAccountId || !deps.vault) {
+    if (isFlowIsolated(flow.provider) || flow.provider !== 'agy' || !flow.preLoginAccountId || !deps.vault) {
       return;
     }
     try {
@@ -778,12 +848,24 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
           const port = Number(redirectParsed.port);
           if (Number.isInteger(port) && port > 0 && port <= 65535) {
             flow.expectedCallbackPort = port;
+            flow.expectedCallbackPath = redirectParsed.pathname || '/callback';
           }
         }
       }
     } catch {
       // Ignore unparseable metadata; URL itself already passed strict allowlist.
     }
+  }
+
+  function minReadyScore(flow: InternalFlowRecord): number {
+    if (flow.mode === 'device_code') return 2;
+    if (flow.provider === 'claude') return hasInjectedRunner ? 3 : 4;
+    return 2;
+  }
+
+  function isFlowAuthReady(flow: InternalFlowRecord): boolean {
+    if (!flow.authUrl) return false;
+    return scoreAllowlistedAuthUrl(flow.provider, flow.authUrl) >= minReadyScore(flow);
   }
 
   function ingestOutputText(
@@ -810,10 +892,14 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
     }
 
     const requireTerminator = !options?.allowEof;
+    const requiredScore = minReadyScore(flow);
 
-    if (!flow.authUrl) {
-      const url = extractAllowlistedAuthUrl(flow.provider, flow.outputBuffer, { requireTerminator });
-      if (url) {
+    if (!flow.authUrl || !isCompletePkceAuthUrl(flow.authUrl)) {
+      const url = extractAllowlistedAuthUrl(flow.provider, flow.outputBuffer, {
+        requireTerminator,
+        minScore: requiredScore,
+      });
+      if (url && (!flow.authUrl || scoreAllowlistedAuthUrl(flow.provider, url) > scoreAllowlistedAuthUrl(flow.provider, flow.authUrl))) {
         flow.authUrl = url;
         captureAuthMetadataFromUrl(flow, url);
       }
@@ -826,11 +912,13 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
       }
     }
 
+    const authReady = isFlowAuthReady(flow);
     const ready = flow.mode === 'device_code'
-      ? Boolean(flow.authUrl && flow.userCode)
-      : Boolean(flow.authUrl);
+      ? Boolean(authReady && flow.userCode)
+      : authReady;
     if (ready) {
-      if (flow.capturePollTimer) {
+      const captureComplete = flow.mode === 'device_code' || isCompletePkceAuthUrl(flow.authUrl!);
+      if (captureComplete && flow.capturePollTimer) {
         clearInterval(flow.capturePollTimer);
         flow.capturePollTimer = null;
       }
@@ -839,7 +927,8 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
   }
 
   function pollCaptureFile(flow: InternalFlowRecord): void {
-    if (flow.state !== 'pending' || flow.authUrl || !flow.captureFilePath) return;
+    if (flow.state !== 'pending' || !flow.captureFilePath) return;
+    if (flow.authUrl && (flow.mode === 'device_code' || isCompletePkceAuthUrl(flow.authUrl))) return;
     try {
       const content = fs.readFileSync(flow.captureFilePath, 'utf8');
       if (content) {
@@ -853,24 +942,37 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
   async function finalizeSuccessfulExit(flow: InternalFlowRecord): Promise<void> {
     if (flow.state !== 'pending') return;
     try {
-      if (flow.provider === 'claude') {
-        if (!deps.vault?.importOfficialProfile || !flow.tempClaudeDir) {
-          throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '本机账号存储模块尚未就绪，无法导入 Claude 官方登录。');
+      const isolated = isFlowIsolated(flow.provider);
+      if (isolated || flow.provider === 'claude' || flow.provider === 'codex') {
+        const provider = flow.provider;
+        if (!deps.vault?.importOfficialProfile || !flow.tempLoginDir) {
+          throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '本机账号存储模块尚未就绪，无法导入官方登录。');
         }
-        const sourceEnv: NodeJS.ProcessEnv = {
+        const sourceEnv: NodeJS.ProcessEnv = flow.agyBox?.env ?? {
           ...(deps.env ?? process.env),
-          CLAUDE_CONFIG_DIR: flow.tempClaudeDir,
+          [provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR']: flow.tempLoginDir,
         };
         let autoReopen: QuotaSessionReopenResponse | null = null;
-        const imported = await deps.withProviderLock('claude', async () => {
+        const imported = await deps.withProviderLock(provider, async () => {
+          if (flow.state !== 'pending') throw new QuotaControlError('QUOTA_LOGIN_UNAVAILABLE', '本次登录已结束。');
           const result = await deps.vault!.importOfficialProfile!({
-            provider: 'claude',
+            provider,
             sourceEnv,
+            expectedRevision: flow.preLoginRevision,
+            addOnly: isolated,
+            activateIfUnconfigured: Boolean(isolated && deps.canSetDefault?.(provider)),
           });
-          deps.bumpProviderEpoch('claude');
-          if (result.previousAccountId !== result.account.id) {
+          const activeChanged = result.account.isActive
+            && !result.renewedInPlace
+            && result.previousAccountId !== result.account.id;
+          if (isolated && !activeChanged) {
+            deps.onStandbyChanged?.(provider, result.revision);
+          } else {
+            deps.bumpProviderEpoch(provider);
+          }
+          if (activeChanged) {
             const reopenRes = await deps.onAccountActivated({
-              provider: 'claude',
+              provider,
               previousAccountId: result.previousAccountId,
               previousAccountLabel: result.previousAccountLabel,
               targetAccountId: result.account.id,
@@ -885,7 +987,7 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
 
         cleanupFlowResources(flow);
 
-        const snapshot = await deps.refreshProviderSnapshot('claude');
+        const snapshot = await deps.refreshProviderSnapshot(provider);
         const updatedAccount =
           snapshot?.accountPool?.accounts.find((a) => a.id === imported.account.id) ?? imported.account;
         if (flow.state !== 'pending') return;
@@ -901,7 +1003,7 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
         return;
       }
 
-      // AGY & Codex: auto-record / sync agyStorage via prepareQuotaCollection, then refresh snapshot.
+      // Non-isolated AGY (macOS/Windows/headless Linux): auto-record / sync agyStorage via prepareQuotaCollection.
       let preparedAccount: QuotaAccountSummary | null = null;
       let preparedRevision: number | undefined;
       let autoReopen: QuotaSessionReopenResponse | null = null;
@@ -1000,12 +1102,18 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
         );
       }
 
-      // AGY fast-fail when Enterprise Gateway is currently enabled.
-      if (provider === 'agy' && isAgyGatewayEnabledOnDisk(deps.homeDir)) {
+      const isolated = isFlowIsolated(provider);
+
+      // AGY fast-fail when Enterprise Gateway is currently enabled (only when AGY cannot run isolated).
+      if (!isolated && provider === 'agy' && isAgyGatewayEnabledOnDisk(deps.homeDir)) {
         throw new QuotaControlError('QUOTA_LOGIN_UNAVAILABLE', AGY_GATEWAY_ENABLED_LOGIN_MESSAGE, { status: 400 });
       }
 
       // Pre-login safety: best-effort preserve current active login in the encrypted vault before spawning.
+      if ((isolated || provider === 'codex' || provider === 'claude') && !deps.vault?.importOfficialProfile) {
+        throw new QuotaControlError('QUOTA_VAULT_UNAVAILABLE', '本机账号存储模块尚未就绪，无法安全添加官方号。');
+      }
+      let preLoginRevision: number | undefined;
       let preLoginAccountId: string | null = null;
       let preLoginAccountLabel: string | null = null;
       if (deps.vault) {
@@ -1018,11 +1126,12 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
               revision: prepared.pool.revision,
             });
           }
+          if (isolated || provider === 'codex' || provider === 'claude') preLoginRevision = prepared.pool.revision;
           preLoginAccountId = prepared.pool.activeAccountId;
           preLoginAccountLabel =
             prepared.pool.accounts.find((a) => a.id === preLoginAccountId)?.label ?? null;
         } catch (error) {
-          if (error instanceof QuotaControlError && error.code === 'QUOTA_REVISION_CONFLICT') {
+          if (isolated || provider === 'codex' || provider === 'claude' || (error instanceof QuotaControlError && error.code === 'QUOTA_REVISION_CONFLICT')) {
             throw error;
           }
           // Best-effort backup; do not block adding a new official account when no prior login is capturable.
@@ -1046,17 +1155,56 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
         deleteEnvKeys(rawEnv, LOCAL_BROWSER_STRIP_ENV_KEYS, isWin);
       }
 
-      let tempClaudeDir: string | null = null;
-      if (provider === 'claude') {
-        tempClaudeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'friday-claude-login-')));
-        if (process.platform !== 'win32') {
-          try { fs.chmodSync(tempClaudeDir, 0o700); } catch { /* ignore */ }
+      let tempLoginDir: string | null = null;
+      let agyBox: AgyLoginBox | null = null;
+      let shimDir: string;
+      let captureFilePath: string;
+      try {
+        const resolveTempAuthDataDir = () => (
+          deps.getDataDir
+            ? deps.getDataDir()
+            : resolveFridayDataDir({ homeDir: deps.homeDir, env: deps.env })
+        );
+        if (provider === 'codex') {
+          // codex login revokes the existing grant BEFORE launching its browser.
+          // Never let the child see a previous grant, even if the user cancels.
+          tempLoginDir = createIsolatedAuthTempDir({
+            dataDir: resolveTempAuthDataDir(),
+            prefix: 'codex-',
+          });
+          deleteEnvKeys(rawEnv, ['CODEX_HOME'], isWin);
+          rawEnv.CODEX_HOME = tempLoginDir;
+          fs.writeFileSync(path.join(tempLoginDir, 'config.toml'), 'cli_auth_credentials_store = "file"\n', {
+            mode: 0o600, flag: 'wx',
+          });
+        } else if (provider === 'claude') {
+          tempLoginDir = createIsolatedAuthTempDir({
+            dataDir: resolveTempAuthDataDir(),
+            prefix: 'claude-',
+          });
+          deleteEnvPrefixes(rawEnv, ['ANTHROPIC_', 'CLAUDE_CODE_']);
+          deleteEnvKeys(rawEnv, ['CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CLAUDECODE'], true);
+          rawEnv.CLAUDE_CONFIG_DIR = tempLoginDir;
+        } else if (isolated && provider === 'agy') {
+          tempLoginDir = createIsolatedAuthTempDir({
+            dataDir: resolveTempAuthDataDir(),
+            prefix: 'agy-',
+            requireShortDbusSocket: true,
+          });
+          deleteEnvPrefixes(rawEnv, ['AGY_', 'GEMINI_', 'GOOGLE_', 'ANTIGRAVITY_']);
+          deleteEnvKeys(rawEnv, ['DBUS_SESSION_BUS_ADDRESS', 'GNOME_KEYRING_CONTROL', 'SSH_AUTH_SOCK'], true);
+          rawEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+          agyBox = await startAgyLoginBox(tempLoginDir, rawEnv);
+          Object.assign(rawEnv, agyBox.env);
         }
-        deleteEnvPrefixes(rawEnv, ['ANTHROPIC_', 'CLAUDE_CODE_']);
-        rawEnv.CLAUDE_CONFIG_DIR = tempClaudeDir;
+        ({ shimDir, captureFilePath } = createBrowserSuppressionShim(provider, platform, rawEnv));
+      } catch {
+        agyBox?.close();
+        if (tempLoginDir) {
+          try { fs.rmSync(tempLoginDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        }
+        throw new QuotaControlError('QUOTA_LOGIN_UNAVAILABLE', '无法建立独立登录目录，已停止本次授权。');
       }
-
-      const { shimDir, captureFilePath } = createBrowserSuppressionShim(provider, platform, rawEnv);
       const cwd = (() => {
         try { return fs.realpathSync(os.tmpdir()); } catch { return os.tmpdir(); }
       })();
@@ -1082,11 +1230,14 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
         autoReopen: null,
         expectedState: null,
         expectedCallbackPort: null,
+        expectedCallbackPath: null,
+        preLoginRevision,
         preLoginAccountId,
         preLoginAccountLabel,
         handle: null,
         shimDir,
-        tempClaudeDir,
+        tempLoginDir,
+        agyBox,
         captureFilePath,
         capturePollTimer: null,
         expireTimer: null,
@@ -1156,11 +1307,15 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
         ingestOutputText(createdFlow, '', { allowEof: true });
         if (createdFlow.state !== 'pending') {
           cleanupFlowResources(createdFlow);
+          // Claude Code can flush settings on termination and recreate its directory.
+          if (tempLoginDir) {
+            try { fs.rmSync(tempLoginDir, { force: true, recursive: true }); } catch { /* already removed */ }
+          }
           return;
         }
         if (code === 0) {
-          // Keep `tempClaudeDir` until `importOfficialProfile` finishes reading it.
-          cleanupFlowResources(createdFlow, { keepTempClaudeDir: createdFlow.provider === 'claude' });
+          // Keep `tempLoginDir` until `importOfficialProfile` finishes reading it.
+          cleanupFlowResources(createdFlow, { keepTempLoginDir: createdFlow.tempLoginDir !== null });
           createdFlow.finalizing = finalizeSuccessfulExit(createdFlow);
           return;
         }
@@ -1180,8 +1335,9 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
     // Wait briefly for authUrl (and userCode in device_code mode) or early failure before returning 201.
     const isStartupReady = () => {
       if (flow!.state !== 'pending') return true;
-      if (flow!.mode === 'device_code') return Boolean(flow!.authUrl && flow!.userCode);
-      return Boolean(flow!.authUrl);
+      const authReady = isFlowAuthReady(flow!);
+      if (flow!.mode === 'device_code') return Boolean(authReady && flow!.userCode);
+      return authReady;
     };
 
     if (!isStartupReady()) {
@@ -1318,12 +1474,16 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
           throw new QuotaControlError('QUOTA_LOGIN_INVALID_PASTE', 'Claude 回调地址格式无效。');
         }
         const port = Number(parsed.port);
+        const expectedPath = flow.expectedCallbackPath ?? '/callback';
         if (
           parsed.protocol !== 'http:'
           || !['localhost', '127.0.0.1'].includes(parsed.hostname.toLowerCase())
           || !Number.isInteger(port)
           || !flow.expectedCallbackPort
           || port !== flow.expectedCallbackPort
+          || parsed.pathname !== expectedPath
+          || parsed.searchParams.getAll('code').length !== 1
+          || parsed.searchParams.getAll('state').length !== 1
           || parsed.username
           || parsed.password
           || parsed.hash
@@ -1410,6 +1570,8 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
       throw new QuotaControlError('QUOTA_INVALID_REQUEST', '登录会话与指定引擎不匹配');
     }
 
+    // Once the CLI succeeds, report the actual import outcome instead of a false cancellation.
+    if (isFlowIsolated(flow.provider) && flow.finalizing) await flow.finalizing;
     if (flow.state === 'completed' || flow.state === 'expired') {
       return {
         ok: true,

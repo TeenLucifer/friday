@@ -203,3 +203,64 @@ test('validateEditorSyncPath re-anchors realpath back onto symlinked logical wor
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test('validateEditorSyncPath enforces ~/.friday/{tasks,agents} isolation and live dynamic mounted folder roots', async () => {
+  const tmpBase = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'friday-editor-sync-v3521-')));
+  const homeDir = path.join(tmpBase, 'home');
+  const fridayDir = path.join(homeDir, '.friday');
+  const taskDoc = path.join(fridayDir, 'tasks', 'demo', 'memory.md');
+  const agentDoc = path.join(fridayDir, 'agents', 'ag-1', 'AGENTS.md');
+  const authDb = path.join(fridayDir, 'auth.db');
+  const nodeToken = path.join(fridayDir, 'node-token');
+  const quotaFile = path.join(fridayDir, 'quota-accounts', 'pool.json');
+  const escapeLink = path.join(fridayDir, 'tasks', 'demo', 'escape.md');
+  const shopFile = path.join(homeDir, 'Code', 'shop', 'index.ts');
+  const privateFile = path.join(homeDir, 'Documents', 'private.txt');
+
+  fs.mkdirSync(path.dirname(taskDoc), { recursive: true });
+  fs.mkdirSync(path.dirname(agentDoc), { recursive: true });
+  fs.mkdirSync(path.dirname(quotaFile), { recursive: true });
+  fs.mkdirSync(path.dirname(shopFile), { recursive: true });
+  fs.mkdirSync(path.dirname(privateFile), { recursive: true });
+  fs.writeFileSync(taskDoc, '# mem\n', 'utf8');
+  fs.writeFileSync(agentDoc, '# agent\n', 'utf8');
+  fs.writeFileSync(authDb, 'secret', 'utf8');
+  fs.writeFileSync(nodeToken, 'secret', 'utf8');
+  fs.writeFileSync(quotaFile, '{}', 'utf8');
+  fs.writeFileSync(shopFile, 'export {};\n', 'utf8');
+  fs.writeFileSync(privateFile, 'private', 'utf8');
+  fs.symlinkSync(authDb, escapeLink, 'file');
+
+  let dynamicRoots: string[] = [];
+  const policy = {
+    workbenchRoot: fridayDir,
+    isLegacyWorkbench: false,
+    fridayDataDir: fridayDir,
+    homeDir,
+    getExtraAllowedRoots: () => dynamicRoots,
+  };
+
+  try {
+    // ~/.friday/tasks and ~/.friday/agents docs are allowed
+    assert.equal((await validateEditorSyncPath(taskDoc, policy)).valid, true);
+    assert.equal((await validateEditorSyncPath(agentDoc, policy)).valid, true);
+
+    // ~/.friday root, secrets, symlink escape, and unmounted home files are strictly rejected
+    for (const blocked of [authDb, nodeToken, quotaFile, escapeLink, privateFile, shopFile]) {
+      const res = await validateEditorSyncPath(blocked, policy);
+      assert.equal(res.valid, false, `Expected editor-sync to reject ${blocked}`);
+    }
+
+    // Mounting ~/Code/shop dynamically immediately allows shopFile while keeping secrets/private blocked
+    dynamicRoots = [path.join(homeDir, 'Code', 'shop')];
+    assert.equal((await validateEditorSyncPath(shopFile, policy)).valid, true);
+    assert.equal((await validateEditorSyncPath(privateFile, policy)).valid, false);
+    assert.equal((await validateEditorSyncPath(authDb, policy)).valid, false);
+
+    // Unmounting immediately revokes access
+    dynamicRoots = [];
+    assert.equal((await validateEditorSyncPath(shopFile, policy)).valid, false);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});

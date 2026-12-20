@@ -85,6 +85,38 @@ export function handleEditorSyncWebSocketConnection(
       return;
     }
 
+    if (data.type === 'read-selection') {
+      const requestId =
+        typeof data.requestId === 'string' ? data.requestId.trim().slice(0, 128) : '';
+      if (!requestId) {
+        send({ type: 'error', code: 'INVALID_REQUEST_ID', message: 'Invalid read-selection requestId' });
+        return;
+      }
+      if (!activeSessionId || !detachCurrent) {
+        send({ type: 'selection-result', requestId, active: false, mode: 'n', text: '' });
+        return;
+      }
+      const id = activeSessionId;
+      const attachment = detachCurrent;
+      void bridge
+        .readSelection(id)
+        .then((result) => {
+          if (attachment !== detachCurrent) return;
+          send({
+            type: 'selection-result',
+            requestId,
+            active: result.active,
+            mode: result.mode,
+            text: result.text,
+          });
+        })
+        .catch(() => {
+          if (attachment !== detachCurrent) return;
+          send({ type: 'selection-result', requestId, active: false, mode: 'n', text: '' });
+        });
+      return;
+    }
+
     if (data.type === 'jump') {
       if (!activeSessionId) {
         send({ type: 'error', code: 'SESSION_NOT_ATTACHED', message: 'Attach an editor sync session first' });

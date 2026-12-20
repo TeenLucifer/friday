@@ -3029,4 +3029,56 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       fs.rmSync(macRoot, { recursive: true, force: true });
     }
   });
+
+  it('resetAgentSession archives current model and reasoningEffort on manual_reset history row', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agent-reset-model-'));
+    const env = createMemoryRepos('node-local-test');
+    try {
+      const service = createAgentsService({
+        workbenchRoot: tempRoot,
+        nodeId: 'node-local-test',
+        agentsRepository: env.agentsRepository,
+        tasksRepository: env.tasksRepository,
+        listAllPtySnapshots: () => [],
+        broadcast: () => undefined,
+        collectSessionTokens: async () => 320,
+        stopManagedPtysForAgent: async () => ({ stoppedCount: 0, ptyKeys: [] }),
+      });
+
+      const created = await service.createAgent({
+        id: 'reset-model-worker',
+        name: '重置测试员',
+        provider: 'codex',
+        model: 'gpt-5.4',
+        reasoningEffort: 'high',
+        sessionId: 'c3c30000-0000-4000-8000-000000000001',
+        skipSessionBootstrap: true,
+      });
+
+      const resetResult = await service.resetAgentSession(created.id);
+      assert.equal(resetResult.ok, true);
+      assert.equal(resetResult.agent.sessionId, null);
+      assert.equal(resetResult.agent.model, 'gpt-5.4');
+      assert.equal(resetResult.agent.reasoningEffort, 'high');
+
+      const dbRows = env.agentsRepository.listAgentSessionHistory({
+        agentId: created.id,
+        nodeId: 'node-local-test',
+      });
+      assert.equal(dbRows.length, 1);
+      assert.equal(dbRows[0].switchReason, 'manual_reset');
+      assert.equal(dbRows[0].sessionId, 'c3c30000-0000-4000-8000-000000000001');
+      assert.equal(dbRows[0].model, 'gpt-5.4');
+      assert.equal(dbRows[0].reasoningEffort, 'high');
+
+      const publicHistory = await service.listAgentSessionHistory(created.id);
+      assert.equal(publicHistory.history.length, 1);
+      assert.equal(publicHistory.history[0].switchReason, 'manual_reset');
+      assert.equal(publicHistory.history[0].model, 'gpt-5.4');
+      assert.equal(publicHistory.history[0].reasoningEffort, 'high');
+    } finally {
+      env.db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

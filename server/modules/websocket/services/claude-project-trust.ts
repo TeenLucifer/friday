@@ -194,7 +194,7 @@ export function ensureClaudeProjectTrusted(
   );
 
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(tempPath, `${JSON.stringify(nextConfig, null, 2)}\n`, {
       encoding: 'utf8',
       mode: CLAUDE_CONFIG_FILE_MODE,

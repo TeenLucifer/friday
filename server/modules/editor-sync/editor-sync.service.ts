@@ -36,7 +36,10 @@ export type ProbeBinaryFn = (
 
 export type EditorSyncServiceOptions = {
   workbenchRoot?: string;
+  isLegacyWorkbench?: boolean;
+  fridayDataDir?: string;
   extraAllowedRoots?: string[];
+  getExtraAllowedRoots?: () => readonly string[];
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
@@ -261,8 +264,12 @@ export function createEditorSyncService(options: EditorSyncServiceOptions = {}) 
   const cacheTtlMs = options.capabilityCacheTtlMs ?? CAPABILITY_CACHE_TTL_MS;
   const pathPolicy: EditorSyncPathPolicyOptions = {
     workbenchRoot,
+    isLegacyWorkbench: options.isLegacyWorkbench,
+    fridayDataDir: options.fridayDataDir,
     extraAllowedRoots: options.extraAllowedRoots,
+    getExtraAllowedRoots: options.getExtraAllowedRoots,
     homeDir,
+    platform,
   };
 
   let cachedCapabilities: {

@@ -16,8 +16,7 @@ use tauri_plugin_autostart::MacosLauncher;
 use crate::config::{append_app_log, load_config};
 use crate::server::install_signal_handlers;
 use crate::tray::{
-    build_tray, open_workbench_in_browser, prompt_and_set_workspace, start_managed_service,
-    sync_snapshot_and_tray, AppState,
+    build_tray, open_workbench_in_browser, start_managed_service, sync_snapshot_and_tray, AppState,
 };
 
 #[cfg(windows)]
@@ -128,28 +127,9 @@ pub fn run() {
             }
 
             // Startup flow on background thread so macOS event loop initializes tray immediately.
+            // Fresh installs automatically initialize `~/.friday/{tasks,agents}` with zero blocking workspace dialog.
             let startup_handle = app.handle().clone();
             std::thread::spawn(move || {
-                let needs_workspace = {
-                    let state = startup_handle.state::<AppState>();
-                    let cfg = state.config.lock().unwrap();
-                    cfg.workspace_dir
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                };
-
-                if needs_workspace {
-                    // Slight delay so the macOS menu bar icon is visible before showing the welcome dialog.
-                    std::thread::sleep(Duration::from_millis(350));
-                    if prompt_and_set_workspace(&startup_handle, true).is_none() {
-                        append_app_log("User cancelled initial workspace selection; staying stopped in tray");
-                        sync_snapshot_and_tray(&startup_handle);
-                        return;
-                    }
-                }
-
                 start_managed_service(&startup_handle, true);
             });
 

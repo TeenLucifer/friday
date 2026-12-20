@@ -119,15 +119,39 @@ export async function writeFileAtomically(
   }
 }
 
+export type WriteFileAtomicallySyncOptions = {
+  /** Optional POSIX file mode (e.g. `0o600`). Enforced via `chmodSync` on non-Windows. */
+  mode?: number;
+  /** Optional POSIX mode applied only when creating missing parent directories (never chmods pre-existing directories like `$HOME`). */
+  dirMode?: number;
+};
+
 /**
  * Synchronously writes `content` to `filePath` via a sibling temp file + atomic rename,
  * falling back to direct `writeFileSync` if rename fails (e.g. cross-device or Windows lock).
  */
-export function writeFileAtomicallySync(filePath: string, content: string): void {
-  fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+export function writeFileAtomicallySync(
+  filePath: string,
+  content: string,
+  options: WriteFileAtomicallySyncOptions = {},
+): void {
+  const dir = path.dirname(filePath);
+  fsSync.mkdirSync(
+    dir,
+    options.dirMode !== undefined ? { recursive: true, mode: options.dirMode } : { recursive: true },
+  );
+  const base = path.basename(filePath);
+  const tempPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`,
+  );
+  const writeOptions: fsSync.WriteFileOptions =
+    options.mode !== undefined ? { encoding: 'utf8', mode: options.mode } : 'utf8';
   try {
-    fsSync.writeFileSync(tempPath, content, 'utf8');
+    fsSync.writeFileSync(tempPath, content, writeOptions);
+    if (options.mode !== undefined && process.platform !== 'win32') {
+      fsSync.chmodSync(tempPath, options.mode);
+    }
     fsSync.renameSync(tempPath, filePath);
   } catch {
     try {
@@ -135,7 +159,10 @@ export function writeFileAtomicallySync(filePath: string, content: string): void
     } catch {
       // Ignore cleanup failures.
     }
-    fsSync.writeFileSync(filePath, content, 'utf8');
+    fsSync.writeFileSync(filePath, content, writeOptions);
+    if (options.mode !== undefined && process.platform !== 'win32') {
+      fsSync.chmodSync(filePath, options.mode);
+    }
   }
 }
 

@@ -19,6 +19,8 @@ const wsListeners = new Set<(message: unknown) => void>();
 const taskMocks = vi.hoisted(() => ({
   list: vi.fn(),
   listForNode: vi.fn(),
+  openFolder: vi.fn(),
+  browseFilesystem: vi.fn(),
   update: vi.fn(),
   renameSession: vi.fn(),
   gitStatus: vi.fn(),
@@ -105,9 +107,11 @@ vi.mock('@/shared/api', async (importOriginal) => {
         ...actualTasks,
         list: (...args: unknown[]) => taskMocks.list(...args),
         listForNode: (...args: unknown[]) => taskMocks.listForNode(...args),
+        openFolder: (...args: unknown[]) => taskMocks.openFolder(...args),
         update: (...args: unknown[]) => taskMocks.update(...args),
         renameSession: (...args: unknown[]) => taskMocks.renameSession(...args),
       },
+      browseFilesystem: (...args: unknown[]) => taskMocks.browseFilesystem(...args),
       git: {
         ...actualGit,
         status: (...args: unknown[]) => taskMocks.gitStatus(...args),
@@ -827,5 +831,78 @@ test('R2-P1-2: TasksProvider keeps 2-hop mirrored node snapshots across direct n
   await waitFor(() => {
     assert.equal(screen.getByTestId('gamma-task-ids').textContent, 'gamma-2hop-proj');
     assert.equal(screen.getByTestId('gamma-offline').textContent, 'true');
+  });
+});
+
+test('v3.5.21 TasksProvider hydrates isLegacyWorkbench/mountedFolders, opens folders via POST /api/tasks/open-folder, and honors friday:open-folder-picker event', async () => {
+  const shopTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'shop',
+    nodeId: PEER_MAC,
+    title: 'shop',
+    repos: ['/Users/dev/Code/shop'],
+  };
+
+  taskMocks.list.mockResolvedValue(
+    jsonResponse({
+      tasks: [],
+      availableRepos: [],
+      workbenchRoot: '',
+      workbenchProjectId: null,
+      isLegacyWorkbench: false,
+      tasksRoot: '/Users/dev/.friday/tasks',
+      agentsRoot: '/Users/dev/.friday/agents',
+      mountedFolders: [
+        {
+          path: '/Users/dev/Code/shop',
+          name: 'shop',
+          exists: true,
+          projectId: 'proj-shop',
+          taskId: 'shop',
+          taskTitle: 'shop',
+        },
+      ],
+    }),
+  );
+  taskMocks.openFolder.mockResolvedValue(
+    jsonResponse({ ok: true, created: true, task: shopTask }, 201),
+  );
+  taskMocks.browseFilesystem.mockResolvedValue(
+    jsonResponse({ path: '/Users/dev/Code/shop', suggestions: [] }),
+  );
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.isLegacyWorkbench, false);
+    assert.equal(box.ctx?.tasksRoot, '/Users/dev/.friday/tasks');
+    assert.equal(box.ctx?.agentsRoot, '/Users/dev/.friday/agents');
+    assert.equal(box.ctx?.mountedFolders.length, 1);
+    assert.equal(box.ctx?.mountedFolders[0]?.path, '/Users/dev/Code/shop');
+  });
+
+  // Trigger global FolderPickerModal via window event (as dispatched from Files empty state).
+  act(() => {
+    window.dispatchEvent(new CustomEvent('friday:open-folder-picker', { detail: { nodeId: PEER_MAC } }));
+  });
+  await screen.findByTestId('folder-picker-modal');
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('folder-picker-selected-path').textContent, '/Users/dev/Code/shop');
+  });
+  screen.getByTestId('folder-picker-confirm-btn').click();
+
+  await waitFor(() => {
+    assert.equal(taskMocks.openFolder.mock.calls.length, 1);
+    assert.deepEqual(taskMocks.openFolder.mock.calls[0]?.[0], { folderPath: '/Users/dev/Code/shop' });
+    assert.equal(box.ctx?.tasks.some((t) => t.id === 'shop'), true);
   });
 });

@@ -456,6 +456,9 @@ describe('v3.4.3 Track C1 Visual Audit (P0-1, C01, C02, C13)', () => {
 
     const themeTrigger = screen.getByTestId('settings-theme-select');
     expect(themeTrigger.className).toContain('w-[245px]');
+    // v3.5.21: Claude CLI skip-permissions toggle & terminal section are removed from Appearance settings.
+    expect(screen.queryByText('Claude CLI 跳过权限确认')).toBeNull();
+    expect(screen.queryByText('终端')).toBeNull();
     fireEvent.click(themeTrigger);
     const option = screen.getByTestId('settings-theme-select-option-dark');
     expect(option.className).toContain('min-h-[42px]');

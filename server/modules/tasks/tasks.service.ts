@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { load as loadYaml } from 'js-yaml';
@@ -32,6 +33,12 @@ import {
   listAllManagedPtySnapshots,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
+import {
+  isFilesystemOrBroadRoot,
+  isForbiddenMountFolderPath,
+} from '@/shared/cli-paths.js';
+import { resolveFridayDataDir } from '@/shared/data-dir.js';
+import { expandHomePath, hasParentTraversalSegment } from '@/shared/fs-utils.js';
 import { calcAgentProgression } from '@/shared/index.js';
 import type {
   AgentRecord,
@@ -47,7 +54,7 @@ import type {
   WorkbenchTaskPriority,
   WorkbenchTaskStatus,
 } from '@/shared/types.js';
-import { AppError } from '@/shared/utils.js';
+import { AppError, hashFnv1a32 } from '@/shared/utils.js';
 
 export type TaskStatus = WorkbenchTaskStatus;
 export type TaskPriority = WorkbenchTaskPriority;
@@ -146,6 +153,50 @@ export type BackfillActiveProjectGroupChatsResult = {
   syncedChannels: string[];
 };
 
+export type TaskFolderRecord = {
+  /** Canonical local absolute path (or legacy resolved path under workbenchRoot). */
+  path: string;
+  /** Display basename (e.g. "shop", "friday"). */
+  name: string;
+  /** Whether directory currently exists on disk on the owning node. */
+  exists: boolean;
+  /** Stable file-tree projectId encoding for this folder root. */
+  projectId: string;
+  /** True when resolved from a legacy relative repo name under workbenchRoot. */
+  isLegacyRepo: boolean;
+};
+
+export type MountedFolderSummary = {
+  path: string;
+  name: string;
+  exists: boolean;
+  projectId: string;
+  taskId: string;
+  taskTitle: string;
+};
+
+export type TasksListPayload = {
+  workbenchRoot: string;
+  workbenchProjectId: string | null;
+  isLegacyWorkbench?: boolean;
+  tasksRoot: string;
+  agentsRoot?: string;
+  mountedFolders?: MountedFolderSummary[];
+  tasks: WorkbenchTaskRecord[];
+  availableRepos: WorkbenchRepoInfo[];
+};
+
+export type OpenFolderTaskInput = {
+  folderPath: string;
+  title?: string;
+};
+
+export type OpenFolderTaskResult = {
+  ok: true;
+  created: boolean;
+  task: WorkbenchTaskRecord;
+};
+
 export type WorkbenchTaskRecord = {
   id: string;
   nodeId?: string;
@@ -160,6 +211,7 @@ export type WorkbenchTaskRecord = {
   assigneeAgentId?: string | null;
   assigneeNodeId?: string | null;
   repos: string[];
+  folders?: TaskFolderRecord[];
   sessions: TaskSessionBinding[];
   members?: ProjectMemberRecord[];
   createdAt: string;
@@ -781,6 +833,12 @@ export async function ensureFridayBootstrap(options: FridayBootstrapOptions): Pr
 
 type TasksServiceOptions = {
   workbenchRoot: string;
+  /** Override whether this workbench is a legacy fixed-workbench layout vs fresh `~/.friday/{tasks,agents}`. */
+  isLegacyWorkbench?: boolean;
+  /** Override user home directory (used for `~` expansion and `$HOME` mount checks in tests). */
+  homeDir?: string;
+  /** Override active FRIDAY data directory (used for `~/.friday` isolation checks in tests). */
+  fridayDataDir?: string;
   repository?: WorkbenchTasksRepository;
   agentsRepository?: WorkbenchAgentsRepository;
   nodesService?: Pick<NodesService, 'listStoredRemoteNodes' | 'getSelfId'>
@@ -807,13 +865,72 @@ type TasksServiceOptions = {
   getSelfNodeAliases?: () => ReadonlySet<string> | ReadonlyArray<string> | null | undefined;
 };
 
+function normalizeFolderPathKey(targetPath: string, platform: NodeJS.Platform = process.platform): string {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = pathImpl.resolve(targetPath);
+  const root = pathImpl.parse(resolved).root;
+  const trimmed = resolved === root ? resolved : resolved.replace(/[\\/]+$/, '');
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+function isAbsoluteOrHomeFolderPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed === '~'
+    || trimmed.startsWith('~/')
+    || trimmed.startsWith('~\\')
+    || trimmed.startsWith('/')
+    || trimmed.startsWith('\\\\')
+    || /^[A-Za-z]:(?:[\\/]|$)/.test(trimmed)
+  );
+}
+
+function readFsErrnoCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : '';
+}
+
+function isExistingDirectorySync(candidatePath: string): boolean {
+  try {
+    return fsSync.statSync(candidatePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * SQLite-backed task service managing `workbench_tasks` (+ repos, sessions, checklist, artifacts),
  * replicated mirrors for remote paired peers (online & offline), and `sync_ops` emission.
  */
 export function createTasksService(options: TasksServiceOptions) {
+  const platform = options.platform ?? process.platform;
+  const resolvedHomeDir = path.resolve(options.homeDir ?? os.homedir());
   const workbenchRoot = path.resolve(options.workbenchRoot);
   const tasksRoot = path.join(workbenchRoot, 'tasks');
+  const agentsRoot = path.join(workbenchRoot, 'agents');
+  const fridayDataDir = path.resolve(
+    options.fridayDataDir ?? resolveFridayDataDir({ homeDir: resolvedHomeDir }),
+  );
+  const canonicalWorkbenchKey = (() => {
+    try {
+      return normalizeFolderPathKey(fsSync.realpathSync(workbenchRoot), platform);
+    } catch {
+      return normalizeFolderPathKey(workbenchRoot, platform);
+    }
+  })();
+  const canonicalFridayDataKey = (() => {
+    try {
+      return normalizeFolderPathKey(fsSync.realpathSync(fridayDataDir), platform);
+    } catch {
+      return normalizeFolderPathKey(fridayDataDir, platform);
+    }
+  })();
+  const isLegacyWorkbench = options.isLegacyWorkbench ?? (
+    normalizeFolderPathKey(workbenchRoot, platform) !== normalizeFolderPathKey(fridayDataDir, platform)
+    && canonicalWorkbenchKey !== canonicalFridayDataKey
+  );
   const repository = options.repository ?? workbenchTasksDb;
   const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
   const nodesService = options.nodesService;
@@ -1024,6 +1141,7 @@ export function createTasksService(options: TasksServiceOptions) {
       assigneeNodeId: rep.assigneePeerId,
       taskDir: '',
       repos: rep.repos,
+      folders: resolveRemoteTaskFolders(rep.repos),
       sessions: [],
       checklist: { done: 0, total: 0 },
       checklistItems: [],
@@ -1097,6 +1215,327 @@ export function createTasksService(options: TasksServiceOptions) {
   });
   const syncNativeTitle = options.syncNativeSessionTitle
     ?? ((input: SyncNativeSessionTitleInput) => syncNativeSessionTitle(input, options.nativeTitleSyncOptions));
+
+  function fallbackFolderProjectId(folderPath: string): string {
+    return `folder:${hashFnv1a32(normalizeFolderPathKey(folderPath, platform))}`;
+  }
+
+  function resolveFolderProjectId(folderPath: string, ensureInDb: boolean): string {
+    if (ensureInDb) {
+      const ensured = ensureWorkbenchProject(folderPath);
+      if (ensured) return ensured;
+    }
+    const existing = resolveRepoProjectId(folderPath);
+    if (existing) return existing;
+    return fallbackFolderProjectId(folderPath);
+  }
+
+  function resolveRemoteTaskFolders(rawRepos: readonly string[]): TaskFolderRecord[] {
+    const folders: TaskFolderRecord[] = [];
+    const seen = new Set<string>();
+    for (const rawEntry of rawRepos) {
+      const trimmed = rawEntry.trim();
+      if (!trimmed) continue;
+      const isLegacyRepo = !isAbsoluteOrHomeFolderPath(trimmed);
+      const normalizedKey = trimmed.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (!normalizedKey || seen.has(normalizedKey)) continue;
+      seen.add(normalizedKey);
+      const leaf = trimmed.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop() || trimmed;
+      folders.push({
+        path: trimmed,
+        name: leaf,
+        exists: true,
+        projectId: `folder:${hashFnv1a32(normalizedKey)}`,
+        isLegacyRepo,
+      });
+    }
+    return folders;
+  }
+
+  function resolveTaskFolders(rawRepos: readonly string[], taskNodeId: string): TaskFolderRecord[] {
+    if (taskNodeId !== nodeId) {
+      return resolveRemoteTaskFolders(rawRepos);
+    }
+    const folders: TaskFolderRecord[] = [];
+    const seen = new Set<string>();
+    for (const rawEntry of rawRepos) {
+      const trimmed = rawEntry.trim();
+      if (!trimmed) continue;
+      if (isAbsoluteOrHomeFolderPath(trimmed)) {
+        const expanded = expandHomePath(trimmed, resolvedHomeDir);
+        const resolvedPath = path.resolve(expanded);
+        if (isForbiddenMountFolderPath(resolvedPath, { homeDir: resolvedHomeDir, fridayDataDir, platform })) {
+          continue;
+        }
+        let exists = isExistingDirectorySync(resolvedPath);
+        let canonicalPath = resolvedPath;
+        if (exists) {
+          try {
+            canonicalPath = fsSync.realpathSync(resolvedPath);
+          } catch {
+            canonicalPath = resolvedPath;
+          }
+          if (isForbiddenMountFolderPath(canonicalPath, { homeDir: resolvedHomeDir, fridayDataDir, platform })) {
+            exists = false;
+          }
+        }
+        const key = normalizeFolderPathKey(canonicalPath, platform);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const displayPath = exists ? canonicalPath : resolvedPath;
+        folders.push({
+          path: displayPath,
+          name: path.basename(displayPath) || displayPath,
+          exists,
+          projectId: resolveFolderProjectId(displayPath, exists),
+          isLegacyRepo: false,
+        });
+      } else {
+        if (!isLegacyWorkbench) {
+          const key = `legacy:${trimmed.toLowerCase()}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          folders.push({
+            path: trimmed,
+            name: path.basename(trimmed) || trimmed,
+            exists: false,
+            projectId: fallbackFolderProjectId(trimmed),
+            isLegacyRepo: true,
+          });
+          continue;
+        }
+        const resolvedPath = path.join(workbenchRoot, trimmed);
+        const exists = isExistingDirectorySync(resolvedPath);
+        const key = normalizeFolderPathKey(resolvedPath, platform);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        folders.push({
+          path: resolvedPath,
+          name: path.basename(resolvedPath) || trimmed,
+          exists,
+          projectId: resolveFolderProjectId(resolvedPath, exists),
+          isLegacyRepo: true,
+        });
+      }
+    }
+    return folders;
+  }
+
+  /**
+   * Validates that a user-supplied folder path is safe and mountable onto a project:
+   * - Expands `~` / `~/` against `homeDir`;
+   * - Rejects empty/relative/null-byte paths (`400 INVALID_FOLDER_PATH`);
+   * - Rejects `..` traversal, filesystem roots (`/`, `C:\`), `$HOME`, system directories
+   *   (`/etc`, `~/.ssh`, etc.), `~/.friday` root and sensitive subpaths, plus any symlink
+   *   escaping to those targets (`403 PATH_OUTSIDE_PROJECT`);
+   * - Requires an existing directory (`404 DIRECTORY_NOT_ACCESSIBLE`, `400 NOT_A_DIRECTORY`).
+   */
+  async function validateMountableFolderPath(
+    rawFolderPath: unknown,
+    validationOptions?: { allowMissing?: boolean },
+  ): Promise<{ lexicalPath: string; canonicalPath: string; exists: boolean }> {
+    if (typeof rawFolderPath !== 'string') {
+      throw new AppError('Folder path is required', { code: 'INVALID_FOLDER_PATH', statusCode: 400 });
+    }
+    const trimmed = rawFolderPath.trim();
+    if (!trimmed || trimmed.includes('\0')) {
+      throw new AppError('Folder path is required', { code: 'INVALID_FOLDER_PATH', statusCode: 400 });
+    }
+    if (hasParentTraversalSegment(trimmed)) {
+      throw new AppError('Path traversal is not allowed', { code: 'PATH_OUTSIDE_PROJECT', statusCode: 403 });
+    }
+
+    const expanded = expandHomePath(trimmed, resolvedHomeDir);
+    if (isFilesystemOrBroadRoot(expanded, { homeDir: resolvedHomeDir, platform })) {
+      throw new AppError('Mounting filesystem root or home directory is forbidden', {
+        code: 'PATH_OUTSIDE_PROJECT',
+        statusCode: 403,
+      });
+    }
+    if (!path.isAbsolute(expanded) && !/^[A-Za-z]:[\\/]/.test(expanded)) {
+      throw new AppError('Folder path must be an absolute directory path', {
+        code: 'INVALID_FOLDER_PATH',
+        statusCode: 400,
+      });
+    }
+
+    const lexicalPath = path.resolve(expanded);
+    if (isForbiddenMountFolderPath(lexicalPath, { homeDir: resolvedHomeDir, fridayDataDir, platform })) {
+      throw new AppError('Mounting sensitive or protected system directory is forbidden', {
+        code: 'PATH_OUTSIDE_PROJECT',
+        statusCode: 403,
+      });
+    }
+
+    let stats: fsSync.Stats;
+    try {
+      stats = await fs.stat(lexicalPath);
+    } catch (error) {
+      const errCode = readFsErrnoCode(error);
+      if (errCode === 'EACCES' || errCode === 'EPERM') {
+        throw new AppError('Permission denied accessing directory', {
+          code: 'PATH_OUTSIDE_PROJECT',
+          statusCode: 403,
+        });
+      }
+      if (validationOptions?.allowMissing && (errCode === 'ENOENT' || errCode === 'ENOTDIR')) {
+        return { lexicalPath, canonicalPath: lexicalPath, exists: false };
+      }
+      throw new AppError(`Directory not accessible: ${lexicalPath}`, {
+        code: 'DIRECTORY_NOT_ACCESSIBLE',
+        statusCode: 404,
+      });
+    }
+
+    if (!stats.isDirectory()) {
+      throw new AppError(`Path is not a directory: ${lexicalPath}`, {
+        code: 'NOT_A_DIRECTORY',
+        statusCode: 400,
+      });
+    }
+
+    let canonicalPath = lexicalPath;
+    try {
+      canonicalPath = await fs.realpath(lexicalPath);
+    } catch (error) {
+      const errCode = readFsErrnoCode(error);
+      if (errCode === 'EACCES' || errCode === 'EPERM' || errCode === 'ELOOP') {
+        throw new AppError('Permission denied accessing directory', {
+          code: 'PATH_OUTSIDE_PROJECT',
+          statusCode: 403,
+        });
+      }
+    }
+
+    if (isForbiddenMountFolderPath(canonicalPath, { homeDir: resolvedHomeDir, fridayDataDir, platform })) {
+      throw new AppError('Mounting symlink resolving to sensitive or protected directory is forbidden', {
+        code: 'PATH_OUTSIDE_PROJECT',
+        statusCode: 403,
+      });
+    }
+
+    return { lexicalPath, canonicalPath, exists: true };
+  }
+
+  async function validateReposForWrite(
+    rawRepos: unknown,
+    existingRepos: readonly string[] = [],
+  ): Promise<string[]> {
+    if (!Array.isArray(rawRepos)) return [];
+    const existingKeys = new Set<string>();
+    for (const entry of existingRepos) {
+      if (typeof entry !== 'string' || !entry.trim()) continue;
+      if (isAbsoluteOrHomeFolderPath(entry)) {
+        const expanded = expandHomePath(entry.trim(), resolvedHomeDir);
+        existingKeys.add(normalizeFolderPathKey(path.resolve(expanded), platform));
+      } else {
+        existingKeys.add(entry.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase());
+      }
+    }
+
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const item of rawRepos) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (hasParentTraversalSegment(trimmed)) {
+        throw new AppError('Path traversal is not allowed', {
+          code: 'PATH_OUTSIDE_PROJECT',
+          statusCode: 403,
+        });
+      }
+
+      if (isAbsoluteOrHomeFolderPath(trimmed)) {
+        const expanded = expandHomePath(trimmed, resolvedHomeDir);
+        const alreadyMounted = existingKeys.has(normalizeFolderPathKey(path.resolve(expanded), platform));
+        const validated = await validateMountableFolderPath(trimmed, { allowMissing: alreadyMounted });
+        const key = normalizeFolderPathKey(validated.canonicalPath, platform);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push(validated.canonicalPath);
+      } else {
+        const normalized = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+        if (!normalized) continue;
+        const key = `rel:${normalized.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push(normalized);
+      }
+    }
+    return result;
+  }
+
+  function listMountedFolderSummaries(): MountedFolderSummary[] {
+    const activeRows = repository.listTasks({ nodeId, includeArchived: false });
+    const summaries: MountedFolderSummary[] = [];
+    const seen = new Set<string>();
+    for (const row of activeRows) {
+      if (row.parentId || row.id === PINNED_FRIDAY_TASK_ID || row.status === 'archived') continue;
+      const folders = resolveTaskFolders(row.repos, row.nodeId);
+      for (const folder of folders) {
+        if (!isAbsoluteOrHomeFolderPath(folder.path)) continue;
+        const key = normalizeFolderPathKey(folder.path, platform);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        summaries.push({
+          path: folder.path,
+          name: folder.name,
+          exists: folder.exists,
+          projectId: folder.projectId,
+          taskId: row.id,
+          taskTitle: row.title,
+        });
+      }
+    }
+    return summaries;
+  }
+
+  /**
+   * Returns canonical absolute paths of all folders actively mounted on non-archived local tasks.
+   * Consumed dynamically by `file-tree`, `editor-sync`, and `git-file-gutter` allowlists.
+   */
+  function listMountedFolderPaths(): string[] {
+    const activeRows = repository.listTasks({ nodeId, includeArchived: false });
+    const archivedParentIds = new Set(
+      repository
+        .listTasks({ nodeId, includeArchived: true, status: 'archived' })
+        .filter((row) => !row.parentId)
+        .map((row) => row.id),
+    );
+    const paths = new Set<string>();
+    for (const row of activeRows) {
+      if (row.status === 'archived') continue;
+      if (row.parentId && archivedParentIds.has(row.parentId)) continue;
+      for (const rawEntry of row.repos) {
+        const trimmed = rawEntry.trim();
+        if (!trimmed) continue;
+        let candidatePath: string | null = null;
+        if (isAbsoluteOrHomeFolderPath(trimmed)) {
+          candidatePath = path.resolve(expandHomePath(trimmed, resolvedHomeDir));
+        } else if (isLegacyWorkbench) {
+          candidatePath = path.join(workbenchRoot, trimmed);
+        }
+        if (!candidatePath) continue;
+        if (isForbiddenMountFolderPath(candidatePath, { homeDir: resolvedHomeDir, fridayDataDir, platform })) {
+          continue;
+        }
+        if (!isExistingDirectorySync(candidatePath)) continue;
+        let canonical = candidatePath;
+        try {
+          canonical = fsSync.realpathSync(candidatePath);
+        } catch {
+          canonical = candidatePath;
+        }
+        if (isForbiddenMountFolderPath(canonical, { homeDir: resolvedHomeDir, fridayDataDir, platform })) {
+          continue;
+        }
+        paths.add(candidatePath);
+        paths.add(canonical);
+      }
+    }
+    return Array.from(paths);
+  }
 
   /** Normalizes an incoming agent nodeId: empty defaults to this node's permanent `peerId`. */
   function normalizeIncomingAgentNodeId(
@@ -1462,6 +1901,7 @@ export function createTasksService(options: TasksServiceOptions) {
       assigneeAgentId: hydratedAssigneeAgentId,
       assigneeNodeId: hydratedAssigneeNodeId,
       repos: row.repos,
+      folders: resolveTaskFolders(row.repos, row.nodeId),
       sessions: [],
       members,
       createdAt: row.createdAt,
@@ -1544,6 +1984,11 @@ export function createTasksService(options: TasksServiceOptions) {
   }
 
   async function listAvailableRepos(): Promise<WorkbenchRepoInfo[]> {
+    // In fresh `~/.friday` mode, `workbenchRoot` is FRIDAY's internal data directory and MUST NOT
+    // be scanned as a business-repo container (avoids leaking `quota-accounts`, `backups`, `logs`, etc.).
+    if (!isLegacyWorkbench) {
+      return [];
+    }
     const entries = await fs.readdir(workbenchRoot, { withFileTypes: true }).catch(() => []);
     const repos: WorkbenchRepoInfo[] = [];
     for (const entry of entries) {
@@ -1560,7 +2005,7 @@ export function createTasksService(options: TasksServiceOptions) {
     return repos;
   }
 
-  async function listTasksPayload(queryOptions: ListTasksQueryOptions = {}) {
+  async function listTasksPayload(queryOptions: ListTasksQueryOptions = {}): Promise<TasksListPayload> {
     const rawDbRows = repository.listTasks({
       nodeId,
       includeArchived: queryOptions.includeArchived,
@@ -1693,10 +2138,65 @@ export function createTasksService(options: TasksServiceOptions) {
 
     return {
       workbenchRoot,
-      workbenchProjectId: ensureWorkbenchProject(workbenchRoot),
+      workbenchProjectId: isLegacyWorkbench
+        ? ensureWorkbenchProject(workbenchRoot)
+        : ensureWorkbenchProject(tasksRoot),
+      isLegacyWorkbench,
       tasksRoot,
+      agentsRoot,
+      mountedFolders: listMountedFolderSummaries(),
       tasks: allTasks,
       availableRepos: await listAvailableRepos(),
+    };
+  }
+
+  async function openFolderTask(input: OpenFolderTaskInput): Promise<OpenFolderTaskResult> {
+    const { canonicalPath } = await validateMountableFolderPath(input.folderPath);
+    const targetKey = normalizeFolderPathKey(canonicalPath, platform);
+
+    // Deduplicate by canonical `realpath` across active top-level projects on this node.
+    const activeRows = repository.listTasks({ nodeId, includeArchived: false });
+    for (const row of activeRows) {
+      if (row.parentId || row.id === PINNED_FRIDAY_TASK_ID || row.status === 'archived') continue;
+      for (const repoEntry of row.repos) {
+        const trimmed = repoEntry.trim();
+        if (!trimmed) continue;
+        let candidatePath: string | null = null;
+        if (isAbsoluteOrHomeFolderPath(trimmed)) {
+          candidatePath = path.resolve(expandHomePath(trimmed, resolvedHomeDir));
+        } else if (isLegacyWorkbench) {
+          candidatePath = path.join(workbenchRoot, trimmed);
+        }
+        if (!candidatePath) continue;
+        let resolvedCandidate = candidatePath;
+        try {
+          resolvedCandidate = await fs.realpath(candidatePath);
+        } catch {
+          resolvedCandidate = candidatePath;
+        }
+        if (normalizeFolderPathKey(resolvedCandidate, platform) === targetKey) {
+          const existingTask = await hydrateTaskRecord(row);
+          return {
+            ok: true,
+            created: false,
+            task: existingTask,
+          };
+        }
+      }
+    }
+
+    const folderName = path.basename(canonicalPath) || 'project';
+    const title = input.title?.trim() || folderName;
+    const task = await createTask({
+      title,
+      repos: [canonicalPath],
+      status: 'in_progress',
+    });
+
+    return {
+      ok: true,
+      created: true,
+      task,
     };
   }
 
@@ -1719,7 +2219,7 @@ export function createTasksService(options: TasksServiceOptions) {
     const now = new Date().toISOString();
     const status = normalizeStatus(input.status, 'in_progress');
     const priority = normalizePriority(input.priority, 'medium');
-    const repos = normalizeRepos(input.repos);
+    const repos = await validateReposForWrite(input.repos);
     const description = (input.description ?? input.goal ?? '').trim();
     const avatar = normalizeProjectAvatar(input.avatar) ?? null;
     // Subtasks reuse their parent project's directory instead of creating standalone empty folders under `tasks/`.
@@ -1871,6 +2371,10 @@ export function createTasksService(options: TasksServiceOptions) {
           ? nodeId
           : normalizeIncomingAgentNodeId(existing.assigneeNodeId ?? nodeId, nextAssigneeAgentId);
 
+    const validatedRepos = patch.repos !== undefined
+      ? await validateReposForWrite(patch.repos, existing.repos)
+      : undefined;
+
     const updatedRow = repository.updateTask(
       existing.id,
       {
@@ -1885,7 +2389,7 @@ export function createTasksService(options: TasksServiceOptions) {
         assigneeAgentId: nextAssigneeAgentId,
         assigneeNodeId: nextAssigneeNodeId,
         ...(nextTaskDir !== undefined ? { taskDir: nextTaskDir } : {}),
-        repos: patch.repos !== undefined ? normalizeRepos(patch.repos) : undefined,
+        repos: validatedRepos,
         updatedAt: nowIso,
       },
       nodeId,
@@ -2715,9 +3219,15 @@ export function createTasksService(options: TasksServiceOptions) {
 
   return {
     nodeId,
+    isLegacyWorkbench,
+    workbenchRoot,
+    tasksRoot,
+    agentsRoot,
     getLastEmittedSyncOps: (taskId: string) => lastEmittedSyncOps.get(taskId) ?? [],
     listTasksPayload,
     listAvailableRepos,
+    listMountedFolderPaths,
+    openFolderTask,
     readTask,
     createTask,
     updateTask,

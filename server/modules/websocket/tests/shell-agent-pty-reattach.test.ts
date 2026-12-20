@@ -223,6 +223,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
     const handoffRepo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']> = {
       getHandoffSource: () => ({
         id: 1, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'old-agy',
+        model: null, reasoningEffort: null,
         transcriptPath, handoffPath: handoffFile, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
       }),
       getPendingHandoff: () => ({
@@ -1288,6 +1289,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
             getPendingHandoff: () => ({ pendingHandoffPath: handoffPath, pendingHandoffAttempts: handoffClaimed }),
             getHandoffSource: () => ({
               id: 2, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'queued',
+              model: null, reasoningEffort: null,
               transcriptPath: queuedSource, handoffPath, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
             }),
             clearPendingHandoff: () => true,
@@ -1537,6 +1539,7 @@ describe('v3.5.2 server /shell init agent identity verification & live PTY reatt
     const handoffRepo: NonNullable<ShellWebSocketDependencies['handoffAgentsRepository']> = {
       getHandoffSource: () => ({
         id: 1, agentId: agent.id, nodeId: agent.nodeId, provider: 'agy', sessionId: 'old-agy',
+        model: null, reasoningEffort: null,
         transcriptPath, handoffPath: handoffFile, expTokens: 0, switchReason: 'engine_switch', startedAt: null, endedAt: '',
       }),
       getPendingHandoff: () => ({

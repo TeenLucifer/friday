@@ -652,7 +652,7 @@ describe('v3.5.10 Requirement 2: Auto-reopen on switch & background idle watcher
       },
       officialLogin: {
         startupCaptureTimeoutMs: 1000,
-        spawnLoginProcess: () => {
+        spawnLoginProcess: (req) => {
           const stdout = new PassThrough();
           const stderr = new PassThrough();
           const stdin = new PassThrough();
@@ -669,7 +669,7 @@ describe('v3.5.10 Requirement 2: Auto-reopen on switch & background idle watcher
           setTimeout(() => {
             stdout.write('Open https://auth.openai.com/oauth/authorize?state=s-auto\n');
             fs.writeFileSync(
-              path.join(codexDir, 'auth.json'),
+              path.join(req.env.CODEX_HOME!, 'auth.json'),
               JSON.stringify({ tokens: { account_id: 'ws-official-new', access_token: `tok-new-${randomUUID()}` } }),
               { mode: 0o600 },
             );
@@ -727,8 +727,8 @@ describe('v3.5.10 Requirement 2: Auto-reopen on switch & background idle watcher
     );
     forceFailKeys.clear();
 
-    // 4. createApiAccount({ activate: true }) MUST overwrite old watcher and auto-reopen idle PTYs,
-    //    AND even if an executor fails, switch still returns `ok: true`!
+    // 4. Adding a new API account while accB is active saves as standby (without interrupting PTYs);
+    //    explicitly activating it overwrites old watcher and immediately auto-reopens idle PTYs!
     const createdApi = await service.createApiAccount({
       provider: 'codex',
       label: 'Codex API New',
@@ -738,13 +738,27 @@ describe('v3.5.10 Requirement 2: Auto-reopen on switch & background idle watcher
       activate: true,
     });
     assert.equal(createdApi.ok, true);
-    assert.ok((createdApi.autoReopen?.summary.reopened ?? 0) >= 2, 'idle PTYs should reopen on createApiAccount(activate:true)');
+    assert.equal(createdApi.account.isActive, false, 'adding API account while active exists keeps standby');
+    assert.equal(livePtys.get('pty-idle')?.quotaAccountId, accB.account.id);
+
+    const activatedApi = await service.activateAccount(createdApi.account.id, { provider: 'codex' });
+    assert.equal(activatedApi.ok, true);
+    assert.ok((activatedApi.autoReopen?.summary.reopened ?? 0) >= 2, 'idle PTYs should reopen when activating new API account');
     assert.equal(livePtys.get('pty-idle')?.quotaAccountId, createdApi.account.id);
 
-    // 5. officialLogin completion MUST also trigger immediate auto-reopen and populate flow.autoReopen!
+    // 5. Isolated Codex officialLogin adds new official account as standby while API account is active,
+    //    and activating it strips API base URL while preserving safe official model and auto-reopening idle PTYs!
     const loginFlow: QuotaOfficialLoginFlowSnapshot = await service.startOfficialLogin({ provider: 'codex' });
     assert.equal(loginFlow.state, 'completed');
-    assert.ok((loginFlow.autoReopen?.summary.reopened ?? 0) >= 2, 'officialLogin completion must auto-reopen idle PTYs');
+    assert.equal(loginFlow.account?.isActive, false);
+    assert.equal(livePtys.get('pty-idle')?.quotaAccountId, createdApi.account.id);
+
+    const activatedOfficial = await service.activateAccount(loginFlow.account!.id, { provider: 'codex' });
+    assert.equal(activatedOfficial.ok, true);
+    const postLoginConfig = fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8');
+    assert.match(postLoginConfig, /model = "gpt-5"/);
+    assert.doesNotMatch(postLoginConfig, /openai_base_url|api\.example\.test/);
+    assert.ok((activatedOfficial.autoReopen?.summary.reopened ?? 0) >= 2, 'activating official account must auto-reopen idle PTYs');
     assert.equal(livePtys.get('pty-idle')?.quotaAccountId, loginFlow.account?.id);
 
     // 6. dispose() cleanly stops any pending background watcher.
@@ -876,13 +890,19 @@ describe('v3.5.10 Requirement 2: Auto-reopen on switch & background idle watcher
     });
     t.after(() => service.dispose());
 
-    // 1. Switch to B while pty-busy is busy -> warms local:codex cache with exactly 1 upstream call.
+    // 1. Switch to B while pty-busy is busy -> returns immediate local snapshot (0 upstream calls inside lock),
+    //    then a single outside-lock refresh warms local:codex cache with strictly 1 upstream call.
     const switched = await service.activateAccount(accB.account.id, { provider: 'codex' });
     assert.equal(switched.ok, true);
-    assert.equal(upstreamCalls, 1, 'activateAccount should call upstream collector exactly once');
+    assert.equal(switched.snapshot.stale, true);
+    assert.equal(upstreamCalls, 0, 'activateAccount must return local snapshot without blocking on upstream');
     assert.equal(switched.sessions.busyCount, 1);
     assert.equal(switched.sessions.staleCount, 1);
     assert.equal(switched.sessions.autoReopenActive, true, 'watcher should report autoReopenActive=true while busy');
+
+    const refreshed = await service.getQuota({ scope: 'local', refresh: true, provider: 'codex' });
+    assert.equal(refreshed.cached, false);
+    assert.equal(upstreamCalls, 1, 'single post-switch refresh warms cache with exactly 1 upstream call');
 
     // 2. Repeated silent-style polls (refresh: false) while busy MUST hit cache (0 extra upstream calls)
     //    and return live sessions counts.

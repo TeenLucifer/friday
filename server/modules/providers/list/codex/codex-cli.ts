@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 
 import { isExecutableFile } from '@/shared/cli-paths.js';
@@ -75,6 +76,34 @@ function isDirectory(directoryPath: string): boolean {
 }
 
 /**
+ * Probes `codex --version` with a temporary `CODEX_HOME` so read-only version checks
+ * never create `$HOME/.codex` under the process umask (e.g. `0775` on Ubuntu `umask 0002`).
+ */
+function probeCodexVersion(executablePath: string): CliVersionProbe {
+  let tempCodexHome: string | null = null;
+  try {
+    tempCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-codex-probe-'));
+  } catch {
+    tempCodexHome = null;
+  }
+  try {
+    return probeCliVersion(
+      executablePath,
+      ['--version'],
+      tempCodexHome ? { env: { ...process.env, CODEX_HOME: tempCodexHome } } : undefined,
+    );
+  } finally {
+    if (tempCodexHome) {
+      try {
+        fs.rmSync(tempCodexHome, { recursive: true, force: true });
+      } catch {
+        // Ignore best-effort cleanup errors.
+      }
+    }
+  }
+}
+
+/**
  * Finds the binary in one `<triple>` folder. Current packages and the
  * standalone installer use `bin/codex` with helpers in `codex-path`; older npm
  * packages used `codex/codex` with helpers in `path`.
@@ -141,7 +170,7 @@ function describeBundledCodexCli(): CodexCli | null {
     commandArgs: [codexPackage.launcherPath],
     displayCommand: codexPackage.launcherPath,
     ...codexPackage.native,
-    probe: probeCliVersion(codexPackage.native.executablePath),
+    probe: probeCodexVersion(codexPackage.native.executablePath),
   };
 }
 
@@ -205,7 +234,7 @@ function describeUserCodexCli(pathEntry: string): CodexCli | null {
       commandArgs: [codexPackage.launcherPath],
       displayCommand: pathEntry,
       ...codexPackage.native,
-      probe: probeCliVersion(codexPackage.native.executablePath),
+      probe: probeCodexVersion(codexPackage.native.executablePath),
     };
   }
 
@@ -217,7 +246,7 @@ function describeUserCodexCli(pathEntry: string): CodexCli | null {
     displayCommand: pathEntry,
     executablePath: pathEntry,
     pathDirs: path.basename(path.dirname(realPath)) === 'bin' && isDirectory(releaseHelpers) ? [releaseHelpers] : [],
-    probe: probeCliVersion(pathEntry),
+    probe: probeCodexVersion(pathEntry),
   };
 }
 

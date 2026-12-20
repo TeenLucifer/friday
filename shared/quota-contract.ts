@@ -205,6 +205,12 @@ export type QuotaProviderSessionSummary = {
 };
 
 export type QuotaAccountPoolState = {
+  /** Whether this provider on the current platform supports fully isolated official login (no disruption to active account/sessions; add-only by default). */
+  isolatedOfficialLogin?: boolean;
+  /** Whether this provider on the current platform supports refreshing a standby official account without switching the active account. */
+  supportsStandbyOfficialRefresh?: boolean;
+  /** Earlier session stamps remain valid when only the standby list changes or the current account renews in place. */
+  selectionRevision?: number;
   /** Monotonic per-provider revision counter used for optimistic concurrency & anti-stale refresh. */
   revision: number;
   activeAccountId: string | null;

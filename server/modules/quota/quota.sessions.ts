@@ -42,6 +42,7 @@ export type QuotaLastSwitchRecord = {
 };
 
 export type QuotaActiveAccountMeta = {
+  selectionRevision?: number;
   activeAccountId: string | null;
   activeIdentityKey: string | null;
   activeAccountLabel: string | null;
@@ -174,9 +175,22 @@ function computeNeedsReopen(
   active: QuotaActiveAccountMeta,
   lastSwitch: QuotaLastSwitchRecord | null,
 ): boolean {
+  const hasIdentityChange = Boolean(
+    active.activeIdentityKey && entry.quotaIdentityKey !== active.activeIdentityKey,
+  );
+  if (hasIdentityChange) {
+    return true;
+  }
+  if (
+    active.selectionRevision !== undefined
+    && entry.quotaAccountRevision != null
+    && entry.quotaAccountRevision >= active.selectionRevision
+    && entry.quotaAccountRevision <= active.revision
+  ) {
+    return false;
+  }
   const hasExplicitAccountChange = Boolean(
-    (active.activeAccountId && entry.quotaAccountId !== active.activeAccountId)
-    || (active.activeIdentityKey && entry.quotaIdentityKey !== active.activeIdentityKey),
+    active.activeAccountId && entry.quotaAccountId !== active.activeAccountId,
   );
   if (hasExplicitAccountChange) {
     return true;

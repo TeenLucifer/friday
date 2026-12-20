@@ -581,12 +581,33 @@ export async function probeCliProviderBinary(options: {
   }
 
   const augmented = buildAugmentedCliEnv({ env, platform });
-  const version = await probeBinaryVersion(
-    binaryPath,
-    options.versionArgs ?? ['--version'],
-    augmented,
-    platform,
-  );
+  // Codex CLI >=0.179 creates `$HOME/.codex` (under the process umask, e.g. 0775 on Ubuntu umask 0002)
+  // even during read-only `--version` probes unless `CODEX_HOME` points to a temporary directory.
+  let tempCodexHome: string | null = null;
+  if (options.provider === 'codex') {
+    try {
+      tempCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-codex-probe-'));
+    } catch {
+      tempCodexHome = null;
+    }
+  }
+  let version: string | null;
+  try {
+    version = await probeBinaryVersion(
+      binaryPath,
+      options.versionArgs ?? ['--version'],
+      tempCodexHome ? { ...augmented, CODEX_HOME: tempCodexHome } : augmented,
+      platform,
+    );
+  } finally {
+    if (tempCodexHome) {
+      try {
+        fs.rmSync(tempCodexHome, { recursive: true, force: true });
+      } catch {
+        // Ignore best-effort temp probe directory cleanup errors.
+      }
+    }
+  }
   return {
     provider: options.provider,
     installed: true,

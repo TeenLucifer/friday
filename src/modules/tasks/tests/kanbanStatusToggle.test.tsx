@@ -249,13 +249,16 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   ]);
   const { container } = render(<KanbanBoard />);
 
-  // 1. Topbar omits projectFilter, uses FridaySelect for member filter (zero native <select> on board), and renders soft "+ 新建项目" button.
+  // 1. Topbar omits projectFilter, uses FridaySelect for member filter (zero native <select> on board), and renders primary「打开文件夹」+ secondary「创建空项目」buttons.
   assert.equal(screen.queryByTestId('kanban-project-filter'), null);
   assert.equal(container.querySelectorAll('select').length, 0);
   const memberFilter = screen.getByTestId('kanban-member-filter');
   assert.equal(memberFilter.getAttribute('role'), 'combobox');
-  const newProjBtn = screen.getByRole('button', { name: '新建项目' });
-  assert.ok(newProjBtn.className.includes('friday-gba-btn-primary'));
+  const openFolderBtn = screen.getByTestId('kanban-open-folder-btn');
+  assert.ok(openFolderBtn.className.includes('friday-gba-btn-primary'));
+  assert.ok(openFolderBtn.textContent?.includes('打开文件夹'));
+  const createEmptyBtn = screen.getByTestId('kanban-create-empty-project-btn');
+  assert.ok(createEmptyBtn.textContent?.includes('创建空项目'));
 
   // 2. Flat project capsule grid renders without swimlanes on soft unified --surface-chat canvas.
   assert.ok(screen.getByTestId('kanban-canvas').className.includes('bg-[var(--surface-chat)]'));

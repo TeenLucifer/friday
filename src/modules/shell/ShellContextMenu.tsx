@@ -19,6 +19,8 @@ type ShellContextMenuProps = {
   terminalRef: RefObject<Terminal | null>;
   /** Changes whenever the active terminal session/connection changes; discards any pending multiline paste. */
   sessionKey?: string;
+  /** Optional async fallback selection reader when a mouse-mode TUI (e.g. Neovim Visual) owns selection. */
+  readFallbackSelection?: () => Promise<string | null>;
 };
 
 type PendingMultilinePaste = {
@@ -53,15 +55,25 @@ function hasClipboardImageFiles(data: DataTransfer | null | undefined): boolean 
 }
 
 /** Used by Shell's active full and minimal terminals for terminal actions & 171 multiline paste confirmation. */
-export default function ShellContextMenu({ containerRef, terminalRef, sessionKey = '' }: ShellContextMenuProps) {
+export default function ShellContextMenu({
+  containerRef,
+  terminalRef,
+  sessionKey = '',
+  readFallbackSelection,
+}: ShellContextMenuProps) {
   const { t } = useTranslation('chat');
   // Snapshot the selected terminal text before the menu can move browser focus.
   const [menu, setMenu] = useState<{ x: number; y: number; selection: string; readOnly: boolean; error?: string } | null>(null);
   const [pendingPaste, setPendingPaste] = useState<PendingMultilinePaste | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const mounted = useRef(false);
+  const selectionRequestSeqRef = useRef(0);
+  const readFallbackSelectionRef = useRef(readFallbackSelection);
   const sessionKeyRef = useRef(sessionKey);
-  sessionKeyRef.current = sessionKey;
+  useEffect(() => {
+    readFallbackSelectionRef.current = readFallbackSelection;
+    sessionKeyRef.current = sessionKey;
+  }, [readFallbackSelection, sessionKey]);
   const pasteShortcut = /Mac/.test(navigator.platform) ? '⌘V' : 'Ctrl+V';
   const canReadClipboard = typeof navigator.clipboard?.readText === 'function';
   const pasteHint = t('shell.contextMenu.pasteHint', { shortcut: pasteShortcut });
@@ -74,17 +86,41 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
   useEffect(() => {
     mounted.current = true;
     const container = containerRef.current;
+    const interceptRightMouse = (event: MouseEvent) => {
+      // Stop normal right-click mousedown/mouseup in capture phase before xterm's mouse-reporting
+      // listener forwards button-2 events to mouse-mode TUIs (e.g. Neovim), preventing double
+      // popup menus or unwanted Visual selection mutation while keeping native contextmenu intact.
+      if (!terminalRef.current || event.button !== 2 || event.shiftKey) return;
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    };
     const open = (event: MouseEvent) => {
       // Shift+Right-Click bypasses the custom menu so mouse-mode TUIs or browser tools stay reachable.
       if (!terminalRef.current || event.shiftKey) return;
       event.preventDefault();
       event.stopPropagation();
+      const xtermSelection = terminalRef.current.getSelection();
+      const readOnly = Boolean(terminalRef.current.options.disableStdin);
+      const requestSeq = ++selectionRequestSeqRef.current;
+      const fallbackReader = readFallbackSelectionRef.current;
       setMenu({
         x: event.clientX,
         y: event.clientY,
-        selection: terminalRef.current.getSelection(),
-        readOnly: Boolean(terminalRef.current.options.disableStdin),
+        selection: xtermSelection,
+        readOnly,
       });
+      if (!xtermSelection && fallbackReader) {
+        void fallbackReader()
+          .then((fallbackSelection) => {
+            if (!mounted.current || selectionRequestSeqRef.current !== requestSeq) return;
+            if (typeof fallbackSelection === 'string' && fallbackSelection.length > 0) {
+              setMenu((current) =>
+                current && !current.selection ? { ...current, selection: fallbackSelection } : current,
+              );
+            }
+          })
+          .catch(() => undefined);
+      }
     };
     const handleNativePaste = (event: ClipboardEvent) => {
       const terminal = terminalRef.current;
@@ -112,10 +148,15 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
         sessionKey: sessionKeyRef.current,
       });
     };
+    container?.addEventListener('mousedown', interceptRightMouse, true);
+    container?.addEventListener('mouseup', interceptRightMouse, true);
     container?.addEventListener('contextmenu', open, true);
     container?.addEventListener('paste', handleNativePaste, true);
     return () => {
       mounted.current = false;
+      selectionRequestSeqRef.current += 1;
+      container?.removeEventListener('mousedown', interceptRightMouse, true);
+      container?.removeEventListener('mouseup', interceptRightMouse, true);
       container?.removeEventListener('contextmenu', open, true);
       container?.removeEventListener('paste', handleNativePaste, true);
     };
@@ -123,7 +164,10 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
 
   useEffect(() => {
     if (!menu) return;
-    const dismiss = () => setMenu(null);
+    const dismiss = () => {
+      selectionRequestSeqRef.current += 1;
+      setMenu(null);
+    };
     const outside = (event: PointerEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) dismiss();
     };
@@ -164,6 +208,7 @@ export default function ShellContextMenu({ containerRef, terminalRef, sessionKey
   }, [menu, terminalRef]);
 
   const finish = () => {
+    selectionRequestSeqRef.current += 1;
     setMenu(null);
     terminalRef.current?.focus();
   };

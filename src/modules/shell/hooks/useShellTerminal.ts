@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MutableRefObject, RefObject } from 'react';
-import { ClipboardAddon, type IClipboardProvider } from '@xterm/addon-clipboard';
 import { FitAddon } from '@xterm/addon-fit';
 import { ImageAddon } from '@xterm/addon-image';
 import { WebglAddon } from '@xterm/addon-webgl';
@@ -139,42 +138,49 @@ const LIGHT_TERMINAL_COLORS: TerminalColorOptions = {
   },
 };
 
-// CLIs running inside the pty (e.g. `claude auth login`'s "press c to copy"
-// device-flow prompt) write to the clipboard via an OSC 52 escape sequence,
-// not a browser event — xterm.js ignores OSC 52 unless a clipboard addon is
-// loaded. Routes writes through the same fallback-aware helper the terminal's
-// own selection-copy shortcut uses, since `navigator.clipboard` is often
-// unavailable on self-hosted, non-HTTPS deployments.
-// `ClipboardSelectionType.SYSTEM` is `'c'` (vs. `'p'` for the X11 primary
-// selection) — compared as a literal since the addon ships it as a const
-// enum, which isolatedModules builds (esbuild/Vite) can't import as a value.
-const oscClipboardProvider: IClipboardProvider = {
-  readText: async (selection) => {
-    if (selection !== 'c') {
-      return '';
-    }
-    try {
-      return (await navigator.clipboard?.readText?.()) || '';
-    } catch {
-      return '';
-    }
-  },
-  writeText: async (selection, text) => {
-    if (selection !== 'c') {
-      return;
-    }
-    await copyTextToClipboard(text);
-  },
-};
+const MAX_OSC52_BASE64_LENGTH = 2 * 1024 * 1024;
 
-// The addon's published typings declare a single `(provider?)` constructor
-// param, but the shipped runtime actually takes `(base64?, provider?)` — see
-// node_modules/@xterm/addon-clipboard/lib/addon-clipboard.js. Cast to call it
-// the way it's really implemented.
-const ClipboardAddonCtor = ClipboardAddon as unknown as new (
-  base64?: unknown,
-  provider?: IClipboardProvider,
-) => ClipboardAddon;
+/**
+ * Parses a write-only OSC 52 payload (`<selection>;<base64>`), returning the decoded UTF-8
+ * text for system clipboard targets (`""` or containing `'c'`).
+ * Strictly rejects `?` read queries, unsupported selection targets, invalid base64, and
+ * oversized payloads so untrusted PTY output can never read or DoS the browser clipboard.
+ */
+export function parseOsc52WritePayload(data: string): string | null {
+  if (typeof data !== 'string') return null;
+  const sepIndex = data.indexOf(';');
+  if (sepIndex < 0) return null;
+
+  const selection = data.slice(0, sepIndex);
+  if (selection !== '' && !selection.includes('c')) {
+    return null;
+  }
+
+  const rawPayload = data.slice(sepIndex + 1).trim();
+  if (!rawPayload || rawPayload === '?' || rawPayload.length > MAX_OSC52_BASE64_LENGTH) {
+    return null;
+  }
+
+  const normalized = rawPayload.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!normalized || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
+    return null;
+  }
+  const padded = normalized.length % 4 === 0
+    ? normalized
+    : normalized + '='.repeat(4 - (normalized.length % 4));
+
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
 
 type UseShellTerminalOptions = {
   terminalContainerRef: RefObject<HTMLDivElement>;
@@ -187,6 +193,7 @@ type UseShellTerminalOptions = {
   isRestarting: boolean;
   isActive?: boolean;
   onOpenFile?: (target: TerminalFileLinkTarget) => void;
+  readFallbackSelection?: () => Promise<string | null>;
   closeSocket: () => void;
 };
 
@@ -225,6 +232,7 @@ export function useShellTerminal({
   isRestarting,
   isActive = true,
   onOpenFile,
+  readFallbackSelection,
   closeSocket,
 }: UseShellTerminalOptions): UseShellTerminalResult {
   const { isDarkMode } = useTheme();
@@ -244,9 +252,11 @@ export function useShellTerminal({
   // socket instead of repainting the session that is running.
   const isDarkModeRef = useRef(isDarkMode);
   const onOpenFileRef = useRef(onOpenFile);
+  const readFallbackSelectionRef = useRef(readFallbackSelection);
   useEffect(() => {
     onOpenFileRef.current = onOpenFile;
-  }, [onOpenFile]);
+    readFallbackSelectionRef.current = readFallbackSelection;
+  }, [onOpenFile, readFallbackSelection]);
   const fitTimeoutRef = useRef<number | null>(null);
   const ptyResizeTimeoutRef = useRef<number | null>(null);
   const nudgeTimeoutRef = useRef<number | null>(null);
@@ -345,11 +355,19 @@ export function useShellTerminal({
       (params) => params.length === 1 && params[0] === 2026,
     );
 
+    // Write-only OSC 52 clipboard support (e.g. Neovim yanking or `claude auth login` copy prompt).
+    // Strictly ignores `?` read queries so untrusted PTY output can never read the user's clipboard.
+    const osc52WriteOnlyHandler = nextTerminal.parser?.registerOscHandler?.(52, (data) => {
+      const text = parseOsc52WritePayload(data);
+      if (text) {
+        void copyTextToClipboard(text);
+      }
+      return true;
+    });
+
     const nextFitAddon = new FitAddon();
     fitAddonRef.current = nextFitAddon;
     nextTerminal.loadAddon(nextFitAddon);
-
-    nextTerminal.loadAddon(new ClipboardAddonCtor(undefined, oscClipboardProvider));
 
     if (!minimal) {
       nextTerminal.loadAddon(new ImageAddon({ storageLimit: 32 }));
@@ -453,18 +471,28 @@ export function useShellTerminal({
       }
       const key = event.key?.toLowerCase();
       const hasPrimaryMod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      const isMacFallbackCopy =
+        isMac && event.metaKey && !event.ctrlKey && !event.shiftKey && Boolean(readFallbackSelectionRef.current);
 
       if (
         event.type === 'keydown' &&
         !event.altKey &&
         key === 'c' &&
-        ((hasPrimaryMod && nextTerminal.hasSelection()) || (!isMac && event.ctrlKey && event.shiftKey))
+        ((hasPrimaryMod && nextTerminal.hasSelection()) || isMacFallbackCopy || (!isMac && event.ctrlKey && event.shiftKey))
       ) {
         event.preventDefault();
         event.stopPropagation();
         if (nextTerminal.hasSelection()) {
           void copyTerminalSelection();
           nextTerminal.clearSelection();
+        } else if (readFallbackSelectionRef.current) {
+          void readFallbackSelectionRef.current()
+            .then((text) => {
+              if (text) {
+                void copyTextToClipboard(text);
+              }
+            })
+            .catch(() => undefined);
         }
         return false;
       }
@@ -1003,6 +1031,7 @@ export function useShellTerminal({
       }
       disposeLinks();
       dec2026QueryHandler?.dispose?.();
+      osc52WriteOnlyHandler?.dispose?.();
       scrollSubscription?.dispose?.();
       writeParsedSubscription?.dispose?.();
       dataSubscription.dispose();

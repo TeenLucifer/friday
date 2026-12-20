@@ -221,6 +221,11 @@ pub fn config_dir() -> PathBuf {
     resolve_data_dir_for_home(&effective_home_dir())
 }
 
+/// Returns true when `candidate` resolves to the active FRIDAY data directory (`config_dir()`).
+pub fn is_friday_data_dir(candidate: &Path) -> bool {
+    normalize_path_for_compare(candidate) == normalize_path_for_compare(&config_dir())
+}
+
 pub fn desktop_config_path() -> PathBuf {
     config_dir().join("desktop.json")
 }
@@ -259,6 +264,97 @@ pub fn database_path() -> PathBuf {
 
 pub fn dispatch_token_path() -> PathBuf {
     config_dir().join("local-dispatch-token")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveWorkspaceMode {
+    /// Explicit `workspaceDir` / `WORKBENCH_ROOT` / `WORKSPACES_ROOT` or detected legacy `~/workbench/{tasks,agents}`.
+    ExplicitOrLegacy(PathBuf),
+    /// Fresh install default using `~/.friday` (`FRIDAY_DATA_DIR`) for `tasks/` and `agents/`.
+    DefaultFridayDataDir(PathBuf),
+}
+
+/// Returns true when `dir` contains legacy FRIDAY workbench markers (`tasks/` or `agents/`).
+pub fn has_legacy_workbench_markers(dir: &Path) -> bool {
+    dir.join("tasks").is_dir() || dir.join("agents").is_dir()
+}
+
+/// Detects an existing legacy workbench directory (`<home>/workbench` or `D:\workbench` on Windows)
+/// only when it already holds `tasks/` or `agents/`.
+pub fn detect_legacy_workspace_dir_for_home(home: &Path, is_windows: bool) -> Option<PathBuf> {
+    let home_wb = home.join("workbench");
+    if has_legacy_workbench_markers(&home_wb) {
+        return Some(home_wb);
+    }
+    if is_windows {
+        let win_d = PathBuf::from(r"D:\workbench");
+        if normalize_path_for_compare(&win_d) != normalize_path_for_compare(&home_wb)
+            && has_legacy_workbench_markers(&win_d)
+        {
+            return Some(win_d);
+        }
+    }
+    None
+}
+
+/// Pure workspace mode resolver shared across desktop startup, workspace bootstrap, and server launch:
+/// 1. Explicit `cfg.workspace_dir` (`desktop.json` / `FRIDAY_WORKSPACE_DIR`)
+/// 2. Explicit `WORKBENCH_ROOT` / `WORKSPACES_ROOT` environment override
+/// 3. Existing legacy `<home>/workbench/{tasks,agents}` (or `D:\workbench\{tasks,agents}` on Windows)
+/// 4. Fresh-install default: `DefaultFridayDataDir(<data_dir>)` (`~/.friday`)
+pub fn resolve_effective_workspace_mode_with_inputs(
+    cfg: &DesktopConfig,
+    env_workbench: Option<&str>,
+    data_dir: &Path,
+    home: &Path,
+    is_windows: bool,
+) -> EffectiveWorkspaceMode {
+    let norm_data_dir = normalize_path_for_compare(data_dir);
+
+    if let Some(ws) = cfg
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ws_path = PathBuf::from(ws);
+        if normalize_path_for_compare(&ws_path) == norm_data_dir {
+            return EffectiveWorkspaceMode::DefaultFridayDataDir(data_dir.to_path_buf());
+        }
+        return EffectiveWorkspaceMode::ExplicitOrLegacy(ws_path);
+    }
+
+    if let Some(env_ws) = env_workbench.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_path = PathBuf::from(env_ws);
+        if normalize_path_for_compare(&ws_path) == norm_data_dir {
+            return EffectiveWorkspaceMode::DefaultFridayDataDir(data_dir.to_path_buf());
+        }
+        return EffectiveWorkspaceMode::ExplicitOrLegacy(ws_path);
+    }
+
+    if let Some(legacy_dir) = detect_legacy_workspace_dir_for_home(home, is_windows) {
+        return EffectiveWorkspaceMode::ExplicitOrLegacy(legacy_dir);
+    }
+
+    EffectiveWorkspaceMode::DefaultFridayDataDir(data_dir.to_path_buf())
+}
+
+pub fn resolve_effective_workspace_mode(cfg: &DesktopConfig) -> EffectiveWorkspaceMode {
+    let env_ws = std::env::var("WORKBENCH_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("WORKSPACES_ROOT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    resolve_effective_workspace_mode_with_inputs(
+        cfg,
+        env_ws.as_deref(),
+        &config_dir(),
+        &effective_home_dir(),
+        cfg!(target_os = "windows"),
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -611,6 +707,107 @@ mod tests {
         assert_eq!(
             resolve_windows_default_workspace_dir(&fake_home, &fake_d_workbench),
             fake_d_workbench
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_effective_workspace_mode_defaults_to_friday_data_dir_and_preserves_legacy_installs() {
+        let unique = format!(
+            "friday-wsmode-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let fake_home = root.join("home");
+        let fake_data_dir = fake_home.join(".friday");
+        fs::create_dir_all(&fake_home).expect("create fake home");
+
+        let default_cfg = DesktopConfig::default();
+
+        // 1. Fresh install (no desktop.json workspaceDir, no env, no ~/workbench/{tasks,agents}) -> DefaultFridayDataDir
+        assert_eq!(
+            resolve_effective_workspace_mode_with_inputs(
+                &default_cfg,
+                None,
+                &fake_data_dir,
+                &fake_home,
+                false,
+            ),
+            EffectiveWorkspaceMode::DefaultFridayDataDir(fake_data_dir.clone())
+        );
+
+        // 2. Empty ~/workbench without tasks/ or agents/ still counts as fresh install
+        fs::create_dir_all(fake_home.join("workbench")).expect("create empty workbench");
+        assert_eq!(
+            resolve_effective_workspace_mode_with_inputs(
+                &default_cfg,
+                None,
+                &fake_data_dir,
+                &fake_home,
+                false,
+            ),
+            EffectiveWorkspaceMode::DefaultFridayDataDir(fake_data_dir.clone())
+        );
+
+        // 3. Legacy ~/workbench/tasks detected -> ExplicitOrLegacy(~/workbench)
+        fs::create_dir_all(fake_home.join("workbench").join("tasks")).expect("create legacy tasks");
+        assert_eq!(
+            resolve_effective_workspace_mode_with_inputs(
+                &default_cfg,
+                None,
+                &fake_data_dir,
+                &fake_home,
+                false,
+            ),
+            EffectiveWorkspaceMode::ExplicitOrLegacy(fake_home.join("workbench"))
+        );
+
+        // 4. Explicit env WORKBENCH_ROOT overrides legacy dir
+        let env_ws = root.join("custom-env-ws");
+        assert_eq!(
+            resolve_effective_workspace_mode_with_inputs(
+                &default_cfg,
+                Some(env_ws.to_str().unwrap()),
+                &fake_data_dir,
+                &fake_home,
+                false,
+            ),
+            EffectiveWorkspaceMode::ExplicitOrLegacy(env_ws)
+        );
+
+        // 5. Explicit desktop.json workspaceDir takes top precedence
+        let explicit_ws = root.join("explicit-ws");
+        let explicit_cfg = DesktopConfig {
+            workspace_dir: Some(explicit_ws.to_string_lossy().to_string()),
+            ..DesktopConfig::default()
+        };
+        assert_eq!(
+            resolve_effective_workspace_mode_with_inputs(
+                &explicit_cfg,
+                None,
+                &fake_data_dir,
+                &fake_home,
+                false,
+            ),
+            EffectiveWorkspaceMode::ExplicitOrLegacy(explicit_ws)
+        );
+
+        // 6. Explicit workspaceDir pointing at ~/.friday itself stays in DefaultFridayDataDir mode
+        let friday_cfg = DesktopConfig {
+            workspace_dir: Some(fake_data_dir.to_string_lossy().to_string()),
+            ..DesktopConfig::default()
+        };
+        assert_eq!(
+            resolve_effective_workspace_mode_with_inputs(
+                &friday_cfg,
+                None,
+                &fake_data_dir,
+                &fake_home,
+                false,
+            ),
+            EffectiveWorkspaceMode::DefaultFridayDataDir(fake_data_dir.clone())
         );
 
         let _ = fs::remove_dir_all(&root);

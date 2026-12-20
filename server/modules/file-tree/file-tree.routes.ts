@@ -116,9 +116,12 @@ export function createFileTreeRouter(
 ): express.Router {
   const router = express.Router();
 
-  router.get('/browse-filesystem', createRouteHandler(async (request, response) => {
+  const handleBrowseWorkspace = createRouteHandler(async (request, response) => {
     response.json(await services.browseWorkspace(readOptionalString(request.query.path), request.query.includeFiles === 'true'));
-  }, logger));
+  }, logger);
+
+  router.get('/browse-filesystem', handleBrowseWorkspace);
+  router.get('/browse', handleBrowseWorkspace);
 
   router.post('/create-folder', createRouteHandler(async (request, response) => {
     const body = readBody(request);

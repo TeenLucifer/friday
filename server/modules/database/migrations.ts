@@ -1696,6 +1696,9 @@ export const runMigrations = (db: Database) => {
         'pending_handoff_attempts',
         'INTEGER NOT NULL DEFAULT 0',
       );
+      const historyCols = getTableInfo(db, 'agent_session_history').map((col) => col.name);
+      addColumnToTableIfNotExists(db, 'agent_session_history', historyCols, 'model', 'TEXT');
+      addColumnToTableIfNotExists(db, 'agent_session_history', historyCols, 'reasoning_effort', 'TEXT');
     }
     addGroupMessagesAgentIdColumn(db);
     addGroupMessagesAvatarPokemonIdColumn(db);

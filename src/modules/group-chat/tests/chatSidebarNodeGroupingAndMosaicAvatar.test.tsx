@@ -510,7 +510,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
   );
   assert.ok(screen.getByTestId('chat-channel-item-project:win-desktop'));
 
-  // 5. Remounting shows archived projects folded in collapsed `已归档` section, expandable on click.
+  // 5. v3.5.21: archived project groups are omitted from the left message list (no `已归档` section).
   unmount();
   render(
     <GroupChatChannelSidebar
@@ -523,9 +523,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  const archivedToggle = screen.getByTestId('chat-archived-toggle');
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId('chat-archived-section'), null);
+  assert.equal(screen.queryByTestId('chat-archived-toggle'), null);
   assert.equal(screen.queryByTestId('chat-channel-item-project:old-archived'), null);
-  fireEvent.click(archivedToggle);
-  assert.ok(screen.getByTestId('chat-channel-item-project:old-archived'));
 });

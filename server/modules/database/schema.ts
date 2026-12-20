@@ -301,6 +301,8 @@ CREATE TABLE IF NOT EXISTS agent_session_history (
     node_id TEXT NOT NULL,
     provider TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    model TEXT,
+    reasoning_effort TEXT,
     transcript_path TEXT,
     handoff_path TEXT,
     exp_tokens INTEGER NOT NULL DEFAULT 0,

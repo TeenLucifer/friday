@@ -81,6 +81,13 @@ test('long press previews the destination and commits once without navigation, r
   expect(screen.getByTestId('rail-terminal-count-badge').textContent).toBe('8');
   expect(screen.getByTestId('node').closest('[data-rail-item]')).toBeNull();
   expect(screen.getByTestId('rail-open-settings').closest('[data-rail-item]')).toBeNull();
+  // v3.5.21: rail omits horizontal divider hairlines and renders standard Lucide Settings icon (not crispEdges pixel gear).
+  const railNav = screen.getByTestId('sidebar-activity-rail');
+  expect(railNav.querySelectorAll('.h-px.w-5').length).toBe(0);
+  const settingsSvg = screen.getByTestId('rail-open-settings').querySelector('svg');
+  expect(settingsSvg).toBeTruthy();
+  expect(settingsSvg?.getAttribute('shape-rendering')).toBeNull();
+  expect(settingsSvg?.getAttribute('viewBox')).toBe('0 0 24 24');
   unmount();
   render(rail());
   expect(order()).toEqual([...initial.slice(1), 'chat']);

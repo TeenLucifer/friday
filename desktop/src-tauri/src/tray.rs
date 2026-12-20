@@ -11,12 +11,14 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::config::{
-    append_app_log, config_dir, infer_dev_source_dir, logs_dir, save_config, server_log_path,
-    suggested_default_workspace_dir, workbench_url, DesktopConfig,
+    append_app_log, config_dir, infer_dev_source_dir, is_friday_data_dir, logs_dir, save_config,
+    server_log_path, suggested_default_workspace_dir, workbench_url, DesktopConfig,
 };
 use crate::server::{ServerManager, ServiceRunState, ServiceSnapshot};
 use crate::theme::{detect_system_theme, SystemTheme};
-use crate::workspace::initialize_workspace;
+use crate::workspace::{
+    ensure_effective_workspace_initialized, initialize_friday_data_workspace, initialize_workspace,
+};
 
 pub const TRAY_ID: &str = "friday-tray";
 
@@ -365,7 +367,7 @@ pub fn open_workbench_in_browser(app: &AppHandle<Wry>) {
     }
 }
 
-pub fn prompt_and_set_workspace(app: &AppHandle<Wry>, first_launch: bool) -> Option<PathBuf> {
+pub fn prompt_and_set_workspace(app: &AppHandle<Wry>, _first_launch: bool) -> Option<PathBuf> {
     let state = app.state::<AppState>();
     let current_cfg = state.config.lock().unwrap().clone();
 
@@ -383,19 +385,6 @@ pub fn prompt_and_set_workspace(app: &AppHandle<Wry>, first_launch: bool) -> Opt
             }
         });
 
-    if first_launch {
-        let suggested = suggested_default_workspace_dir();
-        app.dialog()
-            .message(format!(
-                "欢迎使用 FRIDAY！\n\n请选择您的 Agent 工作目录（推荐：{}）。\n\nFRIDAY 会自动初始化 tasks/_friday/ 与 AGENTS.md（已有文件绝不覆盖），升级或卸载软件不会删除您的工作目录。",
-                suggested.display()
-            ))
-            .title("FRIDAY · 首次配置工作目录")
-            .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCustom("选择工作目录…".to_string()))
-            .blocking_show();
-    }
-
     let mut picker = app.dialog().file().set_title("选择 FRIDAY 工作目录");
     if let Some(dir) = start_dir {
         picker = picker.set_directory(dir);
@@ -406,7 +395,13 @@ pub fn prompt_and_set_workspace(app: &AppHandle<Wry>, first_launch: bool) -> Opt
         .and_then(|fp| fp.into_path().ok())?;
 
     let port = current_cfg.port;
-    match initialize_workspace(&picked, port) {
+    let picked_is_friday_data_dir = is_friday_data_dir(&picked);
+    let init_res = if picked_is_friday_data_dir {
+        initialize_friday_data_workspace(&picked, port)
+    } else {
+        initialize_workspace(&picked, port)
+    };
+    match init_res {
         Ok(summary) => {
             append_app_log(&format!(
                 "Initialized workspace {} (created: {:?})",
@@ -422,7 +417,11 @@ pub fn prompt_and_set_workspace(app: &AppHandle<Wry>, first_launch: bool) -> Opt
     }
 
     let mut candidate_cfg = state.config.lock().unwrap().clone();
-    candidate_cfg.workspace_dir = Some(picked.to_string_lossy().to_string());
+    candidate_cfg.workspace_dir = if picked_is_friday_data_dir {
+        None
+    } else {
+        Some(picked.to_string_lossy().to_string())
+    };
     if candidate_cfg
         .dev_source_dir
         .as_deref()
@@ -448,15 +447,21 @@ pub fn start_managed_service(app: &AppHandle<Wry>, open_browser_on_ready: bool) 
     let state = app.state::<AppState>();
     let cfg = state.config.lock().unwrap().clone();
 
-    if cfg.workspace_dir.as_deref().unwrap_or("").trim().is_empty()
-        && prompt_and_set_workspace(app, true).is_none()
-    {
-        return;
-    }
-
-    let cfg = state.config.lock().unwrap().clone();
-    if let Some(ws) = cfg.workspace_dir.as_deref() {
-        let _ = initialize_workspace(std::path::Path::new(ws), cfg.port);
+    match ensure_effective_workspace_initialized(&cfg) {
+        Ok((mode, summary)) => {
+            if !summary.created_files.is_empty() {
+                append_app_log(&format!(
+                    "Initialized effective workspace {:?} (created: {:?})",
+                    mode, summary.created_files
+                ));
+            }
+        }
+        Err(err) => {
+            append_app_log(&format!("Effective workspace initialization failed: {err}"));
+            sync_snapshot_and_tray(app);
+            show_error_dialog(app, "初始化工作目录失败", &err);
+            return;
+        }
     }
 
     let start_result = {

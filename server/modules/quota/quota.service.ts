@@ -70,6 +70,10 @@ import {
 import { isTestEnvironment, resolveFridayDataDir } from '@/shared/data-dir.js';
 import { createQuotaAccountVault } from '@/modules/quota/accounts/index.js';
 import {
+  getProviderAccountPoolCapabilities,
+  isAgyLinuxIsolationAvailable,
+} from '@/modules/quota/accounts/agy-login-linux.js';
+import {
   createOfficialLoginManager,
   type OfficialLoginOptions,
 } from '@/modules/quota/accounts/official-login.js';
@@ -98,6 +102,8 @@ export type QuotaServiceOptions = {
   accountVault?: QuotaAccountVaultPort | null;
   /** Disables default vault creation when `accountVault` is omitted (useful in tests). */
   disableDefaultAccountVault?: boolean;
+  /** Optional override for probing AGY Linux private Secret Service availability (useful in tests). */
+  isAgyLinuxIsolationAvailable?: (platform: string) => boolean;
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
   cacheTtlMs?: number;
@@ -347,15 +353,18 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   // Construction performs no IO. The first synchronous spawn must see the same
   // vault as later launches. Only its own ledger can trigger a keyring lookup.
   const platform = resolveLocalPlatform();
+  const resolveLocalDataDir = (): string => (
+    options.dataDir ?? resolveFridayDataDir({
+      homeDir: options.homeDir,
+      // Injected CLI environments may omit the outer test runner's flags.
+      env: options.env && isTestEnvironment() ? { ...options.env, NODE_ENV: 'test' } : options.env,
+    })
+  );
   const vaultPort = options.accountVault !== undefined ? options.accountVault
     : options.disableDefaultAccountVault ? null
     : createQuotaAccountVault({
       homeDir: options.homeDir ?? os.homedir(),
-      dataDir: options.dataDir ?? resolveFridayDataDir({
-        homeDir: options.homeDir,
-        // Injected CLI environments may omit the outer test runner's flags.
-        env: options.env && isTestEnvironment() ? { ...options.env, NODE_ENV: 'test' } : options.env,
-      }),
+      dataDir: resolveLocalDataDir(),
       env: options.env ?? process.env,
       platform: platform === 'darwin' || platform === 'win32' || platform === 'linux'
         ? platform : process.platform,
@@ -427,6 +436,17 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     };
   }
 
+  function getProviderCapabilities(provider: QuotaPoolProviderId) {
+    const currentPlatform = resolveLocalPlatform();
+    if (provider === 'codex' || provider === 'claude') {
+      return { isolatedOfficialLogin: true, supportsStandbyOfficialRefresh: true };
+    }
+    const agyIsolated = options.isAgyLinuxIsolationAvailable
+      ? options.isAgyLinuxIsolationAvailable(currentPlatform)
+      : isAgyLinuxIsolationAvailable(currentPlatform);
+    return getProviderAccountPoolCapabilities(provider, agyIsolated ? 'linux' : 'other', () => agyIsolated);
+  }
+
   function attachPoolAndSessions(
     rawSnap: ProviderQuotaSnapshot,
     provider: QuotaPoolProviderId,
@@ -443,15 +463,19 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
           activeIdentityKey: poolSnapshot?.activeIdentityKey ?? null,
           activeAccountLabel: activeAccount?.label ?? poolSnapshot?.currentUnmanaged?.suggestedLabel ?? null,
           revision: poolSnapshot?.revision ?? 0,
+          selectionRevision: poolSnapshot?.selectionRevision,
         },
         lastSwitch,
         { ...options.sessionsDeps, now: resolveNow },
       ),
     );
 
+    const caps = getProviderCapabilities(provider);
     const fullPool: QuotaAccountPoolState | null = poolSnapshot
       ? {
           ...poolSnapshot,
+          isolatedOfficialLogin: caps.isolatedOfficialLogin,
+          supportsStandbyOfficialRefresh: caps.supportsStandbyOfficialRefresh,
           sessions,
         }
       : null;
@@ -865,6 +889,55 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     codex: 'Codex',
     claude: 'Claude',
   };
+
+  // Return the selected identity immediately. The UI performs one quota refresh
+  // outside the mutation lock. Never borrow a prior account's metrics.
+  async function snapshotAfterLocalChange(provider: QuotaPoolProviderId, vault: QuotaAccountVaultPort) {
+    const ctx = buildBaseCollectorContext();
+    const pool = await vault.getProviderPoolState(provider);
+    const active = pool.accounts.find((a) => a.id === pool.activeAccountId);
+    const cached = active?.cachedQuota;
+    const selected = Boolean(active || pool.currentUnmanaged);
+    return attachPoolAndSessions(
+      {
+        provider,
+        displayName: POOL_PROVIDER_DISPLAY_NAMES[provider],
+        nodeId: ctx.nodeId,
+        nodeName: ctx.nodeName,
+        platform: ctx.platform,
+        installed: true,
+        enabled: true,
+        supportsAccountPool: true,
+        status: cached?.status ?? (selected ? 'ok' : 'unconfigured'),
+        source: cached ? `${provider}-vault-cache` : `${provider}-vault-pending`,
+        planLabel: cached?.planLabel ?? active?.planLabel ?? null,
+        endpoint: cached?.endpoint ?? active?.baseUrl ?? null,
+        accountFingerprint: active?.identityKey,
+        groups: cached?.groups ?? [],
+        balances: cached?.balances ?? [],
+        lowestRemainingPercent: cached?.lowestRemainingPercent ?? null,
+        fetchedAt: cached?.capturedAt ?? resolveNow().toISOString(),
+        stale: true,
+        ...(cached?.errorMessage ? { errorMessage: cached.errorMessage } : {}),
+      },
+      provider,
+      pool,
+    );
+  }
+
+  function onStandbyChanged(provider: QuotaPoolProviderId, revision: number): void {
+    const watcher = autoReopenWatchers.get(provider);
+    providerEpochs[provider] += 1;
+    lastKnownLocalItems.delete(provider);
+    cache.clear();
+    clearAvailableProvidersCache();
+    if (watcher && watcher.targetRevision === revision - 1) {
+      watcher.targetEpoch = providerEpochs[provider];
+      watcher.targetRevision = revision;
+      watcher.active.selectionRevision ??= watcher.active.revision;
+      watcher.active.revision = revision;
+    }
+  }
 
   async function tryBuildFastLocalResponse(currentSignature: string): Promise<QuotaResponse | null> {
     const baseCtx = buildBaseCollectorContext();
@@ -1449,8 +1522,10 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
       };
     }
 
-    // AGY official standby account: explicitly unsupported (never fake client or silently switch).
-    if (input.provider === 'agy' && resolved.target.mode === 'official') {
+    // AGY official standby refresh requires a Linux host with private Secret Service support.
+    const agyOfficial = input.provider === 'agy' && resolved.target.mode === 'official';
+    const supportsStandbyOfficialRefresh = getProviderCapabilities(input.provider).supportsStandbyOfficialRefresh;
+    if (agyOfficial && (!supportsStandbyOfficialRefresh || !vault.withIsolatedAgyUsage)) {
       throw new QuotaControlError(
         'QUOTA_STANDBY_REFRESH_UNSUPPORTED',
         'AGY 官方备用号需切到该号后才能查最新额度',
@@ -1473,7 +1548,17 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     };
 
     let standbySnap: ProviderQuotaSnapshot;
-    if (resolved.target.mode === 'official' && !resolved.target.accessToken?.trim()) {
+    if (agyOfficial && supportsStandbyOfficialRefresh && vault.withIsolatedAgyUsage) {
+      try {
+        standbySnap = await vault.withIsolatedAgyUsage(
+          { accountId, expectedRevision: resolved.revision },
+          (isolatedEnv) => collectAgyQuota({ ...providerCtx, homeDir: isolatedEnv.HOME!, env: isolatedEnv }),
+        );
+      } catch (error) {
+        if (error instanceof QuotaControlError) throw error;
+        throw new QuotaControlError('QUOTA_INTERNAL_ERROR', 'AGY 额度查询失败，请重试。');
+      }
+    } else if (resolved.target.mode === 'official' && !resolved.target.accessToken?.trim()) {
       standbySnap = {
         provider: input.provider,
         displayName: POOL_PROVIDER_DISPLAY_NAMES[input.provider],
@@ -1618,12 +1703,41 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     };
   }
 
+  function canSetDefault(provider: QuotaPoolProviderId): boolean {
+    const sessions = inspectProviderSessions(
+      provider,
+      {
+        activeAccountId: null,
+        activeIdentityKey: null,
+        activeAccountLabel: null,
+        revision: 0,
+      },
+      null,
+      { ...options.sessionsDeps, now: resolveNow },
+    );
+    return (
+      sessions.busyCount === 0
+      && sessions.draftCount === 0
+      && sessions.sessions.every((s) => !s.busy && !s.hasDraft)
+    );
+  }
+
   async function createApiAccount(input: QuotaCreateApiAccountRequest): Promise<QuotaAccountMutationResponse> {
     const vault = await requireVault();
     return withProviderLock(input.provider, async () => {
       let prevAccountId: string | null = null;
       let prevAccountLabel: string | null = null;
-      if (input.activate) {
+      let activate = input.activate;
+      if (activate !== false) {
+        const before = await vault.getProviderPoolState(input.provider);
+        const revisionOk = input.expectedRevision === undefined || before.revision === input.expectedRevision;
+        activate = !before.activeKind
+          && !before.currentUnmanaged
+          && !before.activeAccountId
+          && revisionOk
+          && canSetDefault(input.provider);
+      }
+      if (activate) {
         try {
           const prePool = await vault.getProviderPoolState(input.provider);
           prevAccountId = prePool.activeAccountId;
@@ -1640,10 +1754,14 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         model: input.model,
         protocol: input.protocol,
         wireProtocol: input.wireProtocol,
-        activate: input.activate,
+        activate,
         expectedRevision: input.expectedRevision,
       });
-      bumpProviderEpoch(input.provider);
+      if (!created.activated) {
+        onStandbyChanged(input.provider, created.revision);
+      } else {
+        bumpProviderEpoch(input.provider);
+      }
       let autoReopen: QuotaSessionReopenResponse | null = null;
       if (created.activated) {
         const switchRecord: QuotaLastSwitchRecord = {
@@ -1671,11 +1789,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
           autoReopen = outcome.autoReopen;
         }
       }
-      const postSwitchSignature = getEpochSignature();
-      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
-      if (created.activated) {
-        warmSingleProviderCache(input.provider, snapshot, postSwitchSignature);
-      }
+      const snapshot = await snapshotAfterLocalChange(input.provider, vault);
       const updatedAccount =
         snapshot.accountPool?.accounts.find((a) => a.id === created.account.id) ?? created.account;
       return {
@@ -1707,8 +1821,16 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         wireProtocol: input.wireProtocol,
         expectedRevision: input.expectedRevision,
       });
-      bumpProviderEpoch(input.provider);
-      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      const modifiesLive = updated.isActive && (
+        [input.baseUrl, input.model, input.protocol, input.wireProtocol].some((value) => value !== undefined)
+        || Boolean(input.apiKey?.trim())
+      );
+      if (!modifiesLive) {
+        onStandbyChanged(input.provider, updated.revision);
+      } else {
+        bumpProviderEpoch(input.provider);
+      }
+      const snapshot = await snapshotAfterLocalChange(input.provider, vault);
       const latestAccount =
         snapshot.accountPool?.accounts.find((a) => a.id === updated.account.id) ?? updated.account;
       return {
@@ -1734,7 +1856,11 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         accountId: input.accountId,
         expectedRevision: input.expectedRevision,
       });
-      bumpProviderEpoch(input.provider);
+      if (!deleted.wasActive) {
+        onStandbyChanged(input.provider, deleted.revision);
+      } else {
+        bumpProviderEpoch(input.provider);
+      }
       const lastSwitch = lastSwitchByProvider.get(input.provider);
       if (lastSwitch?.previousAccountId === deleted.deletedAccountId) {
         lastSwitchByProvider.set(input.provider, {
@@ -1743,7 +1869,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
           previousAccountLabel: null,
         });
       }
-      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      const snapshot = await snapshotAfterLocalChange(input.provider, vault);
       return {
         ok: true,
         nodeId: resolveLocalNodeId(),
@@ -1801,9 +1927,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         autoReopenSessions = outcome.sessions;
       }
 
-      const postSwitchSignature = getEpochSignature();
-      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
-      warmSingleProviderCache(input.provider, snapshot, postSwitchSignature);
+      const snapshot = await snapshotAfterLocalChange(input.provider, vault);
       const sessions = snapshot.accountPool?.sessions ?? autoReopenSessions ?? withAutoReopenFlag(
         input.provider,
         inspectProviderSessions(
@@ -1898,6 +2022,10 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   }
 
   const officialLoginManager = createOfficialLoginManager({
+    isProviderIsolated: (provider) => getProviderCapabilities(provider).isolatedOfficialLogin,
+    canSetDefault,
+    onStandbyChanged,
+    getDataDir: resolveLocalDataDir,
     getLocalNodeId: resolveLocalNodeId,
     getLocalPlatform: resolveLocalPlatform,
     homeDir: options.homeDir ?? os.homedir(),
@@ -1933,6 +2061,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     },
     bumpProviderEpoch,
     refreshProviderSnapshot: async (provider) => {
+      if (vaultPort) return snapshotAfterLocalChange(provider, vaultPort);
       const refreshed = await getQuota({ scope: 'local', refresh: true, provider });
       return refreshed.items.find((item) => item.provider === provider) ?? null;
     },

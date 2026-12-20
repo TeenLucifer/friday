@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { FileText, FolderGit2 } from 'lucide-react';
+import { AlertTriangle, FileText, FolderGit2, FolderPlus, X } from 'lucide-react';
 
 import type {
   RepoGitSummary,
@@ -7,8 +7,7 @@ import type {
   TaskWorkspaceActions,
 } from '@/modules/tasks/context/TasksContext';
 import {
-  getRepoDisplayLabel,
-  resolveRepoPath,
+  resolveTaskFolders,
   type ExtendedWorkbenchTask,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { normalizePathKey } from '@/shared/nodeRouting';
@@ -35,11 +34,13 @@ export type TaskArtifactsSectionProps = {
   workspaceActions: TaskWorkspaceActions;
   onToggleEditRepos: () => void;
   onToggleLinkedRepo: (repoName: string) => void;
+  onOpenAddFolder?: () => void;
+  onRemoveFolder?: (repoValue: string) => void;
   onOpenRepoByName: (repoName: string) => void;
   onOpenDirectory: (target: TaskDirectoryTarget) => void;
 };
 
-/** Linked code repositories, standard project docs, and artifact chips inside TaskDetailDrawer. */
+/** Linked project folders / legacy repositories, standard project docs, and artifact chips inside TaskDetailDrawer. */
 export function TaskArtifactsSection({
   task,
   rootDocFiles,
@@ -54,6 +55,8 @@ export function TaskArtifactsSection({
   workspaceActions,
   onToggleEditRepos,
   onToggleLinkedRepo,
+  onOpenAddFolder,
+  onRemoveFolder,
   onOpenRepoByName,
   onOpenDirectory,
 }: TaskArtifactsSectionProps) {
@@ -64,68 +67,171 @@ export function TaskArtifactsSection({
     );
   }, [rootDocFiles, task.artifacts]);
 
+  const resolvedFolders = useMemo(
+    () => resolveTaskFolders(task, availableRepos, workbenchRoot),
+    [availableRepos, task, workbenchRoot],
+  );
+
+  const canManageFolders = !readOnly && (availableRepos.length > 0 || resolvedFolders.length > 0);
+
   return (
     <section data-testid="drawer-docs-repos-section" className="space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-[11px] font-semibold text-muted-foreground">
-          仓库与文档
+          文件夹与文档
         </h4>
-        {availableRepos.length > 0 && !readOnly && (
-          <button
-            type="button"
-            data-testid="drawer-edit-repos-toggle"
-            onClick={onToggleEditRepos}
-            className="text-[11px] text-muted-foreground hover:text-primary"
-          >
-            {editingRepos ? '完成' : '管理仓库'}
-          </button>
+        {!readOnly && (
+          <div className="flex items-center gap-2.5">
+            {onOpenAddFolder && (
+              <button
+                type="button"
+                disabled={savingRepos}
+                data-testid="drawer-add-folder-btn"
+                onClick={onOpenAddFolder}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-primary transition-opacity hover:opacity-80 disabled:opacity-45"
+              >
+                <FolderPlus className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>添加文件夹</span>
+              </button>
+            )}
+            {canManageFolders && (
+              <button
+                type="button"
+                data-testid="drawer-edit-repos-toggle"
+                onClick={onToggleEditRepos}
+                className="text-[11px] text-muted-foreground hover:text-primary"
+              >
+                {editingRepos ? '完成' : '管理'}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
-      {editingRepos && availableRepos.length > 0 && (
+      {editingRepos && (
         <div
           data-testid="drawer-edit-repos-panel"
-          className="friday-gba-card flex flex-wrap gap-1.5 p-2.5"
+          className="friday-gba-card space-y-2.5 p-2.5"
         >
-          {availableRepos.map((repo) => {
-            const selected = task.repos.includes(repo.name);
-            return (
+          {resolvedFolders.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                {resolvedFolders.map((folder, index) => (
+                  <span
+                    key={`${folder.repoValue}-${index}`}
+                    data-testid={`drawer-manage-folder-${index}`}
+                    title={folder.path}
+                    className="inline-flex max-w-full items-center gap-1 rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-2 py-1 font-mono text-[11px] text-foreground"
+                  >
+                    <FolderGit2 className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="max-w-[180px] truncate">{folder.name}</span>
+                    {!folder.exists && (
+                      <span className="shrink-0 rounded-sm bg-[var(--gba-warm)] px-1 text-[10px] text-[var(--gba-gold-text)]">
+                        目录不存在
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={savingRepos}
+                      data-testid={`drawer-remove-folder-${index}`}
+                      aria-label={`移除文件夹 ${folder.name}`}
+                      title="仅解除与本项目的关联，不删除原文件"
+                      onClick={() => {
+                        if (onRemoveFolder) {
+                          onRemoveFolder(folder.repoValue);
+                        } else {
+                          onToggleLinkedRepo(folder.repoValue);
+                        }
+                      }}
+                      className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-45"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <p
+                data-testid="drawer-remove-folder-note"
+                className="text-[11px] text-muted-foreground"
+              >
+                移除仅解除与本项目的关联，不会删除磁盘上的任何原文件。
+              </p>
+            </div>
+          )}
+
+          {availableRepos.length > 0 && (
+            <div className="space-y-1">
+              <span className="block text-[10.5px] text-muted-foreground">工作台快速勾选</span>
+              <div className="flex flex-wrap gap-1.5">
+                {availableRepos.map((repo) => {
+                  const selected = task.repos.includes(repo.name);
+                  return (
+                    <button
+                      key={repo.name}
+                      type="button"
+                      disabled={savingRepos}
+                      aria-pressed={selected}
+                      data-testid={`drawer-repo-option-${repo.name}`}
+                      onClick={() => onToggleLinkedRepo(repo.name)}
+                      className={`inline-flex items-center rounded-sm border px-2 py-1 font-mono text-[11px] transition-colors disabled:opacity-50 ${
+                        selected
+                          ? 'border-primary bg-primary/15 font-medium text-primary'
+                          : 'border-transparent bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                      }`}
+                    >
+                      <span>{repo.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {onOpenAddFolder && (
+            <div>
               <button
-                key={repo.name}
                 type="button"
                 disabled={savingRepos}
-                aria-pressed={selected}
-                data-testid={`drawer-repo-option-${repo.name}`}
-                onClick={() => onToggleLinkedRepo(repo.name)}
-                className={`inline-flex items-center rounded-sm border px-2 py-1 font-mono text-[11px] transition-colors disabled:opacity-50 ${
-                  selected
-                    ? 'border-primary bg-primary/15 font-medium text-primary'
-                    : 'border-transparent bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
-                }`}
+                data-testid="drawer-edit-add-folder-btn"
+                onClick={onOpenAddFolder}
+                className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium disabled:opacity-45"
               >
-                <span>{repo.name}</span>
+                <FolderPlus className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>添加本地文件夹…</span>
               </button>
-            );
-          })}
+            </div>
+          )}
         </div>
       )}
 
-      {!editingRepos && task.repos.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {task.repos.map((repo) => {
-            const repoPath = resolveRepoPath(repo, availableRepos, workbenchRoot);
-            const git = repoGitSummaries[repo.toLowerCase()];
+      {!editingRepos && resolvedFolders.length > 0 && (
+        <div data-testid="drawer-linked-folders-list" className="flex flex-wrap gap-1.5">
+          {resolvedFolders.map((folder, index) => {
+            const git =
+              repoGitSummaries[folder.repoValue.toLowerCase()]
+              ?? repoGitSummaries[folder.path.toLowerCase()]
+              ?? repoGitSummaries[folder.name.toLowerCase()];
             return (
               <button
-                key={repo}
+                key={`${folder.repoValue}-${index}`}
                 type="button"
                 disabled={readOnly}
-                title={readOnly ? '节点离线，暂不支持打开远端目录' : repoPath || repo}
-                onClick={() => onOpenRepoByName(repo)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
+                data-testid={`drawer-folder-chip-${index}`}
+                title={readOnly ? '节点离线，暂不支持打开远端目录' : folder.path}
+                onClick={() => onOpenRepoByName(folder.repoValue)}
+                className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
               >
-                <FolderGit2 className="h-3 w-3 shrink-0" />
-                <span>{getRepoDisplayLabel(repo)}</span>
+                <FolderGit2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="max-w-[200px] truncate">{folder.name}</span>
+                {!folder.exists && (
+                  <span
+                    title={`目录不存在：${folder.path}`}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--gba-warm)] px-1 text-[10px] font-medium text-[var(--gba-gold-text)]"
+                  >
+                    <AlertTriangle className="h-2.5 w-2.5" aria-hidden="true" />
+                    <span>缺失</span>
+                  </span>
+                )}
                 {git && git.total > 0 && (
                   <span className="rounded bg-[var(--gba-warm)] px-1 text-[10px] font-semibold tabular-nums text-[var(--gba-gold-text)]">
                     {git.total}
@@ -135,6 +241,12 @@ export function TaskArtifactsSection({
             );
           })}
         </div>
+      )}
+
+      {!editingRepos && resolvedFolders.length === 0 && !readOnly && (
+        <p className="text-[11px] text-muted-foreground/80">
+          暂未关联文件夹，点击「添加文件夹」可随时挂载任意目录（不向目录写入模板文件）。
+        </p>
       )}
 
       <div data-testid="drawer-root-docs-bar" className="flex flex-wrap gap-1.5">

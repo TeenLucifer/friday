@@ -172,7 +172,9 @@ export function readProfile(provider: string, config: string | null, credentials
   const token = object(data.token);
   const claims = jwtPayload(data.id_token ?? token.id_token);
   if (!text(token.access_token, token.refresh_token, data.access_token, data.refresh_token, data.accessToken, data.refreshToken)) throw new Error('UNKNOWN_IDENTITY');
-  return official(text(data.id_token_email, claims.email, data.email, claims.sub), text(data.project_id, data.projectId), data, settings);
+  // Current AGY unified sessions can omit id_token. Subject IDs stay case-sensitive.
+  const email = text(data.id_token_email, claims.email, data.email, token.email).trim().toLowerCase();
+  return official(email || text(claims.sub), text(data.project_id, data.projectId), data, settings);
 }
 
 /** Write an account's managed fields over the latest CLI configuration. */

@@ -6,8 +6,12 @@ import type { Readable } from 'node:stream';
 import ignore from 'ignore';
 
 import {
-  FRIDAY_DATA_DIR_NAME,
-  LEGACY_CLOUDCLI_DATA_DIR_NAME,
+  SENSITIVE_BROWSE_HIDDEN_NAMES,
+  isSensitiveFridayOrSystemPath,
+  listAllowedWorkspaceDocRoots,
+  type WorkbenchLayout,
+} from '@/shared/cli-paths.js';
+import {
   listFridayAssetDirectories,
   resolveAgyDataDir,
   resolveFridayDataDir,
@@ -65,6 +69,15 @@ export type FileTreeRevealExecutor = (cmd: FileTreeRevealCommand) => Promise<voi
 
 export type FileTreeServiceExtendedDependencies = FileTreeServiceDependencies & {
   listProjectRoots?: () => string[];
+  /** Dynamically resolved active project folder roots (refreshed live from mounted tasks). */
+  listDynamicAllowedRoots?: () => readonly string[];
+  /** Active workbench layout resolver (fresh `~/.friday/{tasks,agents}` vs legacy workbench). */
+  getWorkbenchLayout?: () => Pick<
+    WorkbenchLayout,
+    'workbenchRoot' | 'tasksRoot' | 'agentsRoot' | 'fridayDataDir' | 'isLegacyWorkbench'
+  >;
+  /** Override home directory for isolated unit tests. */
+  homeDir?: string;
   revealPlatform?: NodeJS.Platform;
   revealExecutor?: FileTreeRevealExecutor;
 };
@@ -264,129 +277,22 @@ function expandWorkspacePath(workspaceRoot: string, inputPath: string): string {
   return inputPath;
 }
 
-const SENSITIVE_SYSTEM_READ_ROOTS = [
-  '/etc',
-  '/private/etc',
-  '/proc',
-  '/sys',
-  '/dev',
-  '/boot',
-  '/root',
-  '/var/db',
-  '/private/var/db',
-  'C:\\Windows\\System32\\config',
-  'C:\\Windows\\repair',
-  'C:\\System Volume Information',
-];
-
-const SENSITIVE_HOME_DIRECTORIES = [
-  '.ssh',
-  '.gnupg',
-  '.aws',
-  '.kube',
-  '.docker',
-];
-
-const SENSITIVE_HOME_FILES = [
-  '.netrc',
-  '.npmrc',
-  '.git-credentials',
-  '.pypirc',
-  '.bash_history',
-  '.zsh_history',
-];
-
-const SENSITIVE_KEY_BASENAMES = new Set([
-  'id_rsa',
-  'id_ed25519',
-  'id_ecdsa',
-  'id_dsa',
-]);
-
-function isSensitiveDataDirFilename(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  return (
-    lower === 'nodes.json'
-    || lower.includes('token')
-    || lower.endsWith('.db')
-    || lower.endsWith('.db-wal')
-    || lower.endsWith('.db-shm')
-    || lower.endsWith('.sqlite')
-    || lower.endsWith('.sqlite3')
-    || lower.endsWith('.key')
-    || lower.endsWith('.pem')
-    || lower.endsWith('.p12')
-    || lower.endsWith('.pfx')
-  );
-}
-
-function isSensitiveReadPath(candidatePath: string, safeAssetRoots: readonly string[]): boolean {
+function isSensitiveReadPath(
+  candidatePath: string,
+  safeAssetRoots: readonly string[],
+  options?: { homeDir?: string; fridayDataDir?: string },
+): boolean {
   const normalizedCandidate = normalizeProjectPath(path.resolve(candidatePath));
   if (!normalizedCandidate) {
     return true;
   }
-
-  for (const sensitiveRoot of SENSITIVE_SYSTEM_READ_ROOTS) {
-    const normalizedRoot = normalizeProjectPath(sensitiveRoot);
-    if (normalizedRoot && isPathInsideRoot(normalizedRoot, normalizedCandidate, { allowEqual: true })) {
-      return true;
-    }
-  }
-
-  const baseName = path.basename(normalizedCandidate).toLowerCase();
-  if (SENSITIVE_KEY_BASENAMES.has(baseName)) {
-    return true;
-  }
-
-  const homeDir = normalizeProjectPath(os.homedir());
-  if (homeDir) {
-    for (const dirName of SENSITIVE_HOME_DIRECTORIES) {
-      if (isPathInsideRoot(path.join(homeDir, dirName), normalizedCandidate, { allowEqual: true })) {
-        return true;
-      }
-    }
-    for (const fileName of SENSITIVE_HOME_FILES) {
-      if (isPathInsideRoot(path.join(homeDir, fileName), normalizedCandidate, { allowEqual: true })) {
-        return true;
-      }
-    }
-  }
-
-  const dataDirs = Array.from(new Set([
-    normalizeProjectPath(resolveFridayDataDir()),
-    ...(homeDir
-      ? [
-          normalizeProjectPath(path.join(homeDir, FRIDAY_DATA_DIR_NAME)),
-          normalizeProjectPath(path.join(homeDir, LEGACY_CLOUDCLI_DATA_DIR_NAME)),
-        ]
-      : []),
-  ].filter(Boolean)));
-
-  for (const dataDir of dataDirs) {
-    if (isPathInsideRoot(dataDir, normalizedCandidate, { allowEqual: true })) {
-      const inSafeAssetRoot = safeAssetRoots.some((assetRoot) =>
-        isPathInsideRoot(assetRoot, normalizedCandidate, { allowEqual: false }),
-      );
-      if (!inSafeAssetRoot || isSensitiveDataDirFilename(baseName)) {
-        return true;
-      }
-    }
-  }
-
-  // Also guard `.friday` / `.cloudcli` hidden data directories located anywhere
-  // (e.g. containerized FRIDAY_DATA_DIR mounted under a custom path or /tmp).
-  const pathSegments = normalizedCandidate.split(/[\\/]+/).map((segment) => segment.toLowerCase());
-  const dataDirIdx = pathSegments.findIndex(
-    (segment) => segment === FRIDAY_DATA_DIR_NAME || segment === LEGACY_CLOUDCLI_DATA_DIR_NAME,
-  );
-  if (dataDirIdx !== -1) {
-    const nextSegment = pathSegments[dataDirIdx + 1];
-    if (nextSegment !== 'assets' || isSensitiveDataDirFilename(baseName)) {
-      return true;
-    }
-  }
-
-  return false;
+  return isSensitiveFridayOrSystemPath(normalizedCandidate, {
+    homeDir: options?.homeDir,
+    fridayDataDir: options?.fridayDataDir,
+    safeAssetRoots,
+    allowFridayDocs: true,
+    allowAssets: true,
+  });
 }
 
 function createConcurrencyLimiter(maximumConcurrency: number) {
@@ -460,12 +366,124 @@ export function createFileTreeService(
     : 1;
   const { acquire, release } = createConcurrencyLimiter(concurrencyLimit);
 
+  const resolvedHomeDir = path.resolve(dependencies.homeDir ?? os.homedir());
+
+  function resolveSecurityContext() {
+    const layout = dependencies.getWorkbenchLayout?.();
+    const fridayDataDir = path.resolve(
+      layout?.fridayDataDir ?? resolveFridayDataDir({ homeDir: resolvedHomeDir }),
+    );
+    return {
+      layout,
+      homeDir: resolvedHomeDir,
+      fridayDataDir,
+    };
+  }
+
+  function getSafeWorkspaceAllowedRoots(): string[] {
+    const { layout, fridayDataDir } = resolveSecurityContext();
+    if (layout) {
+      return listAllowedWorkspaceDocRoots(layout);
+    }
+    const configuredRoot = path.resolve(dependencies.workspace.rootPath);
+    if (
+      normalizeProjectPath(configuredRoot).toLowerCase()
+      === normalizeProjectPath(fridayDataDir).toLowerCase()
+    ) {
+      return [path.join(fridayDataDir, 'tasks'), path.join(fridayDataDir, 'agents')];
+    }
+    return [configuredRoot];
+  }
+
+  function getDynamicMountedRoots(): string[] {
+    try {
+      return Array.from(dependencies.listDynamicAllowedRoots?.() ?? []);
+    } catch {
+      return [];
+    }
+  }
+
   async function resolveProjectRoot(projectId: string): Promise<string> {
     const projectRoot = await dependencies.projects.getProjectPathById(projectId);
     if (!projectRoot) {
       throw createFileTreeError('Project not found', 404, 'PROJECT_NOT_FOUND');
     }
+    const { layout, homeDir, fridayDataDir } = resolveSecurityContext();
+    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+    const canonicalProjectRoot = await resolveCanonicalReadPath(projectRoot);
+    if (
+      isSensitiveReadPath(projectRoot, safeAssetRoots, { homeDir, fridayDataDir })
+      || isSensitiveReadPath(canonicalProjectRoot, safeAssetRoots, { homeDir, fridayDataDir })
+    ) {
+      throw createFileTreeError('Access to sensitive project path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
+    }
+    // In fresh `~/.friday` mode, a stale `projectId` left in SQLite after unmounting or archiving
+    // a folder must no longer grant read/write/tree/reveal access once removed from dynamic roots.
+    if (layout && !layout.isLegacyWorkbench) {
+      const allowedProjectRoots = await expandCanonicalRoots([
+        ...getSafeWorkspaceAllowedRoots(),
+        ...getDynamicMountedRoots(),
+        ...safeAssetRoots,
+        path.join(resolveAgyDataDir({ homeDir }), 'brain'),
+      ]);
+      const isAllowedProjectRoot = allowedProjectRoots.some((root) =>
+        isPathInsideRoot(root, canonicalProjectRoot, { allowEqual: true }),
+      );
+      if (!isAllowedProjectRoot) {
+        throw createFileTreeError(
+          'Project root is not mounted or outside allowed workspace directories',
+          403,
+          'PATH_OUTSIDE_PROJECT',
+        );
+      }
+    }
     return projectRoot;
+  }
+
+  /**
+   * Enforces canonical (`realpath`) containment and sensitive-path isolation for every mutating
+   * file-tree operation so symlinks planted inside `tasks/` or mounted folders cannot escape to
+   * `~/.friday/auth.db` or external directories.
+   */
+  async function assertSafeProjectMutationTarget(
+    projectRoot: string,
+    resolvedTargetPath: string,
+    options?: { allowEqual?: boolean; allowDirectSymlink?: boolean },
+  ): Promise<void> {
+    const { homeDir, fridayDataDir } = resolveSecurityContext();
+    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+    const canonicalProjectRoot = await resolveCanonicalReadPath(projectRoot);
+
+    const isExactProjectRoot = path.resolve(resolvedTargetPath) === path.resolve(projectRoot);
+    if (!options?.allowEqual || !isExactProjectRoot) {
+      const canonicalParent = await resolveCanonicalReadPath(path.dirname(resolvedTargetPath));
+      if (
+        isSensitiveReadPath(canonicalParent, safeAssetRoots, { homeDir, fridayDataDir })
+        || !isPathInsideRoot(canonicalProjectRoot, canonicalParent, { allowEqual: true })
+      ) {
+        throw createFileTreeError('Path is outside allowed project directory', 403, 'PATH_OUTSIDE_PROJECT');
+      }
+    }
+
+    if (options?.allowDirectSymlink) {
+      try {
+        const linkStats = await fileSystem.lstat(resolvedTargetPath);
+        if (linkStats.isSymbolicLink()) {
+          return;
+        }
+      } catch {
+        // Missing target or minimal fake-FS without lstat falls through to canonical validation.
+      }
+    }
+
+    const canonicalTarget = await resolveCanonicalReadPath(resolvedTargetPath);
+    if (
+      isSensitiveReadPath(resolvedTargetPath, safeAssetRoots, { homeDir, fridayDataDir })
+      || isSensitiveReadPath(canonicalTarget, safeAssetRoots, { homeDir, fridayDataDir })
+      || !isPathInsideRoot(canonicalProjectRoot, canonicalTarget, { allowEqual: options?.allowEqual ?? false })
+    ) {
+      throw createFileTreeError('Path is outside allowed project directory', 403, 'PATH_OUTSIDE_PROJECT');
+    }
   }
 
   /**
@@ -696,7 +714,8 @@ export function createFileTreeService(
       throw createFileTreeError('Path traversal is not allowed', 403, 'PATH_OUTSIDE_PROJECT');
     }
 
-    const expandedPath = expandHomePath(targetPath);
+    const { homeDir, fridayDataDir } = resolveSecurityContext();
+    const expandedPath = expandHomePath(targetPath, homeDir);
     const lexicalPath = path.isAbsolute(expandedPath)
       ? path.resolve(expandedPath)
       : resolvePathInsideProject(projectRoot, expandedPath);
@@ -705,17 +724,18 @@ export function createFileTreeService(
     const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
 
     if (
-      isSensitiveReadPath(lexicalPath, safeAssetRoots)
-      || isSensitiveReadPath(canonicalPath, safeAssetRoots)
+      isSensitiveReadPath(lexicalPath, safeAssetRoots, { homeDir, fridayDataDir })
+      || isSensitiveReadPath(canonicalPath, safeAssetRoots, { homeDir, fridayDataDir })
     ) {
       throw createFileTreeError('Access to sensitive path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
     }
 
     const allowedReadRoots = await expandCanonicalRoots([
       projectRoot,
-      dependencies.workspace.rootPath,
+      ...getSafeWorkspaceAllowedRoots(),
+      ...getDynamicMountedRoots(),
       ...safeAssetRoots,
-      path.join(resolveAgyDataDir(), 'brain'),
+      path.join(resolveAgyDataDir({ homeDir }), 'brain'),
     ]);
 
     if (allowedReadRoots.some((root) => isPathInsideRoot(root, canonicalPath, { allowEqual: true }))) {
@@ -723,7 +743,7 @@ export function createFileTreeService(
     }
 
     const readOnlyResolved = await dependencies.workspace.resolveReadOnlyRootPath(canonicalPath);
-    if (readOnlyResolved && !isSensitiveReadPath(readOnlyResolved, safeAssetRoots)) {
+    if (readOnlyResolved && !isSensitiveReadPath(readOnlyResolved, safeAssetRoots, { homeDir, fridayDataDir })) {
       return readOnlyResolved;
     }
 
@@ -742,10 +762,29 @@ export function createFileTreeService(
 
   return {
     async browseWorkspace(inputPath, includeFiles = false) {
+      const { layout, homeDir, fridayDataDir } = resolveSecurityContext();
+      const defaultBrowseRoot = layout
+        ? (layout.isLegacyWorkbench ? layout.workbenchRoot : homeDir)
+        : (
+            normalizeProjectPath(path.resolve(dependencies.workspace.rootPath)).toLowerCase()
+            === normalizeProjectPath(fridayDataDir).toLowerCase()
+              ? homeDir
+              : dependencies.workspace.rootPath
+          );
       const requestedPath = inputPath && inputPath.trim()
         ? inputPath
-        : dependencies.workspace.rootPath;
-      const resolvedPath = await resolveBrowsablePath(requestedPath);
+        : defaultBrowseRoot;
+      const expandedRequestedPath = expandHomePath(requestedPath, homeDir);
+      const lexicalRequestedPath = path.resolve(expandedRequestedPath);
+      const resolvedPath = await resolveBrowsablePath(expandedRequestedPath);
+      const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+
+      if (
+        isSensitiveReadPath(lexicalRequestedPath, safeAssetRoots, { homeDir, fridayDataDir })
+        || isSensitiveReadPath(resolvedPath, safeAssetRoots, { homeDir, fridayDataDir })
+      ) {
+        throw createFileTreeError('Access to sensitive directory is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
+      }
 
       try {
         await fileSystem.access(resolvedPath);
@@ -765,7 +804,12 @@ export function createFileTreeService(
       // Browsing consumes immediate entries only; descendants load on expansion.
       const fileTree = await buildFileTree(resolvedPath, 0);
       const directories = (await Promise.all(fileTree
-        .filter((item) => item.type === 'directory' || includeFiles)
+        .filter((item) => {
+          if (item.type !== 'directory' && !includeFiles) return false;
+          if (SENSITIVE_BROWSE_HIDDEN_NAMES.has(item.name.toLowerCase())) return false;
+          if (isSensitiveReadPath(item.path, safeAssetRoots, { homeDir, fridayDataDir })) return false;
+          return true;
+        })
         .map(async (item) => {
           let isGitRepository = false;
           if (includeFiles && item.type === 'directory') {
@@ -794,14 +838,14 @@ export function createFileTreeService(
           return left.name.localeCompare(right.name);
         });
 
-      let resolvedWorkspaceRoot = dependencies.workspace.rootPath;
+      let resolvedDefaultRoot = defaultBrowseRoot;
       try {
-        resolvedWorkspaceRoot = await fileSystem.realpath(dependencies.workspace.rootPath);
+        resolvedDefaultRoot = await fileSystem.realpath(defaultBrowseRoot);
       } catch {
-        // The configured workspace root remains the comparison fallback.
+        // The configured browse root remains the comparison fallback.
       }
 
-      const suggestions = resolvedPath === resolvedWorkspaceRoot
+      const suggestions = resolvedPath === resolvedDefaultRoot
         ? [
             ...directories.filter((directory) => COMMON_WORKSPACE_DIRECTORY_NAMES.includes(directory.name)),
             ...directories.filter((directory) => !COMMON_WORKSPACE_DIRECTORY_NAMES.includes(directory.name)),
@@ -955,7 +999,8 @@ export function createFileTreeService(
         throw createFileTreeError('Path traversal is not allowed', 403, 'PATH_OUTSIDE_PROJECT');
       }
 
-      const expandedPath = expandHomePath(rawPath.trim());
+      const { homeDir, fridayDataDir } = resolveSecurityContext();
+      const expandedPath = expandHomePath(rawPath.trim(), homeDir);
       if (!path.isAbsolute(expandedPath)) {
         throw createFileTreeError('Path must be absolute', 400, 'INVALID_FILE_PATH');
       }
@@ -964,8 +1009,8 @@ export function createFileTreeService(
       const canonicalPath = await resolveCanonicalReadPath(lexicalPath);
       const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
       if (
-        isSensitiveReadPath(lexicalPath, safeAssetRoots)
-        || isSensitiveReadPath(canonicalPath, safeAssetRoots)
+        isSensitiveReadPath(lexicalPath, safeAssetRoots, { homeDir, fridayDataDir })
+        || isSensitiveReadPath(canonicalPath, safeAssetRoots, { homeDir, fridayDataDir })
       ) {
         throw createFileTreeError('Access to sensitive path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
       }
@@ -981,18 +1026,21 @@ export function createFileTreeService(
 
       const registeredProjectRoots = (() => {
         try {
-          return dependencies.listProjectRoots?.() ?? [];
+          return (dependencies.listProjectRoots?.() ?? []).filter(
+            (root) => !isSensitiveReadPath(root, safeAssetRoots, { homeDir, fridayDataDir }),
+          );
         } catch {
           return [];
         }
       })();
 
       const allowedRoots = await expandCanonicalRoots([
-        dependencies.workspace.rootPath,
+        ...getSafeWorkspaceAllowedRoots(),
         ...(explicitProjectRoot ? [explicitProjectRoot] : []),
         ...registeredProjectRoots,
+        ...getDynamicMountedRoots(),
         ...safeAssetRoots,
-        path.join(resolveAgyDataDir(), 'brain'),
+        path.join(resolveAgyDataDir({ homeDir }), 'brain'),
       ]);
 
       const insideAllowedRoot = allowedRoots.some((root) =>
@@ -1053,6 +1101,7 @@ export function createFileTreeService(
     async saveTextFile(projectId, filePath, content) {
       const projectRoot = await resolveProjectRoot(projectId);
       const resolvedPath = resolvePathInsideProject(projectRoot, filePath);
+      await assertSafeProjectMutationTarget(projectRoot, resolvedPath);
       try {
         await fileSystem.writeTextFile(resolvedPath, content);
       } catch (error) {
@@ -1095,6 +1144,7 @@ export function createFileTreeService(
         ? path.join(input.parentPath, input.name)
         : input.name;
       const resolvedPath = resolvePathInsideProject(projectRoot, targetPath);
+      await assertSafeProjectMutationTarget(projectRoot, resolvedPath);
 
       try {
         await fileSystem.access(resolvedPath);
@@ -1139,6 +1189,7 @@ export function createFileTreeService(
       validateFilename(input.newName);
       const projectRoot = await resolveProjectRoot(input.projectId);
       const resolvedOldPath = resolvePathInsideProject(projectRoot, input.oldPath);
+      await assertSafeProjectMutationTarget(projectRoot, resolvedOldPath, { allowDirectSymlink: true });
 
       try {
         await fileSystem.access(resolvedOldPath);
@@ -1148,6 +1199,7 @@ export function createFileTreeService(
 
       const resolvedNewPath = path.join(path.dirname(resolvedOldPath), input.newName);
       resolvePathInsideProject(projectRoot, resolvedNewPath);
+      await assertSafeProjectMutationTarget(projectRoot, resolvedNewPath);
       try {
         await fileSystem.access(resolvedNewPath);
         throw createFileTreeError(
@@ -1181,19 +1233,30 @@ export function createFileTreeService(
     async deleteEntry(input) {
       const projectRoot = await resolveProjectRoot(input.projectId);
       const resolvedPath = resolvePathInsideProject(projectRoot, input.targetPath);
+      await assertSafeProjectMutationTarget(projectRoot, resolvedPath, { allowDirectSymlink: true });
+
       let stats;
       try {
-        stats = await fileSystem.stat(resolvedPath);
-      } catch {
-        throw createFileTreeError('File or directory not found', 404, 'FILE_TREE_ENTRY_NOT_FOUND');
+        stats = await fileSystem.lstat(resolvedPath);
+      } catch (lstatError) {
+        const lstatCode = readErrorCode(lstatError);
+        if (lstatCode === 'ENOENT' || lstatCode === 'ENOTDIR') {
+          throw createFileTreeError('File or directory not found', 404, 'FILE_TREE_ENTRY_NOT_FOUND');
+        }
+        try {
+          stats = await fileSystem.stat(resolvedPath);
+        } catch {
+          throw createFileTreeError('File or directory not found', 404, 'FILE_TREE_ENTRY_NOT_FOUND');
+        }
       }
 
       if (resolvedPath === path.resolve(projectRoot)) {
         throw createFileTreeError('Cannot delete project root directory', 403, 'PROJECT_ROOT_DELETE_FORBIDDEN');
       }
 
+      const isSymlink = typeof stats.isSymbolicLink === 'function' && stats.isSymbolicLink();
       try {
-        if (stats.isDirectory()) {
+        if (stats.isDirectory() && !isSymlink) {
           await fileSystem.removeDirectory(resolvedPath);
         } else {
           await fileSystem.unlink(resolvedPath);
@@ -1206,7 +1269,7 @@ export function createFileTreeService(
         });
       }
 
-      const entryType = stats.isDirectory() ? 'directory' as const : 'file' as const;
+      const entryType = stats.isDirectory() && !isSymlink ? 'directory' as const : 'file' as const;
       return {
         success: true,
         path: resolvedPath,
@@ -1227,6 +1290,7 @@ export function createFileTreeService(
           || input.targetPath === './'
           ? path.resolve(projectRoot)
           : resolvePathInsideProject(projectRoot, input.targetPath);
+        await assertSafeProjectMutationTarget(projectRoot, resolvedTargetDirectory, { allowEqual: true });
 
         try {
           await fileSystem.access(resolvedTargetDirectory);
@@ -1243,6 +1307,7 @@ export function createFileTreeService(
 
           try {
             resolvePathInsideProject(projectRoot, destinationPath);
+            await assertSafeProjectMutationTarget(projectRoot, destinationPath);
           } catch (error) {
             if (error instanceof AppError && error.statusCode === 403) {
               await cleanupTemporaryFiles([file]);

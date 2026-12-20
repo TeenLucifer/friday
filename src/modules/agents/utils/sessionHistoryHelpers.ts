@@ -242,8 +242,21 @@ export function formatHistoryShortTime(iso: string): string {
   return formatHistoryDateParts(iso).base;
 }
 
+/** Formats a session's remembered `model` and `reasoningEffort` into a concise single-line label (e.g. `gpt-5.4 · high`). */
+export function formatHistoryModelSummary(
+  model?: string | null,
+  reasoningEffort?: string | null,
+): string {
+  const cleanModel = typeof model === 'string' ? model.trim() : '';
+  const cleanEffort = typeof reasoningEffort === 'string' ? reasoningEffort.trim() : '';
+  return [cleanModel, cleanEffort].filter(Boolean).join(' · ');
+}
+
 export function matchesHistoryEntrySearch(
-  entry: Pick<AgentSessionHistoryEntry, 'id' | 'provider' | 'sessionId' | 'preview' | 'unavailableReason'>,
+  entry: Pick<
+    AgentSessionHistoryEntry,
+    'id' | 'provider' | 'sessionId' | 'preview' | 'unavailableReason' | 'model' | 'reasoningEffort'
+  >,
   rawQuery: string,
 ): boolean {
   const q = rawQuery.trim();
@@ -257,6 +270,8 @@ export function matchesHistoryEntrySearch(
       entry.id,
       entry.provider,
       getProviderDisplayLabel(entry.provider),
+      entry.model,
+      entry.reasoningEffort,
       entry.unavailableReason,
     ],
     q,

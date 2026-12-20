@@ -356,4 +356,73 @@ describe('group-chat MCP auto-registrar', () => {
       assert.equal(fs.existsSync(path.join(homeDir, '.claude.json')), false);
     });
   });
+
+  it(
+    'creates 0700 config dirs and 0600 MCP config files under POSIX umask 0002 without altering existing HOME mode',
+    { skip: process.platform === 'win32' },
+    () => {
+      withTempHome((homeDir) => {
+        // Pre-existing HOME with typical 0755 permissions must never be chmodded by MCP registration.
+        fs.chmodSync(homeDir, 0o755);
+        const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-mcp-bin-'));
+        const prevUmask = process.umask(0o002);
+        try {
+          for (const bin of ['agy', 'codex', 'claude', 'gemini']) {
+            fs.writeFileSync(path.join(fakeBinDir, bin), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+          }
+
+          const outcomes = registerWorkbenchMcpsForLocalClients({
+            homeDir,
+            env: { PATH: fakeBinDir },
+            platform: process.platform,
+            serverPort: 3001,
+            dispatchToken: 'umask-0002-secret-token',
+          });
+          assert.equal(outcomes.length, 12);
+          assert.ok(outcomes.every((o) => o.status === 'updated'));
+
+          // Existing HOME directory mode remains untouched.
+          assert.equal(fs.statSync(homeDir).mode & 0o777, 0o755);
+
+          // Newly created config directories must be owner-only (0700), never 0775 under umask 0002.
+          const codexDir = path.join(homeDir, '.codex');
+          const geminiDir = path.join(homeDir, '.gemini');
+          const geminiConfigDir = path.join(geminiDir, 'config');
+          assert.equal(fs.statSync(codexDir).mode & 0o777, 0o700);
+          assert.equal(fs.statSync(geminiDir).mode & 0o777, 0o700);
+          assert.equal(fs.statSync(geminiConfigDir).mode & 0o777, 0o700);
+
+          // All written MCP config files containing dispatch tokens must be 0600 (no group/other bits).
+          const configFiles = [
+            path.join(codexDir, 'config.toml'),
+            path.join(homeDir, '.claude.json'),
+            path.join(geminiConfigDir, 'mcp_config.json'),
+            path.join(geminiDir, 'settings.json'),
+          ];
+          for (const cfgPath of configFiles) {
+            const mode = fs.statSync(cfgPath).mode & 0o777;
+            assert.equal(mode, 0o600, `expected 0600 for ${cfgPath}, got 0${mode.toString(8)}`);
+            assert.equal(mode & 0o022, 0, `${cfgPath} must not have group/other write bits`);
+          }
+
+          // Re-writing over a pre-existing group-writable file (0664) must tighten it back to 0600.
+          const codexConfigPath = path.join(codexDir, 'config.toml');
+          fs.chmodSync(codexConfigPath, 0o664);
+          const refreshed = registerWorkbenchMcpsForLocalClients({
+            homeDir,
+            env: { PATH: fakeBinDir },
+            platform: process.platform,
+            serverPort: 3002,
+            dispatchToken: 'umask-0002-rotated-token',
+          });
+          assert.ok(refreshed.every((o) => o.status === 'updated'));
+          assert.equal(fs.statSync(codexConfigPath).mode & 0o777, 0o600);
+          assert.equal(fs.statSync(homeDir).mode & 0o777, 0o755);
+        } finally {
+          process.umask(prevUmask);
+          fs.rmSync(fakeBinDir, { recursive: true, force: true });
+        }
+      });
+    },
+  );
 });

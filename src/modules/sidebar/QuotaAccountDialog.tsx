@@ -13,7 +13,9 @@ import {
   sanitizeSafeQuotaServerMessage,
 } from '@/modules/sidebar/hooks/useQuotaChange';
 import {
+  canAutoActivateNewAccount,
   closeOfficialAuthPopup,
+  hasIsolatedOfficialLogin,
   isOfficialLoginSessionBlocked,
   isSafeOfficialAuthUrl,
   OFFICIAL_LOGIN_POLL_INTERVAL_MS,
@@ -43,7 +45,7 @@ type Props = {
 const inputClass = 'friday-gba-input mt-2 h-10 w-full px-3 text-sm text-foreground';
 const titles: Record<DialogQuotaChange['action'], string> = {
   add: '添加 API', edit: '编辑账号',
-  remove: '移除副本', activate: '切换账号', reopen: '重开生效',
+  remove: '移除账号', activate: '切换账号', reopen: '重开生效',
 };
 
 function validAddress(value: string) {
@@ -60,6 +62,7 @@ type GuideProps = Pick<Props, 'provider' | 'pool' | 'title' | 'machine' | 'onClo
   nodeId: string;
   unavailable: boolean;
   initialPopup?: Window | null;
+  renewLabel?: string;
   onRefresh: () => void;
   onLoginCompleted: (flow: QuotaOfficialLoginFlowSnapshot) => void;
 };
@@ -67,9 +70,10 @@ type GuideProps = Pick<Props, 'provider' | 'pool' | 'title' | 'machine' | 'onClo
 type LoginPhase = 'guard' | 'starting' | 'pending' | 'failed';
 
 export function OfficialAccountGuide({
-  provider, title, machine, pool, nodeId, unavailable, initialPopup, onClose, onRefresh, onLoginCompleted,
+  provider, title, machine, pool, nodeId, unavailable, initialPopup, renewLabel, onClose, onRefresh, onLoginCompleted,
 }: GuideProps) {
-  const blocked = isOfficialLoginSessionBlocked(pool);
+  const isolated = hasIsolatedOfficialLogin(pool);
+  const blocked = !isolated && isOfficialLoginSessionBlocked(pool);
   const canStartNow = Boolean(nodeId && !blocked && !unavailable);
   const [phase, setPhase] = useState<LoginPhase>(() => (canStartNow ? 'starting' : 'guard'));
   const [flow, setFlow] = useState<QuotaOfficialLoginFlowSnapshot | null>(null);
@@ -77,6 +81,7 @@ export function OfficialAccountGuide({
   const [popupBlocked, setPopupBlocked] = useState(false);
   const [pasteValue, setPasteValue] = useState('');
   const [pasting, setPasting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const [pasteError, setPasteError] = useState('');
   const [copiedKey, setCopiedKey] = useState<'url' | 'code' | null>(null);
 
@@ -110,7 +115,7 @@ export function OfficialAccountGuide({
 
   const cancelPendingFlow = useCallback((closePopupWindow = true) => {
     clearPollTimer();
-    startControllerRef.current?.abort();
+    // Keep any in-flight loginStart response long enough to cancel a late server-side flow cleanly.
     startControllerRef.current = null;
     pollControllerRef.current?.abort();
     pollControllerRef.current = null;
@@ -209,6 +214,7 @@ export function OfficialAccountGuide({
     setPasteValue('');
     setPasteError('');
     setPopupBlocked(false);
+    setSubmitted(false);
 
     const controller = new AbortController();
     startControllerRef.current = controller;
@@ -244,7 +250,6 @@ export function OfficialAccountGuide({
         const shouldAutoNavigate = started.mode !== 'device_code' && Boolean(safeUrl);
         if (shouldAutoNavigate && safeUrl && popupRef.current && !popupRef.current.closed) {
           const popup = popupRef.current;
-          popupRef.current = null;
           try {
             popup.opener = null;
           } catch { /* ignore */ }
@@ -253,6 +258,7 @@ export function OfficialAccountGuide({
             setPopupBlocked(false);
           } catch {
             closeOfficialAuthPopup(popup);
+            popupRef.current = null;
             setPopupBlocked(true);
           }
         } else {
@@ -353,7 +359,7 @@ export function OfficialAccountGuide({
 
   async function handlePasteSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (pasting || !flow || flow.state !== 'pending') return;
+    if (pasting || submitted || !flow || flow.state !== 'pending') return;
     const trimmed = pasteValue.trim();
     if (!trimmed) {
       setPasteError('请粘贴浏览器回调地址或授权码');
@@ -379,6 +385,7 @@ export function OfficialAccountGuide({
       }
       setPasteValue('');
       if (updated.state === 'pending') {
+        setSubmitted(true);
         setFlow(updated);
         schedulePoll(updated.flowId, seq, 0);
       } else {
@@ -401,22 +408,29 @@ export function OfficialAccountGuide({
   const showPasteBox = Boolean(flow && (flow.mode === 'paste_code' || flow.supportsPaste));
   const showDeviceCode = Boolean(flow && flow.mode === 'device_code');
   const hasExistingAccounts = Boolean(pool.activeAccountId || pool.accounts.length > 0);
+  const heading = renewLabel ? `重新登录 ${title}` : `添加 ${title} 官方号`;
+  const pasteFormId = `quota-paste-${provider}`;
+  const showPasteSubmit = phase === 'pending' && showPasteBox && !showDeviceCode;
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open) handleClose(); }}>
-      <DialogContent aria-label="添加官方号" className="max-w-[464px] border-t-[3px] border-primary p-0">
+      <DialogContent aria-label={heading} className="max-w-[464px] border-t-[3px] border-primary p-0">
         <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-6 py-4">
-          <h2 className="text-base font-semibold">添加官方号</h2>
+          <h2 className="flex min-w-0 items-center gap-2 text-base font-semibold">
+            <LLMProviderLogo provider={provider} className="h-4 w-4 shrink-0" />
+            <span className="truncate">{heading}</span>
+          </h2>
           <button type="button" aria-label="关闭" className="p-1 text-muted-foreground hover:text-foreground" onClick={handleClose}>
             <X className="h-4 w-4" />
           </button>
         </div>
         <div className="space-y-4 break-words px-6 py-5 text-sm leading-6">
-          <div className="flex items-center gap-2">
-            <LLMProviderLogo provider={provider} />
-            <strong>{title}</strong>
-            <span className="min-w-0 text-muted-foreground">目标机器 · {machine}</span>
-          </div>
+          {!isolated && (
+            <p className="text-xs text-muted-foreground">目标机器 · {machine}</p>
+          )}
+          {renewLabel && (
+            <p className="truncate text-sm font-medium" title={renewLabel}>{renewLabel}</p>
+          )}
 
           {phase === 'guard' ? (
             blocked ? (
@@ -433,7 +447,7 @@ export function OfficialAccountGuide({
             </div>
           ) : phase === 'pending' && flow ? (
             <div className="space-y-3" data-testid="quota-login-pending" data-login-mode={flow.mode}>
-              {hasExistingAccounts && (
+              {hasExistingAccounts && !isolated && (
                 <p className="text-xs text-muted-foreground">
                   原已保存账号保留在备用列表，随时可切回。
                 </p>
@@ -480,100 +494,83 @@ export function OfficialAccountGuide({
                       </button>
                     )}
                   </div>
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
+                    <span>正在等待授权完成…</span>
+                  </div>
                 </>
               ) : showPasteBox ? (
                 <>
-                  <p>请打开官方登录页完成授权，再将浏览器回调地址或授权码粘贴到下方提交。</p>
-                  {safeAuthUrl && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={safeAuthUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        data-testid="quota-login-open-link"
-                        className={`${popupBlocked ? 'friday-gba-btn-primary' : 'friday-gba-btn-secondary'} inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium`}
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />打开官方登录页
-                      </a>
-                      <button
-                        type="button"
-                        className="friday-gba-btn-secondary inline-flex items-center gap-1 px-3 py-2 text-xs"
-                        onClick={() => handleCopy(safeAuthUrl, 'url')}
-                      >
-                        {copiedKey === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedKey === 'url' ? '已复制' : '复制链接'}
-                      </button>
-                    </div>
-                  )}
-                  <form className="space-y-2.5" autoComplete="off" onSubmit={(event) => void handlePasteSubmit(event)}>
-                    <label className="block text-xs font-medium text-muted-foreground">
-                      回调地址或授权码
-                      <input
-                        className={inputClass}
-                        aria-label="回调地址或授权码"
-                        data-testid="quota-login-paste-input"
-                        placeholder="粘贴浏览器回调地址或授权码"
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={pasting}
-                        value={pasteValue}
-                        onChange={(event) => {
-                          setPasteValue(event.target.value);
-                          if (pasteError) setPasteError('');
-                        }}
-                      />
-                    </label>
+                  <form id={pasteFormId} autoComplete="off" onSubmit={(event) => void handlePasteSubmit(event)}>
+                    <input
+                      type="password"
+                      className="friday-gba-input h-10 w-full px-3 text-sm text-foreground"
+                      aria-label="授权码或回调地址"
+                      data-testid="quota-login-paste-input"
+                      placeholder="粘贴授权码或回调地址"
+                      autoComplete="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      disabled={pasting || submitted}
+                      value={pasteValue}
+                      onChange={(event) => {
+                        setPasteValue(event.target.value);
+                        if (pasteError) setPasteError('');
+                      }}
+                    />
                     {pasteError && (
-                      <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                      <p role="alert" className="mt-2 text-xs text-rose-700 dark:text-rose-300">
                         {pasteError}
                       </p>
                     )}
-                    <button
-                      type="submit"
-                      data-testid="quota-login-paste-submit"
-                      disabled={pasting || !pasteValue.trim()}
-                      className="friday-gba-btn-primary px-3.5 py-2 text-xs font-medium disabled:opacity-50"
-                    >
-                      {pasting ? '提交中…' : '提交完成登录'}
-                    </button>
                   </form>
+                  {safeAuthUrl && (
+                    <a
+                      href={safeAuthUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="quota-login-open-link"
+                      className={
+                        popupBlocked
+                          ? 'friday-gba-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium'
+                          : 'inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline'
+                      }
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      {popupBlocked ? '打开官方登录页' : '重新打开登录页'}
+                    </a>
+                  )}
                 </>
               ) : (
                 <>
-                  <p>
-                    {popupBlocked
-                      ? '浏览器拦截了自动打开窗口，请点击下方按钮打开官方登录页，选择账号授权后将自动保存并刷新额度。'
-                      : '已在浏览器打开官方登录页，选择账号授权后将自动保存并刷新额度。'}
-                  </p>
-                  {safeAuthUrl && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={safeAuthUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        data-testid="quota-login-open-link"
-                        className={`${popupBlocked ? 'friday-gba-btn-primary' : 'friday-gba-btn-secondary'} inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium`}
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        {popupBlocked ? '打开官方登录页' : '重新打开登录页'}
-                      </a>
-                      <button
-                        type="button"
-                        className="friday-gba-btn-secondary inline-flex items-center gap-1 px-3 py-2 text-xs"
-                        onClick={() => handleCopy(safeAuthUrl, 'url')}
-                      >
-                        {copiedKey === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedKey === 'url' ? '已复制' : '复制链接'}
-                      </button>
+                  {!popupBlocked ? (
+                    <div role="status" className="flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
+                      <span>等待浏览器授权…</span>
                     </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      浏览器未能自动打开官方登录页，请点击下方按钮完成授权。
+                    </p>
+                  )}
+                  {safeAuthUrl && (
+                    <a
+                      href={safeAuthUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="quota-login-open-link"
+                      className={
+                        popupBlocked
+                          ? 'friday-gba-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium'
+                          : 'inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline'
+                      }
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      {popupBlocked ? '打开官方登录页' : '重新打开登录页'}
+                    </a>
                   )}
                 </>
               )}
-
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
-                <span>正在等待授权完成…</span>
-              </div>
             </div>
           ) : (
             <div className="space-y-2" data-testid="quota-login-failed">
@@ -583,7 +580,7 @@ export function OfficialAccountGuide({
             </div>
           )}
 
-          {(phase !== 'guard' || canStartNow) && (
+          {!isolated && (phase !== 'guard' || canStartNow) && (
             <details className="border-t border-[var(--surface-hairline)] pt-3 text-xs text-muted-foreground" data-testid="quota-login-manual-fallback">
               <summary className="cursor-pointer select-none hover:text-foreground">
                 改用普通终端手动登录
@@ -621,7 +618,21 @@ export function OfficialAccountGuide({
               <button type="button" className="friday-gba-btn-primary px-4 py-2" onClick={handleRetry}>重试登录</button>
             </>
           ) : (
-            <button type="button" className="friday-gba-btn-secondary px-4 py-2" onClick={handleClose}>取消登录</button>
+            <>
+              <button type="button" className="friday-gba-btn-secondary px-4 py-2" onClick={handleClose}>取消</button>
+              {showPasteSubmit && (
+                <button
+                  type="submit"
+                  form={pasteFormId}
+                  data-testid="quota-login-paste-submit"
+                  disabled={pasting || submitted || !pasteValue.trim()}
+                  className="friday-gba-btn-primary inline-flex items-center gap-1.5 px-4 py-2 disabled:opacity-50"
+                >
+                  {(pasting || submitted) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {pasting || submitted ? '提交中…' : '提交'}
+                </button>
+              )}
+            </>
           )}
         </div>
       </DialogContent>
@@ -688,7 +699,8 @@ export default function QuotaAccountDialog({
     if (editing && account) {
       onSubmit({ ...fields, action: 'edit', id: account.id, ...(apiKey ? { apiKey } : {}) });
     } else if (apiKey) {
-      onSubmit({ ...fields, action: 'add', kind: 'api', apiKey });
+      const chooseDefault = canAutoActivateNewAccount(pool);
+      onSubmit({ ...fields, action: 'add', kind: 'api', apiKey, ...(chooseDefault ? { activate: true } : {}) });
     }
   }
 
@@ -710,9 +722,38 @@ export default function QuotaAccountDialog({
             {action === 'reopen' ? (
               <p>仅按原会话号重开 {targets.length} 个空闲会话。忙中、有草稿、外部占用或无法续接的会话会跳过。</p>
             ) : action === 'activate' ? (
-              <p className="break-words">将「{account?.label}」设为这台机器的默认账号。已运行的会话保持原样，需手动重开。</p>
+              <div className="space-y-2 break-words">
+                <p>将「{account?.label}」设为本机默认账号。</p>
+                {pool.sessions.sessions.length > 0 && (
+                  <ul
+                    data-testid="quota-activate-session-list"
+                    className="max-h-44 space-y-1 overflow-y-auto text-xs text-muted-foreground"
+                  >
+                    {pool.sessions.sessions.map((s, index) => (
+                      <li key={s.ptyKey} className="flex items-center justify-between gap-2">
+                        <span className="truncate">{s.agentName || `会话 ${index + 1}`}</span>
+                        <span className="shrink-0">
+                          {s.blockedReason === 'external_locked' || !s.sessionId
+                            ? '保留原会话'
+                            : s.hasDraft
+                              ? '有草稿，延后重开'
+                              : s.busy
+                                ? '工作中，空闲后重开'
+                                : '可续接时自动重开'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p className="text-xs text-muted-foreground">忙碌或有草稿的会话不会立即中断。</p>
+              </div>
             ) : action === 'remove' ? (
-              <p className="break-words">仅移除「{account?.label}」在这台机器上的号池副本。CLI 当前登录和历史会话都会保留。</p>
+              <div className="space-y-2 break-words">
+                <p>从这台设备的 FRIDAY 账号列表中移除「{account?.label}」？</p>
+                <p className="text-xs text-muted-foreground">
+                  {account?.isActive ? '当前登录仍然有效，历史会话会保留。' : '当前账号和历史会话不受影响。'}
+                </p>
+              </div>
             ) : (
               <>
                 <label className="block">名称
@@ -749,7 +790,7 @@ export default function QuotaAccountDialog({
           <div className="flex justify-end gap-3 border-t border-[var(--surface-hairline)] px-6 py-4 text-sm">
             <button type="button" className="friday-gba-btn-secondary px-4 py-2" disabled={saving} onClick={onClose}>取消</button>
             <button type="submit" className="friday-gba-btn-primary px-4 py-2 disabled:opacity-50" disabled={saving || (action === 'reopen' && !targets.length)}>
-              {saving ? '处理中…' : action === 'remove' ? '移除副本' : action === 'activate' ? '确认切换' : action === 'reopen' ? '确认重开' : '保存'}
+              {saving ? '处理中…' : action === 'remove' ? '确认移除' : action === 'activate' ? '确认切换' : action === 'reopen' ? '确认重开' : '保存'}
             </button>
           </div>
         </form>

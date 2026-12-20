@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, FolderGit2, FolderPlus, X } from 'lucide-react';
 
 import { PokemonAvatar } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { FolderPickerModal } from '@/modules/tasks/components/FolderPickerModal';
 import { resolveTaskAgentDisplaySpec } from '@/modules/tasks/utils/taskAgentAvatars';
 import {
   BOARD_COLUMNS,
@@ -12,6 +13,7 @@ import {
   compareGroupedAgents,
   fetchAllAgents,
   formatAgentNodeGroup,
+  getRepoDisplayLabel,
   isFridayAgent,
   makeMemberCompositeKey,
   normalizeBoardTaskStatus,
@@ -128,16 +130,17 @@ export default function TaskFormModal({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting || folderPickerOpen) return;
       event.preventDefault();
       onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, submitting]);
+  }, [folderPickerOpen, onClose, submitting]);
 
   const isTopLevelProject = !parentId;
   const isCreatingProject = !isEditing && isTopLevelProject;
@@ -293,6 +296,20 @@ export default function TaskFormModal({
   const toggleRepo = (name: string) => {
     setReposManuallyEdited(true);
     setRepos((previous) => (previous.includes(name) ? previous.filter((item) => item !== name) : [...previous, name]));
+  };
+
+  const addFolderPath = (folderPath: string) => {
+    const trimmed = folderPath.trim();
+    if (!trimmed) return;
+    const norm = (value: string) => {
+      const clean = value.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+      return /^[a-z]:|^\/\//i.test(clean) ? clean.toLowerCase() : clean;
+    };
+    setReposManuallyEdited(true);
+    setRepos((previous) => {
+      if (previous.some((item) => norm(item) === norm(trimmed))) return previous;
+      return [...previous, trimmed];
+    });
   };
 
   const toggleMember = (memberKey: string) => {
@@ -511,9 +528,53 @@ export default function TaskFormModal({
             </div>
           )}
 
-          {(isEditing || availableRepos.length > 0) && (
-            <div className="space-y-1.5">
-              <span className="font-medium text-muted-foreground">关联代码目录</span>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-muted-foreground">关联文件夹</span>
+              <button
+                type="button"
+                data-testid="task-form-add-folder-btn"
+                onClick={() => setFolderPickerOpen(true)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-primary transition-opacity hover:opacity-80"
+              >
+                <FolderPlus className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>添加文件夹</span>
+              </button>
+            </div>
+            {repos.length > 0 && (
+              <div className="space-y-1">
+                <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-sm bg-[var(--surface-bubble)] p-2">
+                  {repos.map((repo, index) => {
+                    const label = getRepoDisplayLabel(repo);
+                    return (
+                      <span
+                        key={`${repo}-${index}`}
+                        data-testid={`task-form-folder-chip-${index}`}
+                        title={repo}
+                        className="inline-flex max-w-full items-center gap-1 rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-2 py-1 font-mono text-xs text-foreground"
+                      >
+                        <FolderGit2 className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <span className="max-w-[180px] truncate">{label}</span>
+                        <button
+                          type="button"
+                          data-testid={`task-form-remove-folder-${index}`}
+                          aria-label={`移除文件夹 ${label}`}
+                          title="仅解除关联，不删除磁盘原文件"
+                          onClick={() => toggleRepo(repo)}
+                          className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+                <p data-testid="task-form-remove-folder-note" className="text-[11px] text-muted-foreground">
+                  移除仅解除与本项目的关联，不会删除磁盘原文件。
+                </p>
+              </div>
+            )}
+            {availableRepos.length > 0 && (
               <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-sm bg-[var(--surface-bubble)] p-2">
                 {availableRepos.map((repo) => {
                   const selected = repos.includes(repo.name);
@@ -532,12 +593,9 @@ export default function TaskFormModal({
                     </button>
                   );
                 })}
-                {availableRepos.length === 0 && (
-                  <span className="text-muted-foreground">无</span>
-                )}
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {!isEditing && (
             <label className="block space-y-1">
@@ -593,6 +651,19 @@ export default function TaskFormModal({
           </button>
         </div>
       </form>
+      {folderPickerOpen && (
+        <FolderPickerModal
+          mode="attach"
+          nodeId={targetProjectNodeId}
+          nodeLabel={nodes.length > 1 ? nodeNameById.get(targetProjectNodeId) : undefined}
+          selfPeerId={selfPeerId}
+          existingPaths={repos}
+          onClose={() => setFolderPickerOpen(false)}
+          onConfirm={({ folderPath }) => {
+            addFolderPath(folderPath);
+          }}
+        />
+      )}
     </div>
   );
 

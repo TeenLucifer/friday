@@ -1,3 +1,4 @@
+import type { TaskFolderRecord } from '@/modules/tasks/types';
 import { api, authenticatedFetch, readApiJson } from '@/shared/api';
 import {
   formatPlatformBadge,
@@ -79,12 +80,13 @@ export type CloseTaskResult = {
   notifyMembers: TaskProjectMemberRecord[];
 };
 
-/** `WorkbenchTask` enriched with FRIDAY 2.0 5-state status, assignee, and bound project members. */
+/** `WorkbenchTask` enriched with FRIDAY 2.0 5-state status, assignee, bound project members, and resolved folders. */
 export type ExtendedWorkbenchTask = Omit<WorkbenchTask, 'status'> & {
   status: BoardTaskStatus;
   assigneeAgentId?: string | null;
   assigneeNodeId?: string | null;
   members?: TaskProjectMemberRecord[];
+  folders?: TaskFolderRecord[];
 };
 
 export type BoardColumnConfig<TStatus extends ActiveBoardStatus = ActiveBoardStatus> = {
@@ -194,6 +196,62 @@ export function getRepoDisplayLabel(repo: string): string {
   const normalized = repo.replace(/\\/g, '/').replace(/\/+$/, '');
   if (!isAbsoluteOrHomePath(normalized)) return normalized;
   return normalized.split('/').pop() || normalized;
+}
+
+/**
+ * Resolves display-ready folder entries for a project/task:
+ * prefers backend-provided `task.folders` (with `exists` and `projectId`), falling back
+ * to deriving records from `task.repos` for optimistic updates or older backends.
+ */
+export function resolveTaskFolders(
+  task: Pick<ExtendedWorkbenchTask, 'repos' | 'folders'>,
+  availableRepos: WorkbenchRepoInfo[],
+  workbenchRoot: string,
+): Array<TaskFolderRecord & { repoValue: string }> {
+  const backendFolders = Array.isArray(task.folders) ? task.folders : [];
+  const normalizeForCompare = (value: string) => {
+    const clean = value.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    return /^[a-z]:|^\/\//i.test(clean) ? clean.toLowerCase() : clean;
+  };
+  const findBackendFolder = (repo: string, resolvedPath: string): TaskFolderRecord | undefined => {
+    const normRepo = normalizeForCompare(repo);
+    const normResolved = normalizeForCompare(resolvedPath);
+    return backendFolders.find((folder) => {
+      const normFolderPath = normalizeForCompare(folder.path);
+      if (normResolved && normFolderPath === normResolved) return true;
+      if (normRepo && normFolderPath === normRepo) return true;
+      if (!isAbsoluteOrHomePath(repo) && folder.name.toLowerCase() === repo.trim().toLowerCase()) return true;
+      return false;
+    });
+  };
+
+  if (task.repos.length === 0 && backendFolders.length > 0) {
+    return backendFolders.map((folder) => ({
+      ...folder,
+      repoValue: folder.isLegacyRepo ? folder.name : folder.path,
+    }));
+  }
+
+  return task.repos
+    .map((repo) => repo.trim())
+    .filter(Boolean)
+    .map((repo) => {
+      const resolvedPath = resolveRepoPath(repo, availableRepos, workbenchRoot);
+      const matched = findBackendFolder(repo, resolvedPath);
+      if (matched) {
+        return { ...matched, repoValue: repo };
+      }
+      const isLegacy = !isAbsoluteOrHomePath(repo);
+      const fallbackPath = resolvedPath || repo;
+      return {
+        path: fallbackPath,
+        name: getRepoDisplayLabel(repo),
+        exists: true,
+        projectId: '',
+        isLegacyRepo: isLegacy,
+        repoValue: repo,
+      };
+    });
 }
 
 export function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {

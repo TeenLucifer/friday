@@ -20,6 +20,8 @@ type StandaloneShellProps = {
   isActive?: boolean;
   autoConnect?: boolean;
   autoFocusOnActivate?: boolean;
+  /** Optional async fallback selection reader when a mouse-mode TUI (e.g. Neovim Visual) owns selection. */
+  readFallbackSelection?: () => Promise<string | null>;
   onComplete?: ((exitCode: number) => void) | null;
   onClose?: (() => void) | null;
   title?: string | null;
@@ -45,6 +47,7 @@ export default function StandaloneShell({
   isActive = true,
   autoConnect = true,
   autoFocusOnActivate = false,
+  readFallbackSelection,
   onComplete = null,
   onClose = null,
   title = null,
@@ -93,6 +96,7 @@ export default function StandaloneShell({
           isPlainShell={shouldUsePlainShell}
           isActive={isActive}
           autoFocusOnActivate={autoFocusOnActivate}
+          readFallbackSelection={readFallbackSelection}
           onProcessComplete={handleProcessComplete}
           minimal={minimal}
           autoConnect={minimal ? true : autoConnect}

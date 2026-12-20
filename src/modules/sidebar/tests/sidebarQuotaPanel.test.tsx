@@ -389,7 +389,10 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(screen.getByTestId('quota-machine').textContent?.includes('MacBook'));
   assert.ok(screen.getByRole('heading', { name: '额度' }).className.includes('text-[18px]'));
   assert.equal(screen.queryByTestId('quota-board-node-switcher'), null);
-  assert.ok(screen.getByTestId('quota-board-grid').className.includes('md:grid-cols-3'));
+  const gridClassName = screen.getByTestId('quota-board-grid').className;
+  assert.ok(gridClassName.includes('md:grid-cols-2'));
+  assert.ok(gridClassName.includes('lg:grid-cols-3'));
+  assert.equal(gridClassName.includes('md:grid-cols-3'), false);
   assert.equal(screen.getByTestId('quota-updated-at').textContent, '刚刚');
   assert.deepEqual(Array.from(screen.getByTestId('quota-board-grid').querySelectorAll('section[data-provider]'))
     .map((el) => el.getAttribute('data-provider')), ['codex', 'agy', 'claude']);
@@ -557,10 +560,10 @@ test('QuotaBoardPanel renders real sanitized errorMessage with fallbacks and sup
   assert.ok(screen.getByText('查询超时（20s），请检查代理或网络后重试'));
   assert.ok(within(screen.getByTestId('quota-error-state-gemini-local')).getByText('额度查询失败'));
   assert.ok(within(screen.getByTestId('quota-error-state-pi-local')).getByText('登录凭证已过期，请重新登录'));
-  assert.equal(screen.getByTestId('quota-inactive-channels').hasAttribute('open'), false);
-  fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
-  assert.ok(screen.getByTestId('quota-muted-state-codex-local'));
-  assert.ok(screen.getByText('未激活'));
+  assert.equal(screen.queryByTestId('quota-inactive-channels'), null);
+  const codexCard = within(screen.getByTestId('quota-board-grid')).getByTestId('quota-provider-section-codex-local');
+  assert.ok(within(codexCard).getByText('尚未配置'));
+  assert.ok(within(codexCard).getByTestId('quota-muted-state-codex-local'));
 
   // Clicking AGY retry only requests provider='agy' and does NOT block Claude retry.
   fireEvent.click(screen.getByTestId('quota-retry-btn-agy-local'));
@@ -1017,29 +1020,36 @@ test('offline, missing and reconnected selection rejects stale A → B → A res
   assert.equal(mockQuotaGet.mock.calls[3][0].nodeId, 'win-1');
 });
 
-test('one to six providers keep three desktop tracks, fold missing and inactive engines, never fold active unsupported', async () => {
+test('all installed providers keep three desktop tracks regardless of login, only missing engines fold', async () => {
   const payload = buildSampleQuotaResponse(Date.now());
   const items = (['gemini', 'pi', 'opencode', 'claude', 'codex', 'agy'] as const).map((provider) => ({
     ...payload.items[0], provider, displayName: provider, nodeId: 'local', enabled: true,
   }));
-  assert.ok(getQuotaGridClassName().includes('md:grid-cols-3'));
+  assert.ok(getQuotaGridClassName().includes('md:grid-cols-2'));
+  assert.ok(getQuotaGridClassName().includes('lg:grid-cols-3'));
+  assert.equal(getQuotaGridClassName().includes('md:grid-cols-3'), false);
   assert.equal(formatEndpointHost('invalid?secret'), null);
   assert.equal(shouldDisplayQuotaCard({ ...items[0], installed: false }), false);
-  assert.equal(shouldDisplayQuotaCard({ ...items[1], enabled: false }), false);
+  assert.equal(shouldDisplayQuotaCard({ ...items[1], installed: true, enabled: false, status: 'unconfigured' }), true);
   assert.equal(shouldDisplayQuotaCard(items[2]), true);
   for (const count of [1, 2, 3, 4, 5, 6, 0]) {
     resetQuotaStoreForTests();
     mockQuotaGet.mockResolvedValueOnce(makeJsonResponse({ ...payload, items: items.map((item, index) => ({
-      ...item, installed: index < count || index === 1, enabled: index < count,
+      ...item, installed: index < count, enabled: index < count && index !== 0,
     })) }));
     const { unmount } = render(<QuotaBoardPanel />);
     await screen.findByTestId('quota-updated-at');
     const grid = screen.queryByTestId('quota-board-grid');
     assert.equal(grid?.childElementCount ?? 0, count);
-    if (grid) assert.ok(grid.className.includes('md:grid-cols-3'));
+    if (grid) {
+      assert.ok(grid.className.includes('md:grid-cols-2'));
+      assert.ok(grid.className.includes('lg:grid-cols-3'));
+      assert.equal(grid.className.includes('md:grid-cols-3'), false);
+    }
     assert.equal(screen.queryByText('其他额度'), null);
     if (count < 6) {
       const folded = screen.getByTestId('quota-inactive-channels');
+      assert.equal(screen.getByTestId('quota-inactive-channels-toggle').textContent?.trim(), `未安装 (${6 - count})`);
       assert.equal(folded.hasAttribute('open'), false);
       fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
       assert.equal(folded.hasAttribute('open'), true);

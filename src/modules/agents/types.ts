@@ -565,6 +565,8 @@ export type AgentSessionHistoryEntry = {
   nodeId?: string;
   provider: string;
   sessionId: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
   hasHandoff: boolean;
   canResume?: boolean;
   unavailableReason?: string | null;
@@ -786,12 +788,29 @@ export function normalizeSessionHistoryList(payload: unknown): AgentSessionHisto
         : rec.preview === null
           ? null
           : undefined;
+    const rawModel = rec.model;
+    const model =
+      typeof rawModel === 'string'
+        ? (rawModel.trim() || null)
+        : rawModel === null
+          ? null
+          : undefined;
+    const rawReasoningEffort =
+      rec.reasoningEffort !== undefined ? rec.reasoningEffort : rec.reasoning_effort;
+    const reasoningEffort =
+      typeof rawReasoningEffort === 'string'
+        ? (rawReasoningEffort.trim() || null)
+        : rawReasoningEffort === null
+          ? null
+          : undefined;
     entries.push({
       id,
       agentId: typeof rec.agentId === 'string' ? rec.agentId : '',
       nodeId: typeof rec.nodeId === 'string' ? rec.nodeId : undefined,
       provider,
       sessionId,
+      ...(model !== undefined ? { model } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       hasHandoff,
       ...(canResume !== undefined ? { canResume } : {}),
       ...(unavailableReason !== undefined ? { unavailableReason } : {}),

@@ -19,6 +19,13 @@ export const TASKS_MCP_SERVER_NAME = 'friday-tasks';
 /** Default MCP server identifier for FRIDAY persistent agents across local coding-agent CLIs. */
 export const AGENTS_MCP_SERVER_NAME = 'friday-agents';
 
+/**
+ * Private POSIX permissions for local CLI MCP configs containing dispatch tokens.
+ * Prevents Ubuntu `umask 0002` from creating group-writable files (`0664`) or dirs (`0775`)
+ * that would expose tokens and fail quota vault `private-files.ts` permission checks.
+ */
+const PRIVATE_MCP_WRITE_OPTIONS = { mode: 0o600, dirMode: 0o700 } as const;
+
 export type McpClientTarget = 'agy' | 'codex' | 'claude' | 'gemini';
 
 export type McpClientRegistrationOutcome = {
@@ -110,7 +117,7 @@ export function upsertJsonMcpConfigFile(options: {
       [serverName]: serverEntry,
     },
   };
-  writeFileAtomically(configPath, `${JSON.stringify(nextRoot, null, 2)}\n`);
+  writeFileAtomically(configPath, `${JSON.stringify(nextRoot, null, 2)}\n`, PRIVATE_MCP_WRITE_OPTIONS);
   return { status: 'updated' };
 }
 
@@ -359,7 +366,7 @@ function registerCodexMcp(options: {
     return { client: 'codex', configPath, status: 'unchanged' };
   }
 
-  writeFileAtomically(configPath, merged.content);
+  writeFileAtomically(configPath, merged.content, PRIVATE_MCP_WRITE_OPTIONS);
   return { client: 'codex', serverName: options.serverName, configPath, status: 'updated' };
 }
 
@@ -476,7 +483,7 @@ export function registerGeminiMcp(options: {
       [options.serverName]: serverEntry,
     },
   };
-  writeFileAtomically(geminiSettingsPath, `${JSON.stringify(nextRoot, null, 2)}\n`);
+  writeFileAtomically(geminiSettingsPath, `${JSON.stringify(nextRoot, null, 2)}\n`, PRIVATE_MCP_WRITE_OPTIONS);
   return { client: 'gemini', serverName: options.serverName, configPath: geminiSettingsPath, status: 'updated' };
 }
 

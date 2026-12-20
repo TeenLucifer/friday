@@ -19,12 +19,7 @@ type SettingsProps = {
 /** Exported as the settings module's public entry point and rendered by the sidebar module as its settings dialog. */
 function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps) {
   const { t } = useTranslation('settings');
-  const {
-    activeTab,
-    setActiveTab,
-    claudeSkipPermissions,
-    setClaudeSkipPermissions,
-  } = useSettingsController({
+  const { activeTab, setActiveTab } = useSettingsController({
     isOpen,
     initialTab,
   });
@@ -108,12 +103,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
             data-testid="settings-modal-content"
             className="settings-content-enter min-w-0 space-y-5 overflow-x-hidden px-[26px] py-5 pb-safe-area-inset-bottom"
           >
-            {activeTab === 'appearance' && (
-              <AppearanceSettingsTab
-                claudeSkipPermissions={claudeSkipPermissions}
-                onClaudeSkipPermissionsChange={setClaudeSkipPermissions}
-              />
-            )}
+            {activeTab === 'appearance' && <AppearanceSettingsTab />}
 
             {activeTab === 'nodes' && (
               <div data-testid="settings-nodes-tab" className="space-y-3">

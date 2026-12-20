@@ -385,4 +385,17 @@ describe('FRIDAY v3.5.0 Track 2 (Files rail, remote single-file watch, Files nav
 
     h1.unmount();
   });
+
+  test('FilesWorkspaceView empty state renders Open Folder CTA dispatching friday:open-folder-picker', () => {
+    const events: unknown[] = [];
+    const onOpenPicker = (event: Event) => events.push((event as CustomEvent).detail);
+    window.addEventListener('friday:open-folder-picker', onOpenPicker);
+    try {
+      render(<FilesWorkspaceView />);
+      fireEvent.click(screen.getByTestId('files-workspace-open-folder-btn'));
+      expect(events).toEqual([{ nodeId: 'local' }]);
+    } finally {
+      window.removeEventListener('friday:open-folder-picker', onOpenPicker);
+    }
+  });
 });

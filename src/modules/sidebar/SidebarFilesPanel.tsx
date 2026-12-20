@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
-import { Folder, Loader2 } from 'lucide-react';
+import { Folder, FolderOpen, Loader2 } from 'lucide-react';
 
 import {
   canonicalFilePathKey,
@@ -23,7 +23,7 @@ import {
 import SidebarFileIcon from '@/modules/sidebar/SidebarFileIcon';
 import SidebarProjectItem from '@/modules/sidebar/SidebarProjectItem';
 import SidebarProjectTree from '@/modules/sidebar/SidebarProjectTree';
-import { useTasks } from '@/modules/tasks';
+import { useTasks, type MountedFolderSummary } from '@/modules/tasks';
 import { api } from '@/shared/api';
 import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { Project } from '@/shared/types';
@@ -77,6 +77,45 @@ function deriveRootDisplayName(rootPath: string): string {
   return parts[parts.length - 1] || 'workbench';
 }
 
+function parentDirKey(rawPath?: string | null): string {
+  if (!rawPath) return '';
+  const key = canonicalFilePathKey(rawPath);
+  if (!key || key === '/') return '';
+  const idx = key.lastIndexOf('/');
+  return idx > 0 ? key.slice(0, idx) : '';
+}
+
+/**
+ * Security UI guard: never expose `~/.friday` (or custom `FRIDAY_DATA_DIR` root in non-legacy mode)
+ * in the file tree. Safe document subdirectories (`tasks/<id>`, `agents/<id>`) remain allowed when
+ * explicitly revealed, while legacy fixed-workbench roots (`isLegacyWorkbench === true`, where
+ * `tasksRoot === "<workbenchRoot>/tasks"`) MUST remain visible.
+ */
+function isForbiddenFridayDataRoot(
+  candidatePath: string,
+  options: {
+    isLegacyWorkbench: boolean;
+    tasksRoot?: string | null;
+    agentsRoot?: string | null;
+  },
+): boolean {
+  const key = canonicalFilePathKey(candidatePath);
+  if (!key) return false;
+  if (/(?:^|\/)\.(?:friday|cloudcli)$/i.test(key)) return true;
+  if (options.isLegacyWorkbench) {
+    return false;
+  }
+  const tasksKey = options.tasksRoot ? canonicalFilePathKey(options.tasksRoot) : '';
+  const agentsKey = options.agentsRoot ? canonicalFilePathKey(options.agentsRoot) : '';
+  if (tasksKey && /(?:^|\/)tasks$/i.test(tasksKey) && key === parentDirKey(tasksKey)) {
+    return true;
+  }
+  if (agentsKey && /(?:^|\/)agents$/i.test(agentsKey) && key === parentDirKey(agentsKey)) {
+    return true;
+  }
+  return false;
+}
+
 export type SidebarFilesPanelProps = {
   projects: Project[];
   searchQuery: string;
@@ -117,7 +156,13 @@ function NodeFilesTree({
   const {
     workbenchRoot: localWorkbenchRoot,
     workbenchProjectId: localWorkbenchProjectId,
+    isLegacyWorkbench: localIsLegacyWorkbench,
+    tasksRoot: localTasksRoot,
+    agentsRoot: localAgentsRoot,
+    mountedFolders: localMountedFolders,
+    isLoading: localTasksLoading,
     getNodeSnapshot,
+    requestOpenFolderPicker,
     workspaceActions,
   } = useTasks();
 
@@ -218,18 +263,71 @@ function NodeFilesTree({
   const nodeSnapshot = getNodeSnapshot?.(normalizedActiveNode);
   const isRemoteTarget = isRemoteNode(normalizedActiveNode, selfPeerId);
 
+  const isLegacyWorkbench = useMemo(() => {
+    if (typeof nodeSnapshot?.isLegacyWorkbench === 'boolean') {
+      return nodeSnapshot.isLegacyWorkbench;
+    }
+    if (!isRemoteTarget && typeof localIsLegacyWorkbench === 'boolean') {
+      return localIsLegacyWorkbench;
+    }
+    return true;
+  }, [isRemoteTarget, localIsLegacyWorkbench, nodeSnapshot?.isLegacyWorkbench]);
+
+  const effectiveTasksRoot = nodeSnapshot?.tasksRoot || (!isRemoteTarget ? (localTasksRoot ?? '') : '');
+  const effectiveAgentsRoot = nodeSnapshot?.agentsRoot || (!isRemoteTarget ? (localAgentsRoot ?? '') : '');
+
+  const effectiveMountedFolders = useMemo<MountedFolderSummary[]>(() => {
+    if (Array.isArray(nodeSnapshot?.mountedFolders)) {
+      return nodeSnapshot.mountedFolders;
+    }
+    if (!isRemoteTarget && Array.isArray(localMountedFolders)) {
+      return localMountedFolders;
+    }
+    return [];
+  }, [isRemoteTarget, localMountedFolders, nodeSnapshot?.mountedFolders]);
+
+  const isSnapshotLoading = Boolean(
+    typeof nodeSnapshot?.isLoading === 'boolean'
+      ? nodeSnapshot.isLoading
+      : (!isRemoteTarget && localTasksLoading),
+  );
+
   const resolvedRootPath = useMemo(() => {
+    if (!isLegacyWorkbench) return '';
+    const guardOpts = {
+      isLegacyWorkbench,
+      tasksRoot: effectiveTasksRoot,
+      agentsRoot: effectiveAgentsRoot,
+    };
     const fromSnapshot = nodeSnapshot?.workbenchRoot?.trim();
-    if (fromSnapshot) return fromSnapshot;
-    if (!isRemoteTarget && localWorkbenchRoot?.trim()) {
+    if (fromSnapshot && !isForbiddenFridayDataRoot(fromSnapshot, guardOpts)) {
+      return fromSnapshot;
+    }
+    if (
+      !isRemoteTarget
+      && localWorkbenchRoot?.trim()
+      && !isForbiddenFridayDataRoot(localWorkbenchRoot, guardOpts)
+    ) {
       return localWorkbenchRoot.trim();
     }
     const matched = projects.find((proj) => {
       const pNode = typeof proj.nodeId === 'string' ? normalizePeerId(proj.nodeId, selfPeerId) : null;
-      return isRemoteTarget ? pNode === normalizedActiveNode : !pNode || pNode === normalizedActiveNode;
+      const matchesNode = isRemoteTarget ? pNode === normalizedActiveNode : !pNode || pNode === normalizedActiveNode;
+      const candidatePath = proj.fullPath || proj.path || '';
+      return matchesNode && Boolean(candidatePath) && !isForbiddenFridayDataRoot(candidatePath, guardOpts);
     });
     return matched?.fullPath || matched?.path || '';
-  }, [isRemoteTarget, localWorkbenchRoot, nodeSnapshot?.workbenchRoot, normalizedActiveNode, projects, selfPeerId]);
+  }, [
+    effectiveAgentsRoot,
+    effectiveTasksRoot,
+    isLegacyWorkbench,
+    isRemoteTarget,
+    localWorkbenchRoot,
+    nodeSnapshot?.workbenchRoot,
+    normalizedActiveNode,
+    projects,
+    selfPeerId,
+  ]);
 
   const resolvedProjectId = useMemo(() => {
     const fromSnapshot = nodeSnapshot?.workbenchProjectId?.trim();
@@ -241,7 +339,7 @@ function NodeFilesTree({
   }, [isRemoteTarget, localWorkbenchProjectId, nodeSnapshot?.workbenchProjectId, normalizedActiveNode]);
 
   const rootProject = useMemo<Project | null>(() => {
-    if (!resolvedRootPath) return null;
+    if (!isLegacyWorkbench || !resolvedRootPath) return null;
     return {
       projectId: resolvedProjectId,
       name: deriveRootDisplayName(resolvedRootPath),
@@ -250,7 +348,7 @@ function NodeFilesTree({
       fullPath: resolvedRootPath,
       nodeId: normalizedActiveNode,
     };
-  }, [normalizedActiveNode, resolvedProjectId, resolvedRootPath]);
+  }, [isLegacyWorkbench, normalizedActiveNode, resolvedProjectId, resolvedRootPath]);
 
   const matchingActiveFilePath = useMemo(() => {
     if (!activeFile?.filePath) return null;
@@ -259,8 +357,12 @@ function NodeFilesTree({
   }, [activeFile, normalizedActiveNode, selfPeerId]);
 
   const treeProjects = useMemo<Project[]>(() => {
+    const guardOpts = {
+      isLegacyWorkbench,
+      tasksRoot: effectiveTasksRoot,
+      agentsRoot: effectiveAgentsRoot,
+    };
     const list: Project[] = rootProject ? [rootProject] : [];
-    const rootKey = resolvedRootPath ? canonicalFilePathKey(resolvedRootPath) : '';
     const isInsideRoot = (candidateKey: string, existingRootKey: string) =>
       Boolean(
         existingRootKey
@@ -268,11 +370,29 @@ function NodeFilesTree({
         && (candidateKey === existingRootKey
           || candidateKey.startsWith(existingRootKey === '/' ? '/' : `${existingRootKey}/`)),
       );
+    const isAlreadyCovered = (candidateKey: string) =>
+      list.some((proj) => isInsideRoot(candidateKey, canonicalFilePathKey(proj.fullPath || proj.path || '')));
+
+    for (const folder of effectiveMountedFolders) {
+      if (!folder?.path?.trim() || folder.exists === false) continue;
+      if (isForbiddenFridayDataRoot(folder.path, guardOpts)) continue;
+      const folderKey = canonicalFilePathKey(folder.path);
+      if (!folderKey || isAlreadyCovered(folderKey)) continue;
+      const displayName = folder.name?.trim() || deriveRootDisplayName(folder.path);
+      list.push({
+        projectId: folder.projectId?.trim() || `mount:${normalizedActiveNode}:${folderKey}`,
+        name: displayName,
+        displayName,
+        path: folder.path,
+        fullPath: folder.path,
+        nodeId: normalizedActiveNode,
+      });
+    }
 
     const targetPath = revealedDirectory?.path?.trim();
-    if (targetPath) {
+    if (targetPath && !isForbiddenFridayDataRoot(targetPath, guardOpts)) {
       const targetKey = canonicalFilePathKey(targetPath);
-      if (targetKey && !isInsideRoot(targetKey, rootKey)) {
+      if (targetKey && !isAlreadyCovered(targetKey)) {
         const displayName = revealedDirectory?.name?.trim() || deriveRootDisplayName(targetPath);
         list.push({
           projectId: `dir:${normalizedActiveNode}:${targetKey}`,
@@ -287,11 +407,10 @@ function NodeFilesTree({
 
     if (matchingActiveFilePath) {
       const activeKey = canonicalFilePathKey(matchingActiveFilePath);
-      const alreadyCovered = list.some((proj) => isInsideRoot(activeKey, canonicalFilePathKey(proj.fullPath || proj.path || '')));
-      if (!alreadyCovered) {
+      if (activeKey && !isAlreadyCovered(activeKey)) {
         const parentDir = matchingActiveFilePath.replace(/[\\/][^\\/]+$/, '');
         const parentKey = canonicalFilePathKey(parentDir);
-        if (parentDir && parentKey) {
+        if (parentDir && parentKey && !isForbiddenFridayDataRoot(parentDir, guardOpts)) {
           const displayName = deriveRootDisplayName(parentDir);
           list.push({
             projectId: `filedir:${normalizedActiveNode}:${parentKey}`,
@@ -306,15 +425,30 @@ function NodeFilesTree({
     }
     return list;
   }, [
+    effectiveAgentsRoot,
+    effectiveMountedFolders,
+    effectiveTasksRoot,
+    isLegacyWorkbench,
     matchingActiveFilePath,
     normalizedActiveNode,
-    resolvedRootPath,
     revealedDirectory?.name,
     revealedDirectory?.path,
     rootProject,
   ]);
 
-  // Flat filename search index (only fetched when user types in search box).
+  const searchableRoots = useMemo(
+    () =>
+      treeProjects.filter(
+        (proj) =>
+          Boolean(proj.projectId)
+          && !proj.projectId.startsWith('dir:')
+          && !proj.projectId.startsWith('filedir:')
+          && !proj.projectId.startsWith('mount:'),
+      ),
+    [treeProjects],
+  );
+
+  // Flat filename search index across all active roots (only fetched when user types in search box).
   const trimmedSearch = searchQuery.trim().toLowerCase();
   const [searchIndexState, setSearchIndexState] = useState<{
     key: string;
@@ -322,27 +456,70 @@ function NodeFilesTree({
     items: FlatFileItem[];
   }>({ key: '', loading: false, items: [] });
 
-  const searchIndexKey = `${normalizedActiveNode}:${resolvedProjectId}:${directoryRefreshVersion + localRefreshTick}`;
+  const hasSearchQuery = trimmedSearch.length > 0;
+  const searchableRootsSignature = searchableRoots.map((proj) => proj.projectId).join('|');
+  const searchIndexKey = `${normalizedActiveNode}:${searchableRootsSignature}:${directoryRefreshVersion + localRefreshTick}`;
+  const searchableRootsRef = useRef<Project[]>(searchableRoots);
+  const fetchedSearchKeyRef = useRef<string>('');
 
   useEffect(() => {
-    if (!trimmedSearch || !resolvedProjectId || !resolvedRootPath) return undefined;
-    if (searchIndexState.key === searchIndexKey && !searchIndexState.loading) return undefined;
+    searchableRootsRef.current = searchableRoots;
+  }, [searchableRoots]);
+
+  useEffect(() => {
+    const rootsToSearch = searchableRootsRef.current;
+    if (!hasSearchQuery) return undefined;
+    if (rootsToSearch.length === 0) {
+      fetchedSearchKeyRef.current = '';
+      setSearchIndexState((prev) =>
+        prev.key === searchIndexKey && !prev.loading && prev.items.length === 0
+          ? prev
+          : { key: searchIndexKey, loading: false, items: [] },
+      );
+      return undefined;
+    }
+    if (fetchedSearchKeyRef.current === searchIndexKey) return undefined;
+    fetchedSearchKeyRef.current = searchIndexKey;
     let cancelled = false;
-    setSearchIndexState((prev) => ({ ...prev, key: searchIndexKey, loading: true }));
+    setSearchIndexState({ key: searchIndexKey, loading: true, items: [] });
     void (async () => {
       try {
-        const resp = await api.getFiles(resolvedProjectId, {}, normalizedActiveNode);
-        if (!resp.ok || cancelled) {
-          if (!cancelled) setSearchIndexState({ key: searchIndexKey, loading: false, items: [] });
-          return;
-        }
-        const json = (await resp.json()) as unknown;
-        const entries = Array.isArray(json) ? (json as RawFileTreeEntry[]) : [];
+        const merged: FlatFileItem[] = [];
+        const seenPathKeys = new Set<string>();
+        const multiRoot = rootsToSearch.length > 1;
+        await Promise.all(
+          rootsToSearch.map(async (proj) => {
+            try {
+              const resp = await api.getFiles(proj.projectId, {}, normalizedActiveNode);
+              if (!resp.ok || cancelled) return;
+              const json = (await resp.json()) as unknown;
+              const entries = Array.isArray(json) ? (json as RawFileTreeEntry[]) : [];
+              const basePath = proj.fullPath || proj.path || '';
+              const rootLabel =
+                (typeof proj.displayName === 'string' && proj.displayName.trim())
+                || (typeof proj.name === 'string' && proj.name.trim())
+                || deriveRootDisplayName(basePath);
+              for (const item of flattenFileEntries(entries, basePath)) {
+                const key = canonicalFilePathKey(item.path);
+                if (!key || seenPathKeys.has(key)) continue;
+                seenPathKeys.add(key);
+                merged.push({
+                  ...item,
+                  relativeDir: multiRoot
+                    ? (item.relativeDir ? `${rootLabel}/${item.relativeDir}` : rootLabel)
+                    : item.relativeDir,
+                });
+              }
+            } catch {
+              // One unreadable root never blocks searching the remaining mounted folders.
+            }
+          }),
+        );
         if (!cancelled) {
           setSearchIndexState({
             key: searchIndexKey,
             loading: false,
-            items: flattenFileEntries(entries, resolvedRootPath),
+            items: merged,
           });
         }
       } catch {
@@ -351,19 +528,16 @@ function NodeFilesTree({
     })();
     return () => {
       cancelled = true;
+      if (fetchedSearchKeyRef.current === searchIndexKey) {
+        fetchedSearchKeyRef.current = '';
+      }
     };
-  }, [
-    normalizedActiveNode,
-    resolvedProjectId,
-    resolvedRootPath,
-    searchIndexKey,
-    searchIndexState.key,
-    searchIndexState.loading,
-    trimmedSearch,
-  ]);
+  }, [hasSearchQuery, normalizedActiveNode, searchIndexKey]);
+
+  const isSearchIndexLoading = searchIndexState.key === searchIndexKey && searchIndexState.loading;
 
   const filteredSearchItems = useMemo(() => {
-    if (!trimmedSearch) return [];
+    if (!trimmedSearch || searchIndexState.key !== searchIndexKey) return [];
     const results: FlatFileItem[] = [];
     for (const item of searchIndexState.items) {
       const hay = `${item.name} ${item.relativeDir}`.toLowerCase();
@@ -373,7 +547,7 @@ function NodeFilesTree({
       }
     }
     return results;
-  }, [searchIndexState.items, trimmedSearch]);
+  }, [searchIndexKey, searchIndexState.items, searchIndexState.key, trimmedSearch]);
 
   const handleOpenFile = useCallback(
     (filePath: string) => {
@@ -382,14 +556,32 @@ function NodeFilesTree({
     [normalizedActiveNode, workspaceActions],
   );
 
+  const effectiveUploadRootPath = isLegacyWorkbench
+    ? resolvedRootPath
+    : (treeProjects[0]?.fullPath || treeProjects[0]?.path || '');
+
+  const handleOpenFolderFromFiles = useCallback(() => {
+    if (typeof requestOpenFolderPicker === 'function') {
+      requestOpenFolderPicker({ nodeId: normalizedActiveNode });
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('friday:open-folder-picker', {
+          detail: { nodeId: normalizedActiveNode },
+        }),
+      );
+    }
+  }, [normalizedActiveNode, requestOpenFolderPicker]);
+
   async function handleConfirmCreateFolder() {
     const cleanName = newFolderName.trim().replace(/^[\\/]+|[\\/]+$/g, '');
-    if (!cleanName || !resolvedRootPath) {
+    if (!cleanName || !effectiveUploadRootPath) {
       setCreatingFolder(false);
       return;
     }
-    const sep = resolvedRootPath.includes('\\') && !resolvedRootPath.includes('/') ? '\\' : '/';
-    const targetPath = `${resolvedRootPath.replace(/[\\/]+$/, '')}${sep}${cleanName}`;
+    const sep = effectiveUploadRootPath.includes('\\') && !effectiveUploadRootPath.includes('/') ? '\\' : '/';
+    const targetPath = `${effectiveUploadRootPath.replace(/[\\/]+$/, '')}${sep}${cleanName}`;
     try {
       const resp = await api.createFolder(targetPath, normalizedActiveNode);
       if (!resp.ok) {
@@ -469,7 +661,7 @@ function NodeFilesTree({
             data-testid="sidebar-files-search-results"
             className="h-full overflow-y-auto px-1.5 py-1"
           >
-            {searchIndexState.loading && filteredSearchItems.length === 0 ? (
+            {isSearchIndexLoading && filteredSearchItems.length === 0 ? (
               <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 <span>检索文件中…</span>
@@ -514,13 +706,37 @@ function NodeFilesTree({
             )}
           </div>
         ) : treeProjects.length === 0 ? (
-          <div
-            data-testid="sidebar-files-loading"
-            className="flex h-full items-center justify-center gap-2 px-4 text-center text-xs text-muted-foreground"
-          >
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            <span>正在加载节点工作台目录…</span>
-          </div>
+          !isLegacyWorkbench && !isSnapshotLoading ? (
+            <div
+              data-testid="sidebar-files-empty"
+              className="flex h-full flex-col items-center justify-center gap-2.5 px-4 text-center text-xs text-muted-foreground"
+            >
+              <FolderOpen className="h-7 w-7 opacity-45" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="font-medium text-foreground/85">尚未挂载项目文件夹</p>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  打开任意本地目录即可在此浏览、预览与编辑文件
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="sidebar-files-open-folder-btn"
+                onClick={handleOpenFolderFromFiles}
+                className="friday-gba-btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+              >
+                <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>打开文件夹</span>
+              </button>
+            </div>
+          ) : (
+            <div
+              data-testid="sidebar-files-loading"
+              className="flex h-full items-center justify-center gap-2 px-4 text-center text-xs text-muted-foreground"
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>正在加载节点工作台目录…</span>
+            </div>
+          )
         ) : (
           <SidebarProjectTree
             key={normalizedActiveNode}
@@ -535,7 +751,7 @@ function NodeFilesTree({
             collapseAllNonce={collapseAllNonce}
             directoryRefreshVersion={directoryRefreshVersion + localRefreshTick}
             nodeId={normalizedActiveNode}
-            uploadRootPath={resolvedRootPath}
+            uploadRootPath={effectiveUploadRootPath}
             onOpenFile={handleOpenFile}
             onLocateInTree={handleLocateInTree}
             renderProject={(project, toggleDirectory, _expanded, git) => (

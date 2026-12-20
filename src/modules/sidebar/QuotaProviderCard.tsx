@@ -17,8 +17,10 @@ import {
 } from '@/modules/sidebar/utils/quotaFormat';
 import {
   closeOfficialAuthPopup,
+  hasIsolatedOfficialLogin,
   isOfficialLoginSessionBlocked,
   preopenOfficialAuthWindow,
+  supportsStandbyOfficialRefresh,
 } from '@/modules/sidebar/utils/quotaOfficialLogin';
 import { api, ApiRequestError, readApiJson } from '@/shared/api';
 import type { ProviderQuotaSnapshot } from '@/shared/types';
@@ -66,6 +68,8 @@ export default function QuotaProviderCard({
   const title = item.provider === 'claude' ? 'Claude Code' : item.displayName;
   const provider = isQuotaPoolProvider(item.provider) ? item.provider : null;
   const pool = provider && item.installed && item.supportsAccountPool ? item.accountPool : null;
+  const isolatedOfficialLogin = hasIsolatedOfficialLogin(pool);
+  const standbyOfficialRefreshSupported = supportsStandbyOfficialRefresh(provider, pool);
   const accounts = pool?.accounts.filter((account) => account.provider === provider) ?? [];
   const active = accounts.find((account) => account.id === pool?.activeAccountId);
   const standby = accounts.filter((account) => account !== active && !account.isActive);
@@ -77,11 +81,15 @@ export default function QuotaProviderCard({
   const detail = current?.kind === 'api'
     ? [host, current.model]
     : [current?.workspaceName || current?.accountEmailMasked || host];
+  const needsSetup = item.installed && item.status === 'unconfigured' && !current && accounts.length === 0;
   const label = active?.label || login?.suggestedLabel || (pool ? '未设置默认账号' : item.planLabel || (host ? 'API' : '当前配置'));
+  const longPlan = Boolean(planTag && (planTag.length > 10 || planTag.includes('_')));
   const secondary = detail.filter((v) => v && v !== label && v !== planTag);
+  if (longPlan && planTag && planTag !== label) secondary.push(planTag.replace(/_/g, ' '));
 
   const { open, editor, close, submit, saving, error, notice, notify, dismiss } = useQuotaChange(item, onRefresh);
-  const [guide, setGuide] = useState<{ popup: Window | null } | null>(null);
+  const [guide, setGuide] = useState<{ popup: Window | null; renew?: { id?: string; label: string } } | null>(null);
+  const firstQuotaRequests = useRef(new Set<string>());
   const [refreshingAccounts, setRefreshingAccounts] = useState<Partial<Record<string, boolean>>>({});
   const mountedRef = useRef(true);
   const pendingPopupRef = useRef<Window | null>(null);
@@ -138,14 +146,32 @@ export default function QuotaProviderCard({
   const menu = useContextMenu<string>();
   const target = accounts.find((account) => account.id === menu.state?.data);
   const previous = standby.find((a) => a.id === (notice?.rollback || sessions?.previousAccountId));
-  const guideUnavailable = Boolean(unavailable || item.stale);
+  const guideUnavailable = !isolatedOfficialLogin && Boolean(unavailable || item.stale);
 
-  function openOfficialLogin() {
+  function isStandbyRefreshBlocked(account: QuotaAccountSummary): boolean {
+    return account.kind === 'official' && !standbyOfficialRefreshSupported;
+  }
+
+  function activateAccount(account: QuotaAccountSummary) {
+    if (!pool || !provider || saving) return;
+    if (pool.sessions.liveTotal > 0 || pool.sessions.sessions.length > 0) {
+      open('activate', account);
+      return;
+    }
+    const idempotencyKey = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    void submit({ action: 'activate', provider, id: account.id, expectedRevision: pool.revision, idempotencyKey });
+  }
+
+  function openOfficialLogin(renew?: { id?: string; label: string }) {
     if (!pool || !provider) return;
-    const canStartNow = Boolean(item.nodeId && !guideUnavailable && !isOfficialLoginSessionBlocked(pool));
+    const canStartNow = Boolean(
+      item.nodeId
+      && !guideUnavailable
+      && (isolatedOfficialLogin || !isOfficialLoginSessionBlocked(pool)),
+    );
     const popup = canStartNow ? preopenOfficialAuthWindow() : null;
     pendingPopupRef.current = popup;
-    setGuide({ popup });
+    setGuide({ popup, renew });
   }
 
   function closeOfficialLogin() {
@@ -155,18 +181,37 @@ export default function QuotaProviderCard({
 
   function handleOfficialLoginCompleted(flow: QuotaOfficialLoginFlowSnapshot) {
     pendingPopupRef.current = null;
+    const renewed = guide?.renew;
     setGuide(null);
     const addedLabel = flow.account?.label?.trim();
     const targetRevision = flow.revision ?? flow.snapshot?.accountPool?.revision ?? -1;
     const reopened = flow.autoReopen?.summary.reopened ?? 0;
     const staleCount = flow.snapshot?.accountPool?.sessions?.staleCount ?? 0;
-    const baseText = addedLabel ? `已添加并切换至「${addedLabel}」` : '已添加并切换官方账号';
-    const fullText = staleCount === 0 && reopened > 0
-      ? `${baseText}，已自动重开 ${reopened} 位空闲员工`
-      : baseText;
-    notify(fullText, targetRevision);
+
+    let noticeText: string;
+    if (renewed) {
+      noticeText = renewed.id && flow.account?.id && flow.account.id !== renewed.id
+        ? '登录的是另一个账号，已单独保存。原账号仍需重新登录。'
+        : `已重新登录「${addedLabel || renewed.label}」`;
+    } else if (isolatedOfficialLogin) {
+      if (flow.account?.isActive) {
+        noticeText = !current
+          ? `已添加并启用「${addedLabel || '官方账号'}」`
+          : '当前账号已重新授权';
+      } else {
+        noticeText = `已保存「${addedLabel || '官方账号'}」，${active ? '当前账号保持不变。' : '点击「使用」即可启用。'}`;
+      }
+    } else {
+      const baseText = addedLabel ? `已添加并切换至「${addedLabel}」` : '已添加并切换官方账号';
+      noticeText = staleCount === 0 && reopened > 0
+        ? `${baseText}，已自动重开 ${reopened} 位空闲员工`
+        : baseText;
+    }
+
+    notify(noticeText, targetRevision);
     if (flow.snapshot && flow.snapshot.nodeId === item.nodeId) {
-      if (!flow.snapshot.stale && onCommitSnapshot?.(flow.snapshot)) {
+      const canCommitStaleStandby = Boolean(isolatedOfficialLogin && flow.account && !flow.account.isActive);
+      if ((!flow.snapshot.stale || canCommitStaleStandby) && onCommitSnapshot?.(flow.snapshot)) {
         return;
       }
       void onRefresh(flow.snapshot);
@@ -177,7 +222,7 @@ export default function QuotaProviderCard({
 
   async function handleStandbyRefresh(account: QuotaAccountSummary) {
     if (!provider || !pool || !item.nodeId) return;
-    if (provider === 'agy' && account.kind === 'official') return;
+    if (isStandbyRefreshBlocked(account)) return;
     if (accountRefreshControllersRef.current.has(account.id)) return;
 
     const controller = new AbortController();
@@ -234,6 +279,21 @@ export default function QuotaProviderCard({
     }
   }
 
+  // Query each newly added/renewed refreshable standby account once without touching the active account.
+  useEffect(() => {
+    if (!pool || !provider || !item.nodeId || saving || isProviderRefreshing
+      || compact || accountRefreshControllersRef.current.size) return;
+    for (const account of standby) {
+      if (account.cachedQuota) continue;
+      if (account.kind === 'official' && !standbyOfficialRefreshSupported) continue;
+      const reqKey = [item.nodeId, provider, account.id, account.updatedAt].join('/');
+      if (firstQuotaRequests.current.has(reqKey)) continue;
+      firstQuotaRequests.current.add(reqKey);
+      void handleStandbyRefresh(account);
+      break;
+    }
+  });
+
   const controls = pool && provider && (
     <>
       <button type="button" className={button} disabled={saving} aria-haspopup="menu"
@@ -243,9 +303,9 @@ export default function QuotaProviderCard({
       <AppContextMenu anchor={menu.state?.anchor ?? null} onClose={menu.close} ariaLabel={`${title} 账号操作`}
         items={target ? [
           { id: 'edit', label: '编辑', onSelect: () => open('edit', target) },
-          { id: 'remove', label: '移除副本', danger: true, onSelect: () => open('remove', target) },
+          { id: 'remove', label: '移除账号', danger: true, onSelect: () => open('remove', target) },
         ] : [
-          { id: 'official', label: '添加官方号', onSelect: openOfficialLogin },
+          { id: 'official', label: '添加官方号', onSelect: () => openOfficialLogin() },
           { id: 'add', label: '添加 API', onSelect: () => open('add') },
         ]} />
       {guide && (
@@ -257,6 +317,7 @@ export default function QuotaProviderCard({
           pool={pool}
           unavailable={guideUnavailable}
           initialPopup={guide.popup}
+          renewLabel={guide.renew?.label}
           onClose={closeOfficialLogin}
           onRefresh={() => { closeOfficialLogin(); void onRefresh(); }}
           onLoginCompleted={handleOfficialLoginCompleted}
@@ -281,6 +342,23 @@ export default function QuotaProviderCard({
 
   const activeUpdatedText = formatRelativeUpdatedAt(item.fetchedAt, nowMs);
   const isApiActive = current?.kind === 'api';
+  const activeExpired = Boolean(pool && current?.kind === 'official' && item.status === 'auth_expired');
+  function expiredRow(name: string, id?: string) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2" data-testid={`quota-expired-${id || key}`}>
+        <span className="text-xs font-medium text-rose-700 dark:text-rose-300">登录态已过期</span>
+        <button
+          type="button"
+          className={button}
+          disabled={saving || Boolean(guide)}
+          title={`重新登录 ${name}`}
+          onClick={() => openOfficialLogin({ id, label: name })}
+        >
+          重新登录
+        </button>
+      </div>
+    );
+  }
   const showPendingBanner = Boolean(sessions?.pendingSwitchBanner && sessions.staleCount > 0);
   const pendingStatusParts: string[] = [];
   if (sessions && sessions.busyCount > 0) pendingStatusParts.push(`${sessions.busyCount} 位忙中`);
@@ -299,11 +377,17 @@ export default function QuotaProviderCard({
 
   return (
     <section data-testid={`quota-provider-section-${key}`} data-provider={item.provider} data-status={item.status}
-      className="friday-gba-card flex min-w-0 flex-col gap-3.5 p-[16px]">
-      <div className="flex min-h-[28px] flex-wrap items-center gap-2">
+      className="friday-gba-card flex min-w-0 flex-col gap-3.5 p-3 lg:p-4">
+      <div className="flex min-h-[28px] flex-wrap items-center gap-1 lg:gap-2">
         <LLMProviderLogo provider={item.provider} className="h-5 w-5 shrink-0" />
-        <h2 className="mr-auto text-[16px] font-semibold tracking-tight">{title}</h2>
-        {item.stale && <span data-testid={`quota-stale-badge-${key}`} className="text-xs text-[var(--gba-gold-text)]">缓存</span>}
+        <h2 className="mr-auto text-sm font-semibold tracking-tight lg:text-[16px]">{title}</h2>
+        {isProviderRefreshing ? (
+          <span aria-live="polite" data-testid={`quota-refreshing-badge-${key}`} className="text-xs text-muted-foreground">
+            更新额度中…
+          </span>
+        ) : item.stale && !item.source?.endsWith('-pending') && (
+          <span data-testid={`quota-stale-badge-${key}`} className="text-xs text-[var(--gba-gold-text)]">缓存</span>
+        )}
         {controls}
       </div>
 
@@ -317,12 +401,16 @@ export default function QuotaProviderCard({
         <div className="space-y-1">
           <div className="flex min-w-0 items-center gap-2">
             {current && <Kind api={isApiActive} />}
-            <span className="min-w-0 truncate text-[13px] font-semibold" title={label}>{label}</span>
-            {planTag && planTag !== label && (
+            <span className="min-w-0 truncate text-[13px] font-semibold" title={needsSetup ? undefined : label}>
+              {needsSetup ? (pool ? '尚未添加账号' : '尚未配置') : label}
+            </span>
+            {planTag && !longPlan && planTag !== label && (
               <span className="shrink-0 text-[11px] text-muted-foreground">{planTag}</span>
             )}
             <span className="mr-auto" />
-            {active && (
+            {active && activeExpired ? (
+              <span className="shrink-0 text-[11px] text-muted-foreground">当前账号</span>
+            ) : active && (
               <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                 <span className="h-1.5 w-1.5 rounded-full bg-current" />使用中
               </span>
@@ -336,22 +424,34 @@ export default function QuotaProviderCard({
           )}
         </div>
 
-        {children}
+        {activeExpired ? expiredRow(label, active?.id) : !current && standby.length > 0 ? (
+          <p className="text-xs leading-relaxed text-muted-foreground">请选择下方账号，设为本机默认。</p>
+        ) : current && item.source?.endsWith('-pending') ? (
+          <p aria-live="polite" className="text-xs text-muted-foreground">
+            {isProviderRefreshing ? '正在查询此账号的最新额度…' : '额度待刷新'}
+          </p>
+        ) : needsSetup ? (
+          <p data-testid={`quota-muted-state-${key}`} className="text-xs leading-relaxed text-muted-foreground">
+            {pool ? '已安装，可添加官方号或 API。' : '已安装，请在终端登录后刷新额度。'}
+          </p>
+        ) : children}
 
-        <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
-          <span className="truncate">{activeUpdatedText || ''}</span>
-          <button
-            type="button"
-            data-testid={`quota-active-refresh-${key}`}
-            title="刷新当前账号额度"
-            aria-label={`刷新 ${title} 当前账号额度`}
-            disabled={isProviderRefreshing || saving}
-            onClick={() => void (onRefreshProvider ? onRefreshProvider(item.provider) : onRefresh())}
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isProviderRefreshing ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
+        {!activeExpired && (
+          <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
+            <span className="truncate">{activeUpdatedText || ''}</span>
+            <button
+              type="button"
+              data-testid={`quota-active-refresh-${key}`}
+              title="刷新当前账号额度"
+              aria-label={`刷新 ${title} 当前账号额度`}
+              disabled={isProviderRefreshing || saving}
+              onClick={() => void (onRefreshProvider ? onRefreshProvider(item.provider) : onRefresh())}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isProviderRefreshing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        )}
       </div>
 
       {showPendingBanner && sessions && (
@@ -382,22 +482,25 @@ export default function QuotaProviderCard({
 
       {previous && (notice?.rollback || sessions?.nonResumableCount) ? (
         <button type="button" className="self-start text-xs font-medium text-primary" disabled={saving}
-          onClick={() => open('activate', previous)}>切回 {previous.label}</button>
+          onClick={() => activateAccount(previous)}>切回 {previous.label}</button>
       ) : null}
 
       {pool && standby.length > 0 && (
         <ul className="space-y-2.5" data-testid={`quota-standby-list-${key}`}>
           {standby.map((account) => {
-            const isAgyOfficialStandby = provider === 'agy' && account.kind === 'official';
+            const standbyBlocked = isStandbyRefreshBlocked(account);
             const isAccountRefreshing = Boolean(refreshingAccounts[account.id]);
             const cached = account.cachedQuota;
+            const expired = account.kind === 'official' && cached?.status === 'auth_expired';
             const capturedText = formatRelativeUpdatedAt(cached?.capturedAt, nowMs);
             const standbyHost = account.kind === 'api' ? formatEndpointHost(account.baseUrl) : null;
             const standbyDetail = [standbyHost, account.model].filter((v) => v && v !== account.label);
-            const emptyHint = isAgyOfficialStandby
+            const emptyHint = standbyBlocked
               ? '切到这个号后才能查额度'
-              : '点击右侧刷新查询额度';
-            const refreshTooltip = isAgyOfficialStandby
+              : isAccountRefreshing
+                ? '正在查询额度…'
+                : '额度待刷新';
+            const refreshTooltip = standbyBlocked
               ? AGY_STANDBY_REFRESH_TOOLTIP
               : `刷新 ${account.label} 额度`;
 
@@ -413,14 +516,16 @@ export default function QuotaProviderCard({
                     <span className="mr-auto min-w-0 truncate text-[13px] font-semibold" title={account.label}>
                       {account.label}
                     </span>
-                    <button
-                      type="button"
-                      className={button}
-                      disabled={saving}
-                      onClick={() => open('activate', account)}
-                    >
-                      切换
-                    </button>
+                    {!expired && (
+                      <button
+                        type="button"
+                        className={button}
+                        disabled={saving}
+                        onClick={() => activateAccount(account)}
+                      >
+                        {!current ? '使用' : '切换'}
+                      </button>
+                    )}
                     {more(account)}
                   </div>
                   {standbyDetail.length > 0 && (
@@ -430,7 +535,7 @@ export default function QuotaProviderCard({
                   )}
                 </div>
 
-                {cached ? (
+                {expired ? expiredRow(account.label, account.id) : cached ? (
                   <QuotaCompactMetrics
                     provider={item.provider}
                     status={cached.status}
@@ -445,26 +550,28 @@ export default function QuotaProviderCard({
                   <p className="text-[11px] text-muted-foreground">{emptyHint}</p>
                 )}
 
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                  <span className="truncate" data-testid={`quota-standby-time-${account.id}`}>
-                    {capturedText ? `${capturedText} 快照` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid={`quota-standby-refresh-${account.id}`}
-                    title={refreshTooltip}
-                    aria-label={refreshTooltip}
-                    disabled={isAgyOfficialStandby || isAccountRefreshing || saving}
-                    onClick={() => void handleStandbyRefresh(account)}
-                    className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors ${
-                      isAgyOfficialStandby
-                        ? 'cursor-not-allowed opacity-35'
-                        : 'hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45'
-                    }`}
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${isAccountRefreshing ? 'animate-spin' : ''}`} />
-                  </button>
-                </div>
+                {!expired && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span className="truncate" data-testid={`quota-standby-time-${account.id}`}>
+                      {capturedText ? `${capturedText} 快照` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`quota-standby-refresh-${account.id}`}
+                      title={refreshTooltip}
+                      aria-label={refreshTooltip}
+                      disabled={standbyBlocked || isAccountRefreshing || saving}
+                      onClick={() => void handleStandbyRefresh(account)}
+                      className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors ${
+                        standbyBlocked
+                          ? 'cursor-not-allowed opacity-35'
+                          : 'hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45'
+                      }`}
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isAccountRefreshing ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                )}
               </li>
             );
           })}

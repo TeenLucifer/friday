@@ -8659,13 +8659,13 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
     },
   ];
 
-  mockListChannels.mockResolvedValue(
+  mockListChannels.mockImplementation(async () =>
     makeJsonResponse({
       channels,
       totalUnreadCount: 0,
     }),
   );
-  mockListMessages.mockResolvedValue(
+  mockListMessages.mockImplementation(async () =>
     makeJsonResponse({
       channelId: archivedProjectId,
       messages: [],
@@ -8686,72 +8686,64 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`)), false);
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`)), false);
 
-  // 2. Archived project group is tucked inside collapsed `chat-archived-section`.
-  const archivedToggle = screen.getByTestId('chat-archived-toggle');
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  // 2. v3.5.21: Archived project group is omitted from the left channel sidebar (no `chat-archived-section` / `已归档 (N)`).
+  assert.equal(screen.queryByTestId('chat-archived-section'), null);
+  assert.equal(screen.queryByTestId('chat-archived-toggle'), null);
   assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
-  // 3. Searching a keyword matching the archived channel reveals it with dimmed avatar (redundant per-row 已结项 badge removed in v3.4.2).
+  // 3. Searching a keyword matching the archived channel does NOT resurrect an archived entry in the left sidebar.
   const searchInput = screen.getByLabelText('搜索会话');
   fireEvent.change(searchInput, { target: { value: '美西独享代理' } });
-  const archivedRowFromSearch = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
-  assert.equal(archivedRowFromSearch.getAttribute('data-archived'), 'true');
-  assert.equal(within(archivedRowFromSearch).queryByTestId(`chat-channel-archived-badge-${archivedProjectId}`), null);
-  assert.ok(archivedRowFromSearch.querySelector('[data-avatar-archived="true"]'));
-
-  // Clearing search restores collapsed state since it was not manually expanded or selected yet.
+  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
   fireEvent.change(searchInput, { target: { value: '' } });
-  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
-  // 4. Clicking `已归档` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
-  fireEvent.click(screen.getByTestId('chat-archived-toggle'));
-  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'true');
-  const archivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
-  fireEvent.click(archivedRow);
+  // 4. Direct navigation to the archived project group (as from Projects -> Archived) still opens read-only chat
+  //    with the `已结项` header badge, dimmed avatar, and read-only banner.
+  cleanup();
+  function DirectArchivedChannelViewer() {
+    const { selectChannel, activeChannelId, channels: loadedChannels } = useGroupChat();
+    const ready = loadedChannels.some((ch) => ch.id === archivedProjectId);
+    return (
+      <div>
+        {ready && (
+          <button
+            type="button"
+            data-testid="open-archived-from-projects"
+            onClick={() => selectChannel(archivedProjectId)}
+          >
+            打开已归档群
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid="back-to-main-group"
+          onClick={() => selectChannel('group')}
+        >
+          回主群
+        </button>
+        <span data-testid="current-active-ch">{activeChannelId}</span>
+        <GroupChatPanel />
+      </div>
+    );
+  }
+  render(
+    <GroupChatProvider>
+      <DirectArchivedChannelViewer />
+    </GroupChatProvider>,
+  );
+  fireEvent.click(await screen.findByTestId('open-archived-from-projects'));
 
   const headerBadge = await screen.findByTestId('chat-header-archived-badge');
   assert.equal(headerBadge.textContent, '已结项');
   const headerAvatarTrigger = screen.getByTestId('project-group-avatar-trigger');
   assert.ok(headerAvatarTrigger.querySelector('[data-avatar-archived="true"]'));
+  assert.ok(screen.getByTestId('group-chat-archived-readonly-banner'));
 
   // Switching back to main group hides the header archived badge.
-  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  fireEvent.click(screen.getByTestId('back-to-main-group'));
   await waitFor(() => {
     assert.equal(Boolean(screen.queryByTestId('chat-header-archived-badge')), false);
   });
-
-  // 5. Auto-expand verification: when activeChannelId points to an archived project group while collapsed,
-  //    archived section automatically expands so the selected channel stays highlighted and visible.
-  cleanup();
-  const { rerender } = render(
-    <GroupChatChannelSidebar
-      channels={channels}
-      activeChannelId="group"
-      members={[]}
-      unassignedTasks={[]}
-      onlineMemberCount={0}
-      onSelectChannel={vi.fn()}
-      onStartDm={vi.fn(async () => null)}
-    />,
-  );
-  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
-
-  rerender(
-    <GroupChatChannelSidebar
-      channels={channels}
-      activeChannelId={archivedProjectId}
-      members={[]}
-      unassignedTasks={[]}
-      onlineMemberCount={0}
-      onSelectChannel={vi.fn()}
-      onStartDm={vi.fn(async () => null)}
-    />,
-  );
-  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'true');
-  const highlightedArchivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
-  assert.equal(highlightedArchivedRow.getAttribute('data-active'), 'true');
 });
 
 test('filters archived agents (status === archived) from DM list, DM picker, members sidebar, and mention dropdown while keeping historical message bubbles intact', async () => {

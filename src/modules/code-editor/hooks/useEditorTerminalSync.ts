@@ -70,6 +70,13 @@ type InboundEditorSyncMessage =
       changedtick?: number;
     }
   | {
+      type: 'selection-result';
+      requestId: string;
+      active: boolean;
+      mode: string;
+      text: string;
+    }
+  | {
       type: 'error';
       rev?: number;
       subscriptionId?: string;
@@ -129,6 +136,12 @@ type PreviewRecord = {
 };
 
 const PREVIEW_UNAVAILABLE_MESSAGE = '当前节点暂不支持实时草稿预览，请保存后刷新预览';
+const READ_SELECTION_TIMEOUT_MS = 1200;
+
+type PendingSelectionRequest = {
+  resolve: (text: string | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 
 type Session = {
   id: string;
@@ -147,14 +160,26 @@ type Session = {
   legacyLines?: Map<string, number>;
   // Undefined means unknown (attempt once and degrade on UNKNOWN_MESSAGE_TYPE); false skips subscribing.
   supportsLivePreview?: boolean;
+  // Undefined means unknown (attempt once and degrade on UNKNOWN_MESSAGE_TYPE); false skips selection RPC.
+  supportsReadSelection?: boolean;
   previewSubSeq: number;
   activePreviewSub: PreviewSubscription | null;
+  selectionReqSeq: number;
+  pendingSelections: Map<string, PendingSelectionRequest>;
   resolvedPath: string;
   path: string;
   modified: boolean;
   line: number;
   timer?: ReturnType<typeof setTimeout>;
 };
+
+function resolveAllPendingSelections(session: Session) {
+  for (const pending of session.pendingSelections.values()) {
+    clearTimeout(pending.timer);
+    pending.resolve(null);
+  }
+  session.pendingSelections.clear();
+}
 
 function unsubscribePreview(session: Session) {
   const active = session.activePreviewSub;
@@ -171,6 +196,7 @@ function unsubscribePreview(session: Session) {
 function disconnect(session: Session) {
   clearTimeout(session.timer);
   unsubscribePreview(session);
+  resolveAllPendingSelections(session);
   const ws = session.ws;
   session.ws = null;
   session.connected = false;
@@ -481,8 +507,28 @@ export function useEditorTerminalSync(
         });
         return;
       }
+      if (msg.type === 'selection-result') {
+        const pending = session.pendingSelections.get(msg.requestId);
+        if (!pending) return;
+        session.pendingSelections.delete(msg.requestId);
+        clearTimeout(pending.timer);
+        const text = msg.active && typeof msg.text === 'string' && msg.text.length > 0 ? msg.text : null;
+        pending.resolve(text);
+        return;
+      }
       if (msg.type === 'error') {
         if (msg.rev !== undefined && (msg.rev !== session.rev || !session.pending)) return;
+        // Older remote peers without read-selection support reject `read-selection` with UNKNOWN_MESSAGE_TYPE;
+        // degrade selection reading cleanly without disconnecting the Neovim session.
+        if (
+          msg.code === 'UNKNOWN_MESSAGE_TYPE'
+          && typeof msg.message === 'string'
+          && msg.message.includes('read-selection')
+        ) {
+          session.supportsReadSelection = false;
+          resolveAllPendingSelections(session);
+          return;
+        }
         // Older remote peers without live-preview support reject `preview-subscribe`/`preview-unsubscribe`
         // with UNKNOWN_MESSAGE_TYPE; degrade preview cleanly without disconnecting the Neovim session.
         if (
@@ -644,6 +690,8 @@ export function useEditorTerminalSync(
         supportsLivePreview: data.supportsLivePreview,
         previewSubSeq: 0,
         activePreviewSub: null,
+        selectionReqSeq: 0,
+        pendingSelections: new Map(),
       };
       connect(session, url);
       sessions.current.set(nodeId, session);
@@ -686,6 +734,36 @@ export function useEditorTerminalSync(
     }
   }, [reloadToken, reconcilePreview]);
 
+  const readSelection = useCallback((nodeId: string, sessionId?: string): Promise<string | null> => {
+    const session = sessions.current.get(nodeId);
+    if (
+      !session
+      || (sessionId && session.id !== sessionId)
+      || !session.connected
+      || session.supportsReadSelection === false
+      || session.ws?.readyState !== WebSocket.OPEN
+    ) {
+      return Promise.resolve(null);
+    }
+
+    session.selectionReqSeq += 1;
+    const requestId = `sel-${session.selectionReqSeq}`;
+    return new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!session.pendingSelections.delete(requestId)) return;
+        resolve(null);
+      }, READ_SELECTION_TIMEOUT_MS);
+      session.pendingSelections.set(requestId, { resolve, timer });
+      try {
+        session.ws?.send(JSON.stringify({ type: 'read-selection', requestId }));
+      } catch {
+        clearTimeout(timer);
+        session.pendingSelections.delete(requestId);
+        resolve(null);
+      }
+    });
+  }, []);
+
   const retry = (line?: number) => {
     if (!target) return;
     setView(null);
@@ -707,5 +785,5 @@ export function useEditorTerminalSync(
     ? previewRecord.value
     : null;
 
-  return { panes, exit, retry, view: activeView, preview };
+  return { panes, exit, retry, view: activeView, preview, readSelection };
 }

@@ -17,14 +17,14 @@ export function hasEffectiveQuotaData(item: ProviderQuotaSnapshot): boolean {
   return hasWindows || hasBalances;
 }
 
-/** An enabled provider without a quota endpoint still gets a full card. */
+/** Installed CLIs stay visible so the user can add their first account. */
 export function shouldDisplayQuotaCard(item: ProviderQuotaSnapshot): boolean {
-  return item.installed !== false && (item.enabled ?? item.status !== 'unconfigured');
+  return item.installed !== false;
 }
 
 /** Keep empty desktop columns rather than stretching one or two cards. */
 export function getQuotaGridClassName(): string {
-  return 'grid grid-cols-1 items-start gap-[18px] md:grid-cols-3';
+  return 'grid grid-cols-1 items-start gap-[18px] md:grid-cols-2 lg:grid-cols-3';
 }
 
 function padTwo(value: number): string {

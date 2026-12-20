@@ -10,6 +10,7 @@ import http from 'http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 
+import { resolveWorkbenchLayout } from '@/shared/cli-paths.js';
 import { assertNoUnmigratedLegacyDataDir, resolveFridayDataDir } from '@/shared/data-dir.js';
 import { AppError, findApplicationRoot, getErrorMessage, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from '@/shared/utils.js';
 import {
@@ -28,6 +29,7 @@ import {
 import { getConnectableHost } from '../shared/networkHosts.js';
 
 import { createGitModule } from './modules/git/index.js';
+import { configureGitFileGutterRuntime } from './modules/git/git-file-gutter.service.js';
 import {
     authenticateNodeWebSocket,
     authenticateToken,
@@ -45,6 +47,7 @@ import { userRoutes } from './modules/user/index.js';
 import providerRoutes from './modules/providers/provider.routes.js';
 import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
+import { configureFileTreeRuntime } from './modules/file-tree/file-tree.module.js';
 import { createEditorSyncModule } from './modules/editor-sync/index.js';
 import {
     bootstrapNewAgentSession,
@@ -99,7 +102,8 @@ function resolveShellProviderSessionId(sessionId: string): string | null {
     return null;
 }
 
-const WORKBENCH_ROOT = process.env.WORKBENCH_ROOT || path.resolve(APP_ROOT, '..');
+const WORKBENCH_LAYOUT = resolveWorkbenchLayout();
+const WORKBENCH_ROOT = WORKBENCH_LAYOUT.workbenchRoot;
 const INITIAL_SERVER_PORT = Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001;
 // Refuse to bootstrap tokens or an empty ~/.friday directory if an unmigrated legacy ~/.cloudcli/auth.db exists.
 assertNoUnmigratedLegacyDataDir();
@@ -172,8 +176,20 @@ const quotaModule = createQuotaModule({
     },
 });
 registerQuotaLaunchEnvProvider((provider) => quotaModule.service.getLaunchEnv(provider));
+const listDynamicMountedFolders = () => tasksModule.service.listMountedFolderPaths();
+configureFileTreeRuntime({
+    getWorkbenchLayout: () => WORKBENCH_LAYOUT,
+    listDynamicAllowedRoots: listDynamicMountedFolders,
+});
+configureGitFileGutterRuntime({
+    getWorkbenchLayout: () => WORKBENCH_LAYOUT,
+    listDynamicAllowedRoots: listDynamicMountedFolders,
+});
 const editorSyncModule = createEditorSyncModule({
     workbenchRoot: WORKBENCH_ROOT,
+    isLegacyWorkbench: WORKBENCH_LAYOUT.isLegacyWorkbench,
+    fridayDataDir: WORKBENCH_LAYOUT.fridayDataDir,
+    getExtraAllowedRoots: listDynamicMountedFolders,
 });
 function wireCrossModuleHooks(modules: {
     nodesModule: ReturnType<typeof createNodesModule>;
@@ -603,7 +619,7 @@ async function writeLocalServerMarker() {
         updatedAt: new Date().toISOString(),
     };
 
-    await fsPromises.mkdir(path.dirname(LOCAL_SERVER_MARKER_PATH), { recursive: true });
+    await fsPromises.mkdir(path.dirname(LOCAL_SERVER_MARKER_PATH), { recursive: true, mode: 0o700 });
     await fsPromises.writeFile(LOCAL_SERVER_MARKER_PATH, JSON.stringify(marker, null, 2), 'utf8');
 }
 

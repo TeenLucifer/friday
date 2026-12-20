@@ -82,7 +82,7 @@ function readOrCreatePersistentSecret(
 
   const generated = crypto.randomBytes(32).toString('hex');
   try {
-    fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+    fs.mkdirSync(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
     fs.writeFileSync(tokenPath, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
   } catch (error) {
     console.warn(

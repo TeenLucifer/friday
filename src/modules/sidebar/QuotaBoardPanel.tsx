@@ -118,7 +118,7 @@ export default function QuotaBoardPanel() {
               {inactiveItems.length > 0 && (
                 <details className="mt-6 text-muted-foreground" data-testid="quota-inactive-channels">
                   <summary data-testid="quota-inactive-channels-toggle" className="cursor-pointer py-2 text-[13px]">
-                    未安装或未激活 ({inactiveItems.length})
+                    未安装 ({inactiveItems.length})
                   </summary>
                   <div data-testid="quota-inactive-channels-list" className="divide-y divide-[var(--surface-hairline)]">
                     {inactiveItems.map((item) => (
@@ -135,7 +135,7 @@ export default function QuotaBoardPanel() {
                           nowMs={nowMs}
                           compact
                         />
-                        <span data-testid={`quota-muted-state-${item.provider}-${nodeId}`}>{item.installed ? '未激活' : '未安装'}</span>
+                        <span data-testid={`quota-muted-state-${item.provider}-${nodeId}`}>未安装</span>
                       </div>
                     ))}
                   </div>

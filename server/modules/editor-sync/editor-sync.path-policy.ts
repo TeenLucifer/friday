@@ -2,10 +2,13 @@ import { promises as fsPromises } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveAgyDataDir, resolveWorkbenchRoot } from '@/shared/cli-paths.js';
 import {
-  FRIDAY_DATA_DIR_NAME,
-  LEGACY_CLOUDCLI_DATA_DIR_NAME,
+  isSensitiveFridayOrSystemPath,
+  listAllowedWorkspaceDocRoots,
+  resolveAgyDataDir,
+  resolveWorkbenchLayout,
+} from '@/shared/cli-paths.js';
+import {
   listFridayAssetDirectories,
   resolveFridayDataDir,
 } from '@/shared/data-dir.js';
@@ -14,25 +17,8 @@ import {
   hasParentTraversalSegment,
   isPathInsideRoot,
 } from '@/shared/fs-utils.js';
-import {
-  WORKSPACES_ROOT,
-  validateWorkspacePath,
-} from '@/shared/utils.js';
 
 export const SAFE_SYNC_SESSION_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
-
-const SENSITIVE_HOME_SUBDIRS = [
-  '.ssh',
-  '.gnupg',
-  '.aws',
-  '.kube',
-  '.docker',
-  '.npmrc',
-  '.netrc',
-  '.git-credentials',
-];
-
-const SENSITIVE_SYSTEM_ROOTS = ['/etc', '/proc', '/sys', '/dev', '/private/etc'];
 
 export type EditorSyncPathValidation =
   | { valid: true; resolvedPath: string }
@@ -40,8 +26,15 @@ export type EditorSyncPathValidation =
 
 export type EditorSyncPathPolicyOptions = {
   workbenchRoot?: string;
+  /** Explicit legacy workbench flag (auto-derived from `workbenchRoot` vs `fridayDataDir` when omitted). */
+  isLegacyWorkbench?: boolean;
+  /** Override active FRIDAY data directory (for isolated unit tests). */
+  fridayDataDir?: string;
   extraAllowedRoots?: string[];
+  /** Dynamic callback returning active mounted project folder roots on every path validation. */
+  getExtraAllowedRoots?: () => readonly string[];
   homeDir?: string;
+  platform?: NodeJS.Platform;
 };
 
 export function sanitizeSyncSessionId(raw: unknown): string | null {
@@ -134,31 +127,21 @@ async function expandCanonicalRoots(rawRoots: readonly string[]): Promise<string
   return Array.from(expanded);
 }
 
-function isSensitivePath(candidate: string, safeAssetRoots: readonly string[], homeDir: string): boolean {
-  if (safeAssetRoots.some((root) => isPathInsideRoot(candidate, root))) {
-    return false;
-  }
-  for (const root of SENSITIVE_SYSTEM_ROOTS) {
-    if (isPathInsideRoot(candidate, root)) {
-      return true;
-    }
-  }
-  for (const sub of SENSITIVE_HOME_SUBDIRS) {
-    if (isPathInsideRoot(candidate, path.join(homeDir, sub))) {
-      return true;
-    }
-  }
-  const fridayDataDirs = [
-    resolveFridayDataDir({ homeDir }),
-    path.join(homeDir, FRIDAY_DATA_DIR_NAME),
-    path.join(homeDir, LEGACY_CLOUDCLI_DATA_DIR_NAME),
-  ];
-  for (const dataDir of fridayDataDirs) {
-    if (isPathInsideRoot(candidate, dataDir)) {
-      return true;
-    }
-  }
-  return false;
+function isSensitivePath(
+  candidate: string,
+  safeAssetRoots: readonly string[],
+  homeDir: string,
+  fridayDataDir: string,
+  platform: NodeJS.Platform,
+): boolean {
+  return isSensitiveFridayOrSystemPath(candidate, {
+    homeDir,
+    fridayDataDir,
+    safeAssetRoots,
+    allowFridayDocs: true,
+    allowAssets: true,
+    platform,
+  });
 }
 
 /**
@@ -181,8 +164,26 @@ export async function validateEditorSyncPath(
     return { valid: false, code: 'PATH_OUTSIDE_ROOT', error: 'Path traversal is not allowed' };
   }
 
-  const homeDir = options.homeDir ?? os.homedir();
-  const workbenchRoot = options.workbenchRoot ?? resolveWorkbenchRoot({ homeDir });
+  const platform = options.platform ?? process.platform;
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const fridayDataDir = path.resolve(
+    options.fridayDataDir ?? resolveFridayDataDir({ homeDir }),
+  );
+  const layout = options.workbenchRoot
+    ? (() => {
+        const resolvedRoot = path.resolve(options.workbenchRoot);
+        const isLegacyWorkbench =
+          options.isLegacyWorkbench
+          ?? (normalizeForComparison(resolvedRoot) !== normalizeForComparison(fridayDataDir));
+        return {
+          workbenchRoot: resolvedRoot,
+          tasksRoot: path.join(resolvedRoot, 'tasks'),
+          agentsRoot: path.join(resolvedRoot, 'agents'),
+          isLegacyWorkbench,
+        };
+      })()
+    : resolveWorkbenchLayout({ homeDir, platform });
+
   const expanded = expandHomePath(trimmed, homeDir);
   if (!path.isAbsolute(expanded)) {
     return { valid: false, code: 'INVALID_FILE_PATH', error: 'File path must be absolute' };
@@ -193,27 +194,26 @@ export async function validateEditorSyncPath(
   const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
 
   if (
-    isSensitivePath(lexicalPath, safeAssetRoots, homeDir)
-    || isSensitivePath(canonicalPath, safeAssetRoots, homeDir)
+    isSensitivePath(lexicalPath, safeAssetRoots, homeDir, fridayDataDir, platform)
+    || isSensitivePath(canonicalPath, safeAssetRoots, homeDir, fridayDataDir, platform)
   ) {
     return { valid: false, code: 'PATH_OUTSIDE_ROOT', error: 'Access to sensitive path is forbidden' };
   }
 
-  const workspaceValidation = await validateWorkspacePath(canonicalPath);
-  if (!workspaceValidation.valid) {
-    return {
-      valid: false,
-      code: 'PATH_OUTSIDE_ROOT',
-      error: workspaceValidation.error ?? 'Path is outside allowed workspace directories',
-    };
-  }
+  const dynamicExtraRoots = (() => {
+    try {
+      return Array.from(options.getExtraAllowedRoots?.() ?? []);
+    } catch {
+      return [];
+    }
+  })();
 
   const allowedRootPairs = await buildAllowedRootPairs([
-    workbenchRoot,
-    WORKSPACES_ROOT,
+    ...listAllowedWorkspaceDocRoots(layout),
     ...safeAssetRoots,
     path.join(resolveAgyDataDir({ homeDir }), 'brain'),
     ...(options.extraAllowedRoots ?? []),
+    ...dynamicExtraRoots,
   ]);
 
   const isInsideAllowedRoot = allowedRootPairs.some(

@@ -454,24 +454,15 @@ test('GroupChatChannelSidebar nests archived project groups inside each paired n
     />,
   );
 
-  // 1. In v3.4.0 flat channel sidebar, archived project groups across nodes are folded into a single collapsed `已归档` section.
-  const archivedToggle = screen.getByTestId('chat-archived-toggle');
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:win-archived')), false);
-  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:linux-offline-archived')), false);
+  // 1. In v3.5.21, the left channel sidebar omits the 「已归档 (N)」 collapsible group completely
+  //    (archived project groups remain accessible read-only from the Projects -> Archived view).
+  assert.equal(screen.queryByTestId('chat-archived-section'), null);
+  assert.equal(screen.queryByTestId('chat-archived-toggle'), null);
+  assert.equal(screen.queryByTestId('chat-channel-item-project:win-archived'), null);
+  assert.equal(screen.queryByTestId('chat-channel-item-project:linux-offline-archived'), null);
 
-  // 2. Expanding archived section reveals both Win and offline Linux archived projects (with offline badge on offline Linux).
-  fireEvent.click(archivedToggle);
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('chat-channel-item-project:win-archived'));
-  assert.equal(
-    screen.getByTestId('chat-channel-offline-badge-project:linux-offline-archived').textContent,
-    '离线',
-  );
-
-  // 3. Re-collapsing and selecting an archived channel auto-expands the archived section and marks it active.
-  fireEvent.click(archivedToggle);
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  // 2. Even when activeChannelId points to an archived project group (entered via Projects -> Archived),
+  //    the left channel sidebar stays clean without re-introducing 「已归档 (N)」.
   rerender(
     <GroupChatChannelSidebar
       channels={channels}
@@ -484,9 +475,7 @@ test('GroupChatChannelSidebar nests archived project groups inside each paired n
       onStartDm={async () => null}
     />,
   );
-  assert.equal(screen.getByTestId('chat-archived-toggle').getAttribute('aria-expanded'), 'true');
-  assert.equal(
-    screen.getByTestId('chat-channel-item-project:win-archived').getAttribute('data-active'),
-    'true',
-  );
+  assert.equal(screen.queryByTestId('chat-archived-section'), null);
+  assert.equal(screen.queryByTestId('chat-archived-toggle'), null);
+  assert.equal(screen.queryByTestId('chat-channel-item-project:win-archived'), null);
 });

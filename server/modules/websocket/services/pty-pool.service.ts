@@ -1337,15 +1337,32 @@ function readQuotaLaunchPatch(provider: QuotaPoolProviderId): QuotaLaunchEnvPatc
 
 // Never pass account material, PTY auth or the user's prompt to a capability probe.
 function probeCodex(command: string[], args: string[]): string {
-  const result = spawnSync(command[0], [...command.slice(1), ...args], {
-    encoding: 'utf8', windowsHide: true, timeout: 2000, killSignal: 'SIGKILL',
-    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024,
-    env: {
-      PATH: process.env.PATH, HOME: process.env.HOME, SystemRoot: process.env.SystemRoot,
-      USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMPDIR: process.env.TMPDIR,
-    },
-  });
-  return result.status === 0 ? result.stdout : '';
+  let tempCodexHome: string | null = null;
+  try {
+    tempCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-codex-probe-'));
+  } catch {
+    tempCodexHome = null;
+  }
+  try {
+    const result = spawnSync(command[0], [...command.slice(1), ...args], {
+      encoding: 'utf8', windowsHide: true, timeout: 2000, killSignal: 'SIGKILL',
+      stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024,
+      env: {
+        PATH: process.env.PATH, HOME: process.env.HOME, SystemRoot: process.env.SystemRoot,
+        USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMPDIR: process.env.TMPDIR,
+        ...(tempCodexHome ? { CODEX_HOME: tempCodexHome } : {}),
+      },
+    });
+    return result.status === 0 ? result.stdout : '';
+  } finally {
+    if (tempCodexHome) {
+      try {
+        fs.rmSync(tempCodexHome, { recursive: true, force: true });
+      } catch {
+        // Ignore best-effort cleanup errors.
+      }
+    }
+  }
 }
 
 type OfficialCodexCatalogEntry = {

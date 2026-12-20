@@ -776,7 +776,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
   function writeStore(store: NodesFilePayload): void {
     const dir = path.dirname(nodesFilePath);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const persistedSelfId = isValidPeerId(store.selfId) ? store.selfId.trim() : fallbackSelfId;
     const payload: NodesFilePayload = {
       ...(persistedSelfId ? { selfId: persistedSelfId } : {}),

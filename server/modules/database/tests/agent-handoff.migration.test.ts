@@ -86,4 +86,87 @@ describe('database migration: v3.3.0 agent_session_history & pending_handoff col
       db.close();
     }
   });
+
+  it('idempotently adds model and reasoning_effort to existing agent_session_history without losing rows', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(INIT_SCHEMA_SQL);
+      db.exec('DROP TABLE IF EXISTS agent_session_history;');
+      db.exec(`
+        CREATE TABLE agent_session_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          agent_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          transcript_path TEXT,
+          handoff_path TEXT,
+          exp_tokens INTEGER NOT NULL DEFAULT 0,
+          switch_reason TEXT NOT NULL DEFAULT 'engine_switch',
+          started_at TEXT,
+          ended_at TEXT NOT NULL
+        );
+        INSERT INTO agent_session_history (
+          agent_id, node_id, provider, session_id, exp_tokens, switch_reason, ended_at
+        ) VALUES (
+          'eng-old', 'node-local-test', 'codex', 'sess-pre-migration', 4200, 'engine_switch', '2026-12-19T10:00:00Z'
+        );
+      `);
+
+      runMigrations(db);
+      runMigrations(db);
+
+      const historyCols = (db.prepare('PRAGMA table_info(agent_session_history)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      assert.ok(historyCols.includes('model'));
+      assert.ok(historyCols.includes('reasoning_effort'));
+
+      const repo = createWorkbenchAgentsRepository(() => db);
+      const beforeInsert = repo.listAgentSessionHistory({ agentId: 'eng-old', nodeId: 'node-local-test' });
+      assert.equal(beforeInsert.length, 1);
+      assert.equal(beforeInsert[0].sessionId, 'sess-pre-migration');
+      assert.equal(beforeInsert[0].expTokens, 4200);
+      assert.equal(beforeInsert[0].model, null);
+      assert.equal(beforeInsert[0].reasoningEffort, null);
+
+      const withModel = repo.insertAgentSessionHistory({
+        agentId: 'eng-old',
+        nodeId: 'node-local-test',
+        provider: 'codex',
+        sessionId: 'sess-post-migration',
+        model: '  gpt-5.4  ',
+        reasoningEffort: '  xhigh  ',
+        endedAt: '2026-12-20T10:00:00Z',
+      });
+      assert.equal(withModel.model, 'gpt-5.4');
+      assert.equal(withModel.reasoningEffort, 'xhigh');
+
+      const withBlank = repo.insertAgentSessionHistory({
+        agentId: 'eng-old',
+        nodeId: 'node-local-test',
+        provider: 'agy',
+        sessionId: 'sess-blank-fields',
+        model: '   ',
+        reasoningEffort: '',
+        endedAt: '2026-12-20T11:00:00Z',
+      });
+      assert.equal(withBlank.model, null);
+      assert.equal(withBlank.reasoningEffort, null);
+
+      const listed = repo.listAgentSessionHistory({ agentId: 'eng-old', nodeId: 'node-local-test' });
+      assert.equal(listed.length, 3);
+      assert.equal(listed[0].sessionId, 'sess-blank-fields');
+      assert.equal(listed[0].model, null);
+      assert.equal(listed[0].reasoningEffort, null);
+      assert.equal(listed[1].sessionId, 'sess-post-migration');
+      assert.equal(listed[1].model, 'gpt-5.4');
+      assert.equal(listed[1].reasoningEffort, 'xhigh');
+      assert.equal(listed[2].sessionId, 'sess-pre-migration');
+      assert.equal(listed[2].model, null);
+      assert.equal(listed[2].reasoningEffort, null);
+    } finally {
+      db.close();
+    }
+  });
 });

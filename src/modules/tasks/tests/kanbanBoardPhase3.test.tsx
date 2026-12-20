@@ -1683,9 +1683,10 @@ test('P0-2 + C09: subtask detail assignee dropdown strictly lists only bound par
     </div>,
   );
 
-  // C09: + 新建项目 portaled into #friday-workbench-toolbar-actions when active.
+  // C09 + v3.5.21: Primary「打开文件夹」& secondary「创建空项目」portaled into #friday-workbench-toolbar-actions when active.
   const slot = screen.getByTestId('kanban-portal-slot');
-  assert.ok(within(slot).getByRole('button', { name: '新建项目' }));
+  assert.ok(within(slot).getByTestId('kanban-open-folder-btn'));
+  assert.ok(within(slot).getByTestId('kanban-create-empty-project-btn'));
 
   // C09: Keyboard Enter on focusable project card opens detail.
   const card = document.querySelector('[data-kanban-card="proj-p02"]') as HTMLElement;

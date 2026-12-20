@@ -2,10 +2,14 @@ import * as fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveAgyDataDir, resolveWorkbenchRoot } from '@/shared/cli-paths.js';
 import {
-  FRIDAY_DATA_DIR_NAME,
-  LEGACY_CLOUDCLI_DATA_DIR_NAME,
+  isSensitiveFridayOrSystemPath,
+  listAllowedWorkspaceDocRoots,
+  resolveAgyDataDir,
+  resolveWorkbenchLayout,
+  type WorkbenchLayout,
+} from '@/shared/cli-paths.js';
+import {
   listFridayAssetDirectories,
   resolveFridayDataDir,
 } from '@/shared/data-dir.js';
@@ -14,29 +18,28 @@ import {
   hasParentTraversalSegment,
   isPathInsideRoot,
 } from '@/shared/fs-utils.js';
-import {
-  AppError,
-  WORKSPACES_ROOT,
-  validateWorkspacePath,
-} from '@/shared/utils.js';
+import { AppError } from '@/shared/utils.js';
 
 export const MAX_GIT_GUTTER_HEAD_BYTES = 256 * 1024;
 const MAX_UNTRACKED_FILE_BYTES = 2 * 1024 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
 const HUNK_HEADER_REGEX = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
-const SENSITIVE_HOME_SUBDIRS = [
-  '.ssh',
-  '.gnupg',
-  '.aws',
-  '.kube',
-  '.docker',
-  '.npmrc',
-  '.netrc',
-  '.git-credentials',
-];
+type GitFileGutterRuntimeConfig = {
+  getWorkbenchLayout?: () => WorkbenchLayout;
+  listDynamicAllowedRoots?: () => readonly string[];
+};
 
-const SENSITIVE_SYSTEM_ROOTS = ['/etc', '/proc', '/sys', '/dev', '/private/etc'];
+let gitFileGutterRuntimeConfig: GitFileGutterRuntimeConfig | null = null;
+
+/**
+ * Registers runtime workbench layout & dynamic mounted project folder roots from `server/index.ts`
+ * so `/api/git/file-gutter` allows files inside actively mounted folders and `~/.friday/{tasks,agents}`
+ * while continuing to reject `~/.friday` root and internal secrets.
+ */
+export function configureGitFileGutterRuntime(config: GitFileGutterRuntimeConfig | null): void {
+  gitFileGutterRuntimeConfig = config;
+}
 
 export type GitFileGutterStatus =
   | 'clean'
@@ -68,8 +71,12 @@ export type GitFileGutterOptions = {
   fileSystem?: typeof fsPromises;
   runGit: GitCommandRunner;
   workbenchRoot?: string;
+  isLegacyWorkbench?: boolean;
+  fridayDataDir?: string;
   extraAllowedRoots?: string[];
+  getExtraAllowedRoots?: () => readonly string[];
   homeDir?: string;
+  platform?: NodeJS.Platform;
 };
 
 const NOT_A_REPO_RESULT: GitFileGutterResult = {
@@ -125,25 +132,17 @@ function isSensitivePath(
   candidate: string,
   safeAssetRoots: readonly string[],
   homeDir: string,
+  fridayDataDir: string,
+  platform: NodeJS.Platform,
 ): boolean {
-  if (safeAssetRoots.some((root) => isPathInsideRoot(candidate, root))) {
-    return false;
-  }
-  for (const root of SENSITIVE_SYSTEM_ROOTS) {
-    if (isPathInsideRoot(candidate, root)) return true;
-  }
-  for (const sub of SENSITIVE_HOME_SUBDIRS) {
-    if (isPathInsideRoot(candidate, path.join(homeDir, sub))) return true;
-  }
-  const fridayDataDirs = [
-    resolveFridayDataDir({ homeDir }),
-    path.join(homeDir, FRIDAY_DATA_DIR_NAME),
-    path.join(homeDir, LEGACY_CLOUDCLI_DATA_DIR_NAME),
-  ];
-  for (const dataDir of fridayDataDirs) {
-    if (isPathInsideRoot(candidate, dataDir)) return true;
-  }
-  return false;
+  return isSensitiveFridayOrSystemPath(candidate, {
+    homeDir,
+    fridayDataDir,
+    safeAssetRoots,
+    allowFridayDocs: true,
+    allowAssets: true,
+    platform,
+  });
 }
 
 export function countTextLines(content: string): number {
@@ -293,8 +292,31 @@ export async function getGitFileGutter(
     throw new AppError('Invalid file path', { code: 'INVALID_FILE_PATH', statusCode: 400 });
   }
 
-  const homeDir = options.homeDir ?? os.homedir();
-  const workbenchRoot = options.workbenchRoot ?? resolveWorkbenchRoot({ homeDir });
+  const platform = options.platform ?? process.platform;
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const runtimeLayout =
+    options.workbenchRoot === undefined && options.homeDir === undefined
+      ? gitFileGutterRuntimeConfig?.getWorkbenchLayout?.()
+      : undefined;
+  const fridayDataDir = path.resolve(
+    options.fridayDataDir
+    ?? runtimeLayout?.fridayDataDir
+    ?? resolveFridayDataDir({ homeDir }),
+  );
+  const layout = options.workbenchRoot
+    ? (() => {
+        const resolvedRoot = path.resolve(options.workbenchRoot);
+        const normRoot = platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+        const normDataDir = platform === 'win32' ? fridayDataDir.toLowerCase() : fridayDataDir;
+        return {
+          workbenchRoot: resolvedRoot,
+          tasksRoot: path.join(resolvedRoot, 'tasks'),
+          agentsRoot: path.join(resolvedRoot, 'agents'),
+          isLegacyWorkbench: options.isLegacyWorkbench ?? (normRoot !== normDataDir),
+        };
+      })()
+    : (runtimeLayout ?? resolveWorkbenchLayout({ homeDir, platform }));
+
   const expanded = expandHomePath(trimmed, homeDir);
   if (!path.isAbsolute(expanded)) {
     throw new AppError('File path must be absolute', { code: 'INVALID_FILE_PATH', statusCode: 400 });
@@ -305,8 +327,8 @@ export async function getGitFileGutter(
   const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories(), fs);
 
   if (
-    isSensitivePath(lexicalPath, safeAssetRoots, homeDir)
-    || isSensitivePath(canonicalPath, safeAssetRoots, homeDir)
+    isSensitivePath(lexicalPath, safeAssetRoots, homeDir, fridayDataDir, platform)
+    || isSensitivePath(canonicalPath, safeAssetRoots, homeDir, fridayDataDir, platform)
   ) {
     throw new AppError('Access to sensitive path is forbidden', {
       code: 'PATH_OUTSIDE_ROOT',
@@ -314,21 +336,26 @@ export async function getGitFileGutter(
     });
   }
 
-  const workspaceValidation = await validateWorkspacePath(canonicalPath);
-  if (!workspaceValidation.valid) {
-    throw new AppError(workspaceValidation.error ?? 'Path is outside allowed workspace directories', {
-      code: 'PATH_OUTSIDE_ROOT',
-      statusCode: 403,
-    });
-  }
+  const dynamicExtraRoots = (() => {
+    try {
+      const fromOptions = Array.from(options.getExtraAllowedRoots?.() ?? []);
+      const fromRuntime =
+        options.workbenchRoot === undefined && options.homeDir === undefined
+          ? Array.from(gitFileGutterRuntimeConfig?.listDynamicAllowedRoots?.() ?? [])
+          : [];
+      return [...fromOptions, ...fromRuntime];
+    } catch {
+      return [];
+    }
+  })();
 
   const allowedRoots = await expandCanonicalRoots(
     [
-      workbenchRoot,
-      WORKSPACES_ROOT,
+      ...listAllowedWorkspaceDocRoots(layout),
       ...safeAssetRoots,
       path.join(resolveAgyDataDir({ homeDir }), 'brain'),
       ...(options.extraAllowedRoots ?? []),
+      ...dynamicExtraRoots,
     ],
     fs,
   );

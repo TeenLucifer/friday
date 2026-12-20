@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 
 import type { QuotaPoolProviderId } from '@shared/quota-contract.js';
 import { createQuotaAccountVault } from '@/modules/quota/accounts/index.js';
+import { createQuotaService } from '@/modules/quota/quota.service.js';
 import type { RingFactory } from '@/modules/quota/accounts/keyring.js';
 
 function fixture(t: TestContext, provider: QuotaPoolProviderId, platform: NodeJS.Platform = 'linux') {
@@ -56,6 +57,82 @@ function fixture(t: TestContext, provider: QuotaPoolProviderId, platform: NodeJS
   };
   return { config, creds, account, dataDir, homeDir, login, make, map, put, options, fail: () => { fail = true; } };
 }
+
+for (const provider of ['codex', 'claude'] as const) {
+  test(provider + ' isolated add stores B without changing A, renews B, then switches without upstream calls', async t => {
+    const f = fixture(t, provider);
+    const a = randomUUID();
+    f.login('A', a);
+    const vault = f.make();
+    const first = await vault.captureCurrentLogin({ provider, label: 'A' });
+    const before = fs.readFileSync(f.creds);
+    const newHome = fs.mkdtempSync(path.join(f.homeDir, 'isolated-'));
+    const sourceEnv = { CODEX_HOME: newHome, CLAUDE_CONFIG_DIR: newHome };
+    const add = (token: string) => {
+      if (provider === 'codex') {
+        f.put(path.join(newHome, 'auth.json'), { tokens: { account_id: 'B', access_token: token } });
+      } else {
+        f.put(path.join(newHome, '.claude.json'), { oauthAccount: { accountUuid: 'B', organizationUuid: 'work' } });
+        f.put(path.join(newHome, '.credentials.json'), { claudeAiOauth: { accessToken: token } });
+      }
+      return vault.importOfficialProfile!({ provider, addOnly: true, sourceEnv });
+    };
+    const b = await add(randomUUID());
+    const newer = randomUUID();
+    const renewed = await add(newer);
+    assert.equal(renewed.account.id, b.account.id);
+    assert.equal(b.account.isActive, false);
+    assert.ok(fs.readFileSync(f.creds).equals(before));
+    const pool = await vault.getProviderPoolState(provider);
+    assert.equal(pool.accounts.length, 2);
+    assert.equal(pool.activeAccountId, first.account.id);
+    assert.equal(pool.selectionRevision, first.revision);
+    const rotatedA = randomUUID();
+    f.login('A', rotatedA);
+    let upstream = 0;
+    const svc = createQuotaService({
+      ...f.options,
+      accountVault: vault,
+      getLocalPlatform: () => 'darwin',
+      isCommandInstalled: () => true,
+      fetchJson: async () => { upstream++; throw new Error('unexpected upstream'); },
+    });
+    t.after(() => svc.dispose());
+    const switched = await svc.activateAccount(b.account.id, { provider, expectedRevision: pool.revision });
+    assert.equal(switched.snapshot.accountPool?.activeAccountId, b.account.id);
+    assert.equal(switched.snapshot.stale, true);
+    assert.equal(switched.snapshot.lowestRemainingPercent, null);
+    assert.ok((await vault.resolveActiveCollectorTarget(provider)).accessToken === newer);
+    await svc.activateAccount(first.account.id, { provider, expectedRevision: switched.revision });
+    assert.ok((await vault.resolveActiveCollectorTarget(provider)).accessToken === rotatedA);
+    assert.equal(upstream, 0);
+  });
+}
+
+test('fresh Codex OAuth drops API-only model and endpoint, preserves unrelated config and prior API account', async (t) => {
+  const provider = 'codex';
+  const { make, homeDir, config, creds, put } = fixture(t, provider);
+  const vault = make();
+  const oldKey = randomUUID();
+  const original = await vault.createApiAccount({
+    provider, label: 'private', model: 'private-only-model', baseUrl: 'https://api.example.test/v1', apiKey: oldKey, activate: true,
+  });
+  const isolated = fs.mkdtempSync(path.join(homeDir, 'login-'));
+  const freshToken = randomUUID();
+  put(path.join(isolated, 'auth.json'), { tokens: { account_id: 'first', access_token: freshToken } });
+  const imported = await vault.importOfficialProfile!({
+    provider, expectedRevision: original.revision, sourceEnv: { CODEX_HOME: isolated },
+  });
+  assert.equal(imported.previousAccountId, original.account.id);
+  const current = fs.readFileSync(config, 'utf8');
+  assert.ok(!current.includes('private-only-model') && !current.includes('api.example.test'));
+  assert.ok(current.includes('[projects.sample]'));
+  assert.ok(!fs.readFileSync(creds, 'utf8').includes(oldKey));
+  assert.ok((await vault.resolveActiveCollectorTarget(provider)).accessToken === freshToken);
+  await vault.activateAccount({ provider, accountId: original.account.id });
+  assert.ok(fs.readFileSync(creds, 'utf8').includes(oldKey));
+  assert.ok(fs.readFileSync(config, 'utf8').includes('private-only-model'));
+});
 
 for (const provider of ['codex','claude','agy'] as const) {
   test(provider + ' official and API bidirectional rotation, latest token writeback, deletion and isolation', async t => {
@@ -364,4 +441,80 @@ test('Codex explicit legacy provider explains the history restriction without re
   await assert.rejects(vault.captureCurrentLogin({provider}), error =>
     error instanceof Error && error.message.includes('model_provider') && !error.message.includes(key));
   for (const [index,file] of [f.config,f.creds].entries()) assert.ok(fs.readFileSync(file).equals(before[index]));
+});
+
+for (const provider of ['codex', 'claude'] as const) {
+  test(provider + ' only chooses the default when the CLI has no live identity, including a standby-only list', async t => {
+    const f = fixture(t, provider);
+    const vault = f.make();
+    const dir = fs.mkdtempSync(path.join(f.homeDir, 'login-'));
+    const add = (id: string, choose = true) => {
+      const token = randomUUID();
+      if (provider === 'codex') {
+        f.put(path.join(dir, 'auth.json'), { tokens: { account_id: id, access_token: token } });
+      } else {
+        f.put(path.join(dir, '.claude.json'), { oauthAccount: { accountUuid: id, organizationUuid: 'team' } });
+        f.put(path.join(dir, '.credentials.json'), { claudeAiOauth: { accessToken: token } });
+      }
+      return vault.importOfficialProfile!({
+        provider, sourceEnv: { CODEX_HOME: dir, CLAUDE_CONFIG_DIR: dir }, addOnly: true, activateIfUnconfigured: choose,
+      });
+    };
+    const saved = await add('A', false);
+    assert.equal(saved.account.isActive, false);
+    const current = await add('B');
+    assert.equal(current.account.isActive, true);
+    const other = await add('C');
+    assert.equal(other.account.isActive, false);
+    const renew = await add('B');
+    assert.equal(renew.account.id, current.account.id);
+    const pool = await vault.getProviderPoolState(provider);
+    assert.equal(pool.activeAccountId, current.account.id);
+    assert.equal(pool.accounts.length, 3);
+  });
+
+  test(provider + ' first official grant becomes the default when allowed and a second leaves it intact', async t => {
+    const f = fixture(t, provider);
+    const vault = f.make();
+    const dir = fs.mkdtempSync(path.join(f.homeDir, 'first-'));
+    const add = (id: string) => {
+      if (provider === 'codex') {
+        f.put(path.join(dir, 'auth.json'), { tokens: { account_id: id, access_token: randomUUID() } });
+      } else {
+        f.put(path.join(dir, '.claude.json'), { oauthAccount: { accountUuid: id, organizationUuid: 'team' } });
+        f.put(path.join(dir, '.credentials.json'), { claudeAiOauth: { accessToken: randomUUID() } });
+      }
+      return vault.importOfficialProfile!({
+        provider, sourceEnv: { CODEX_HOME: dir, CLAUDE_CONFIG_DIR: dir }, addOnly: true, activateIfUnconfigured: true,
+      });
+    };
+    const first = await add('A');
+    assert.equal(first.account.isActive, true);
+    const other = await add('B');
+    assert.equal(other.account.isActive, false);
+    assert.equal((await vault.getProviderPoolState(provider)).activeAccountId, first.account.id);
+  });
+}
+
+test('rename and removing a standby account keep active session bindings valid on all platforms (zero env vars)', async t => {
+  const f = fixture(t, 'codex');
+  const provider = 'codex';
+  const vault = f.make();
+  f.login('A', randomUUID());
+  const first = await vault.captureCurrentLogin({ provider });
+  const second = await vault.createApiAccount({
+    provider, label: 'backup', baseUrl: 'https://unit.invalid/v1', apiKey: randomUUID(), activate: false,
+  });
+  const before = fs.readFileSync(f.creds);
+  const svc = createQuotaService({
+    ...f.options, accountVault: vault, getLocalPlatform: () => 'darwin', isCommandInstalled: () => true,
+  });
+  t.after(() => svc.dispose());
+  const renamed = await svc.updateAccount(second.account.id, { provider, label: 'renamed', expectedRevision: second.revision });
+  const removed = await svc.deleteAccount({ provider, accountId: second.account.id, expectedRevision: renamed.revision });
+  const state = await vault.getProviderPoolState(provider);
+  assert.equal(state.selectionRevision, first.revision);
+  assert.equal(state.accounts.length, 1);
+  assert.equal(removed.snapshot.accountPool?.activeAccountId, first.account.id);
+  assert.ok(fs.readFileSync(f.creds).equals(before));
 });
