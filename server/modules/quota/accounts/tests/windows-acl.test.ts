@@ -5,7 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { fileSlot, WINDOWS_ACL_SCRIPT, windowsAclError } from '@/modules/quota/accounts/private-files.js';
+import {
+  __resetWindowsAclCacheForTests,
+  fileSlot,
+  shouldReuseWindowsAclCacheEntry,
+  WINDOWS_ACL_SCRIPT,
+  WINDOWS_READONLY_ACL_CACHE_TTL_MS,
+  windowsAclError,
+  type WindowsAclStatSignature,
+} from '@/modules/quota/accounts/private-files.js';
 import { normalizeQuotaError } from '@/modules/quota/quota.vault-port.js';
 
 test('Windows owner, access-list and probe failures give distinct sanitized permission errors', () => {
@@ -188,3 +196,30 @@ test('native Windows fs.writeFileSync file with token default owner and strict D
     `);
     assert.equal(ownerCheck, 'True,True,True');
   });
+
+test('Windows read-only ACL cache reuses matching unchanged stat within TTL and invalidates on ctimeNs/mtimeNs/size/ino/TTL change', () => {
+  __resetWindowsAclCacheForTests();
+  const baseSig: WindowsAclStatSignature = {
+    dev: 1n,
+    ino: 42n,
+    ctimeNs: 1_797_837_885_316_992_000n,
+    mtimeNs: 1_797_837_885_316_992_000n,
+    size: 128n,
+    isDirectory: false,
+  };
+  const entry = { sig: baseSig, verifiedAtMs: 1_000 };
+
+  // Identical stat within TTL reuses verified ACL without spawning PowerShell.
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig }, 1_000 + WINDOWS_READONLY_ACL_CACHE_TTL_MS - 1), true);
+  // TTL expiry forces fresh ACL check.
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig }, 1_000 + WINDOWS_READONLY_ACL_CACHE_TTL_MS), false);
+  // Clock rollback fails closed.
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig }, 999), false);
+  // Any NTFS Set-Acl / icacls change updates ctimeNs and immediately invalidates cache.
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig, ctimeNs: baseSig.ctimeNs + 1n }, 1_500), false);
+  // Content write, rename/replacement, or symlink/missing stat invalidates cache.
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig, mtimeNs: baseSig.mtimeNs + 1n }, 1_500), false);
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig, size: 129n }, 1_500), false);
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, { ...baseSig, ino: 43n }, 1_500), false);
+  assert.equal(shouldReuseWindowsAclCacheEntry(entry, null, 1_500), false);
+});

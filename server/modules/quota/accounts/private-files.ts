@@ -77,10 +77,95 @@ export type FileSlotOptions = {
   allowCodexSandboxReadOnly?: boolean;
 };
 
+export const WINDOWS_READONLY_ACL_CACHE_TTL_MS = 10_000;
+const WINDOWS_ACL_CACHE_MAX_ENTRIES = 128;
+
+export type WindowsAclStatSignature = {
+  dev: bigint;
+  ino: bigint;
+  ctimeNs: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+  isDirectory: boolean;
+};
+
+type WindowsAclCacheEntry = {
+  sig: WindowsAclStatSignature;
+  verifiedAtMs: number;
+};
+
+const windowsReadOnlyAclCache = new Map<string, WindowsAclCacheEntry>();
+
+function normalizeWindowsAclCachePath(file: string): string {
+  return path.resolve(file).toLowerCase();
+}
+
+function readWindowsAclStatSignature(file: string): WindowsAclStatSignature | null {
+  try {
+    const stat = lstatSync(file, { bigint: true });
+    if (stat.isSymbolicLink()) return null;
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      ctimeNs: stat.ctimeNs,
+      mtimeNs: stat.mtimeNs,
+      size: stat.size,
+      isDirectory: stat.isDirectory(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isWindowsAclStatSignatureEqual(
+  left: WindowsAclStatSignature,
+  right: WindowsAclStatSignature,
+): boolean {
+  return (
+    left.dev === right.dev
+    && left.ino === right.ino
+    && left.ctimeNs === right.ctimeNs
+    && left.mtimeNs === right.mtimeNs
+    && left.size === right.size
+    && left.isDirectory === right.isDirectory
+  );
+}
+
+export function shouldReuseWindowsAclCacheEntry(
+  entry: { sig: WindowsAclStatSignature; verifiedAtMs: number } | undefined,
+  currentSig: WindowsAclStatSignature | null,
+  nowMs: number,
+  ttlMs = WINDOWS_READONLY_ACL_CACHE_TTL_MS,
+): boolean {
+  if (!entry || !currentSig) return false;
+  if (nowMs < entry.verifiedAtMs || nowMs - entry.verifiedAtMs >= ttlMs) return false;
+  return isWindowsAclStatSignatureEqual(entry.sig, currentSig);
+}
+
+function invalidateWindowsAclCache(file: string): void {
+  const norm = normalizeWindowsAclCachePath(file);
+  windowsReadOnlyAclCache.delete(`${norm}\x000`);
+  windowsReadOnlyAclCache.delete(`${norm}\x001`);
+}
+
+export function __resetWindowsAclCacheForTests(): void {
+  windowsReadOnlyAclCache.clear();
+}
+
 function privateAcl(file: string, protect = false, allowCodexSandboxReadOnly = false) {
   if (process.platform !== 'win32') return;
   const root = process.env.SystemRoot;
   if (!root || !path.isAbsolute(root)) throw windowsAclError(null);
+
+  const norm = normalizeWindowsAclCachePath(file);
+  const cacheKey = `${norm}\x00${allowCodexSandboxReadOnly ? '1' : '0'}`;
+  const nowMs = Date.now();
+  const beforeSig = !protect ? readWindowsAclStatSignature(file) : null;
+  if (!protect && shouldReuseWindowsAclCacheEntry(windowsReadOnlyAclCache.get(cacheKey), beforeSig, nowMs)) {
+    return;
+  }
+
+  invalidateWindowsAclCache(file);
   try {
     execFileSync(path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_ACL_SCRIPT], {
@@ -91,10 +176,22 @@ function privateAcl(file: string, protect = false, allowCodexSandboxReadOnly = f
           FRIDAY_PROTECT_ITEM: protect ? 'yes' : 'no',
           FRIDAY_ALLOW_CODEX_SANDBOX_RO: !protect && allowCodexSandboxReadOnly ? 'yes' : 'no',
         },
-        timeout: 5000, stdio: 'ignore', windowsHide: true,
+        timeout: 8000, stdio: 'ignore', windowsHide: true,
       });
   } catch (error) {
+    invalidateWindowsAclCache(file);
     throw windowsAclError((error as { status?: number } | null)?.status);
+  }
+
+  if (!protect && beforeSig) {
+    const afterSig = readWindowsAclStatSignature(file);
+    if (afterSig && isWindowsAclStatSignatureEqual(beforeSig, afterSig)) {
+      if (windowsReadOnlyAclCache.size >= WINDOWS_ACL_CACHE_MAX_ENTRIES) {
+        const oldestKey = windowsReadOnlyAclCache.keys().next().value;
+        if (oldestKey !== undefined) windowsReadOnlyAclCache.delete(oldestKey);
+      }
+      windowsReadOnlyAclCache.set(cacheKey, { sig: afterSig, verifiedAtMs: Date.now() });
+    }
   }
 }
 
@@ -158,6 +255,7 @@ export function fileSlot(file: string, sensitive = false, options?: FileSlotOpti
     if (after === null) {
       if (read() !== before) throw new Error('ACCOUNT_CHANGED');
       unlinkSync(file);
+      invalidateWindowsAclCache(file);
       return;
     }
     if (Buffer.byteLength(after) > 8 * 1024 * 1024) throw new Error('INVALID_CONFIG');
@@ -174,6 +272,7 @@ export function fileSlot(file: string, sensitive = false, options?: FileSlotOpti
       }
       if (read() !== before) throw new Error('ACCOUNT_CHANGED');
       renameSync(temp, file);
+      invalidateWindowsAclCache(file);
     } finally {
       try { unlinkSync(temp); } catch { /* already promoted */ }
     }
