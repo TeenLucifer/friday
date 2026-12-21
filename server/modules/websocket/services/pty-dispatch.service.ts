@@ -550,6 +550,14 @@ function needsWindowsCodexStartup(session: PtySessionEntry, timing?: DispatchMan
 const CODEX_TRUST_PROMPT_DIAGNOSTIC_REGEX =
   /Do you trust the contents of this (?:directory|folder|project|workspace)/i;
 
+// Match Codex footer effort + optional speed-tier tokens across 0.166–0.179+
+// (e.g. `GPT-6.3-Astra ultra fast · D:\workbench\agents\agent-e70247`).
+const CODEX_WINDOWS_FOOTER_WITH_PATH_REGEX =
+  /(?:(?:gpt-[\w.-]+|o\d[\w.-]*|codex-[\w.-]+)(?:\s+(?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent|fast|ultrafast|priority|flex)){0,2}|[\w.-](?:\s+(?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent|fast|ultrafast|priority|flex)){1,2})\s*·\s*(?:\d+%\s*(?:context\s*)?(?:left|used)\s*·\s*)?(?:[a-z]:[\\/]|\\\\|\/|~|…)/i;
+
+const CODEX_WINDOWS_FOOTER_NARROW_REGEX =
+  /(?:gpt-[\w.-]+|o\d[\w.-]*|codex-[\w.-]+)(?:\s+(?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent|fast|ultrafast|priority|flex)){1,2}(?:\s*·\s*\d+%\s*(?:context\s*)?(?:left|used))?\s*$/i;
+
 function createWindowsCodexReadiness() {
   let output = '';
   let composerSeen = false;
@@ -573,10 +581,10 @@ function createWindowsCodexReadiness() {
     if (!composerSeen) return false;
     // Require a path (optionally preceded by Codex 0.177.x context-left % badge) after
     // the separator so restored chat mentioning a model is not itself a footer.
-    // Narrow layouts can show just model + effort (optionally with context-left %).
-    return /(?:gpt-[\w.-]+|o\d[\w.-]*|codex-[\w.-]+|[\w.-]\s+(?:default|none|minimal|low|medium|high|xhigh|max))\s*·\s*(?:\d+%\s*(?:context\s*)?(?:left|used)\s*·\s*)?(?:[a-z]:[\\/]|\\\\|\/|~|…)/i.test(text)
+    // Narrow layouts can show just model + effort/speed (optionally with context-left %).
+    return CODEX_WINDOWS_FOOTER_WITH_PATH_REGEX.test(text)
       || /[\w./-]+\s*·\s*\d+%\s*(?:context\s*)?(?:left|used)\s*·\s*(?:[a-z]:[\\/]|\\\\|\/|~|…)/i.test(text)
-      || /(?:gpt-[\w.-]+|o\d[\w.-]*|codex-[\w.-]+)\s+(?:default|none|minimal|low|medium|high|xhigh|max)(?:\s*·\s*\d+%\s*(?:context\s*)?(?:left|used))?\s*$/i.test(text);
+      || CODEX_WINDOWS_FOOTER_NARROW_REGEX.test(text);
   };
   return {
     observe,

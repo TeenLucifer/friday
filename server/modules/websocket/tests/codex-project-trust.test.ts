@@ -412,12 +412,17 @@ describe('codex-project-trust — cross-platform Codex config.toml pre-trust & w
       return { session, emit, inputs: pty.inputs };
     };
 
-    // Ready footers with Codex 0.177.x percentage badge (`100% left` / `98% context left`) and max/none efforts
+    // Ready footers with Codex 0.177.x–0.179+ percentage badge, ultra/persistent efforts, and fast speed tier
     for (const badge of [
       'gpt-5.4 high · 100% left · D:\\workbench\\agents\\agent-e70247',
       'gpt-5.4 xhigh · 98% context left · ~\\agents\\demo',
       'gpt-5.4 max · 100% left',
       'deepseek-chat · 100% left · D:\\workbench\\agents\\demo',
+      'GPT-6.3-Astra ultra fast · D:\\workbench\\agents\\agent-e70247 · 审阅并处理单聊消息 · Main [default]',
+      'GPT-6.3-Astra persistent · D:\\workbench\\agents\\agent-e70247',
+      'GPT-6.3-Astra fast · D:\\workbench\\agents\\agent-e70247',
+      'GPT-6.3-Astra ultra fast',
+      'GPT-6.3-Astra persistent · 95% left',
     ]) {
       const { session, emit, inputs } = makeSession();
       schedulePromptInjectionWhenReady(session, 'ping', win);
