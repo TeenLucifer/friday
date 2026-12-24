@@ -389,9 +389,10 @@ export function createQuotaAccountVault(options: QuotaAccountVaultOptions = {}, 
           && (
             s.live.agyStorage?.slot !== activeEntry.profile.agyStorage?.slot
             || s.live.agyStorage?.encoded !== activeEntry.profile.agyStorage?.encoded
+            || s.live.agyStorage?.backend !== activeEntry.profile.agyStorage?.backend
           )
         ) {
-          // Same-account AGY slot or encoding upgrade (e.g. legacy -> unified): sync vault copy.
+          // Same-account AGY slot, encoding, or backend upgrade (e.g. legacy -> unified, keyring -> file): sync vault copy.
           activeEntry.profile = s.live;
           activeEntry.updatedAt = now();
           syncedStorage = true;

@@ -25,6 +25,7 @@ import {
   type AgyLoginBox,
 } from '@/modules/quota/accounts/agy-login-linux.js';
 import { REMOVE } from '@/modules/quota/accounts/index.js';
+import { isAgyFileStorageForced } from '@/modules/quota/accounts/native.js';
 import { systemRing } from '@/modules/quota/accounts/keyring.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import {
@@ -1150,9 +1151,17 @@ export function createOfficialLoginManager(deps: OfficialLoginManagerDeps) {
       });
 
       const isWin = platform === 'win32';
+      const agyHostFileForced = !isolated && provider === 'agy'
+        && isAgyFileStorageForced(deps.env ?? process.env, platform);
       deleteEnvKeys(rawEnv, REMOVE[provider], isWin);
       if (mode === 'browser') {
         deleteEnvKeys(rawEnv, LOCAL_BROWSER_STRIP_ENV_KEYS, isWin);
+      }
+      if (agyHostFileForced) {
+        // Keep `agy login` aligned with the host's active AGY file-storage mode even in
+        // local browser mode (where SSH_* is stripped so `agy login` still uses loopback OAuth).
+        deleteEnvKeys(rawEnv, ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'], isWin);
+        rawEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
       }
 
       let tempLoginDir: string | null = null;

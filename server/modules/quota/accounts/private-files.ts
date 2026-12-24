@@ -72,7 +72,9 @@ export function windowsAclError(status: unknown) {
 export type FileSlotOptions = {
   /**
    * Permits Windows local group `CodexSandboxUsers` read-only `(I)(RX)`/`(R)` ACEs ONLY on
-   * Codex native `auth.json` reads (never on `.vault` files, other providers, or `protect = true`).
+   * native CLI credential reads (Codex `auth.json` and AGY file-backed `antigravity-oauth-token*`,
+   * which inherit read-only sandbox ACLs under the user profile on Windows). Never allowed on
+   * `.vault` files or `protect = true`.
    */
   allowCodexSandboxReadOnly?: boolean;
 };

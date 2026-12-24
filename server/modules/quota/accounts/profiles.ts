@@ -14,12 +14,15 @@ const CLAUDE_KEYS = [
 const PROFILE_KEYS = ['oauthAccount', 'primaryApiKey'];
 const AGY_KEYS = ['gateway', 'models', 'modelProvider', 'customModelsConfig', 'model'];
 
+/** Native storage backend recorded for AGY OAuth credentials. */
+export type AgyStorageBackend = 'keyring' | 'file';
+
 /** Private material retained by the vault, never sent as account metadata. */
 export type NativeProfile = {
   kind: 'official' | 'api';
   identity: string;
   auth: Fields;
-  agyStorage?: { slot: string; encoded: boolean };
+  agyStorage?: { slot: string; encoded: boolean; backend?: AgyStorageBackend };
   settings: Fields;
   profile?: Fields;
   baseUrl?: string;

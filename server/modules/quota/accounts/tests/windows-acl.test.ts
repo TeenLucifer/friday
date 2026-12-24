@@ -99,11 +99,19 @@ test('Windows CodexSandboxUsers:(RX) read-only ACE passes ONLY on Codex opt-in s
       (Get-Acl -LiteralPath $p).Sddl
     `, targetPath);
 
-    // 1. Codex auth.json with CodexSandboxUsers:(RX) PASSES and leaves SDDL untouched.
+    // 1. Native CLI auth files (Codex auth.json & AGY file-backed token) with CodexSandboxUsers:(RX)
+    //    PASS and leave SDDL untouched.
+    const agyFile = path.join(dir, 'antigravity-oauth-token-unified');
+    fs.writeFileSync(agyFile, '{"id_token_email":"a@example.test","token":{"access_token":"ok"}}', 'utf8');
     const rxSddl = setStrictPlusSandbox(authFile, 'ReadAndExecute');
     const codexAuthSlot = fileSlot(authFile, true, { allowCodexSandboxReadOnly: true });
     assert.equal(codexAuthSlot.read(), '{"tokens":{"access_token":"ok"}}');
     assert.equal(run('(Get-Acl -LiteralPath $p).Sddl', authFile), rxSddl);
+
+    const agyRxSddl = setStrictPlusSandbox(agyFile, 'ReadAndExecute');
+    const agyTokenSlot = fileSlot(agyFile, true, { allowCodexSandboxReadOnly: true });
+    assert.equal(agyTokenSlot.read(), '{"id_token_email":"a@example.test","token":{"access_token":"ok"}}');
+    assert.equal(run('(Get-Acl -LiteralPath $p).Sddl', agyFile), agyRxSddl);
 
     // 2. .vault file (default allowCodexSandboxReadOnly=false) with CodexSandboxUsers:(R) REJECTS.
     const vaultSddl = setStrictPlusSandbox(vaultFile, 'Read');
@@ -111,11 +119,14 @@ test('Windows CodexSandboxUsers:(RX) read-only ACE passes ONLY on Codex opt-in s
     assert.throws(() => vaultSlot.read(), { code: 'QUOTA_VAULT_PERMISSION_DENIED', message: /访问权限不安全/ });
     assert.equal(run('(Get-Acl -LiteralPath $p).Sddl', vaultFile), vaultSddl);
 
-    // 3. Codex auth.json with CodexSandboxUsers:(M) or (W) REJECTS without mutating ACL.
+    // 3. Native CLI auth files with CodexSandboxUsers:(M) or (W) REJECT without mutating ACL.
     for (const badRights of ['Modify', 'Write']) {
       const badSddl = setStrictPlusSandbox(authFile, badRights);
       assert.throws(() => codexAuthSlot.read(), { code: 'QUOTA_VAULT_PERMISSION_DENIED', message: /访问权限不安全/ });
       assert.equal(run('(Get-Acl -LiteralPath $p).Sddl', authFile), badSddl);
+      const badAgySddl = setStrictPlusSandbox(agyFile, badRights);
+      assert.throws(() => agyTokenSlot.read(), { code: 'QUOTA_VAULT_PERMISSION_DENIED', message: /访问权限不安全/ });
+      assert.equal(run('(Get-Acl -LiteralPath $p).Sddl', agyFile), badAgySddl);
     }
   });
 
