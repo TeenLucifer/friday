@@ -1,3 +1,4 @@
+import { redactMcpActorTokens } from '@/modules/auth/index.js';
 import {
   MAIN_GROUP_CHANNEL_ID,
   OWNER_TASK_ID,
@@ -39,6 +40,23 @@ export type WakeupFailureInfo = {
 };
 
 const ANSI_STRIP_REGEX = /\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const MAX_TURN_ERROR_LOG_DETAIL_CHARS = 240;
+const BEARER_TOKEN_REDACT_REGEX = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SK_TOKEN_REDACT_REGEX = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
+
+function formatTurnErrorLogDetail(rawOutput?: string | null): string | null {
+  if (!rawOutput) return null;
+  const normalized = redactMcpActorTokens(rawOutput.replace(ANSI_STRIP_REGEX, ' '))
+    .replace(BEARER_TOKEN_REDACT_REGEX, '$1 [REDACTED]')
+    .replace(SK_TOKEN_REDACT_REGEX, 'sk-[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return null;
+  if (normalized.length <= MAX_TURN_ERROR_LOG_DETAIL_CHARS) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_TURN_ERROR_LOG_DETAIL_CHARS - 3)}...`;
+}
 
 /**
  * Maps raw PTY/provider output onto fixed, secret-free diagnostic categories so failure
@@ -433,8 +451,10 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
         if (afterDispatch) {
           if (event.turnOutcome === 'error') {
             conf.turnErrorObserved = true;
+            const detail = formatTurnErrorLogDetail(event.recentOutput);
+            const detailSuffix = detail ? ` detail=${JSON.stringify(detail)}` : '';
             console.warn(
-              `[WARN] GroupChat delivery ended with provider turn error (not confirmed) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId}`,
+              `[WARN] GroupChat delivery ended with provider turn error (not confirmed) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId}${detailSuffix}`,
             );
             reportWakeupFailure(conf, 'turn_error', { recentOutput: event.recentOutput });
             completeDeliveryConfirmation(conf);

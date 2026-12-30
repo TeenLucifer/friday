@@ -564,28 +564,50 @@ describe('v3.5.19: send_group_message short-window dedup, clientMsgId, and wakeu
         // Case 2: `turn_idle` with `turnOutcome: 'error'` emits 1 sanitized `member_error` toast and aborts without nudging.
         dispatchMode = 'turn_error';
         const beforeTurnErrorCount = getMemberErrorToasts().length;
-        await service.sendMessage({
-          channelId: projectChannel.id,
-          senderType: 'user',
-          content: '继续检查构建 #2',
-          mentions: [`agent:${env.peerId}:codex-eng`],
-          msgUid: 'msg-ff-2',
-        });
-        await new Promise((r) => setTimeout(r, 15));
-        for (const l of lifecycleListeners) {
-          l({
-            type: 'turn_idle',
-            ptyKey: 'codex::sess-codex-1',
-            taskId: 'codex-eng',
-            provider: 'codex',
-            sessionId: 'sess-codex-1',
-            cwd: agentDir,
-            recentOutput: 'Authorization: Bearer sk-live-secret-123 /Users/dev/.codex 503 Service Unavailable',
-            lastDispatchedAt: Date.now(),
-            turnOutcome: 'error',
+        const warnLines: string[] = [];
+        const origWarn = console.warn;
+        console.warn = (...args: unknown[]) => {
+          warnLines.push(args.map((arg) => String(arg)).join(' '));
+        };
+        try {
+          await service.sendMessage({
+            channelId: projectChannel.id,
+            senderType: 'user',
+            content: '继续检查构建 #2',
+            mentions: [`agent:${env.peerId}:codex-eng`],
+            msgUid: 'msg-ff-2',
           });
+          await new Promise((r) => setTimeout(r, 15));
+          for (const l of lifecycleListeners) {
+            l({
+              type: 'turn_idle',
+              ptyKey: 'codex::sess-codex-1',
+              taskId: 'codex-eng',
+              provider: 'codex',
+              sessionId: 'sess-codex-1',
+              cwd: agentDir,
+              recentOutput:
+                'Authorization: Bearer sk-live-secret-123\ntoken=fmat1.actor.SecretToken999 /Users/dev/.codex 503 Service Unavailable',
+              lastDispatchedAt: Date.now(),
+              turnOutcome: 'error',
+            });
+          }
+          await new Promise((r) => setTimeout(r, 80));
+        } finally {
+          console.warn = origWarn;
         }
-        await new Promise((r) => setTimeout(r, 80));
+
+        const turnErrorWarn = warnLines.find((line) =>
+          line.includes('[WARN] GroupChat delivery ended with provider turn error (not confirmed)'),
+        );
+        assert.ok(turnErrorWarn, 'must log provider turn error warning with exact prefix');
+        assert.ok(turnErrorWarn.includes('detail='), 'must include compact detail summary');
+        assert.ok(turnErrorWarn.includes('503 Service Unavailable'));
+        assert.equal(turnErrorWarn.includes('\n'), false, 'detail log must remain single-line');
+        assert.equal(turnErrorWarn.includes('sk-live-secret-123'), false, 'must redact Bearer/sk secrets');
+        assert.equal(turnErrorWarn.includes('SecretToken999'), false, 'must redact fmat1 actor tokens');
+        assert.ok(turnErrorWarn.includes('Bearer [REDACTED]'));
+        assert.ok(turnErrorWarn.includes('fmat1.[REDACTED]'));
 
         const toasts2 = getMemberErrorToasts();
         assert.equal(toasts2.length, beforeTurnErrorCount + 1);

@@ -89,13 +89,19 @@ function extractSessionIdFromRecord(record: Record<string, unknown>): string | n
     record.sessionId,
     record.conversationId,
   ];
-  const nestedData = asRecord(record.data);
-  if (nestedData) {
+  const nestedContainers = [
+    asRecord(record.data),
+    asRecord(record.result),
+    asRecord(record.init),
+    asRecord(record.step_update),
+  ];
+  for (const nested of nestedContainers) {
+    if (!nested) continue;
     directCandidates.push(
-      nestedData.session_id,
-      nestedData.conversation_id,
-      nestedData.sessionId,
-      nestedData.conversationId,
+      nested.session_id,
+      nested.conversation_id,
+      nested.sessionId,
+      nested.conversationId,
     );
   }
   const nestedSession = asRecord(record.session);
@@ -115,9 +121,8 @@ function extractSessionIdFromRecord(record: Record<string, unknown>): string | n
   return null;
 }
 
-function extractErrorMessageFromResult(record: Record<string, unknown>): string | undefined {
-  const candidates: string[] = [];
-  const directError = record.error;
+function collectErrorCandidatesFromRecord(source: Record<string, unknown>, candidates: string[]): void {
+  const directError = source.error;
   if (typeof directError === 'string' && directError.trim()) {
     candidates.push(directError.trim());
   } else {
@@ -126,11 +131,11 @@ function extractErrorMessageFromResult(record: Record<string, unknown>): string 
     if (errMsg) candidates.push(errMsg);
   }
 
-  const directMessage = readTrimmedString(record.message);
+  const directMessage = readTrimmedString(source.message);
   if (directMessage) candidates.push(directMessage);
 
-  if (Array.isArray(record.errors)) {
-    for (const item of record.errors) {
+  if (Array.isArray(source.errors)) {
+    for (const item of source.errors) {
       if (typeof item === 'string' && item.trim()) {
         candidates.push(item.trim());
       } else {
@@ -140,31 +145,61 @@ function extractErrorMessageFromResult(record: Record<string, unknown>): string 
       }
     }
   }
+}
+
+function extractErrorMessageFromResult(record: Record<string, unknown>): string | undefined {
+  const candidates: string[] = [];
+  collectErrorCandidatesFromRecord(record, candidates);
+
+  const nestedResult = asRecord(record.result);
+  if (nestedResult) {
+    collectErrorCandidatesFromRecord(nestedResult, candidates);
+  }
 
   const resultText = readTrimmedString(record.result);
   if (resultText) candidates.push(resultText);
+
+  const finishedReason =
+    readTrimmedString(record.finished_reason)
+    ?? readTrimmedString(nestedResult?.finished_reason);
+  if (finishedReason) candidates.push(finishedReason);
 
   if (candidates.length === 0) return undefined;
   return redactMcpActorTokens(candidates[0]!).slice(0, MAX_ERROR_MESSAGE_CHARS);
 }
 
 /**
- * Formats a single bidirectional `stream-json` NDJSON user turn line understood by both
- * Claude Code (`claude -p --input-format stream-json --output-format stream-json --verbose`)
- * and AGY (`agy -p --input-format stream-json --output-format stream-json`).
+ * Formats a single bidirectional `stream-json` NDJSON user turn line:
+ * - Claude Code (`claude -p --input-format stream-json --output-format stream-json --verbose`):
+ *   `{"type":"user","message":{"role":"user","content":...}}\n`
+ * - AGY (`agy --input-format stream-json --output-format stream-json`):
+ *   `{"event":"user","message":{"role":"user","content":...}}\n`
  */
-export function formatStreamJsonUserTurnMessage(prompt: string): string {
-  return `${JSON.stringify({
-    type: 'user',
-    message: {
-      role: 'user',
-      content: prompt,
-    },
-  })}\n`;
+export function formatStreamJsonUserTurnMessage(
+  prompt: string,
+  provider: StreamJsonProvider = 'claude',
+): string {
+  const payload =
+    provider === 'agy'
+      ? {
+          event: 'user',
+          message: {
+            role: 'user',
+            content: prompt,
+          },
+        }
+      : {
+          type: 'user',
+          message: {
+            role: 'user',
+            content: prompt,
+          },
+        };
+  return `${JSON.stringify(payload)}\n`;
 }
 
 /**
- * Parses one NDJSON stdout line from Claude Code or AGY `stream-json` mode.
+ * Parses one NDJSON stdout line from Claude Code (`type`) or AGY (`event`) `stream-json` mode.
  * Returns `null` for blank or non-JSON lines (e.g. startup noise).
  */
 export function parseStreamJsonLine(rawLine: string): ParsedStreamJsonFrame | null {
@@ -181,10 +216,25 @@ export function parseStreamJsonLine(rawLine: string): ParsedStreamJsonFrame | nu
   const record = asRecord(parsed);
   if (!record) return null;
 
-  const type = readTrimmedString(record.type)?.toLowerCase() ?? null;
-  const subtype = readTrimmedString(record.subtype)?.toLowerCase() ?? null;
-  const statusRaw = readTrimmedString(record.status);
+  const type =
+    readTrimmedString(record.type)?.toLowerCase()
+    ?? readTrimmedString(record.event)?.toLowerCase()
+    ?? null;
+  const nestedResult = asRecord(record.result);
+  const nestedStepUpdate = asRecord(record.step_update);
+  const subtype =
+    readTrimmedString(record.subtype)?.toLowerCase()
+    ?? readTrimmedString(nestedResult?.subtype)?.toLowerCase()
+    ?? null;
+  const statusRaw =
+    readTrimmedString(record.status)
+    ?? readTrimmedString(nestedResult?.status);
   const status = statusRaw ? statusRaw.toUpperCase() : null;
+  const finishedReason =
+    (
+      readTrimmedString(record.finished_reason)
+      ?? readTrimmedString(nestedResult?.finished_reason)
+    )?.toLowerCase() ?? null;
   const sessionId = extractSessionIdFromRecord(record);
 
   if (type === 'result') {
@@ -194,12 +244,22 @@ export function parseStreamJsonLine(rawLine: string): ParsedStreamJsonFrame | nu
       || subtype === 'canceled'
       || status === 'INTERRUPTED'
       || status === 'CANCELLED'
-      || status === 'CANCELED';
+      || status === 'CANCELED'
+      || finishedReason === 'interrupted'
+      || finishedReason === 'cancelled'
+      || finishedReason === 'canceled';
     const isError =
-      record.is_error === true
-      || subtype === 'error'
-      || status === 'ERROR'
-      || status === 'FAILED';
+      !isInterrupted
+      && (
+        record.is_error === true
+        || nestedResult?.is_error === true
+        || subtype === 'error'
+        || status === 'ERROR'
+        || status === 'FAILED'
+        || finishedReason === 'error'
+        || finishedReason === 'print_timeout'
+        || Boolean(readTrimmedString(nestedResult?.error))
+      );
     const outcome: HeadlessTurnOutcome = isInterrupted
       ? 'interrupted'
       : isError
@@ -220,14 +280,17 @@ export function parseStreamJsonLine(rawLine: string): ParsedStreamJsonFrame | nu
 
   let activityLabel: string | null = null;
   if (type) {
+    const stepType = readTrimmedString(nestedStepUpdate?.step_type);
     const toolName =
       readTrimmedString(record.name)
       ?? readTrimmedString(asRecord(record.tool)?.name);
     const label = subtype
       ? `${type}:${subtype}`
-      : toolName
-        ? `${type}:${toolName}`
-        : type;
+      : stepType
+        ? `${type}:${stepType}`
+        : toolName
+          ? `${type}:${toolName}`
+          : type;
     activityLabel = redactMcpActorTokens(label).slice(0, MAX_ACTIVITY_LABEL_CHARS);
   }
 
@@ -266,17 +329,10 @@ export function buildStreamJsonLaunchArgs(config: {
     );
   }
 
-  const args: string[] = [
-    '-p',
-    '--input-format',
-    'stream-json',
-    '--output-format',
-    'stream-json',
-  ];
-
-  if (config.provider === 'claude') {
-    args.push('--verbose');
-  }
+  const args: string[] =
+    config.provider === 'claude'
+      ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+      : ['--input-format', 'stream-json', '--output-format', 'stream-json'];
 
   if (safeSessionId) {
     args.push('--resume', safeSessionId);
@@ -586,7 +642,7 @@ export class StreamJsonRunner implements HeadlessProviderRunner {
       throw new Error(`Headless ${this.provider} runner "${this.runnerKey}" stdin is closed.`);
     }
 
-    const wireLine = formatStreamJsonUserTurnMessage(input.prompt);
+    const wireLine = formatStreamJsonUserTurnMessage(input.prompt, this.provider);
 
     this._busy = true;
     this._state = 'busy';

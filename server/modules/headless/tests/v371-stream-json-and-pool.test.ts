@@ -98,6 +98,17 @@ appendLog({
   serverUrl: process.env.FRIDAY_SERVER_URL || null,
 });
 
+if (mode === 'agy') {
+  const pIdx = args.indexOf('-p');
+  const inputFmtIdx = args.indexOf('--input-format');
+  if (pIdx >= 0 && (inputFmtIdx === pIdx + 1 || inputFmtIdx >= 0)) {
+    process.stderr.write(
+      'Error: -p took "--input-format" as its prompt, so the intended prompt was left as an argument and ignored.\\n',
+    );
+    process.exit(2);
+  }
+}
+
 let activeTimer = null;
 let turnCount = 0;
 
@@ -111,12 +122,24 @@ process.on('SIGINT', () => {
     activeTimer = null;
   }
   if (stayAliveOnSigint) {
-    process.stdout.write(JSON.stringify({
-      type: 'result',
-      subtype: 'interrupted',
-      is_error: true,
-      session_id: sessionId,
-    }) + '\\n');
+    if (mode === 'agy') {
+      process.stdout.write(JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: sessionId,
+          status: 'ERROR',
+          response: '',
+          finished_reason: 'interrupted',
+        },
+      }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        subtype: 'interrupted',
+        is_error: true,
+        session_id: sessionId,
+      }) + '\\n');
+    }
     return;
   }
   process.exit(130);
@@ -161,15 +184,51 @@ rl.on('line', (line) => {
   } catch {
     return;
   }
+
+  if (mode === 'agy' && parsed.event !== 'user') {
+    process.stdout.write(JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: sessionId,
+        status: 'ERROR',
+        response: '',
+        error: 'stream input message is missing the "event" field',
+        duration_seconds: 0.01,
+        num_turns: 0,
+        finished_reason: 'error',
+      },
+    }) + '\\n');
+    process.exit(1);
+  }
+  if (mode === 'claude' && parsed.type !== 'user') {
+    process.stderr.write('Expected Claude stream-json user frame with type="user"\\n');
+    process.exit(1);
+  }
+
   const prompt = parsed?.message?.content || '';
   turnCount += 1;
-  appendLog({ event: 'turn', turnCount, type: parsed.type, prompt });
+  appendLog({
+    event: 'turn',
+    turnCount,
+    type: parsed.type ?? null,
+    inputEvent: parsed.event ?? null,
+    prompt,
+  });
 
   // Emit non-JSON noise line to ensure parser skips it cleanly.
   process.stdout.write('[debug-noise] booting stream\\n');
 
   if (mode === 'agy') {
-    writeLineChunkedUtf8({ type: 'init', conversation_id: sessionId, note: '中文会话初始化' });
+    writeLineChunkedUtf8({
+      event: 'init',
+      conversation_id: sessionId,
+      init: {
+        model: 'gemini-4-neon-low',
+        cwd: process.cwd(),
+        tools: ['run_command'],
+        permission_mode: 'always-proceed',
+      },
+    });
   } else {
     writeLineChunkedUtf8({ type: 'system', subtype: 'init', session_id: sessionId, note: '中文初始化🚀' });
   }
@@ -183,7 +242,20 @@ rl.on('line', (line) => {
   }
 
   if (prompt.includes('HOLD_FOREVER')) {
-    writeLineChunkedUtf8({ type: 'assistant', message: { role: 'assistant', content: 'working...' } });
+    if (mode === 'agy') {
+      writeLineChunkedUtf8({
+        event: 'step_update',
+        step_update: {
+          conversation_id: sessionId,
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'working...',
+        },
+      });
+    } else {
+      writeLineChunkedUtf8({ type: 'assistant', message: { role: 'assistant', content: 'working...' } });
+    }
     // Stay busy until interrupted or stopped.
     activeTimer = setTimeout(() => {}, 60_000);
     return;
@@ -191,6 +263,48 @@ rl.on('line', (line) => {
 
   activeTimer = setTimeout(() => {
     activeTimer = null;
+    if (mode === 'agy') {
+      writeLineChunkedUtf8({
+        event: 'step_update',
+        step_update: {
+          conversation_id: sessionId,
+          step_index: turnCount,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: '内部思考不应自动回写聊天库: ' + prompt,
+        },
+      });
+
+      if (prompt.includes('TRIGGER_ERROR_RESULT')) {
+        writeLineChunkedUtf8({
+          event: 'result',
+          result: {
+            conversation_id: sessionId,
+            status: 'ERROR',
+            response: '',
+            error: 'Upstream denied token=' + secretToken + ' leaked=fmat1.other.SecretValue42',
+            duration_seconds: 0.05,
+            num_turns: 0,
+            finished_reason: 'error',
+          },
+        });
+        return;
+      }
+
+      writeLineChunkedUtf8({
+        event: 'result',
+        result: {
+          conversation_id: sessionId,
+          status: 'SUCCESS',
+          response: 'OK\\n',
+          duration_seconds: 0.05,
+          num_turns: turnCount,
+          usage: {},
+        },
+      });
+      return;
+    }
+
     writeLineChunkedUtf8({
       type: 'assistant',
       message: { role: 'assistant', content: '内部思考不应自动回写聊天库: ' + prompt },
@@ -202,7 +316,7 @@ rl.on('line', (line) => {
         status: 'ERROR',
         is_error: true,
         error: 'Upstream denied token=' + secretToken + ' leaked=fmat1.other.SecretValue42',
-        ...(mode === 'agy' ? { conversation_id: sessionId } : { session_id: sessionId }),
+        session_id: sessionId,
       });
       return;
     }
@@ -211,7 +325,7 @@ rl.on('line', (line) => {
       type: 'result',
       subtype: 'success',
       is_error: false,
-      ...(mode === 'agy' ? { conversation_id: sessionId } : { session_id: sessionId }),
+      session_id: sessionId,
     });
   }, turnDelayMs);
 });
@@ -304,7 +418,6 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
       addDirs: ['/tmp/ws'],
     });
     assert.deepEqual(agyArgs, [
-      '-p',
       '--input-format',
       'stream-json',
       '--output-format',
@@ -315,6 +428,8 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
       '--add-dir',
       '/tmp/ws',
     ]);
+    assert.equal(agyArgs.includes('-p'), false, 'AGY stream-json must omit -p');
+    assert.equal(agyArgs.includes('--verbose'), false, 'AGY stream-json must omit --verbose');
 
     assert.throws(
       () => buildStreamJsonLaunchArgs({ provider: 'claude', requireResume: true }),
@@ -325,10 +440,23 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
       /Invalid sessionId/,
     );
 
-    const wire = formatStreamJsonUserTurnMessage('你好\n世界');
-    assert.equal(wire.endsWith('\n'), true);
-    assert.deepEqual(JSON.parse(wire.trim()), {
+    const wireDefault = formatStreamJsonUserTurnMessage('你好\n世界');
+    assert.equal(wireDefault.endsWith('\n'), true);
+    assert.deepEqual(JSON.parse(wireDefault.trim()), {
       type: 'user',
+      message: { role: 'user', content: '你好\n世界' },
+    });
+
+    const wireClaude = formatStreamJsonUserTurnMessage('你好\n世界', 'claude');
+    assert.deepEqual(JSON.parse(wireClaude.trim()), {
+      type: 'user',
+      message: { role: 'user', content: '你好\n世界' },
+    });
+
+    const wireAgy = formatStreamJsonUserTurnMessage('你好\n世界', 'agy');
+    assert.equal(wireAgy.endsWith('\n'), true);
+    assert.deepEqual(JSON.parse(wireAgy.trim()), {
+      event: 'user',
       message: { role: 'user', content: '你好\n世界' },
     });
 
@@ -345,6 +473,152 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
         activityLabel: 'init',
       },
     );
+
+    // Real AGY 1.6.5 wire frames: init, step_update, result (SUCCESS / ERROR / interrupted / print_timeout)
+    assert.deepEqual(
+      parseStreamJsonLine(
+        JSON.stringify({
+          event: 'init',
+          conversation_id: '6f0e3d64-1111-2222-3333-444455556666',
+          init: {
+            model: 'gemini-4-neon-low',
+            cwd: '/tmp/ws',
+            tools: ['run_command'],
+            permission_mode: 'always-proceed',
+          },
+        }),
+      ),
+      {
+        type: 'init',
+        subtype: null,
+        status: null,
+        sessionId: '6f0e3d64-1111-2222-3333-444455556666',
+        isResult: false,
+        outcome: null,
+        activityLabel: 'init',
+      },
+    );
+
+    assert.deepEqual(
+      parseStreamJsonLine(
+        JSON.stringify({
+          event: 'init',
+          init: { conversation_id: 'conv-nested-init-1' },
+        }),
+      ),
+      {
+        type: 'init',
+        subtype: null,
+        status: null,
+        sessionId: 'conv-nested-init-1',
+        isResult: false,
+        outcome: null,
+        activityLabel: 'init',
+      },
+    );
+
+    assert.deepEqual(
+      parseStreamJsonLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: '6f0e3d64-1111-2222-3333-444455556666',
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'ONE',
+          },
+        }),
+      ),
+      {
+        type: 'step_update',
+        subtype: null,
+        status: null,
+        sessionId: '6f0e3d64-1111-2222-3333-444455556666',
+        isResult: false,
+        outcome: null,
+        activityLabel: 'step_update:agent_response',
+      },
+    );
+
+    assert.deepEqual(
+      parseStreamJsonLine(
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: '6f0e3d64-1111-2222-3333-444455556666',
+            status: 'SUCCESS',
+            response: 'ONE\n',
+            duration_seconds: 3.12,
+            num_turns: 1,
+            usage: {},
+          },
+        }),
+      ),
+      {
+        type: 'result',
+        subtype: null,
+        status: 'SUCCESS',
+        sessionId: '6f0e3d64-1111-2222-3333-444455556666',
+        isResult: true,
+        outcome: 'completed',
+        activityLabel: 'result:completed',
+      },
+    );
+
+    const agyErrFrame = parseStreamJsonLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: '58aeac64-1111-2222-3333-444455556666',
+          status: 'ERROR',
+          response: '',
+          error: 'stream input message failed token=fmat1.payload.AgySecret_999',
+          duration_seconds: 3.79,
+          num_turns: 0,
+          finished_reason: 'error',
+        },
+      }),
+    );
+    assert.ok(agyErrFrame);
+    assert.equal(agyErrFrame.isResult, true);
+    assert.equal(agyErrFrame.outcome, 'error');
+    assert.equal(agyErrFrame.status, 'ERROR');
+    assert.equal(agyErrFrame.sessionId, '58aeac64-1111-2222-3333-444455556666');
+    assert.equal(agyErrFrame.errorMessage?.includes('AgySecret_999'), false);
+    assert.ok(agyErrFrame.errorMessage?.includes('fmat1.[REDACTED]'));
+
+    const agyInterruptedFrame = parseStreamJsonLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: '58aeac64-1111-2222-3333-444455556666',
+          status: 'ERROR',
+          response: '',
+          finished_reason: 'interrupted',
+        },
+      }),
+    );
+    assert.ok(agyInterruptedFrame);
+    assert.equal(agyInterruptedFrame.isResult, true);
+    assert.equal(agyInterruptedFrame.outcome, 'interrupted');
+    assert.equal(agyInterruptedFrame.errorMessage, undefined);
+
+    const agyTimeoutFrame = parseStreamJsonLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: '58aeac64-1111-2222-3333-444455556666',
+          status: 'SUCCESS',
+          response: '',
+          finished_reason: 'print_timeout',
+        },
+      }),
+    );
+    assert.ok(agyTimeoutFrame);
+    assert.equal(agyTimeoutFrame.isResult, true);
+    assert.equal(agyTimeoutFrame.outcome, 'error');
+    assert.equal(agyTimeoutFrame.errorMessage, 'print_timeout');
 
     const errFrame = parseStreamJsonLine(
       JSON.stringify({
@@ -492,7 +766,7 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
     }
   });
 
-  it('handles AGY conversation_id binding, error results, mid-turn crash, and strict token redaction', async () => {
+  it('handles AGY multi-turn reuse, conversation_id binding, error results, mid-turn crash, and strict token redaction', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-headless-agy-'));
     const { scriptPath, logFile } = await createFakeStreamJsonCli(tmpDir);
     const pool = createHeadlessPoolService({
@@ -517,28 +791,48 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
         FAKE_CLI_TURN_DELAY_MS: '25',
       };
 
-      // 1. Error result clears busy immediately and strictly redacts actor tokens
-      await pool.dispatch({
+      // 1. Cold-start AGY turn succeeds with real AGY wire contract (no -p, event="user", nested result SUCCESS)
+      const res1 = await pool.dispatch({
         taskId: 'task-mgmt',
         agentId: 'eng-2',
         channelId: 'project:node-1:task-mgmt',
         provider: 'agy',
-        prompt: 'TRIGGER_ERROR_RESULT',
+        prompt: '第一轮 AGY 唤醒',
         cwd: tmpDir,
         env: baseEnv,
         onSessionBound: (sid) => boundSessions.push(sid),
         onTurnCompleted: (info) => completions.push(info),
       });
-
+      assert.equal(res1.status, 'created');
       await waitForCondition(() => completions.length === 1);
       assert.deepEqual(boundSessions, ['conv-agy-888']);
-      assert.equal(completions[0]!.outcome, 'error');
-      assert.equal(completions[0]!.errorMessage?.includes('UltraSecretAgyToken_777'), false);
-      assert.equal(completions[0]!.errorMessage?.includes('SecretValue42'), false);
-      assert.ok(completions[0]!.errorMessage?.includes('fmat1.[REDACTED]'));
-      assert.equal(pool.findStatus({ agentId: 'eng-2' })?.busy, false);
+      assert.equal(completions[0]!.outcome, 'completed');
+      const agyPid = pool.findStatus({ agentId: 'eng-2' })?.pid ?? null;
+      assert.ok(agyPid && agyPid > 0);
 
-      // 2. Mid-turn unexpected crash settles once with redacted stderr and removes entry from pool
+      // 2. Warm reuse AGY turn on same PID + error result clears busy immediately and strictly redacts actor tokens
+      const res2 = await pool.dispatch({
+        taskId: 'task-mgmt',
+        agentId: 'eng-2',
+        channelId: 'project:node-1:task-mgmt',
+        provider: 'agy',
+        sessionId: 'conv-agy-888',
+        prompt: 'TRIGGER_ERROR_RESULT',
+        cwd: tmpDir,
+        env: baseEnv,
+        onTurnCompleted: (info) => completions.push(info),
+      });
+      assert.equal(res2.status, 'reused');
+
+      await waitForCondition(() => completions.length === 2);
+      assert.equal(completions[1]!.outcome, 'error');
+      assert.equal(completions[1]!.errorMessage?.includes('UltraSecretAgyToken_777'), false);
+      assert.equal(completions[1]!.errorMessage?.includes('SecretValue42'), false);
+      assert.ok(completions[1]!.errorMessage?.includes('fmat1.[REDACTED]'));
+      assert.equal(pool.findStatus({ agentId: 'eng-2' })?.busy, false);
+      assert.equal(pool.findStatus({ agentId: 'eng-2' })?.pid, agyPid);
+
+      // 3. Mid-turn unexpected crash settles once with redacted stderr and removes entry from pool
       await pool.dispatch({
         taskId: 'task-mgmt',
         agentId: 'eng-2',
@@ -551,12 +845,21 @@ describe('FRIDAY v3.7.1 Contract G & stream-json headless core', () => {
         onTurnCompleted: (info) => completions.push(info),
       });
 
-      await waitForCondition(() => completions.length === 2 && pool.findStatus({ agentId: 'eng-2' }) === null);
-      assert.equal(completions[1]!.outcome, 'error');
-      assert.equal(completions[1]!.errorMessage?.includes('UltraSecretAgyToken_777'), false);
-      assert.equal(completions[1]!.errorMessage?.includes('SuperSecret999'), false);
-      assert.ok(completions[1]!.errorMessage?.includes('fmat1.[REDACTED]'));
+      await waitForCondition(() => completions.length === 3 && pool.findStatus({ agentId: 'eng-2' }) === null);
+      assert.equal(completions[2]!.outcome, 'error');
+      assert.equal(completions[2]!.errorMessage?.includes('UltraSecretAgyToken_777'), false);
+      assert.equal(completions[2]!.errorMessage?.includes('SuperSecret999'), false);
+      assert.ok(completions[2]!.errorMessage?.includes('fmat1.[REDACTED]'));
       assert.equal(pool.listInventory().length, 0);
+
+      const logs = await readFakeCliLogs(logFile);
+      const spawns = logs.filter((entry) => entry.event === 'spawn');
+      const turns = logs.filter((entry) => entry.event === 'turn');
+      assert.equal(spawns.length, 1);
+      assert.equal((spawns[0]!.args as string[]).includes('-p'), false);
+      assert.equal(turns.length, 3);
+      assert.equal(turns[0]!.inputEvent, 'user');
+      assert.equal(turns[0]!.type, null);
     } finally {
       await pool.shutdownAll();
       await fs.rm(tmpDir, { recursive: true, force: true });
