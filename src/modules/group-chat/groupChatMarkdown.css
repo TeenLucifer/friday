@@ -47,7 +47,7 @@
 
 /* v3.7.1: Frameless document-style typography for Agent rich-text messages */
 .group-chat-markdown--document {
-  line-height: 1.68;
+  line-height: 1.65;
 }
 
 .group-chat-markdown--document > :first-child {

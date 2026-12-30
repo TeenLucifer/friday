@@ -1064,14 +1064,23 @@ describe('v3.6.2 Wave 3 Track 3 — GroupChatPendingQueueBar & GroupChatSidebar 
     assert.equal(userBubble.getAttribute('data-frameless'), null);
     assert.equal(screen.queryByTestId('group-message-doc-footer-msg-doc-user-1'), null);
 
-    // 2. Agent message is frameless document-style (no outer bubble fill or border).
+    // 2. Agent message is frameless document-style (no outer bubble fill or border) and matches user 14px body typography.
     const agentCard = screen.getByTestId('group-message-msg-doc-agent-1');
     const agentBodyWrap = screen.getByTestId('group-message-bubble-msg-doc-agent-1');
     assert.equal(agentCard.getAttribute('data-frameless'), 'true');
     assert.equal(agentBodyWrap.getAttribute('data-frameless'), 'true');
     assert.ok(agentBodyWrap.className.includes('bg-transparent'));
+    assert.ok(agentBodyWrap.className.includes('text-[14px]'));
+    assert.equal(agentBodyWrap.className.includes('text-[14.5px]'), false);
     assert.equal(agentBodyWrap.className.includes('surface-peer-bubble'), false);
     assert.equal(agentBodyWrap.className.includes('clip-path'), false);
+    const agentProse = agentBodyWrap.querySelector('.group-chat-markdown--document');
+    assert.ok(agentProse);
+    assert.ok(agentProse.className.includes('text-[14px]'));
+    assert.ok(agentProse.className.includes('prose-p:text-[14px]'));
+    assert.ok(agentProse.className.includes('prose-li:text-[14px]'));
+    assert.ok(agentProse.className.includes('prose-code:text-xs'));
+    assert.equal(agentProse.className.includes('14.5px'), false);
 
     // 3. Rounded GFM table wrapper renders cleanly.
     const tableWrap = within(agentBodyWrap).getByTestId('group-chat-markdown-table-wrap');

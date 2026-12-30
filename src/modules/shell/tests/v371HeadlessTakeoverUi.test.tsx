@@ -134,7 +134,7 @@ describe('v3.7.1 Phase 2 Track 4 — Headless busy takeover overlay & useShellCo
     setCurrentSelfPeerId('');
   });
 
-  test('useShellConnection handles headless_busy frame without auto-reconnect loop and sends forceRestart on takeover', () => {
+  test('v3.7.2: useShellConnection silently auto-reconnects ONCE with forceRestart: true on legacy headless_busy without popping a blocking modal, and guards against infinite loops', () => {
     vi.stubGlobal('WebSocket', MockWebSocket);
 
     const wsRef = { current: null as WebSocket | null };
@@ -191,7 +191,8 @@ describe('v3.7.1 Phase 2 Track 4 — Headless busy takeover overlay & useShellCo
     expect(firstSock.sent[0]?.type).toBe('init');
     expect(firstSock.sent[0]?.forceRestart).toBe(false);
 
-    // Server replies with `headless_busy` and optionally closes socket.
+    // 1. Legacy peer replies with `headless_busy` -> silently auto-reconnects with `forceRestart: true`,
+    //    never setting `headlessBusy` or popping up the blocking modal.
     act(() => {
       firstSock.emitMessage({
         type: 'headless_busy',
@@ -204,19 +205,11 @@ describe('v3.7.1 Phase 2 Track 4 — Headless busy takeover overlay & useShellCo
       firstSock.close();
     });
 
-    expect(result.current.headlessBusy).not.toBeNull();
-    expect(isShellHeadlessBusyLock(result.current.externalLock)).toBe(true);
-    expect(result.current.headlessBusy?.provider).toBe('claude');
-    expect(result.current.headlessBusy?.agentId).toBe('eng-1');
-    expect(result.current.headlessBusy?.activeChannelId).toBe('project:alpha');
-    expect(result.current.connectionError).toBeNull();
-
-    // User clicks "停止后台并接管终端" -> sends `init` with `forceRestart: true`.
-    act(() => {
-      result.current.retryExternalLock({ forceRestart: true });
-    });
     expect(result.current.headlessBusy).toBeNull();
+    expect(isShellHeadlessBusyLock(result.current.externalLock)).toBe(false);
+    expect(result.current.connectionError).toBeNull();
     expect(MockWebSocket.instances).toHaveLength(2);
+
     const secondSock = MockWebSocket.instances[1]!;
     act(() => {
       secondSock.emitOpen();
@@ -224,6 +217,47 @@ describe('v3.7.1 Phase 2 Track 4 — Headless busy takeover overlay & useShellCo
     expect(secondSock.sent[0]?.type).toBe('init');
     expect(secondSock.sent[0]?.forceRestart).toBe(true);
     expect(secondSock.sent[0]?.sessionId).toBe('sess-headless-1');
+
+    // 2. Anti-loop guard: if a stubborn peer STILL returns `headless_busy` after `forceRestart: true`,
+    //    do NOT spawn a 3rd socket or pop the headless_busy modal; surface clean error instead.
+    act(() => {
+      secondSock.emitMessage({
+        type: 'headless_busy',
+        agentId: 'eng-1',
+        provider: 'claude',
+        sessionId: 'sess-headless-1',
+        activeChannelId: 'project:alpha',
+        message: '后台任务尚未释放终端。',
+      });
+    });
+
+    expect(MockWebSocket.instances).toHaveLength(2);
+    expect(result.current.headlessBusy).toBeNull();
+    expect(result.current.externalLock).toBeNull();
+    expect(result.current.connectionError).toBe('后台任务尚未释放终端。');
+    expect(result.current.isConnected).toBe(false);
+
+    // 3. Explicit manual retry resets the single-attempt guard and allows takeover again,
+    //    then receiving `output` clears the guard cleanly.
+    act(() => {
+      result.current.retryExternalLock();
+    });
+    expect(MockWebSocket.instances).toHaveLength(3);
+    const thirdSock = MockWebSocket.instances[2]!;
+    act(() => {
+      thirdSock.emitOpen();
+      thirdSock.emitMessage({ type: 'headless_busy', provider: 'claude', sessionId: 'sess-headless-1' });
+    });
+    expect(MockWebSocket.instances).toHaveLength(4);
+    const fourthSock = MockWebSocket.instances[3]!;
+    act(() => {
+      fourthSock.emitOpen();
+      fourthSock.emitMessage({ type: 'output', data: 'Resumed session\r\n' });
+    });
+    expect(fourthSock.sent[0]?.forceRestart).toBe(true);
+    expect(result.current.hasReceivedOutput).toBe(true);
+    expect(result.current.connectionError).toBeNull();
+    expect(result.current.headlessBusy).toBeNull();
   });
 
   test('Shell & ShellConnectionOverlay render headless_busy takeover prompt in both full and minimal (companion drawer) modes', () => {

@@ -186,6 +186,9 @@ export function useShellConnection({
   const hasReceivedOutputRef = useRef(false);
   const connectingRef = useRef(false);
   const forceRestartOnInitRef = useRef(false);
+  // Single-attempt anti-loop guard for silent `forceRestart: true` takeover when an older peer sends `headless_busy`.
+  const headlessAutoTakeoverAttemptedRef = useRef(false);
+  const autoTakeoverHeadlessRef = useRef<(() => void) | null>(null);
   const suppressAutoConnectRef = useRef(false);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -514,6 +517,7 @@ export function useShellConnection({
           hasReceivedOutputRef.current = true;
           setHasReceivedOutput(true);
         }
+        headlessAutoTakeoverAttemptedRef.current = false;
         setExternalLock(null);
         setConnectionError(null);
         handleProcessCompletion(output);
@@ -529,6 +533,7 @@ export function useShellConnection({
       }
 
       if (message.type === 'replay') {
+        headlessAutoTakeoverAttemptedRef.current = false;
         setExternalLock(null);
         setConnectionError(null);
         if (!hasReceivedOutputRef.current) {
@@ -555,36 +560,29 @@ export function useShellConnection({
       }
 
       if (message.type === 'headless_busy') {
+        // v3.7.2: Older peer nodes may still emit `headless_busy`. Silently auto-reconnect ONCE
+        // with `forceRestart: true` instead of blocking the user with a confirmation modal.
+        if (!headlessAutoTakeoverAttemptedRef.current && autoTakeoverHeadlessRef.current) {
+          headlessAutoTakeoverAttemptedRef.current = true;
+          setExternalLock(null);
+          setConnectionError(null);
+          autoTakeoverHeadlessRef.current();
+          return;
+        }
+
+        // Single-attempt guard tripped: stop reconnecting so a stubborn peer can never loop.
         suppressAutoConnectRef.current = true;
-        setConnectionError(null);
-        const providerName =
-          typeof message.provider === 'string' && message.provider.trim()
-            ? message.provider.trim()
-            : (resolveSessionProvider(selectedSessionRef.current, providerRef?.current) || 'claude');
-        const nextHeadlessLock: ShellHeadlessBusyLockInfo = {
-          lockKind: 'headless_busy',
-          provider: providerName,
-          sessionId:
-            typeof message.sessionId === 'string'
-              ? message.sessionId
-              : (selectedSessionRef.current?.id ?? ''),
-          agentId:
-            typeof message.agentId === 'string' && message.agentId.trim()
-              ? message.agentId.trim()
-              : (agentIdRef?.current?.trim() || null),
-          activeChannelId:
-            typeof message.activeChannelId === 'string' && message.activeChannelId.trim()
-              ? message.activeChannelId.trim()
-              : null,
-          message:
-            typeof message.message === 'string' && message.message.trim()
-              ? message.message.trim()
-              : '该员工当前正在后台执行任务，接管交互终端将先中断当前后台回合，再自动续接原会话。',
-          title: null,
-          summary: null,
-          lastModifiedAt: null,
-        };
-        setExternalLock(nextHeadlessLock);
+        setExternalLock(null);
+        const detail =
+          typeof message.message === 'string' && message.message.trim()
+            ? message.message.trim()
+            : '后台任务尚未释放终端，请稍后重试连接。';
+        setConnectionError(detail);
+        try {
+          socket.close();
+        } catch {
+          // Ignore close errors on already-closing sockets.
+        }
         return;
       }
 
@@ -634,12 +632,10 @@ export function useShellConnection({
       markServerHeartbeatAlive,
       onSessionIdentifiedRef,
       onSyncLayout,
-      providerRef,
       reportLocalViewportSize,
       selectedSessionRef,
       setViewportHeldByOther,
       terminalRef,
-      agentIdRef,
     ],
   );
 
@@ -874,6 +870,7 @@ export function useShellConnection({
             setHasReceivedOutput(false);
             setConnectionError(null);
             setExternalLock(null);
+            headlessAutoTakeoverAttemptedRef.current = false;
             suppressAutoConnectRef.current = false;
             reconnectAttemptRef.current = 0;
             reconnectingForRuntimeConfigRef.current = true;
@@ -951,6 +948,7 @@ export function useShellConnection({
     setConnectionError(null);
     hasReceivedOutputRef.current = false;
     setHasReceivedOutput(false);
+    headlessAutoTakeoverAttemptedRef.current = false;
     forceRestartOnInitRef.current = Boolean(options?.forceRestart);
     suppressAutoConnectRef.current = false;
     reconnectAttemptRef.current = 0;
@@ -959,7 +957,10 @@ export function useShellConnection({
     connectWebSocket(true);
   }, [connectWebSocket, isConnected, isConnecting, isInitialized]);
 
-  const retryExternalLock = useCallback((options?: { forceRestart?: boolean }) => {
+  const reconnectWithOptions = useCallback((options?: {
+    forceRestart?: boolean;
+    resetHeadlessAutoTakeoverGuard?: boolean;
+  }) => {
     if (!isInitialized) return;
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
@@ -982,10 +983,29 @@ export function useShellConnection({
     setClaudeLaunchColorScheme(null);
     suppressAutoConnectRef.current = false;
     reconnectAttemptRef.current = 0;
+    if (options?.resetHeadlessAutoTakeoverGuard !== false) {
+      headlessAutoTakeoverAttemptedRef.current = false;
+    }
     forceRestartOnInitRef.current = Boolean(options?.forceRestart);
     connectingRef.current = true;
     connectWebSocket(true, true);
   }, [clearPendingHiddenState, clearTerminalScreen, closeSocket, connectWebSocket, isInitialized, setViewportHeldByOther, stopHeartbeat]);
+
+  const retryExternalLock = useCallback((options?: { forceRestart?: boolean }) => {
+    reconnectWithOptions({
+      forceRestart: options?.forceRestart,
+      resetHeadlessAutoTakeoverGuard: true,
+    });
+  }, [reconnectWithOptions]);
+
+  useEffect(() => {
+    autoTakeoverHeadlessRef.current = () => {
+      reconnectWithOptions({
+        forceRestart: true,
+        resetHeadlessAutoTakeoverGuard: false,
+      });
+    };
+  }, [reconnectWithOptions]);
 
   const disconnectFromShell = useCallback((options?: { suppressAutoConnect?: boolean }) => {
     if (reconnectTimerRef.current !== null) {
@@ -1018,6 +1038,7 @@ export function useShellConnection({
     setClaudeLaunchColorScheme(null);
     setExternalLock(null);
     connectingRef.current = false;
+    headlessAutoTakeoverAttemptedRef.current = false;
     forceRestartOnInitRef.current = false;
   }, [clearPendingHiddenState, clearTerminalScreen, closeSocket, setViewportHeldByOther, stopHeartbeat]);
 

@@ -4,12 +4,11 @@ import { GlobalAutoEvolutionWatcher } from '@/modules/agents';
 import { PaletteOpsProvider } from '@/modules/command-palette';
 import { GroupChatToastContainer } from '@/modules/group-chat';
 import { ImBridgeProvider } from '@/modules/im-bridge';
-import DesktopStatusBar from '@/modules/project-workspace/DesktopStatusBar';
 import ProjectCommandPalette from '@/modules/project-workspace/ProjectCommandPalette';
 import ProjectEffects from '@/modules/project-workspace/controllers/ProjectEffects';
 import ProjectMainRegion from '@/modules/project-workspace/ProjectMainRegion';
 import ProjectSidebarRegion from '@/modules/project-workspace/ProjectSidebarRegion';
-import { TasksProvider, useTasks } from '@/modules/tasks';
+import { TasksProvider } from '@/modules/tasks';
 import type { ProjectWorkspaceShellProps } from '@/shared/types';
 import { ImageLightboxModal, type LightboxImageItem } from '@/shared/ui';
 
@@ -99,12 +98,6 @@ function GlobalImageLightboxHost() {
   );
 }
 
-/** Connects DesktopStatusBar to workspace dock navigation inside TasksProvider. */
-function ConnectedDesktopStatusBar() {
-  const { workspaceActions } = useTasks();
-  return <DesktopStatusBar onOpenQuotaBoard={workspaceActions?.openQuotaBoard} />;
-}
-
 /** Rendered by ProjectWorkspaceRoute to lay out the workspace sidebar, main region and global overlays. */
 function ProjectWorkspaceShell({
   isMobile,
@@ -129,8 +122,6 @@ function ProjectWorkspaceShell({
                 />
               </div>
             </div>
-
-            {!isMobile && <ConnectedDesktopStatusBar />}
 
             <GroupChatToastContainer />
             <ProjectCommandPalette />

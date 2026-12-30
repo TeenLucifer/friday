@@ -311,7 +311,7 @@ const GROUP_MARKDOWN_PROSE_CLASS =
   'group-chat-markdown prose prose-sm max-w-none break-words text-[14px] leading-[1.55] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[14px] prose-headings:font-semibold prose-p:my-1 prose-p:text-[14px] prose-blockquote:my-1.5 prose-blockquote:border-l-border prose-blockquote:text-[13.5px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:text-xs prose-li:text-[14px] prose-table:text-xs';
 
 const GROUP_DOCUMENT_MARKDOWN_PROSE_CLASS =
-  'group-chat-markdown group-chat-markdown--document prose prose-sm max-w-none break-words text-[14.5px] leading-[1.68] text-foreground dark:prose-invert prose-headings:font-semibold prose-headings:text-foreground prose-p:text-[14.5px] prose-blockquote:text-[14px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[12.5px] prose-code:before:content-none prose-code:after:content-none prose-pre:overflow-x-auto prose-pre:text-[12.5px] prose-li:text-[14.5px] prose-table:text-[13px]';
+  'group-chat-markdown group-chat-markdown--document prose prose-sm max-w-none break-words text-[14px] leading-[1.65] text-foreground dark:prose-invert prose-headings:font-semibold prose-headings:text-foreground prose-p:text-[14px] prose-blockquote:text-[13.5px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:overflow-x-auto prose-pre:text-[12.5px] prose-li:text-[14px] prose-table:text-[13px]';
 
 type CollapsibleContentProps = {
   maxHeightPx: number;
@@ -1634,7 +1634,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           data-testid={`group-message-bubble-${message.msgUid}`}
           data-frameless="true"
           onContextMenu={handleBubbleContextMenu}
-          className="w-full min-w-0 max-w-full bg-transparent p-0.5 text-[14.5px] leading-[1.68] text-foreground"
+          className="w-full min-w-0 max-w-full bg-transparent p-0.5 text-[14px] leading-[1.65] text-foreground"
         >
           {renderStructuredMentionStrip()}
           {isReport ? (

@@ -10,7 +10,6 @@ import { getProviderAdapter, readAgyConversationSummary } from '@/modules/provid
 import { DEC_SYNC_QUERY } from '@/modules/websocket/services/dec2026-sync.service.js';
 import {
   cancelPendingHeadlessDispatches,
-  findPendingHeadlessDispatch,
   getHeadlessRuntimeBridge,
   isHeadlessProvider,
 } from '@/modules/websocket/services/headless-bridge.js';
@@ -802,8 +801,9 @@ export function handleShellConnection(
         }
 
         // Phase 2 mutual-exclusion takeover between headless background runner and interactive PTY.
-        // MUST run BEFORE the AGY `readAgySummary` external-lock probe so an active AGY headless
-        // runner managed by FRIDAY yields `headless_busy` (1-click takeover) instead of `external_lock`.
+        // MUST run BEFORE the AGY `readAgySummary` external-lock probe so opening a terminal for an
+        // active FRIDAY headless runner (idle, busy, or in-flight) auto-releases it and seamlessly
+        // enters the interactive `--resume` PTY without any blocking modal or false `external_lock`.
         const authoritativeAgent = !isPlainShell
           ? verifiedAgent
             ? {
@@ -824,40 +824,19 @@ export function handleShellConnection(
           : null;
 
         let adoptedHeadlessSessionId: string | null = null;
+        let releasedHeadlessRunner = false;
         if (!isPlainShell && !isLoginCommand && isHeadlessProvider(provider)) {
           const takeoverAgentId = verifiedAgent?.id ?? authoritativeAgent?.agentId ?? null;
           const takeoverSessionId = effectiveResumeSessionId || effectiveSessionId || null;
           const headlessBridge = getHeadlessRuntimeBridge();
 
-          if (!forceRestart) {
-            const pendingHeadless = findPendingHeadlessDispatch({
-              provider,
-              sessionId: takeoverSessionId,
-              agentId: takeoverAgentId,
-            });
-            if (pendingHeadless) {
-              ptySessionKey = null;
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(
-                  JSON.stringify({
-                    type: 'headless_busy',
-                    agentId: takeoverAgentId,
-                    provider,
-                    sessionId: pendingHeadless.sessionId ?? takeoverSessionId,
-                    activeChannelId: pendingHeadless.activeChannelId,
-                    runnerKey: pendingHeadless.runnerKey,
-                    message: '该员工正在后台执行任务，可点击「停止后台并接管终端」中断当前回合后切入交互终端。',
-                  }),
-                );
-              }
-              return;
-            }
-          } else {
-            cancelPendingHeadlessDispatches({
-              provider,
-              sessionId: takeoverSessionId,
-              agentId: takeoverAgentId,
-            });
+          const cancelledPendingKeys = cancelPendingHeadlessDispatches({
+            provider,
+            sessionId: takeoverSessionId,
+            agentId: takeoverAgentId,
+          });
+          if (cancelledPendingKeys.length > 0) {
+            releasedHeadlessRunner = true;
           }
 
           if (headlessBridge) {
@@ -872,7 +851,7 @@ export function handleShellConnection(
                 provider,
                 sessionId: takeoverSessionId,
                 agentId: takeoverAgentId,
-                forceInterrupt: forceRestart,
+                forceInterrupt: true,
               });
             } catch (takeoverError) {
               ptySessionKey = null;
@@ -896,6 +875,9 @@ export function handleShellConnection(
                 }),
               );
               return;
+            }
+            if ((takeoverResult.ok && takeoverResult.released) || statusBeforeRelease?.alive) {
+              releasedHeadlessRunner = true;
             }
             const releasedSid = statusBeforeRelease?.sessionId?.trim() || null;
             if (!effectiveResumeSessionId && releasedSid && SAFE_SESSION_ID_PATTERN.test(releasedSid)) {
@@ -975,7 +957,14 @@ export function handleShellConnection(
           }
         }
 
-        if (!isPlainShell && provider === 'agy' && effectiveHasSession && effectiveResumeSessionId && !forceRestart) {
+        if (
+          !isPlainShell
+          && provider === 'agy'
+          && effectiveHasSession
+          && effectiveResumeSessionId
+          && !forceRestart
+          && !releasedHeadlessRunner
+        ) {
           const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
           const externalSummary = readAgySummary(effectiveResumeSessionId);
           if (externalSummary?.status === 'running') {

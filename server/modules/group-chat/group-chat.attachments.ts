@@ -210,19 +210,38 @@ async function resolveAllowedImageRoots(options: {
     ...externalMountedCandidates,
   ];
 
+  const safeAssetRootKeys = new Set(
+    safeAssetRoots.map((root) => normalizeComparePath(root)),
+  );
+  const fridayDataDirKey = normalizeComparePath(fridayDataDir);
+
   const lexicalRoots: string[] = [];
   const seenRoots = new Set<string>();
   const realRoots: string[] = [];
   const seenRealRoots = new Set<string>();
+  const acceptedSafeAssetRoots: string[] = [];
 
   for (const root of candidateRoots) {
     const resolvedRoot = path.resolve(root);
     const lexicalKey = normalizeComparePath(resolvedRoot);
     if (seenRoots.has(lexicalKey)) continue;
 
+    // Trusted asset roots (`~/.friday/assets`, `~/.cloudcli/assets`, custom `assetsDir`) are
+    // rejected when passed directly to `isSensitiveFridayOrSystemPath` because
+    // `isAllowedFridayDataSubpath` checks `allowEqual: false` on asset roots. Validate the root
+    // via a synthetic child probe so the trusted asset directory stays whitelisted while every
+    // actual file still undergoes strict per-file checks in `archiveSingleLocalImage`.
+    const isTrustedAssetRoot =
+      safeAssetRootKeys.has(lexicalKey)
+      && lexicalKey !== fridayDataDirKey
+      && !isFilesystemOrBroadRoot(resolvedRoot, { homeDir });
+    const lexicalCheckPath = isTrustedAssetRoot
+      ? path.join(resolvedRoot, 'image.png')
+      : resolvedRoot;
+
     // Never elevate sensitive system or internal FRIDAY data roots into the image allowlist.
     if (
-      isSensitiveFridayOrSystemPath(resolvedRoot, {
+      isSensitiveFridayOrSystemPath(lexicalCheckPath, {
         homeDir,
         fridayDataDir,
         safeAssetRoots,
@@ -234,22 +253,31 @@ async function resolveAllowedImageRoots(options: {
     }
 
     let resolvedRealRoot = resolvedRoot;
+    let isAssetRootSymlink = false;
     try {
+      if (isTrustedAssetRoot) {
+        const lstat = await fs.lstat(resolvedRoot);
+        isAssetRootSymlink = lstat.isSymbolicLink();
+      }
       resolvedRealRoot = await fs.realpath(resolvedRoot);
     } catch {
       // Directory may not exist yet; keep lexical path.
     }
+    const realKey = normalizeComparePath(resolvedRealRoot);
     if (
-      externalCandidateKeys.has(lexicalKey)
-      && isFilesystemOrBroadRoot(resolvedRealRoot, { homeDir })
+      (externalCandidateKeys.has(lexicalKey) || isTrustedAssetRoot)
+      && (isFilesystemOrBroadRoot(resolvedRealRoot, { homeDir }) || realKey === fridayDataDirKey)
     ) {
       continue;
     }
+    const realCheckPath = isTrustedAssetRoot
+      ? path.join(resolvedRealRoot, 'image.png')
+      : resolvedRealRoot;
     if (
-      isSensitiveFridayOrSystemPath(resolvedRealRoot, {
+      isSensitiveFridayOrSystemPath(realCheckPath, {
         homeDir,
         fridayDataDir,
-        safeAssetRoots,
+        safeAssetRoots: isAssetRootSymlink ? [] : safeAssetRoots,
         allowFridayDocs: true,
         allowAssets: true,
       })
@@ -259,10 +287,12 @@ async function resolveAllowedImageRoots(options: {
 
     seenRoots.add(lexicalKey);
     lexicalRoots.push(resolvedRoot);
-    const realKey = normalizeComparePath(resolvedRealRoot);
     if (!seenRealRoots.has(realKey)) {
       seenRealRoots.add(realKey);
       realRoots.push(resolvedRealRoot);
+    }
+    if (isTrustedAssetRoot) {
+      acceptedSafeAssetRoots.push(resolvedRoot, resolvedRealRoot);
     }
   }
 
@@ -273,7 +303,7 @@ async function resolveAllowedImageRoots(options: {
     // Directory may not exist yet; resolved path is fine.
   }
 
-  const canonicalSafeAssetRoots = Array.from(new Set([...safeAssetRoots, realAssetsDir]));
+  const canonicalSafeAssetRoots = Array.from(new Set(acceptedSafeAssetRoots));
   return {
     lexicalRoots,
     realRoots,

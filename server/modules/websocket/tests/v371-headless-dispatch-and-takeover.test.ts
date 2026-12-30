@@ -639,7 +639,7 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
     assert.equal(mock.dispatchCalls.length, 1, 'Open interactive PTY must not be hijacked by headless');
   });
 
-  it('handles /shell mutual-exclusion takeover: idle silent release, busy -> headless_busy (incl. AGY), forceRestart -> interrupt & --resume PTY, and in-flight generation race cancellation', async () => {
+  it('handles /shell mutual-exclusion auto-takeover: busy/idle/in-flight headless automatically released (zero headless_busy modal) & --resume PTY, while preserving external_lock for non-FRIDAY AGY locks', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'friday-v371-takeover-'));
     tempDirs.push(tmpDir);
     const workspace = path.join(tmpDir, 'agents', 'agent-takeover');
@@ -695,7 +695,8 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
       },
     };
 
-    // Case 1: Busy headless runner without `forceRestart` -> MUST emit `headless_busy` (NOT `external_lock`!) and spawn ZERO PTYs.
+    // Case 1: Busy AGY headless runner WITHOUT `forceRestart` -> MUST auto-interrupt via `releaseForPtyTakeover(forceInterrupt=true)`
+    // and directly spawn interactive `--resume` PTY with ZERO `headless_busy` and ZERO false `external_lock`.
     const ws1 = new FakeWebSocket();
     handleShellConnection(ws1 as unknown as WebSocket, deps);
     ws1.emit(
@@ -711,19 +712,23 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
     );
     await flushMicrotasks();
 
-    assert.equal(ptySpawns.length, 0);
-    const busyFrame = ws1.sentFrames.find((f) => f.type === 'headless_busy');
-    assert.ok(busyFrame, 'Expected headless_busy frame instead of external_lock');
-    assert.equal(busyFrame.agentId, 'agent-takeover');
-    assert.equal(busyFrame.provider, 'agy');
-    assert.equal(busyFrame.sessionId, 'agy-conv-1001');
-    assert.equal(busyFrame.activeChannelId, 'project:takeover-ch');
+    assert.equal(mock.runners.size, 0, 'Busy headless runner must be auto-stopped on default /shell init');
+    assert.equal(mock.releaseCalls.at(-1)?.forceInterrupt, true);
+    assert.equal(ptySpawns.length, 1);
+    assert.ok(
+      ptySpawns[0]!.args.join(' ').includes('agy-conv-1001'),
+      'Auto-taken-over PTY must resume the exact sessionId',
+    );
+    assert.equal(ws1.sentFrames.some((f) => f.type === 'headless_busy'), false);
     assert.equal(ws1.sentFrames.some((f) => f.type === 'external_lock'), false);
+    ws1.close();
+    shutdownManagedPtys();
+    ptySpawns = [];
 
-    // Case 2: User clicks "停止后台并接管终端" (`forceRestart: true`) -> calls releaseForPtyTakeover(forceInterrupt=true) and spawns PTY with --resume.
-    const ws2 = new FakeWebSocket();
-    handleShellConnection(ws2 as unknown as WebSocket, deps);
-    ws2.emit(
+    // Case 2: No FRIDAY headless runner exists, but an external AGY CLI holds `running` -> MUST still emit `external_lock`.
+    const wsExt = new FakeWebSocket();
+    handleShellConnection(wsExt as unknown as WebSocket, deps);
+    wsExt.emit(
       'message',
       JSON.stringify({
         type: 'init',
@@ -732,23 +737,19 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
         sessionId: 'agy-conv-1001',
         hasSession: true,
         projectPath: workspace,
-        forceRestart: true,
       }),
     );
     await flushMicrotasks();
 
-    assert.equal(mock.runners.size, 0, 'Busy headless runner must be stopped on forceRestart takeover');
-    assert.equal(mock.releaseCalls.at(-1)?.forceInterrupt, true);
-    assert.equal(ptySpawns.length, 1);
+    assert.equal(ptySpawns.length, 0);
     assert.ok(
-      ptySpawns[0]!.args.join(' ').includes('agy-conv-1001'),
-      'Taken-over PTY must resume the exact sessionId',
+      wsExt.sentFrames.some((f) => f.type === 'external_lock'),
+      'Non-FRIDAY external AGY lock must still emit external_lock',
     );
-    ws2.close();
-    shutdownManagedPtys();
+    wsExt.close();
     ptySpawns = [];
 
-    // Case 3: Idle headless runner without `forceRestart` -> silently released and seamlessly resumed into PTY.
+    // Case 3: Idle headless runner without `forceRestart` -> auto-released and seamlessly resumed into PTY.
     mock.runners.set('headless:agy:agent-takeover', {
       runnerKey: 'headless:agy:agent-takeover',
       pid: 88102,
@@ -792,14 +793,14 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
     await flushMicrotasks();
 
     assert.equal(mock.runners.size, 0, 'Idle headless runner must be silently released');
-    assert.equal(mock.releaseCalls.at(-1)?.forceInterrupt, false);
+    assert.equal(mock.releaseCalls.at(-1)?.forceInterrupt, true);
     assert.equal(ptySpawns.length, 1);
     assert.equal(ws3.sentFrames.some((f) => f.type === 'headless_busy'), false);
     ws3.close();
     shutdownManagedPtys();
     ptySpawns = [];
 
-    // Case 4: Microsecond race — in-flight `bridge.dispatch()` hasn't resolved yet when `/shell` `forceRestart: true` arrives.
+    // Case 4: Microsecond race — in-flight `bridge.dispatch()` hasn't resolved yet when normal `/shell` `init` (no `forceRestart`) arrives.
     mock.holdNextDispatch();
     let abortedReason: string | undefined;
     const codexAgent = {
@@ -833,13 +834,13 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
     assert.equal(raceDispatch.status, 'created');
     await flushMicrotasks(2);
 
-    // Without forceRestart while dispatch is still in flight -> `headless_busy`!
-    const wsRaceBlocked = new FakeWebSocket();
-    handleShellConnection(wsRaceBlocked as unknown as WebSocket, {
+    // Default `/shell` `init` (no `forceRestart`) while dispatch is still in flight -> cancels pending reservation and takes over PTY directly!
+    const wsRaceAuto = new FakeWebSocket();
+    handleShellConnection(wsRaceAuto as unknown as WebSocket, {
       ...idleDeps,
       getAgentById: (id) => (id === 'agent-race' ? codexAgent : null),
     });
-    wsRaceBlocked.emit(
+    wsRaceAuto.emit(
       'message',
       JSON.stringify({
         type: 'init',
@@ -851,28 +852,7 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
       }),
     );
     await flushMicrotasks();
-    assert.ok(wsRaceBlocked.sentFrames.some((f) => f.type === 'headless_busy'));
-    assert.equal(ptySpawns.length, 0);
-
-    // With forceRestart -> invalidates pending generation and takes over PTY cleanly.
-    const wsRaceForce = new FakeWebSocket();
-    handleShellConnection(wsRaceForce as unknown as WebSocket, {
-      ...idleDeps,
-      getAgentById: (id) => (id === 'agent-race' ? codexAgent : null),
-    });
-    wsRaceForce.emit(
-      'message',
-      JSON.stringify({
-        type: 'init',
-        provider: 'codex',
-        agentId: 'agent-race',
-        sessionId: 'codex-thread-999',
-        hasSession: true,
-        projectPath: workspace,
-        forceRestart: true,
-      }),
-    );
-    await flushMicrotasks();
+    assert.equal(wsRaceAuto.sentFrames.some((f) => f.type === 'headless_busy'), false);
     assert.equal(ptySpawns.length, 1);
 
     // Now the stale in-flight `bridge.dispatch` resolves late -> MUST actively call releaseForPtyTakeover(forceInterrupt=true)!
@@ -893,7 +873,7 @@ describe('v3.7.1 Phase 2: Headless-first dispatch, /shell takeover, unified stat
     );
     assert.equal(mock.releaseCalls.at(-1)?.forceInterrupt, true);
     assert.equal(abortedReason, undefined, 'Cancelled late-resolve takeover must not trigger spurious crash alert');
-    wsRaceForce.close();
+    wsRaceAuto.close();
     shutdownManagedPtys();
     ptySpawns = [];
 
