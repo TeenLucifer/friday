@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 
 import { sessionsDb } from '@/modules/database/index.js';
-import { resolveCodexHomeDir } from '@/shared/cli-paths.js';
+import { listAllCodexHomeDirs, resolveCodexHomeDir } from '@/shared/cli-paths.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 import {
   buildLookupMap,
@@ -28,44 +28,57 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
     return resolveCodexHomeDir();
   }
 
+  private resolveCodexHomeForFile(filePath: string): string {
+    const normalized = path.resolve(filePath);
+    const marker = `${path.sep}sessions${path.sep}`;
+    const idx = normalized.lastIndexOf(marker);
+    if (idx > 0) {
+      return normalized.slice(0, idx);
+    }
+    return this.codexHome;
+  }
+
   /**
-   * Scans ~/.codex/sessions and upserts discovered sessions into DB.
+   * Scans default `~/.codex/sessions` and all FRIDAY-managed isolated Codex account directories
+   * (`<dataDir>/accounts/codex/<id>/sessions`) and upserts discovered sessions into DB.
    */
   async synchronize(since?: Date): Promise<number> {
-    const nameMap = await buildLookupMap(path.join(this.codexHome, 'session_index.jsonl'), 'id', 'thread_name');
-    const files = await findFilesRecursivelyCreatedAfter(
-      path.join(this.codexHome, 'sessions'),
-      '.jsonl',
-      since ?? null
-    );
-
     let processed = 0;
-    for (const filePath of files) {
-      const parsed = await this.processSessionFile(filePath, nameMap);
-      if (!parsed) {
-        continue;
-      }
-
-      const existingSession = sessionsDb.getSessionByProviderSessionId(parsed.sessionId)
-        ?? sessionsDb.getSessionById(parsed.sessionId);
-      if (existingSession) {
-        // If session name is untitled and we now have a name, update it
-        if (existingSession.custom_name === 'Untitled Codex Session' && parsed.sessionName && parsed.sessionName !== 'Untitled Codex Session') {
-          sessionsDb.updateSessionCustomName(existingSession.session_id, parsed.sessionName);
-        }
-      }
-
-      const timestamps = await readFileTimestamps(filePath);
-      sessionsDb.createSession(
-        parsed.sessionId,
-        this.provider,
-        parsed.projectPath,
-        parsed.sessionName,
-        timestamps.createdAt,
-        timestamps.updatedAt,
-        filePath
+    for (const codexDir of listAllCodexHomeDirs()) {
+      const nameMap = await buildLookupMap(path.join(codexDir, 'session_index.jsonl'), 'id', 'thread_name');
+      const files = await findFilesRecursivelyCreatedAfter(
+        path.join(codexDir, 'sessions'),
+        '.jsonl',
+        since ?? null
       );
-      processed += 1;
+
+      for (const filePath of files) {
+        const parsed = await this.processSessionFile(filePath, nameMap);
+        if (!parsed) {
+          continue;
+        }
+
+        const existingSession = sessionsDb.getSessionByProviderSessionId(parsed.sessionId)
+          ?? sessionsDb.getSessionById(parsed.sessionId);
+        if (existingSession) {
+          // If session name is untitled and we now have a name, update it
+          if (existingSession.custom_name === 'Untitled Codex Session' && parsed.sessionName && parsed.sessionName !== 'Untitled Codex Session') {
+            sessionsDb.updateSessionCustomName(existingSession.session_id, parsed.sessionName);
+          }
+        }
+
+        const timestamps = await readFileTimestamps(filePath);
+        sessionsDb.createSession(
+          parsed.sessionId,
+          this.provider,
+          parsed.projectPath,
+          parsed.sessionName,
+          timestamps.createdAt,
+          timestamps.updatedAt,
+          filePath
+        );
+        processed += 1;
+      }
     }
 
     return processed;
@@ -79,7 +92,8 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
       return null;
     }
 
-    const nameMap = await buildLookupMap(path.join(this.codexHome, 'session_index.jsonl'), 'id', 'thread_name');
+    const ownerHome = this.resolveCodexHomeForFile(filePath);
+    const nameMap = await buildLookupMap(path.join(ownerHome, 'session_index.jsonl'), 'id', 'thread_name');
     const parsed = await this.processSessionFile(filePath, nameMap);
     if (!parsed) {
       return null;

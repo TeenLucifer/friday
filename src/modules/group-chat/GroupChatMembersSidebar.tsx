@@ -27,6 +27,7 @@ import {
   ChatConfirmActionModal,
   type ChatConfirmActionSpec,
 } from '@/modules/group-chat/ChatContextActionModals';
+import { AgentNeedsYouBadge } from '@/modules/group-chat/components/AgentNeedsYouBadge';
 import {
   ChatAgentQuickCard,
   type ChatAgentQuickCardTarget,
@@ -69,6 +70,11 @@ import {
 import { useNodes } from '@/modules/nodes';
 import type { TaskContextDirectoryTarget } from '@/modules/tasks';
 import { api } from '@/shared/api';
+import {
+  aggregateNeedsYouItems,
+  getNeedsYouItemsForAgent,
+  useNeedsYouQuotaSnapshot,
+} from '@/shared/needsYouAggregation';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
@@ -1096,7 +1102,45 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     });
   }, []);
 
-  const { nodes: workbenchNodes, selfPeerId } = useNodes();
+  const { nodes: workbenchNodes, selfPeerId, activeNodeId } = useNodes();
+  const activeOnlineNodeId = useMemo(() => {
+    if (!selfPeerId) return '';
+    const candidate = normalizePeerId(activeNodeId, selfPeerId);
+    const matched = workbenchNodes.find((n) => normalizePeerId(n.id, selfPeerId) === candidate);
+    if (!matched) return '';
+    return matched.isLocal || matched.status === 'online' ? candidate : '';
+  }, [activeNodeId, selfPeerId, workbenchNodes]);
+  const needsYouQuotaSnapshot = useNeedsYouQuotaSnapshot(activeOnlineNodeId, {
+    fetchIfMissing: false,
+  });
+  const needsYouAggregation = useMemo(
+    () =>
+      aggregateNeedsYouItems({
+        channels: groupChatContext?.channels,
+        messagesByChannel: groupChatContext?.messagesByChannel,
+        notifications: groupChatContext?.notifications,
+        members: groupChatContext?.members ?? members,
+        memberNodes: groupChatContext?.memberNodes ?? nodes,
+        workbenchNodes,
+        quotaSnapshot: needsYouQuotaSnapshot,
+        selfPeerId,
+        activeNodeId: activeOnlineNodeId || activeNodeId,
+      }),
+    [
+      activeNodeId,
+      activeOnlineNodeId,
+      groupChatContext?.channels,
+      groupChatContext?.memberNodes,
+      groupChatContext?.members,
+      groupChatContext?.messagesByChannel,
+      groupChatContext?.notifications,
+      members,
+      needsYouQuotaSnapshot,
+      nodes,
+      selfPeerId,
+      workbenchNodes,
+    ],
+  );
   const offlineRemoteNodeIds = useMemo(
     () => buildOfflineRemoteNodeIdSet(nodes, workbenchNodes),
     [nodes, workbenchNodes],
@@ -1427,6 +1471,16 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const resolvedForClick = resolveMemberAgentContext(session);
     const hasAgentProfile = Boolean(resolvedForClick.matchedAgent?.id || resolvedForClick.resolvedAgentId);
     const isRowButtonDisabled = !hasAgentProfile && nodeOffline;
+    const memberNeedsYouItems = getNeedsYouItemsForAgent(needsYouAggregation, {
+      nodeId: session.nodeId,
+      agentId: resolvedForClick.matchedAgent?.id || resolvedForClick.resolvedAgentId || session.agentId,
+      sessionId: session.sessionId,
+      taskId: session.taskId,
+      provider: session.provider ?? resolvedForClick.matchedAgent?.provider ?? resolvedForClick.authMeta?.provider,
+      isOffline,
+      isBusy: effectiveStatus === 'busy',
+      selfPeerId,
+    });
 
     return (
       <div
@@ -1526,6 +1580,15 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             </span>
           )}
         </button>
+
+        {memberNeedsYouItems.length > 0 && (
+          <AgentNeedsYouBadge
+            compact
+            items={memberNeedsYouItems}
+            agentName={session.displayName}
+            testId={`member-needs-you-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+          />
+        )}
 
         <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
           <button
@@ -1732,6 +1795,24 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       resolvedForProjectClick.matchedAgent?.id || resolvedForProjectClick.resolvedAgentId,
     );
     const isProjectRowDisabled = !hasProjectMemberProfile && (isArchivedProjectGroup || isNodeOffline);
+    const projectMemberNeedsYouItems = isArchivedProjectGroup
+      ? []
+      : getNeedsYouItemsForAgent(needsYouAggregation, {
+          nodeId: session.nodeId,
+          agentId:
+            resolvedForProjectClick.matchedAgent?.id
+            || resolvedForProjectClick.resolvedAgentId
+            || session.agentId,
+          sessionId: session.sessionId,
+          taskId: session.taskId,
+          provider:
+            session.provider
+            ?? resolvedForProjectClick.matchedAgent?.provider
+            ?? resolvedForProjectClick.authMeta?.provider,
+          isOffline,
+          isBusy: effectiveStatus === 'busy',
+          selfPeerId,
+        });
 
     return (
       <div
@@ -1769,6 +1850,15 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           >
             {rowBody}
           </button>
+        )}
+
+        {projectMemberNeedsYouItems.length > 0 && (
+          <AgentNeedsYouBadge
+            compact
+            items={projectMemberNeedsYouItems}
+            agentName={session.displayName}
+            testId={`member-needs-you-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+          />
         )}
 
         {!isArchivedProjectGroup && (

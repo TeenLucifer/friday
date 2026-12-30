@@ -1812,7 +1812,11 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
 
 async function collectCodexQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
-  const codexHomeDir = resolveCodexHomeDir({ homeDir, env: ctx.env });
+  const activeTarget = ctx.activeTarget?.provider === 'codex' ? ctx.activeTarget : null;
+  const effectiveCodexEnv = activeTarget?.env
+    ? { ...(ctx.env ?? process.env), ...activeTarget.env }
+    : ctx.env;
+  const codexHomeDir = resolveCodexHomeDir({ homeDir, env: effectiveCodexEnv });
   const usageUrl = readConfiguredEnv(ctx.env, 'FRIDAY_CODEX_USAGE_URL', DEFAULT_CODEX_USAGE_URL);
   const endpointHost = resolveUrlEndpointHost(usageUrl, 'chatgpt.com');
   const timeoutMs = ctx.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
@@ -1821,7 +1825,6 @@ async function collectCodexQuotaInternal(ctx: QuotaCollectorContext): Promise<Pr
   const findFiles = ctx.findRecentCodexSessionFiles ?? defaultFindRecentCodexSessionFiles;
   const installed = checkCliInstalled(['codex'], ctx);
   const base = makeBaseSnapshot(ctx, 'codex', 'Codex', 'codex-wham-api', installed);
-  const activeTarget = ctx.activeTarget?.provider === 'codex' ? ctx.activeTarget : null;
 
   if (activeTarget?.mode === 'api') {
     return collectActiveApiTargetQuota(base, ctx, activeTarget);
@@ -2891,7 +2894,11 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
 
 async function collectClaudeQuotaInternal(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
-  const claudeConfigDir = resolveClaudeConfigDir({ homeDir, env: ctx.env });
+  const activeTarget = ctx.activeTarget?.provider === 'claude' ? ctx.activeTarget : null;
+  const effectiveClaudeEnv = activeTarget?.env
+    ? { ...(ctx.env ?? process.env), ...activeTarget.env }
+    : ctx.env;
+  const claudeConfigDir = resolveClaudeConfigDir({ homeDir, env: effectiveClaudeEnv });
   const anthropicOAuthUsageUrl = readConfiguredEnv(
     ctx.env,
     'FRIDAY_ANTHROPIC_OAUTH_USAGE_URL',
@@ -2909,7 +2916,6 @@ async function collectClaudeQuotaInternal(ctx: QuotaCollectorContext): Promise<P
   const now = ctx.now ? ctx.now() : new Date();
   const installed = checkCliInstalled(['claude'], ctx);
   const base = makeBaseSnapshot(ctx, 'claude', 'Claude', 'claude-settings', installed);
-  const activeTarget = ctx.activeTarget?.provider === 'claude' ? ctx.activeTarget : null;
 
   if (activeTarget?.mode === 'api') {
     return collectActiveApiTargetQuota(base, ctx, activeTarget);

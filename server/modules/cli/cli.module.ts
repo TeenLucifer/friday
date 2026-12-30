@@ -7,6 +7,7 @@ import { resolveFridayDatabasePath } from '@/shared/data-dir.js';
 import type { CliApplication, CliPackageMetadata } from '@/shared/types.js';
 import { findApplicationRoot, getModuleDirectory } from '@/shared/utils.js';
 
+import { runAgentCliCommand } from './agent-cli.js';
 import { createCliService } from './cli.service.js';
 
 function extractRepositoryUrl(repository: unknown): string | undefined {
@@ -77,5 +78,6 @@ export function createCliApplication(): CliApplication {
       // eslint-disable-next-line boundaries/no-unknown
       await import('../../index.js');
     },
+    runAgentCli: runAgentCliCommand,
   });
 }

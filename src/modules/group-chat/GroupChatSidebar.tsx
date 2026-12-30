@@ -31,6 +31,21 @@ import {
   type ChatAgentQuickCardTarget,
 } from '@/modules/group-chat/components/ChatAgentQuickCard';
 import {
+  GroupChatInlineStatusBanner,
+  type GroupChatInlineDeliveryStatus,
+} from '@/modules/group-chat/components/GroupChatInlineStatusBanner';
+import { GroupChatPendingQueueBar } from '@/modules/group-chat/components/GroupChatPendingQueueBar';
+import {
+  deletePendingQueueItem,
+  fetchChannelPendingQueue,
+  readChannelDefaultResponder,
+  steerPendingQueueItem,
+  updateChannelDefaultResponder,
+  updatePendingQueueItem,
+  type GroupChannelDefaultResponder,
+  type GroupPendingQueueItem,
+} from '@/modules/group-chat/utils/wave3Compat';
+import {
   GROUP_MAIN_CHANNEL_ID,
   useGroupChat,
 } from '@/modules/group-chat/context/GroupChatContext';
@@ -1642,12 +1657,306 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const [activePeekingActorKey, setActivePeekingActorKey] = useState<string | null>(null);
   const [quickCardTarget, setQuickCardTarget] = useState<ChatAgentQuickCardTarget | null>(null);
+  const [defaultResponderOverrides, setDefaultResponderOverrides] = useState<
+    Record<
+      string,
+      {
+        value: GroupChannelDefaultResponder | null;
+        baseServerValue: GroupChannelDefaultResponder | null;
+        baseChannelRev: number | null;
+        baseChannelUpdatedAt: string;
+        savedChannelRev: number | null;
+        savedChannelUpdatedAt: string;
+      }
+    >
+  >({});
+  const [updatingResponderChannelId, setUpdatingResponderChannelId] = useState<string | null>(null);
+  const [inlineDeliveryNotice, setInlineDeliveryNotice] = useState<{
+    channelId: string;
+    status: GroupChatInlineDeliveryStatus;
+  } | null>(null);
+  const [pendingQueueState, setPendingQueueState] = useState<{
+    channelId: string;
+    items: GroupPendingQueueItem[];
+  }>({ channelId: '', items: [] });
+  const queueReqSeqRef = useRef(0);
+  const queueSupportedRef = useRef<boolean>(true);
+  const queueInFlightMutationsRef = useRef(0);
+  const queueGetAbortRef = useRef<AbortController | null>(null);
   const [channelLightbox, setChannelLightbox] = useState<{
     items: LightboxImageItem[];
     initialIndex: number;
     galleryKey: number;
   } | null>(null);
   const channelLightboxSeqRef = useRef(0);
+
+  const activePendingQueueItems = useMemo(
+    () => (pendingQueueState.channelId === activeChannelId ? pendingQueueState.items : []),
+    [activeChannelId, pendingQueueState.channelId, pendingQueueState.items],
+  );
+
+  const activeInlineDeliveryStatus = useMemo(
+    () => (inlineDeliveryNotice?.channelId === activeChannelId ? inlineDeliveryNotice.status : null),
+    [activeChannelId, inlineDeliveryNotice],
+  );
+
+  const serverChannelDefaultResponder = readChannelDefaultResponder(activeChannel);
+  const activeChannelRev = (() => {
+    const rawRev = (activeChannel as { rev?: unknown }).rev;
+    return typeof rawRev === 'number' && Number.isFinite(rawRev) ? rawRev : null;
+  })();
+  const activeChannelUpdatedAt = typeof activeChannel.updatedAt === 'string' ? activeChannel.updatedAt : '';
+  const activeDefaultResponderOverride = useMemo(() => {
+    if (!activeChannelId) return undefined;
+    const entry = defaultResponderOverrides[activeChannelId];
+    if (!entry) return undefined;
+    // Once the live channel summary catches up to (or advances past) our save or pre-save snapshot,
+    // defer to the authoritative server value so A -> B -> A remote reverts are never masked.
+    if (
+      entry.savedChannelRev !== null
+      && activeChannelRev !== null
+      && activeChannelRev >= entry.savedChannelRev
+    ) {
+      return undefined;
+    }
+    if (
+      entry.baseChannelRev !== null
+      && activeChannelRev !== null
+      && activeChannelRev > entry.baseChannelRev
+    ) {
+      return undefined;
+    }
+    if (
+      entry.savedChannelUpdatedAt
+      && activeChannelUpdatedAt
+      && activeChannelUpdatedAt >= entry.savedChannelUpdatedAt
+    ) {
+      return undefined;
+    }
+    if (
+      entry.baseChannelUpdatedAt
+      && activeChannelUpdatedAt
+      && activeChannelUpdatedAt > entry.baseChannelUpdatedAt
+    ) {
+      return undefined;
+    }
+    if (
+      serverChannelDefaultResponder !== entry.baseServerValue
+      && serverChannelDefaultResponder !== entry.value
+    ) {
+      return undefined;
+    }
+    return entry.value;
+  }, [
+    activeChannelId,
+    activeChannelRev,
+    activeChannelUpdatedAt,
+    defaultResponderOverrides,
+    serverChannelDefaultResponder,
+  ]);
+
+  const hasBusyActorInChannel = Boolean(!isArchivedProjectGroup && !isOwnerOffline && busyStatus);
+
+  const refreshPendingQueueForChannel = useCallback(
+    async (channelId: string, externalSignal?: AbortSignal) => {
+      if (!channelId || externalSignal?.aborted || queueInFlightMutationsRef.current > 0) return;
+      queueGetAbortRef.current?.abort();
+      const controller = new AbortController();
+      queueGetAbortRef.current = controller;
+      const onExternalAbort = () => controller.abort();
+      externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+      const reqSeq = ++queueReqSeqRef.current;
+      try {
+        const res = await fetchChannelPendingQueue(channelId, { signal: controller.signal });
+        if (controller.signal.aborted || externalSignal?.aborted) return;
+        if (queueReqSeqRef.current !== reqSeq || queueInFlightMutationsRef.current > 0) return;
+        if (!res.supported) {
+          queueSupportedRef.current = false;
+          setPendingQueueState((prev) =>
+            prev.channelId === channelId && prev.items.length > 0
+              ? { channelId, items: [] }
+              : prev,
+          );
+          return;
+        }
+        queueSupportedRef.current = true;
+        if (!res.ok) return;
+        setPendingQueueState({ channelId, items: res.items });
+      } finally {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+        if (queueGetAbortRef.current === controller) {
+          queueGetAbortRef.current = null;
+        }
+      }
+    },
+    [],
+  );
+
+  // Hydrate pending busy-queue items on active channel switch or when message/busy state changes.
+  useEffect(() => {
+    if (!effectiveActive || !activeChannelId || isArchivedProjectGroup || isOwnerOffline || isTransparentAgentDm) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    void refreshPendingQueueForChannel(activeChannelId, controller.signal);
+    return () => controller.abort();
+  }, [
+    activeChannelId,
+    effectiveActive,
+    hasBusyActorInChannel,
+    isArchivedProjectGroup,
+    isOwnerOffline,
+    isTransparentAgentDm,
+    messages.length,
+    refreshPendingQueueForChannel,
+  ]);
+
+  // Lightweight 5s visibility-aware poll ONLY while an actor is busy or queued items remain.
+  const shouldPollPendingQueue = Boolean(
+    effectiveActive
+    && activeChannelId
+    && !isArchivedProjectGroup
+    && !isOwnerOffline
+    && !isTransparentAgentDm
+    && (hasBusyActorInChannel || activePendingQueueItems.length > 0),
+  );
+  useEffect(() => {
+    if (!shouldPollPendingQueue || typeof window === 'undefined') return undefined;
+    const pollController = new AbortController();
+    const timer = window.setInterval(() => {
+      if (!queueSupportedRef.current) return;
+      if (queueInFlightMutationsRef.current > 0) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshPendingQueueForChannel(activeChannelId, pollController.signal);
+    }, 5_000);
+    return () => {
+      window.clearInterval(timer);
+      pollController.abort();
+    };
+  }, [activeChannelId, refreshPendingQueueForChannel, shouldPollPendingQueue]);
+
+  const handleChangeDefaultResponder = useCallback(
+    async (nextValue: GroupChannelDefaultResponder | null) => {
+      const targetChannelId = activeChannelId;
+      if (!targetChannelId || updatingResponderChannelId === targetChannelId) return;
+      const baseServerValue = serverChannelDefaultResponder;
+      const baseChannelRev = activeChannelRev;
+      const baseChannelUpdatedAt = activeChannelUpdatedAt;
+      setUpdatingResponderChannelId(targetChannelId);
+      setInlineDeliveryNotice((prev) => (prev?.channelId === targetChannelId ? null : prev));
+      try {
+        const res = await updateChannelDefaultResponder(targetChannelId, nextValue);
+        const rawSavedRev = (res.channel as { rev?: unknown } | undefined)?.rev;
+        const savedChannelRev = typeof rawSavedRev === 'number' && Number.isFinite(rawSavedRev) ? rawSavedRev : null;
+        const savedChannelUpdatedAt = typeof res.channel?.updatedAt === 'string' ? res.channel.updatedAt : '';
+        setDefaultResponderOverrides((prev) => ({
+          ...prev,
+          [targetChannelId]: {
+            value: res.defaultResponder,
+            baseServerValue,
+            baseChannelRev,
+            baseChannelUpdatedAt,
+            savedChannelRev,
+            savedChannelUpdatedAt,
+          },
+        }));
+        void refreshChannels({ silent: true });
+      } catch (err) {
+        setInlineDeliveryNotice({
+          channelId: targetChannelId,
+          status: {
+            tone: 'error',
+            message: err instanceof Error ? err.message : '更新默认响应者失败',
+          },
+        });
+      } finally {
+        setUpdatingResponderChannelId((current) => (current === targetChannelId ? null : current));
+      }
+    },
+    [
+      activeChannelId,
+      activeChannelRev,
+      activeChannelUpdatedAt,
+      refreshChannels,
+      serverChannelDefaultResponder,
+      updatingResponderChannelId,
+    ],
+  );
+
+  const handleEditPendingQueueItem = useCallback(
+    async (queueId: string, content: string) => {
+      const targetChannelId = activeChannelId;
+      if (!targetChannelId) return;
+      queueGetAbortRef.current?.abort();
+      queueGetAbortRef.current = null;
+      queueInFlightMutationsRef.current += 1;
+      const reqSeq = ++queueReqSeqRef.current;
+      try {
+        const updated = await updatePendingQueueItem(targetChannelId, queueId, content);
+        if (queueReqSeqRef.current !== reqSeq) return;
+        setPendingQueueState((prev) => {
+          if (prev.channelId !== targetChannelId) return prev;
+          return {
+            channelId: targetChannelId,
+            items: prev.items.map((item) => (item.queueId === queueId ? updated : item)),
+          };
+        });
+      } finally {
+        queueInFlightMutationsRef.current = Math.max(0, queueInFlightMutationsRef.current - 1);
+      }
+    },
+    [activeChannelId],
+  );
+
+  const handleDeletePendingQueueItem = useCallback(
+    async (queueId: string) => {
+      const targetChannelId = activeChannelId;
+      if (!targetChannelId) return;
+      queueGetAbortRef.current?.abort();
+      queueGetAbortRef.current = null;
+      queueInFlightMutationsRef.current += 1;
+      const reqSeq = ++queueReqSeqRef.current;
+      try {
+        await deletePendingQueueItem(targetChannelId, queueId);
+        if (queueReqSeqRef.current !== reqSeq) return;
+        setPendingQueueState((prev) => {
+          if (prev.channelId !== targetChannelId) return prev;
+          return {
+            channelId: targetChannelId,
+            items: prev.items.filter((item) => item.queueId !== queueId),
+          };
+        });
+      } finally {
+        queueInFlightMutationsRef.current = Math.max(0, queueInFlightMutationsRef.current - 1);
+      }
+    },
+    [activeChannelId],
+  );
+
+  const handleSteerPendingQueueItem = useCallback(
+    async (queueId: string) => {
+      const targetChannelId = activeChannelId;
+      if (!targetChannelId) return;
+      queueGetAbortRef.current?.abort();
+      queueGetAbortRef.current = null;
+      queueInFlightMutationsRef.current += 1;
+      const reqSeq = ++queueReqSeqRef.current;
+      try {
+        const res = await steerPendingQueueItem(targetChannelId, queueId);
+        if (queueReqSeqRef.current !== reqSeq) return;
+        setPendingQueueState((prev) => {
+          if (prev.channelId && prev.channelId !== targetChannelId) return prev;
+          return {
+            channelId: targetChannelId,
+            items: res.items,
+          };
+        });
+      } finally {
+        queueInFlightMutationsRef.current = Math.max(0, queueInFlightMutationsRef.current - 1);
+      }
+    },
+    [activeChannelId],
+  );
   const channelLightboxUserNavigatedRef = useRef(false);
 
   useEffect(() => {
@@ -1978,6 +2287,17 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
           onToggleMembersSidebar={handleToggleMembersSidebar}
           onResumeAutoWakeup={resumeAutoWakeup}
+          suppressInlineStatusBanner
+        />
+
+        <GroupChatInlineStatusBanner
+          activeChannel={activeChannel}
+          activeChannelId={activeChannelId}
+          onResumeAutoWakeup={resumeAutoWakeup}
+          deliveryStatus={activeInlineDeliveryStatus}
+          onDismissDeliveryStatus={() =>
+            setInlineDeliveryNotice((prev) => (prev?.channelId === activeChannelId ? null : prev))
+          }
         />
 
         {isHistoryBrowseMode && (
@@ -2269,16 +2589,34 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           )}
         </div>
 
+        {!isTransparentAgentDm && activePendingQueueItems.length > 0 && (
+          <GroupChatPendingQueueBar
+            key={activeChannelId}
+            items={activePendingQueueItems}
+            readOnly={isComposerReadOnly}
+            onEditItem={handleEditPendingQueueItem}
+            onDeleteItem={handleDeletePendingQueueItem}
+            onSteerItem={handleSteerPendingQueueItem}
+          />
+        )}
+
         <GroupChatComposer
           activeChannel={activeChannel}
           channelDisplay={channelDisplay}
           members={members}
+          nodes={effectiveMemberNodes}
           agentAvatarIndex={agentAvatarIndex}
           busyChannelByMember={busyChannelByMember}
           busyStatus={isArchivedProjectGroup || isOwnerOffline ? null : busyStatus}
           activePeekingActorKey={activePeekingActorKey}
           onPeekActor={handlePeekBusyActor}
+          isProjectGroup={isProjectGroup}
+          isArchivedProjectGroup={isArchivedProjectGroup}
+          isOwnerOffline={isOwnerOffline}
           isTransparentAgentDm={isTransparentAgentDm}
+          defaultResponderOverride={activeDefaultResponderOverride}
+          isUpdatingDefaultResponder={updatingResponderChannelId === activeChannelId}
+          onChangeDefaultResponder={isProjectGroup ? handleChangeDefaultResponder : undefined}
           isReadOnly={isComposerReadOnly}
           readOnlyReason={composerReadOnlyReason}
           errorBannerMessage={composer.uploadError || error}

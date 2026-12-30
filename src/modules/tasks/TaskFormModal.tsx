@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, FolderGit2, FolderPlus, X } from 'lucide-react';
 
@@ -29,7 +29,16 @@ import {
   normalizePeerId,
 } from '@/shared/nodeRouting';
 import { useProviderProbesVersion } from '@/shared/providerProbesStore';
-import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
+import {
+  FridaySelect,
+  ImeInput,
+  ImeTextarea,
+  isImeComposingEvent,
+  PixelCloseIcon,
+  restoreFocusSafely,
+  useOverlayLayer,
+  type FridaySelectOption,
+} from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
   WorkbenchTask,
@@ -131,16 +140,28 @@ export default function TaskFormModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting || folderPickerOpen) return;
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [folderPickerOpen, onClose, submitting]);
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }, []);
+
+  const closeWithFocusReturn = useCallback(() => {
+    const previousFocus = previousFocusRef.current;
+    previousFocusRef.current = null;
+    onClose();
+    restoreFocusSafely(previousFocus);
+  }, [onClose]);
+
+  useOverlayLayer({
+    open: true,
+    kind: 'dialog',
+    closeOnEscape: true,
+    lockBodyScroll: true,
+    canClose: () => !submitting && !folderPickerOpen,
+    onClose: closeWithFocusReturn,
+  });
 
   const isTopLevelProject = !parentId;
   const isCreatingProject = !isEditing && isTopLevelProject;
@@ -368,7 +389,7 @@ export default function TaskFormModal({
         }
       }
 
-      onClose();
+      closeWithFocusReturn();
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -381,11 +402,13 @@ export default function TaskFormModal({
   const modalContent = (
     <div
       data-escape-layer
+      data-overlay-managed="true"
+      data-overlay-kind="dialog"
       data-friday-scrim="true"
       data-testid="task-form-modal-backdrop"
       className="fixed inset-0 z-[9900] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !submitting) closeWithFocusReturn();
       }}
     >
       <form
@@ -407,7 +430,7 @@ export default function TaskFormModal({
               </span>
             )}
           </div>
-          <button type="button" onClick={onClose} aria-label="关闭" className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground">
+          <button type="button" onClick={closeWithFocusReturn} aria-label="关闭" className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground">
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -417,11 +440,16 @@ export default function TaskFormModal({
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5 text-xs">
           <label className="block space-y-1">
             <span className="font-medium text-muted-foreground">标题</span>
-            <input
+            <ImeInput
               autoFocus
               type="text"
               value={title}
-              onChange={(event) => setTitle(event.target.value)}
+              onValueChange={setTitle}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && isImeComposingEvent(event)) {
+                  event.preventDefault();
+                }
+              }}
               placeholder={isCreatingProject ? '项目名称' : '任务名称'}
               className="friday-gba-input w-full px-3 py-2 text-sm"
             />
@@ -600,10 +628,10 @@ export default function TaskFormModal({
           {!isEditing && (
             <label className="block space-y-1">
               <span className="font-medium text-muted-foreground">目标</span>
-              <textarea
+              <ImeTextarea
                 rows={3}
                 value={goal}
-                onChange={(event) => setGoal(event.target.value)}
+                onValueChange={setGoal}
                 placeholder="简述目标…"
                 className="friday-gba-input w-full px-3 py-2 text-xs"
               />
@@ -621,11 +649,16 @@ export default function TaskFormModal({
                 <span>自定义目录名</span>
               </button>
               {slugOpen && (
-                <input
+                <ImeInput
                   type="text"
                   aria-label="目录名"
                   value={slug}
-                  onChange={(event) => setSlug(event.target.value)}
+                  onValueChange={setSlug}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && isImeComposingEvent(event)) {
+                      event.preventDefault();
+                    }
+                  }}
                   placeholder="留空自动生成"
                   className="friday-gba-input mt-1.5 w-full px-3 py-1.5 font-mono text-xs"
                 />
@@ -637,7 +670,7 @@ export default function TaskFormModal({
         <div className="flex items-center justify-end gap-2 border-t border-[var(--surface-hairline)] pt-3">
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeWithFocusReturn}
             className="friday-gba-btn-secondary px-3 py-1.5 text-xs"
           >
             取消

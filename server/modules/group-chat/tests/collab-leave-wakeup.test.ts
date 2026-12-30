@@ -153,7 +153,7 @@ describe('collab-leave-wakeup: silent offboarding wakeup, strict target verifica
     assert.ok(localPrompt.includes('未完交接项'));
     assert.ok(localPrompt.includes('跳过'));
     assert.ok(localPrompt.includes('严禁'));
-    assert.ok(localPrompt.includes('send_group_message'));
+    assert.ok(localPrompt.includes('friday chat send'));
 
     const remotePrompt = buildProjectOffboardingPrompt({
       projectNodeId: 'node-mac',

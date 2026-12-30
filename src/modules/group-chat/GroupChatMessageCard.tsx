@@ -1,8 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { isValidElement, memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -61,6 +62,7 @@ import {
   escapeStructuredMentionTokensForMarkdown,
 } from '@/modules/group-chat/inlineMentionMarkdown';
 import { preprocessMathMarkdown } from '@/modules/group-chat/mathMarkdown';
+import { readMessageDeliveryMode } from '@/modules/group-chat/utils/wave3Compat';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
@@ -168,6 +170,116 @@ function isExternalMarkdownHref(href?: string): boolean {
   return /^(?:https?:\/\/|\/\/|mailto:|tel:)/i.test(trimmed) || !trimmed.startsWith('/');
 }
 
+function extractReactNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map((child) => extractReactNodeText(child)).join('');
+  }
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractReactNodeText(node.props.children);
+  }
+  return '';
+}
+
+function extractCodeBlockMeta(children: ReactNode): { language: string | null; codeText: string } {
+  const firstChild = Array.isArray(children) ? children[0] : children;
+  if (isValidElement<{ className?: string; children?: ReactNode }>(firstChild)) {
+    const className = typeof firstChild.props.className === 'string' ? firstChild.props.className : '';
+    const langMatch = /(?:^|\s)language-([a-zA-Z0-9_+#.-]+)/.exec(className);
+    const rawText = extractReactNodeText(firstChild.props.children).replace(/\n$/, '');
+    return {
+      language: langMatch?.[1] ?? null,
+      codeText: rawText,
+    };
+  }
+  return {
+    language: null,
+    codeText: extractReactNodeText(children).replace(/\n$/, ''),
+  };
+}
+
+function MarkdownCodeBlock({ children, className, ...rest }: ComponentProps<'pre'>) {
+  // Tracks temporary "已复制" confirmation state after clicking the code block copy button.
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const { language, codeText } = useMemo(() => extractCodeBlockMeta(children), [children]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyCode = () => {
+    void copyTextToClipboard(codeText).then((ok) => {
+      if (!ok || !mountedRef.current) return;
+      setCopied(true);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (mountedRef.current) {
+          setCopied(false);
+        }
+      }, 1600);
+    });
+  };
+
+  return (
+    <div
+      data-testid="group-chat-code-block"
+      className="group-chat-code-block not-prose my-2.5 max-w-full overflow-hidden rounded-lg"
+    >
+      <div
+        data-testid="group-chat-code-header"
+        className="group-chat-code-header flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] text-slate-300"
+      >
+        <span
+          data-testid="group-chat-code-lang"
+          className="truncate font-mono text-[10.5px] tracking-wide text-slate-300/90"
+        >
+          {language || 'code'}
+        </span>
+        <button
+          type="button"
+          data-testid="group-chat-code-copy-btn"
+          aria-label={copied ? '已复制代码' : '复制代码'}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={handleCopyCode}
+          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+        >
+          {copied ? (
+            <>
+              <Check className="h-3 w-3 shrink-0 text-emerald-400" aria-hidden="true" />
+              <span>已复制</span>
+            </>
+          ) : (
+            <>
+              <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>复制</span>
+            </>
+          )}
+        </button>
+      </div>
+      <pre
+        {...rest}
+        className={className ? `max-w-full overflow-x-auto ${className}` : 'max-w-full overflow-x-auto'}
+      >
+        {children}
+      </pre>
+    </div>
+  );
+}
+
 const MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['components'] = {
   a: ({ href, children, ...rest }) => {
     const external = isExternalMarkdownHref(href);
@@ -181,8 +293,12 @@ const MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['components'] = 
       </a>
     );
   },
+  pre: (props) => <MarkdownCodeBlock {...props} />,
   table: ({ children, ...rest }) => (
-    <div data-testid="group-chat-markdown-table-wrap" className="my-2 max-w-full overflow-x-auto">
+    <div
+      data-testid="group-chat-markdown-table-wrap"
+      className="group-chat-table-wrap my-3 max-w-full overflow-x-auto rounded-lg border border-[var(--surface-hairline)]"
+    >
       <table {...rest}>{children}</table>
     </div>
   ),
@@ -193,6 +309,9 @@ const OVERFLOW_TOLERANCE_PX = 6;
 
 const GROUP_MARKDOWN_PROSE_CLASS =
   'group-chat-markdown prose prose-sm max-w-none break-words text-[14px] leading-[1.55] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[14px] prose-headings:font-semibold prose-p:my-1 prose-p:text-[14px] prose-blockquote:my-1.5 prose-blockquote:border-l-border prose-blockquote:text-[13.5px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:text-xs prose-li:text-[14px] prose-table:text-xs';
+
+const GROUP_DOCUMENT_MARKDOWN_PROSE_CLASS =
+  'group-chat-markdown group-chat-markdown--document prose prose-sm max-w-none break-words text-[14.5px] leading-[1.68] text-foreground dark:prose-invert prose-headings:font-semibold prose-headings:text-foreground prose-p:text-[14.5px] prose-blockquote:text-[14px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[12.5px] prose-code:before:content-none prose-code:after:content-none prose-pre:overflow-x-auto prose-pre:text-[12.5px] prose-li:text-[14.5px] prose-table:text-[13px]';
 
 type CollapsibleContentProps = {
   maxHeightPx: number;
@@ -734,6 +853,21 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [isDeletingMessage, setIsDeletingMessage] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Tracks transient "已复制" feedback for the restrained bottom copy button on frameless Agent messages.
+  const [docCopied, setDocCopied] = useState(false);
+  const docCopyTimerRef = useRef<number | null>(null);
+  const docMountedRef = useRef(true);
+
+  useEffect(() => {
+    docMountedRef.current = true;
+    return () => {
+      docMountedRef.current = false;
+      if (docCopyTimerRef.current !== null) {
+        window.clearTimeout(docCopyTimerRef.current);
+        docCopyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const assetImages: BubbleImageItem[] = [];
   const fileArtifacts: BubbleFileItem[] = [];
@@ -1173,11 +1307,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   }
 
   // 2. User-authored message: right-aligned soft translucent primary bubble + Boss "YES Pikachu" avatar (3-min grouping hides duplicate avatar).
+  const deliveryMode = readMessageDeliveryMode(message);
+  const isStatusOnly = deliveryMode === 'status';
+
   if (isUser) {
     return (
       <article
         data-testid={`group-message-${message.msgUid}`}
         data-msg-uid={message.msgUid}
+        data-delivery-mode={deliveryMode}
         data-delivery-status={deliveryState?.status}
         data-highlighted={highlighted ? 'true' : undefined}
         data-sender-type={message.senderType}
@@ -1192,6 +1330,18 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       >
         <div className="relative flex w-auto max-w-[min(74%,640px)] min-w-0 flex-col items-end">
           <div className="flex max-w-full items-center justify-end gap-2">
+            {isStatusOnly && !deliveryState && (
+              <span
+                data-testid={`group-message-status-only-badge-${message.msgUid}`}
+                title="仅同步展示，不触发任何成员自动唤醒"
+                className="inline-flex shrink-0 items-center border border-[var(--surface-hairline)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, hsl(var(--muted-foreground)) 10%, transparent)',
+                }}
+              >
+                仅同步
+              </span>
+            )}
             {deliveryState?.status === 'sending' && (
               <span
                 data-testid={`group-message-sending-${message.msgUid}`}
@@ -1287,15 +1437,23 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     );
   }
 
-  // 3. Owner (_friday) & Agent member messages: 36px pixel Pokémon avatar + quiet gray name (group only) + borderless soft bubble.
-  const hasRichBlock = isReport
-    || message.content.includes('```')
-    || message.content.includes('\n|')
-    || message.content.includes('$$')
-    || message.content.includes('\\[');
-  const columnWidthClass = hasRichBlock
-    ? 'w-auto max-w-[min(86%,780px)]'
-    : 'w-auto max-w-[min(76%,680px)]';
+  // 3. Owner (_friday) & Agent member messages: 36px pixel Pokémon avatar + quiet sender header + frameless document-style rich Markdown.
+  const columnWidthClass = 'w-full max-w-[min(92%,820px)]';
+  const handleCopyDocumentMessage = () => {
+    void copyTextToClipboard(fullCopyMarkdown).then((ok) => {
+      if (!ok || !docMountedRef.current) return;
+      setDocCopied(true);
+      if (docCopyTimerRef.current !== null) {
+        window.clearTimeout(docCopyTimerRef.current);
+      }
+      docCopyTimerRef.current = window.setTimeout(() => {
+        docCopyTimerRef.current = null;
+        if (docMountedRef.current) {
+          setDocCopied(false);
+        }
+      }, 1600);
+    });
+  };
   const canOpenQuickCard = Boolean(
     onOpenAgentQuickCard && (dmTaskId || messageAgentId || authoritativeAgentMeta?.id),
   );
@@ -1363,12 +1521,14 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     <article
       data-testid={`group-message-${message.msgUid}`}
       data-msg-uid={message.msgUid}
+      data-delivery-mode={deliveryMode}
       data-highlighted={highlighted ? 'true' : undefined}
       data-sender-type={message.senderType}
       data-message-kind={message.kind}
       data-bubble-align="left"
+      data-frameless="true"
       data-grouped={grouped ? 'true' : 'false'}
-      className={`flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
+      className={`group/msg flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
         highlighted
           ? 'rounded-2xl bg-[#FFF4D8]/80 p-1 ring-2 ring-[var(--gba-gold-fill,#F0AE25)] transition-all dark:bg-[#FFD16A]/15'
           : ''
@@ -1439,85 +1599,168 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 需关注
               </span>
             )}
+
+            {isStatusOnly && (
+              <span
+                data-testid={`group-message-status-only-badge-${message.msgUid}`}
+                title="仅同步展示，不触发任何成员自动唤醒"
+                className="inline-flex shrink-0 items-center border border-[var(--surface-hairline)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, hsl(var(--muted-foreground)) 10%, transparent)',
+                }}
+              >
+                仅同步
+              </span>
+            )}
           </header>
+        )}
+
+        {!showSenderHeader && isStatusOnly && (
+          <div className="mb-1 flex items-center px-0.5">
+            <span
+              data-testid={`group-message-status-only-badge-${message.msgUid}`}
+              title="仅同步展示，不触发任何成员自动唤醒"
+              className="inline-flex shrink-0 items-center border border-[var(--surface-hairline)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+              style={{
+                backgroundColor: 'color-mix(in srgb, hsl(var(--muted-foreground)) 10%, transparent)',
+              }}
+            >
+              仅同步
+            </span>
+          </div>
         )}
 
         <div
           data-testid={`group-message-bubble-${message.msgUid}`}
+          data-frameless="true"
           onContextMenu={handleBubbleContextMenu}
-          className={`w-fit max-w-full min-w-0 border border-[var(--surface-hairline)] bg-[var(--surface-peer-bubble,var(--surface-bubble))] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors [clip-path:var(--gba-cut)] dark:border-transparent ${
-            isReport ? 'min-w-[min(320px,100%)]' : ''
-          }`}
+          className="w-full min-w-0 max-w-full bg-transparent p-0.5 text-[14.5px] leading-[1.68] text-foreground"
         >
-            {renderStructuredMentionStrip()}
-            {isReport ? (
-              <div data-testid="group-report-card" className="space-y-2">
-                {message.background && (
-                  <div className="bg-black/[0.04] px-3 py-2 [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.04]">
-                    <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                      背景
-                    </div>
-                    <CollapsibleContent
-                      key={`bg:${message.msgUid}`}
-                      maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
-                      fadeFromClass="from-[var(--surface-peer-bubble,var(--surface-bubble))] via-[var(--surface-peer-bubble,var(--surface-bubble))]"
-                      contentSignature={message.background}
-                      testId="group-report-background"
-                    >
-                      <p className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-foreground/90">
-                        {formatStructuredMentionPreview(message.background, effectiveMentionContext)}
-                      </p>
-                    </CollapsibleContent>
+          {renderStructuredMentionStrip()}
+          {isReport ? (
+            <div data-testid="group-report-card" className="space-y-3">
+              {message.background && (
+                <div className="border-l-2 border-[var(--surface-hairline)] pl-3">
+                  <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    背景
                   </div>
-                )}
-
-                {message.conclusion && (
-                  <div className="bg-black/[0.04] px-3 py-2 [clip-path:var(--gba-cut-sm)] dark:bg-white/[0.04]">
-                    <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary dark:text-[var(--gba-blue)]">
-                      结论
-                    </div>
-                    <CollapsibleContent
-                      key={`conclusion:${message.msgUid}`}
-                      maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                      fadeFromClass="from-[var(--surface-peer-bubble,var(--surface-bubble))] via-[var(--surface-peer-bubble,var(--surface-bubble))]"
-                      contentSignature={message.conclusion}
-                      testId="group-report-conclusion"
-                    >
-                      <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                        <ReactMarkdown
-                          remarkPlugins={REMARK_PLUGINS}
-                          rehypePlugins={bodyRehypePlugins as never}
-                          components={MARKDOWN_COMPONENTS}
-                        >
-                          {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.conclusion))}
-                        </ReactMarkdown>
-                      </div>
-                    </CollapsibleContent>
-                  </div>
-                )}
-              </div>
-            ) : !isPureImageMessage ? (
-              <CollapsibleContent
-                key={`content:${message.msgUid}`}
-                maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                fadeFromClass="from-[var(--surface-peer-bubble,var(--surface-bubble))] via-[var(--surface-peer-bubble,var(--surface-bubble))]"
-                contentSignature={message.content}
-                testId="group-message-body"
-              >
-                <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                  <ReactMarkdown
-                    remarkPlugins={REMARK_PLUGINS}
-                    rehypePlugins={bodyRehypePlugins as never}
-                    components={MARKDOWN_COMPONENTS}
+                  <CollapsibleContent
+                    key={`bg:${message.msgUid}`}
+                    maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
+                    fadeFromClass="from-[var(--surface-chat)] via-[var(--surface-chat)]"
+                    contentSignature={message.background}
+                    testId="group-report-background"
                   >
-                    {preprocessMathMarkdown(message.content)}
-                  </ReactMarkdown>
+                    <p className="whitespace-pre-wrap break-words text-[14px] leading-relaxed text-foreground/90">
+                      {formatStructuredMentionPreview(message.background, effectiveMentionContext)}
+                    </p>
+                  </CollapsibleContent>
                 </div>
-              </CollapsibleContent>
-            ) : null}
+              )}
 
-            {renderArtifacts(!isReport && !isPureImageMessage)}
+              {message.conclusion && (
+                <div className="border-l-2 border-[color-mix(in_srgb,var(--gba-blue)_45%,transparent)] pl-3">
+                  <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary dark:text-[var(--gba-blue)]">
+                    结论
+                  </div>
+                  <CollapsibleContent
+                    key={`conclusion:${message.msgUid}`}
+                    maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+                    fadeFromClass="from-[var(--surface-chat)] via-[var(--surface-chat)]"
+                    contentSignature={message.conclusion}
+                    testId="group-report-conclusion"
+                  >
+                    <div className={GROUP_DOCUMENT_MARKDOWN_PROSE_CLASS}>
+                      <ReactMarkdown
+                        remarkPlugins={REMARK_PLUGINS}
+                        rehypePlugins={bodyRehypePlugins as never}
+                        components={MARKDOWN_COMPONENTS}
+                      >
+                        {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.conclusion))}
+                      </ReactMarkdown>
+                    </div>
+                  </CollapsibleContent>
+                </div>
+              )}
+            </div>
+          ) : !isPureImageMessage ? (
+            <CollapsibleContent
+              key={`content:${message.msgUid}`}
+              maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+              fadeFromClass="from-[var(--surface-chat)] via-[var(--surface-chat)]"
+              contentSignature={message.content}
+              testId="group-message-body"
+            >
+              <div className={GROUP_DOCUMENT_MARKDOWN_PROSE_CLASS}>
+                <ReactMarkdown
+                  remarkPlugins={REMARK_PLUGINS}
+                  rehypePlugins={bodyRehypePlugins as never}
+                  components={MARKDOWN_COMPONENTS}
+                >
+                  {preprocessMathMarkdown(message.content)}
+                </ReactMarkdown>
+              </div>
+            </CollapsibleContent>
+          ) : null}
+
+          {renderArtifacts(!isReport && !isPureImageMessage)}
         </div>
+
+        {((!isPureImageMessage && fullCopyMarkdown.trim().length > 0)
+          || (!deliveryState && !isEffectiveReadOnly && onQuoteMessage)
+          || timeLabel) && (
+          <footer
+            data-testid={`group-message-doc-footer-${message.msgUid}`}
+            className="mt-1 flex items-center gap-2.5 px-0.5 text-[11px] text-muted-foreground/65 opacity-80 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100"
+          >
+            {!isPureImageMessage && fullCopyMarkdown.trim().length > 0 && (
+              <button
+                type="button"
+                data-testid={`group-message-doc-copy-${message.msgUid}`}
+                aria-label={docCopied ? '已复制消息内容' : '复制消息内容'}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={handleCopyDocumentMessage}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              >
+                {docCopied ? (
+                  <>
+                    <Check className="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>复制</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {!deliveryState && !isEffectiveReadOnly && onQuoteMessage && (
+              <button
+                type="button"
+                data-testid={`group-message-doc-quote-${message.msgUid}`}
+                aria-label="引用消息"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={handleTriggerQuoteReply}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              >
+                <CornerUpLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>引用</span>
+              </button>
+            )}
+
+            {timeLabel && (
+              <time
+                data-testid={`group-message-doc-time-${message.msgUid}`}
+                className="font-mono text-[10px] tabular-nums text-muted-foreground/60"
+                dateTime={message.createdAt}
+              >
+                {timeLabel}
+              </time>
+            )}
+          </footer>
+        )}
       </div>
       {contextMenuPortal}
     </article>

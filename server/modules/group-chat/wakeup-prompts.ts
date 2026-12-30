@@ -122,7 +122,7 @@ function formatMessageSummaryBody(
   let body = raw;
   if (raw.length > maxBodyChars) {
     const clipped = sliceSafeUtf16(raw, maxBodyChars).trimEnd();
-    body = `${clipped}…（原文共 ${raw.length} 字，完整内容请调用 read_group_messages 查看）`;
+    body = `${clipped}…（原文共 ${raw.length} 字，完整内容请执行 \`friday chat read\` 查看）`;
   }
   return msg.artifacts.length > 0 ? `${body} | 附件：${msg.artifacts.join(', ')}` : body;
 }
@@ -230,23 +230,23 @@ function resolveUserSenderLabel(msg: GroupMessageRecord): string {
   return msg.senderName?.trim() || '用户';
 }
 
-const MCP_REPLY_VISIBILITY_NOTICE =
-  '重要：你在终端直接打印的文字在聊天窗口中不可见！凡是需要回复用户/对方，必须调用 `friday-group` MCP 的 `send_group_message` 发回本频道（如 Claude Code 延迟加载了 MCP 工具，请先用 `ToolSearch` 搜索加载 `send_group_message` 再调用）。';
+const CLI_REPLY_VISIBILITY_NOTICE =
+  '重要：你在终端直接打印的文字在聊天窗口中不可见！凡是需要回复用户/对方，必须执行内置 `friday chat send` 发回本频道（多行或含引号/反引号正文优先用 `--stdin` 或 `--content-file` 防跨平台转义；完整命令见 `friday-cli` skill）。';
 
 const USER_MUST_REPLY_NOTICE =
-  '用户亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默';
+  '用户亲自发来的消息（哪怕只是 `hello` 或简短问候）务必执行 `friday chat send` 简短回复，切勿沉默';
 
 const STRUCTURED_MENTION_POLICY_NOTICE =
-  `唤醒规则：正文手打 \`@名字\` 仅作展示、不会触发唤醒！如需点名唤醒成员或通知用户，必须在 \`send_group_message\` 的 \`mentions\` 参数传入结构化 ID（\`agent:<peerId>:<agentId>\` / \`session:<peerId>:<taskId>:<sessionId>\` / \`${USER_GLOBAL_ID}\`；项目群全员用 \`all\`），可从 \`list_group_members\` 的 \`mentionId\` 获取。`;
+  `唤醒规则：正文手打 \`@名字\` 仅作展示、不会触发唤醒！如需点名唤醒成员或通知用户，必须通过 \`friday chat send\` 的 \`--mention <结构化ID>\`（可重复，或 \`--mentions\`）传入结构化 ID（\`agent:<peerId>:<agentId>\` / \`session:<peerId>:<taskId>:<sessionId>\` / \`${USER_GLOBAL_ID}\`；项目群全员用 \`all\`），可从 \`friday chat members\` 的 \`mentionId\` 获取。`;
 
 /** Formats a compact batch wakeup prompt for `_friday` summarizing unread main-group messages. */
 export function buildOwnerWakeupPrompt(
   messages: GroupMessageRecord[],
   options?: { targetSessionId?: string; nowMs?: number },
 ): string {
-  const sessionHint = options?.targetSessionId ? `、sessionId="${options.targetSessionId}"` : '';
+  const sessionFlag = options?.targetSessionId ? ` --session-id "${options.targetSessionId}"` : '';
   const nowMs = options?.nowMs ?? Date.now();
-  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员与 mentionId；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再在 mentions 传入 "${USER_GLOBAL_ID}" 或设置 needsUserAttention=true；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}）：`;
+  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可执行 \`friday chat members\` 查看全群在线成员与 mentionId；回复总工作群请执行 \`friday chat send --channel group --task-id "_friday"${sessionFlag} --stdin\`；如需私下跟进某个任务或具体会话请直接用 \`friday chat send --task-id "_friday"\` 指定 \`--to-agent\` / \`--to-task\` / \`--to-session\` / \`--to-node\` / \`--to-member\` 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再加 \`--mention "${USER_GLOBAL_ID}"\` 或 \`--needs-user-attention\`；${STRUCTURED_MENTION_POLICY_NOTICE}${CLI_REPLY_VISIBILITY_NOTICE}）：`;
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const body = bodies[idx];
@@ -295,20 +295,20 @@ export function buildDmWakeupPrompt(options: {
     hasEarlierHistory = false,
   } = options;
   const nowMs = options.nowMs ?? Date.now();
-  const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
+  const sessionFlag = targetSessionId ? ` --session-id "${targetSessionId}"` : '';
   const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
   const replyPolicy = hasUserMessage
     ? USER_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话';
-  const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请执行 \`friday chat send --channel "${channelId}" --task-id "${targetTaskId}"${sessionFlag} --stdin\` 发送自然聊天正文；${CLI_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const earliestSortKey = messages[0]?.sortKey;
   const safeSkipped = Number.isFinite(skippedEarlierCount) ? Math.max(0, Math.floor(skippedEarlierCount)) : 0;
   let historyHintLine = '';
   if (earliestSortKey) {
     if (safeSkipped > 0) {
-      historyHintLine = `\n上下文提示：本单聊此前另有 ${safeSkipped} 条历史消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestSortKey}"\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：本单聊此前另有 ${safeSkipped} 条历史消息未一并注入，如缺上下文请执行 \`friday chat read --channel "${channelId}" --before "${earliestSortKey}" --limit 15\` 按需往前翻看。`;
     } else if (hasEarlierHistory) {
-      historyHintLine = `\n上下文提示：如需回顾更早历史对话，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestSortKey}"\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：如需回顾更早历史对话，可执行 \`friday chat read --channel "${channelId}" --before "${earliestSortKey}" --limit 15\` 按需往前翻看。`;
     }
   }
   const bodies = formatBatchMessageSummaryBodies(messages);
@@ -388,12 +388,12 @@ export function buildProjectGroupWakeupPrompt(options: {
     hasEarlierHistory = false,
   } = options;
   const nowMs = options.nowMs ?? Date.now();
-  const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
+  const sessionFlag = targetSessionId ? ` --session-id "${targetSessionId}"` : '';
   const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
   const replyPolicy = hasUserMessage
     ? USER_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
-  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请执行 \`friday chat send --channel "${channelId}" --task-id "${targetTaskId}"${sessionFlag} --stdin\` 发送自然聊天正文；${STRUCTURED_MENTION_POLICY_NOTICE}${CLI_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const isProjectPm = memberRole?.trim().toLowerCase() === 'pm';
   const roleIdentityPart = isProjectPm
     ? '本项目身份：PM（遵循 friday-pm skill 推进）'
@@ -436,16 +436,16 @@ export function buildProjectGroupWakeupPrompt(options: {
     }
   }
   const participantsLine = memberHintEntries.length > 0
-    ? `\n本群成员结构化 ID（写入 \`mentions\` 数组才唤醒，全员用 \`all\`）：${memberHintEntries.join('、')}`
+    ? `\n本群成员结构化 ID（经 \`--mention\` 传入才唤醒，全员用 \`all\`）：${memberHintEntries.join('、')}`
     : '';
   const earliestTriggerSortKey = messages[0]?.sortKey;
   const safeSkipped = Number.isFinite(skippedBackgroundCount) ? Math.max(0, Math.floor(skippedBackgroundCount)) : 0;
   let historyHintLine = '';
   if (earliestTriggerSortKey) {
     if (safeSkipped > 0) {
-      historyHintLine = `\n上下文提示：本群此前另有 ${safeSkipped} 条背景消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestTriggerSortKey}"\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：本群此前另有 ${safeSkipped} 条背景消息未一并注入，如缺上下文请执行 \`friday chat read --channel "${channelId}" --before "${earliestTriggerSortKey}" --limit 15\` 按需往前翻看。`;
     } else if (hasEarlierHistory) {
-      historyHintLine = `\n上下文提示：如需回顾更早历史讨论，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestTriggerSortKey}"\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：如需回顾更早历史讨论，可执行 \`friday chat read --channel "${channelId}" --before "${earliestTriggerSortKey}" --limit 15\` 按需往前翻看。`;
     }
   }
   const bodies = formatBatchMessageSummaryBodies(messages);
@@ -475,7 +475,7 @@ export function buildMainGroupUserMentionPrompt(options: {
 }): string {
   const { targetTaskId, targetSessionId, messages } = options;
   const nowMs = options.nowMs ?? Date.now();
-  const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
+  const sessionFlag = targetSessionId ? ` --session-id "${targetSessionId}"` : '';
   const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
   const uniqueSenderLabels: string[] = [];
   for (const msg of messages) {
@@ -492,7 +492,7 @@ export function buildMainGroupUserMentionPrompt(options: {
   const replyPolicy = hasUserMessage
     ? `${USER_MUST_REPLY_NOTICE}；若需私下跟进也可直接发单聊`
     : '若需私下跟进也可直接发单聊；如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
-  const header = `[总工作群 · ${senderSummary} @了你 · 共 ${messages.length} 条] ${senderSummary}在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const header = `[总工作群 · ${senderSummary} @了你 · 共 ${messages.length} 条] ${senderSummary}在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请执行 \`friday chat send --channel group --task-id "${targetTaskId}"${sessionFlag} --stdin\` 发送自然聊天正文；${STRUCTURED_MENTION_POLICY_NOTICE}${CLI_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const origin = msg.senderType === 'user'
@@ -557,7 +557,7 @@ export function buildProjectOnboardingPrompt(input: ProjectOnboardingWakeupInput
     '请按以下 3 步完成入组准备：',
     step1,
     step2,
-    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${cleanProjectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要在 \`mentions\` 传入 \`${USER_GLOBAL_ID}\`，不要设置 \`needsUserAttention\`）。`,
+    `3. 读完后在项目群执行 \`friday chat send --channel "${input.projectChannelId}" --task-id "${input.agentId.trim() || cleanProjectId}" --stdin\` 发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要传 \`--mention "${USER_GLOBAL_ID}"\`，不要加 \`--needs-user-attention\`）。`,
   );
   return lines.join('\n');
 }
@@ -593,7 +593,7 @@ export function buildProjectOffboardingPrompt(input: ProjectOffboardingWakeupInp
     '请按以下要求静默完成离组沉淀：',
     `1. 回顾你参与该项目期间尚未留档的环境约定、架构/产品红线、真实踩坑避坑经验或未完交接项；`,
     `2. 若有新增有价值内容，按文档头规则直接补充写入项目经验文档 \`${memoryPath}\`；若无新增内容，直接跳过并结束本轮即可；`,
-    '3. 严禁在项目群、总工作群、单聊或任何聊天频道调用 `send_group_message` 发送消息（你已离开该项目，无需报备或道别，且不可向已退项目群发消息）。',
+    '3. 严禁在项目群、总工作群、单聊或任何聊天频道执行 `friday chat send` 发送消息（你已离开该项目，无需报备或道别，且不可向已退项目群发消息）。',
   );
   return lines.join('\n');
 }

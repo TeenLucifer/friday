@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { resolveClaudeProjectDirs } from '@/modules/providers/index.js';
+import { listManagedAccountDirs } from '@/shared/cli-paths.js';
 
 export { encodeClaudeProjectDirName, resolveClaudeProjectDirs } from '@/modules/providers/index.js';
 
@@ -121,6 +122,32 @@ export function normalizeClaudeProjectKey(
  * on non-fatal I/O or JSON parse errors (never throws or clobbers corrupt user config).
  */
 export function ensureClaudeProjectTrusted(
+  cwd: string,
+  options: EnsureClaudeProjectTrustedOptions = {},
+): boolean {
+  const ok = ensureSingleClaudeProjectTrusted(cwd, options);
+  const env = options.env ?? process.env;
+  const hasExplicitTarget = Boolean(
+    options.configPath?.trim()
+    || options.claudeConfigDir?.trim()
+    || env.CLAUDE_CONFIG_DIR?.trim(),
+  );
+  if (!hasExplicitTarget) {
+    const managedDirs = listManagedAccountDirs('claude', {
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      ...(options.env ? { env: options.env } : {}),
+    });
+    for (const dir of managedDirs) {
+      ensureSingleClaudeProjectTrusted(cwd, {
+        ...options,
+        claudeConfigDir: dir,
+      });
+    }
+  }
+  return ok;
+}
+
+function ensureSingleClaudeProjectTrusted(
   cwd: string,
   options: EnsureClaudeProjectTrustedOptions = {},
 ): boolean {

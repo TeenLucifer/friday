@@ -4,26 +4,29 @@ import { APP_VERSION } from '@/shared/constants';
 import { cn } from '@/shared/utils';
 import type { SettingsTabId } from '@/modules/settings/hooks/useSettingsController';
 
+export type SettingsDialogTabId = SettingsTabId | 'readiness';
+
 type SettingsSidebarProps = {
-  activeTab: SettingsTabId;
-  onChange: (tab: SettingsTabId) => void;
+  activeTab: SettingsDialogTabId;
+  onChange: (tab: SettingsDialogTabId) => void;
   /** Render version footer inline when SettingsSidebar is mounted standalone (Settings modal renders a unified bottom footer). */
   showFooter?: boolean;
 };
 
 type NavItem = {
-  id: SettingsTabId;
+  id: SettingsDialogTabId;
   labelKey: string;
   defaultLabel: string;
 };
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'appearance', labelKey: 'mainTabs.appearance', defaultLabel: '外观' },
+  { id: 'readiness', labelKey: 'mainTabs.readiness', defaultLabel: '引擎就绪' },
   { id: 'nodes', labelKey: 'mainTabs.nodes', defaultLabel: '远程机器' },
   { id: 'im', labelKey: 'mainTabs.im', defaultLabel: '飞书 IM' },
 ];
 
-/** Horizontal 51px top tab bar switching between the settings dialog's three sections (外观 | 远程机器 | 飞书 IM). */
+/** Horizontal 51px top tab bar switching between the settings dialog's sections (外观 | 引擎就绪 | 远程机器 | 飞书 IM). */
 export default function SettingsSidebar({
   activeTab,
   onChange,

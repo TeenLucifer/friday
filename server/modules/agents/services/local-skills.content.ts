@@ -82,4 +82,70 @@ description: FRIDAY 项目代码评审与黑盒 E2E 验收工作流。在项目�
 3. **基线锚定与有据打回**：验收结论绑定具体代码版本或构建产物，仅重验受影响范围；发现问题直接对接原开发闭环修复，打回须明确「触发路径、复现步骤、预期通过标准」。
 4. **如实签收**：通过项与未覆盖/高风险待验项分开写清；存在高风险未验项时标为「待验」，不签通过。
 `,
+  'friday-cli': `---
+name: friday-cli
+description: 使用内置 \`friday\` CLI 与 FRIDAY 工作台协作：收发群聊与单聊消息、查询成员与频道、读写任务看板与产物、管理员工及项目成员。凡需要通过 FRIDAY 沟通、点名唤醒同事、更新任务状态或挂接产物时使用。
+---
+
+# FRIDAY 内置 CLI 协作指南（\`friday\`）
+
+## 环境与核心铁律
+- **开箱即用**：FRIDAY 启动子进程时已将 \`<dataDir>/bin/friday\`（Windows 为 \`friday.cmd\`）前置到 \`PATH\`，并自动注入 \`FRIDAY_ACTOR_TOKEN\`、\`FRIDAY_SERVER_URL\`、\`FRIDAY_SESSION_ID\`、\`FRIDAY_AGENT_ID\` 与 \`FRIDAY_PEER_ID\`；无需配置任何 MCP。
+- **终端不可见铁律**：你在终端直接打印的文字在聊天窗口中不可见！凡是需要回复用户或同事，必须运行 \`friday chat send\` 发回对应频道。
+- **结构化唤醒铁律**：正文手打 \`@名字\` 仅作展示、不会触发唤醒！必须传 \`--mention <结构化ID>\`（可重复）或 \`--mentions <csv>\`，值取自 \`friday chat members\` 返回的 \`mentionId\`（\`agent:<peerId>:<agentId>\` / \`session:<peerId>:<taskId>:<sessionId>\` / \`user:global\`，项目群全员用 \`all\`）。
+- **防跨平台转义铁律**：正文含多行、引号、反引号或 Markdown 代码块时，**优先使用 \`--stdin\` 或 \`--content-file <path>\`（别名 \`--file\`）**；任务长描述使用 \`--description-stdin\`，避免 Bash / PowerShell 转义损坏。
+- **输出与安全**：成功 \`exit 0\` 输出单行 JSON 到 stdout（可加 \`--pretty\`）；失败非 0 退出并输出脱敏 JSON \`{ ok: false, code, error }\` 到 stderr。严禁打印或回传 \`FRIDAY_ACTOR_TOKEN\`。
+
+## 1. 群聊与单聊（\`friday chat\`）
+- **发送消息**：
+  \`friday chat send [--channel <id> | --to-agent <id> | --to-member <id> | --to-task <id> [--to-node <peerId>] [--to-session <sid>]] (--stdin | --content-file <path> | --content <text>) [--mention <id> ...] [--mentions <csv>] [--delivery-mode action|status] [--artifact <path> ...] [--needs-user-attention] [--client-msg-id <id>] [--session-id <sid>] [--task-id <id>] [--agent-id <id>] [--provider <p>] [--sender-name <n>] [--pretty]\`
+  - \`--delivery-mode status\` 仅同步展示、永不触发任何自动唤醒或 \`@\` 派发；默认 \`action\`。
+- **读取历史消息**：
+  \`friday chat read [--channel <id>] [--after <cursor>] [--before <cursor>] [--limit <n>] [--no-mark-read] [--pretty]\`
+- **查看我可见的频道**：
+  \`friday chat channels [--include-archived] [--include-hidden] [--pretty]\`
+- **查看在线成员与 \`mentionId\`**：
+  \`friday chat members [--channel <id>] [--scope local|all] [--include-offline] [--include-archived] [--pretty]\`
+
+## 2. 任务看板与项目成员（\`friday task\`）
+- **查询列表 / 详情**：
+  - \`friday task list [--status <s>] [--parent <id>] [--assignee <agentId>] [--assignee-node <peerId>] [--query <q>] [--include-archived] [--pretty]\`
+  - \`friday task get <taskId> [--pretty]\`
+- **新建 / 更新任务**（非总控新建子任务必须传 \`--parent <projectId>\`；严禁通过 CLI 删除任务）：
+  - \`friday task create --title <t> [--id <slug>] [--parent <id>] [--status <s>] [--priority low|medium|high] [--description <d>|--description-stdin] [--assignee <agentId>] [--assignee-node <peerId>] [--repo <r> ...] [--pretty]\`
+  - \`friday task update <taskId> [--title <t>] [--status <s>] [--priority <p>] [--description <d>|--description-stdin] [--assignee <agentId>] [--clear-assignee] [--repo <r> ...] [--pretty]\`
+- **挂载产物与绑定项目成员**：
+  - \`friday task attach <taskId> --path <p> [--label <l>] [--pretty]\`
+  - \`friday task bind <taskId> --agent <agentId> [--agent-node <peerId>] [--role <role>] [--pretty]\`
+  - \`friday task unbind <taskId> --agent <agentId> [--agent-node <peerId>] [--pretty]\`
+
+## 3. 员工档案管理（\`friday agent\`）
+- \`friday agent list [--scope local|all] [--status active|archived] [--query <q>] [--include-archived] [--pretty]\`
+- \`friday agent get <agentId> [--pretty]\`
+- \`friday agent create --name <n> [--id <slug>] [--provider <p>] [--model <m>] [--effort <e>] [--avatar <num>] [--pretty]\`（严格总控专属）
+- \`friday agent update <agentId> [--name <n>] [--status active|archived] [--avatar <num>] [--provider <p>] [--session-id <sid>] [--pretty]\`
+
+## 4. 跨平台安全发送示例
+\`\`\`bash
+# macOS / Linux：推荐用单引号 heredoc + --stdin 彻底避免引号与反引号转义
+friday chat send --channel project:<uuid> --mention agent:<peerId>:<agentId> --stdin <<'EOF'
+@同事 已完成自测并推进看板到 in_review，请评审。
+EOF
+
+# 从本地文件发送长报告
+friday chat send --channel project:<uuid> --content-file ./report.md --artifact ./report.md
+
+# 任务长描述同样使用 --description-stdin
+friday task create --parent <projectId> --title "实现 CLI 适配" --assignee <agentId> --description-stdin <<'EOF'
+目标与验收标准...
+EOF
+\`\`\`
+
+\`\`\`powershell
+# Windows PowerShell：使用单引号 Here-String 管道到 --stdin
+@'
+@同事 Windows 端已验证通过，无引号转义问题。
+'@ | friday chat send --channel project:<uuid> --mention agent:<peerId>:<agentId> --stdin
+\`\`\`
+`,
 } as const;

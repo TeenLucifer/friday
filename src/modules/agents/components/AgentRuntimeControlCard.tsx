@@ -64,7 +64,10 @@ import { api } from '@/shared/api';
 import { isLocalNode, isRemoteNode, normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
 import {
   availableProvidersCacheByNode,
+  fetchAndCacheNodeProviderProbes,
   getNodeProviderProbes,
+  hasInstalledProviderWithEmptyModels,
+  isNodeProviderProbesExpired,
   parseSharedProviderProbes,
   setNodeProviderProbes,
   useProviderProbesVersion,
@@ -711,14 +714,24 @@ export function AgentRuntimeControlCard({
 
   const hasParentProvidedProbes = Boolean(availableProviders && availableProviders.length > 0);
   useEffect(() => {
-    if (nodeOffline || hasParentProvidedProbes) return;
+    if (nodeOffline) return;
     const cached = availableProvidersCacheByNode.get(targetNode);
     if (cached && cached.probes.length > 0) {
-      void loadAvailableProviders(false, null, { silent: true });
-    } else {
+      if (hasInstalledProviderWithEmptyModels(cached.probes, activeProvider)) {
+        void fetchAndCacheNodeProviderProbes(targetNode, selfPeerId, {
+          retryEmptyProvider: activeProvider,
+        });
+        return;
+      }
+      if (!hasParentProvidedProbes && isNodeProviderProbesExpired(cached, Date.now(), activeProvider)) {
+        void loadAvailableProviders(false, null, { silent: true });
+      }
+      return;
+    }
+    if (!hasParentProvidedProbes) {
       void loadAvailableProviders(false, null, { silent: false });
     }
-  }, [hasParentProvidedProbes, loadAvailableProviders, nodeOffline, targetNode]);
+  }, [activeProvider, hasParentProvidedProbes, loadAvailableProviders, nodeOffline, selfPeerId, targetNode]);
 
   // Scoped single-provider history fetch (used when user switches Engine directly in the 2×2 grid).
   const loadSessionHistory = useCallback(

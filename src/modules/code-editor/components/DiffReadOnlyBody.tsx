@@ -1,5 +1,6 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useState } from 'react';
 
+import type { CodeLineSelectionQuote } from '@/modules/code-editor/components/CodeReadOnlyBody';
 import type { FileReadOnlyDiffInfo } from '@/modules/code-editor/types';
 import { computeLineDiffResult } from '@/modules/code-editor/utils/fileReader';
 
@@ -9,6 +10,8 @@ export type DiffReadOnlyBodyProps = {
   fallbackContent?: string;
   /** Authoritative Git line stats shown when client-side diff exceeds safe compute budget. */
   gitStats?: { additions: number; deletions: number } | null;
+  clearLineSelectionNonce?: number;
+  onLineSelectionQuote?: (payload: CodeLineSelectionQuote | null) => void;
   onOpenInTerminal?: (target: {
     filePath: string;
     line: number;
@@ -22,8 +25,21 @@ export function DiffReadOnlyBody({
   diffInfo,
   fallbackContent = '',
   gitStats = null,
+  clearLineSelectionNonce = 0,
+  onLineSelectionQuote,
   onOpenInTerminal,
 }: DiffReadOnlyBodyProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [selectedRowRangeState, setSelectedRowRangeState] = useState<{
+    nonce: number;
+    anchor: number;
+    startIdx: number;
+    endIdx: number;
+  } | null>(null);
+  const selectedRowRange =
+    selectedRowRangeState && selectedRowRangeState.nonce === clearLineSelectionNonce
+      ? selectedRowRangeState
+      : null;
   const diffResult = useMemo(() => {
     const oldText = diffInfo.oldContent ?? diffInfo.old_string ?? fallbackContent;
     const newText = diffInfo.newContent ?? diffInfo.new_string ?? fallbackContent;
@@ -31,6 +47,64 @@ export function DiffReadOnlyBody({
   }, [diffInfo, fallbackContent]);
 
   const diffLines = diffResult.lines;
+
+  const handleToggleDiffRowQuote = (
+    rowIndex: number,
+    shiftKey: boolean,
+    anchorElement: HTMLElement | null,
+  ) => {
+    if (!onLineSelectionQuote || rowIndex < 0 || rowIndex >= diffLines.length) return;
+    if (
+      !shiftKey
+      && selectedRowRange
+      && selectedRowRange.startIdx === rowIndex
+      && selectedRowRange.endIdx === rowIndex
+    ) {
+      setSelectedRowRangeState(null);
+      onLineSelectionQuote(null);
+      return;
+    }
+
+    const nextRange =
+      shiftKey && selectedRowRange
+        ? {
+            nonce: clearLineSelectionNonce,
+            anchor: selectedRowRange.anchor,
+            startIdx: Math.min(selectedRowRange.anchor, rowIndex),
+            endIdx: Math.max(selectedRowRange.anchor, rowIndex),
+          }
+        : {
+            nonce: clearLineSelectionNonce,
+            anchor: rowIndex,
+            startIdx: rowIndex,
+            endIdx: rowIndex,
+          };
+    setSelectedRowRangeState(nextRange);
+
+    const chosen = diffLines.slice(nextRange.startIdx, nextRange.endIdx + 1);
+    let minLine = Number.POSITIVE_INFINITY;
+    let maxLine = 0;
+    const formattedLines: string[] = [];
+    for (const row of chosen) {
+      const lineNum = row.newLine ?? row.oldLine ?? 1;
+      if (lineNum < minLine) minLine = lineNum;
+      if (lineNum > maxLine) maxLine = lineNum;
+      const prefix = row.kind === 'add' ? '+' : row.kind === 'remove' ? '-' : ' ';
+      formattedLines.push(`${prefix}${row.text}`);
+    }
+    const startLine = Number.isFinite(minLine) ? minLine : 1;
+    const endLine = maxLine >= startLine ? maxLine : startLine;
+    const resolvedAnchor =
+      containerRef.current?.querySelector<HTMLElement>(`[data-diff-row-index="${nextRange.startIdx}"]`)
+      ?? anchorElement;
+    onLineSelectionQuote({
+      filePath,
+      startLine,
+      endLine,
+      text: formattedLines.join('\n'),
+      anchorElement: resolvedAnchor,
+    });
+  };
 
   const stats = useMemo(() => {
     if (diffResult.truncated && gitStats) {
@@ -47,6 +121,7 @@ export function DiffReadOnlyBody({
 
   return (
     <div
+      ref={containerRef}
       data-testid="file-viewer-diff-body"
       data-diff-truncated={diffResult.truncated ? 'true' : 'false'}
       className="min-h-full w-full overflow-x-auto bg-[var(--surface-chat)] font-mono text-[13px] leading-[1.6] text-foreground"
@@ -92,12 +167,18 @@ export function DiffReadOnlyBody({
         <tbody>
           {diffLines.map((line, index) => {
             const targetLine = line.newLine ?? line.oldLine ?? 1;
-            const rowClass =
-              line.kind === 'add'
-                ? 'bg-emerald-500/10 text-foreground dark:bg-emerald-500/15'
+            const isQuoteSelected = Boolean(
+              selectedRowRange
+                && index >= selectedRowRange.startIdx
+                && index <= selectedRowRange.endIdx,
+            );
+            const rowClass = isQuoteSelected
+              ? 'group/diff-line bg-[color-mix(in_srgb,var(--gba-blue)_14%,transparent)] text-foreground shadow-[inset_3px_0_0_var(--gba-blue)]'
+              : line.kind === 'add'
+                ? 'group/diff-line bg-emerald-500/10 text-foreground dark:bg-emerald-500/15'
                 : line.kind === 'remove'
-                  ? 'bg-rose-500/10 text-foreground dark:bg-rose-500/15'
-                  : '';
+                  ? 'group/diff-line bg-rose-500/10 text-foreground dark:bg-rose-500/15'
+                  : 'group/diff-line';
             const sign = line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' ';
             const signColor =
               line.kind === 'add'
@@ -110,10 +191,38 @@ export function DiffReadOnlyBody({
               <tr
                 key={`${line.kind}-${line.oldLine ?? 'x'}-${line.newLine ?? 'y'}-${index}`}
                 data-diff-kind={line.kind}
+                data-diff-row-index={index}
                 data-source-line={targetLine}
+                data-quote-selected={isQuoteSelected ? 'true' : undefined}
                 className={rowClass}
               >
-                <td className="w-11 select-none border-r border-[var(--surface-hairline)] px-2 text-right tabular-nums text-muted-foreground/60">
+                <td className="relative w-11 select-none border-r border-[var(--surface-hairline)] px-2 text-right tabular-nums text-muted-foreground/60">
+                  {onLineSelectionQuote && (
+                    <button
+                      type="button"
+                      data-testid={`diff-line-select-${index}`}
+                      data-quote-ignore="true"
+                      aria-label={`选择第 ${targetLine} 行变更用于引用（按住 Shift 多选）`}
+                      aria-pressed={isQuoteSelected}
+                      title="选行引用（Shift+点击可扩展多行）"
+                      onMouseDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleToggleDiffRowQuote(
+                          index,
+                          event.shiftKey,
+                          event.currentTarget.closest('tr'),
+                        );
+                      }}
+                      className={`absolute left-0.5 top-0.5 inline-flex h-4 w-4 items-center justify-center font-mono text-[11px] leading-none transition-opacity ${
+                        isQuoteSelected
+                          ? 'bg-[color-mix(in_srgb,var(--gba-blue)_20%,transparent)] font-bold text-primary opacity-100'
+                          : 'text-muted-foreground opacity-0 hover:bg-[var(--surface-hover)] hover:text-primary focus:opacity-100 group-hover/diff-line:opacity-100'
+                      }`}
+                    >
+                      +
+                    </button>
+                  )}
                   {line.oldLine ?? ''}
                 </td>
                 <td className="w-11 select-none border-r border-[var(--surface-hairline)] px-2 text-right tabular-nums text-muted-foreground/60">
@@ -121,13 +230,22 @@ export function DiffReadOnlyBody({
                     <button
                       type="button"
                       data-testid={`diff-line-number-${line.newLine}`}
-                      onClick={() =>
+                      onClick={(event) => {
+                        if (event.shiftKey && onLineSelectionQuote) {
+                          event.preventDefault();
+                          handleToggleDiffRowQuote(
+                            index,
+                            true,
+                            event.currentTarget.closest('tr'),
+                          );
+                          return;
+                        }
                         onOpenInTerminal({
                           filePath,
                           line: line.newLine!,
                           source: 'line-number',
-                        })
-                      }
+                        });
+                      }}
                       className="w-full cursor-pointer text-right hover:text-primary"
                     >
                       {line.newLine}

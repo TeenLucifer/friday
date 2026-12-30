@@ -10,6 +10,49 @@ import type {
 
 export type QuotaBarTone = 'healthy' | 'warning' | 'critical';
 
+/** Controls whether quota bars display remaining headroom (`remaining`) or consumed usage (`used`). */
+export type QuotaPercentDisplayMode = 'remaining' | 'used';
+
+/** Storage key for the user's quota percentage display preference (`remaining` | `used`). */
+export const QUOTA_PERCENT_DISPLAY_MODE_KEY = 'friday:quota:percent-display-mode:v1';
+
+/** Reads the persisted quota percentage display mode, defaulting cleanly to `remaining`. */
+export function readQuotaPercentDisplayMode(): QuotaPercentDisplayMode {
+  if (typeof localStorage === 'undefined') return 'remaining';
+  try {
+    return localStorage.getItem(QUOTA_PERCENT_DISPLAY_MODE_KEY) === 'used' ? 'used' : 'remaining';
+  } catch {
+    return 'remaining';
+  }
+}
+
+/** Persists the quota percentage display mode preference safely. */
+export function writeQuotaPercentDisplayMode(mode: QuotaPercentDisplayMode): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(QUOTA_PERCENT_DISPLAY_MODE_KEY, mode);
+  } catch {
+    // Ignore restricted/private storage errors.
+  }
+}
+
+/** Resolves the clamped 0-100 display percentage for a window according to `remaining` or `used` mode. */
+export function resolveQuotaWindowDisplayPercent(
+  windowItem: Pick<QuotaWindowSnapshot, 'remainingPercent' | 'usedPercent'>,
+  mode: QuotaPercentDisplayMode = 'remaining',
+): number {
+  const remaining = Number.isFinite(windowItem.remainingPercent)
+    ? Math.max(0, Math.min(100, Math.round(windowItem.remainingPercent)))
+    : 0;
+  if (mode === 'remaining') {
+    return remaining;
+  }
+  if (typeof windowItem.usedPercent === 'number' && Number.isFinite(windowItem.usedPercent)) {
+    return Math.max(0, Math.min(100, Math.round(windowItem.usedPercent)));
+  }
+  return Math.max(0, Math.min(100, 100 - remaining));
+}
+
 /** Returns true when a snapshot carries actual quota windows or balance figures. */
 export function hasEffectiveQuotaData(item: ProviderQuotaSnapshot): boolean {
   const hasWindows = Array.isArray(item.groups) && item.groups.some((group) => group.windows.length > 0);

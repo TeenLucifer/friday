@@ -8,6 +8,7 @@ import type {
   ListAgentsQueryOptions,
   UpdateAgentInput,
 } from '@/modules/agents/agents.service.js';
+import { interruptManagedAgent } from '@/modules/websocket/index.js';
 import type { AgentStatus } from '@/shared/types.js';
 import { AppError, asyncHandler, readBody } from '@/shared/utils.js';
 
@@ -167,6 +168,27 @@ export function createAgentsRouter(service: AgentsService): express.Router {
   router.post('/:agentId/reset-session', asyncHandler(async (request, response) => {
     const result = await service.resetAgentSession(String(request.params.agentId));
     response.json(result);
+  }));
+
+  router.post('/:agentId/interrupt', asyncHandler(async (request, response) => {
+    const agentId = String(request.params.agentId).trim();
+    const agent = await service.getAgent(agentId);
+    if (!agent) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+    const result = await interruptManagedAgent({
+      agentId: agent.id,
+      provider: agent.provider,
+      sessionId: agent.sessionId,
+    });
+    response.json({
+      ok: true,
+      agentId: agent.id,
+      interrupted: result.interrupted,
+      runtimeMode: result.runtimeMode,
+      ...(result.runnerKey ? { runnerKey: result.runnerKey } : {}),
+      ...(result.ptyKey ? { ptyKey: result.ptyKey } : {}),
+    });
   }));
 
   router.post('/:agentId/switch-provider', asyncHandler(async (request, response) => {

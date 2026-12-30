@@ -8,7 +8,7 @@ import type { LLMProvider, Project, ProjectSession } from '@/shared/types';
 import { resolveSessionProvider } from '@/shared/utils';
 import { useShellConnection } from '@/modules/shell/hooks/useShellConnection';
 import { useShellTerminal } from '@/modules/shell/hooks/useShellTerminal';
-import type { ShellExternalLockInfo } from '@/modules/shell/utils/socket';
+import type { ShellExternalLockInfo, ShellViewportState } from '@/modules/shell/utils/socket';
 import type { TerminalFileLinkTarget } from '@/modules/shell/utils/terminalLinks';
 
 type UseShellRuntimeOptions = {
@@ -47,10 +47,18 @@ type UseShellRuntimeResult = {
   // until it is restarted.
   isClaudeThemeOutdated: boolean;
   externalLock: ShellExternalLockInfo | null;
+  viewportState: ShellViewportState | null;
+  hasViewportMismatch: boolean;
   connectToShell: (options?: { forceRestart?: boolean }) => void;
   retryExternalLock: (options?: { forceRestart?: boolean }) => void;
   disconnectFromShell: (options?: { suppressAutoConnect?: boolean }) => void;
-  syncTerminalLayout: (options?: { forceSendResize?: boolean; nudgePtyRedraw?: boolean; scrollToBottom?: boolean }) => void;
+  claimViewport: () => void;
+  syncTerminalLayout: (options?: {
+    forceSendResize?: boolean;
+    nudgePtyRedraw?: boolean;
+    scrollToBottom?: boolean;
+    claimViewport?: boolean;
+  }) => void;
   scrollToBottom: () => void;
 };
 
@@ -79,6 +87,8 @@ export function useShellRuntime({
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const isViewportHeldByOtherRef = useRef(false);
+  const reportLocalViewportSizeRef = useRef<((cols: number, rows: number) => void) | null>(null);
 
   const selectedProjectRef = useRef(selectedProject);
   const selectedSessionRef = useRef(selectedSession);
@@ -133,6 +143,14 @@ export function useShellRuntime({
 
   }, []);
 
+  const handleLocalViewportSizeChange = useCallback((cols: number, rows: number) => {
+    reportLocalViewportSizeRef.current?.(cols, rows);
+  }, []);
+
+  const handleViewportHeldByOtherChange = useCallback((heldByOther: boolean) => {
+    isViewportHeldByOtherRef.current = heldByOther;
+  }, []);
+
   const {
     isInitialized,
     isScrolledUp,
@@ -153,6 +171,8 @@ export function useShellRuntime({
     onOpenFile,
     readFallbackSelection,
     closeSocket,
+    isViewportHeldByOtherRef,
+    onLocalViewportSizeChange: handleLocalViewportSizeChange,
   });
 
   const {
@@ -163,9 +183,13 @@ export function useShellRuntime({
     runtimeNotice,
     claudeLaunchColorScheme,
     externalLock,
+    viewportState,
+    hasViewportMismatch,
     connectToShell,
     retryExternalLock,
     disconnectFromShell,
+    claimViewport,
+    reportLocalViewportSize,
   } = useShellConnection({
     wsRef,
     terminalRef,
@@ -189,7 +213,12 @@ export function useShellRuntime({
     clearTerminalScreen,
     onSyncLayout: syncTerminalLayout,
     onOutputRef,
+    onViewportHeldByOtherChange: handleViewportHeldByOtherChange,
   });
+
+  useEffect(() => {
+    reportLocalViewportSizeRef.current = reportLocalViewportSize;
+  }, [reportLocalViewportSize]);
 
   const isClaudeThemeOutdated =
     isConnected &&
@@ -235,9 +264,12 @@ export function useShellRuntime({
     isScrolledUp,
     isClaudeThemeOutdated,
     externalLock,
+    viewportState,
+    hasViewportMismatch,
     connectToShell,
     retryExternalLock,
     disconnectFromShell,
+    claimViewport,
     syncTerminalLayout,
     scrollToBottom,
   };

@@ -9,7 +9,8 @@ import type {
 } from '@shared/quota-contract';
 import QuotaBoardPanel from '@/modules/sidebar/QuotaBoardPanel';
 import { resolveQuotaErrorMessage } from '@/modules/sidebar/hooks/useQuotaChange';
-import { resetQuotaStoreForTests } from '@/modules/sidebar/hooks/useQuotaSnapshot';
+import { fetchProviderQuota, resetQuotaStoreForTests } from '@/modules/sidebar/hooks/useQuotaSnapshot';
+import { QUOTA_PERCENT_DISPLAY_MODE_KEY } from '@/modules/sidebar/utils/quotaFormat';
 import {
   isSafeOfficialAuthUrl,
   OFFICIAL_LOGIN_POLL_INTERVAL_MS,
@@ -97,6 +98,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  localStorage.removeItem(QUOTA_PERCENT_DISPLAY_MODE_KEY);
   setCurrentSelfPeerId('');
   resetQuotaStoreForTests();
 });
@@ -1759,5 +1761,546 @@ test('v3.5.21 isolated device_code flow remains fully supported without hidden e
     click('取消');
   } finally {
     openSpy.mockRestore();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v3.6.0 Wave 1 Contract A: Directory Isolation, Auto-Switch, Percent Mode & Skipped Sessions
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('v3.6.0 Wave 1 hides internal storage badges while preserving managed_dir standby real refresh, managed_dir removal notice, and single node switcher redline', async () => {
+  const codexSnap = snapshot('codex', local, 'A', 7);
+  Object.assign(codexSnap, { isolationMode: 'directory', autoSwitchOnLimit: false });
+  Object.assign(codexSnap.accountPool!.accounts[0], { storageKind: 'system_default' });
+  Object.assign(codexSnap.accountPool!.accounts[1], { storageKind: 'managed_dir' });
+
+  const agySnap = withCaps(snapshot('agy', local, 'A', 7), {
+    isolatedOfficialLogin: false,
+    supportsStandbyOfficialRefresh: false,
+  });
+  Object.assign(agySnap, { isolationMode: 'native_slot', autoSwitchOnLimit: false });
+  Object.assign(agySnap.accountPool!.accounts[0], { storageKind: 'native_slot' });
+  Object.assign(agySnap.accountPool!.accounts[1], { storageKind: 'native_slot' });
+
+  items = [codexSnap, agySnap];
+  let refreshedManaged = false;
+  mutate = (_body, url, method) => {
+    if (method === 'POST' && url.endsWith('/api/quota/accounts/B/refresh')) {
+      refreshedManaged = true;
+      const updated = snapshot('codex', local, 'A', 7);
+      Object.assign(updated, { isolationMode: 'directory', autoSwitchOnLimit: false });
+      Object.assign(updated.accountPool!.accounts[0], { storageKind: 'system_default' });
+      Object.assign(updated.accountPool!.accounts[1], {
+        storageKind: 'managed_dir',
+        cachedQuota: {
+          status: 'ok',
+          capturedAt: now,
+          lowestRemainingPercent: 84,
+          balances: [],
+          groups: [{ name: '周', windows: [{ label: '本周', id: 'week', remainingPercent: 84, usedPercent: 16, resetAt: null }] }],
+        },
+      });
+      return json({
+        ok: true,
+        nodeId: local,
+        provider: 'codex',
+        accountId: 'B',
+        revision: 7,
+        account: updated.accountPool!.accounts[1],
+        snapshot: updated,
+      });
+    }
+    return json({}, 400);
+  };
+
+  await ready();
+  expect(screen.queryByTestId('quota-board-node-switcher')).toBeNull();
+  expect(screen.queryByTestId(`quota-isolation-badge-codex-${local}`)).toBeNull();
+  expect(screen.queryByTestId(`quota-isolation-badge-agy-${local}`)).toBeNull();
+
+  const codexCard = screen.getByTestId(`quota-provider-section-codex-${local}`);
+  expect(within(codexCard).queryByTestId('quota-storage-kind-A')).toBeNull();
+  expect(within(codexCard).queryByTestId('quota-storage-kind-B')).toBeNull();
+  expect(within(codexCard).getByTestId('quota-standby-time-B').textContent).toContain('实时');
+
+  const codexStandbyBtn = within(codexCard).getByTestId('quota-standby-refresh-B') as HTMLButtonElement;
+  expect(codexStandbyBtn.disabled).toBe(false);
+  fireEvent.click(codexStandbyBtn);
+  await waitFor(() => expect(refreshedManaged).toBe(true));
+  expect(within(codexCard).getByTestId('quota-standby-B-window-pct-week').textContent).toBe('84%');
+
+  // AGY native_slot standby official refresh remains disabled when supportsStandbyOfficialRefresh is false.
+  const agyCard = screen.getByTestId(`quota-provider-section-agy-${local}`);
+  expect((within(agyCard).getByTestId('quota-standby-refresh-B') as HTMLButtonElement).disabled).toBe(true);
+
+  // Removing a managed_dir account explains isolated directory cleanup.
+  fireEvent.click(within(codexCard).getByRole('button', { name: 'B 更多操作' }));
+  menu('移除账号');
+  expect(screen.getByText('移除后将清理该账号的独立配置目录与凭据，历史会话会保留。')).toBeTruthy();
+  click('取消');
+});
+
+test('v3.6.0 Wave 1 autoSwitchOnLimit toggle calls PATCH /api/quota/settings locally and via remote proxy with X-Friday-Target-Node', async () => {
+  const localSnap = snapshot('codex', local, 'A', 7);
+  Object.assign(localSnap.accountPool!, { isolationMode: 'directory', autoSwitchOnLimit: false });
+  items = [localSnap];
+
+  mutate = (body, url, method) => {
+    if (method === 'PATCH' && url.endsWith('/api/quota/settings')) {
+      return json({
+        ok: true,
+        nodeId: selected,
+        provider: body.provider,
+        autoSwitchOnLimit: body.autoSwitchOnLimit,
+        revision: selected === local ? 8 : 4,
+      });
+    }
+    return json({}, 400);
+  };
+
+  const switchMachine = await ready();
+  const localToggle = screen.getByTestId(`quota-auto-switch-codex-${local}`);
+  expect(localToggle.getAttribute('aria-checked')).toBe('false');
+
+  fireEvent.click(localToggle);
+  await waitFor(() => expect(localToggle.getAttribute('aria-checked')).toBe('true'));
+  const localPatch = writes().find((c) => c.init.method === 'PATCH');
+  expect(localPatch?.url).toBe('/api/quota/settings');
+  expect((localPatch?.init.headers as Record<string, string> | undefined)?.['X-Friday-Target-Node']).toBe(local);
+  expect(JSON.parse(String(localPatch?.init.body))).toEqual({ provider: 'codex', autoSwitchOnLimit: true });
+
+  // Switch to remote machine and verify proxy route + error rollback.
+  const remoteSnap = snapshot('claude', remote, 'A', 3);
+  Object.assign(remoteSnap, { isolationMode: 'directory', autoSwitchOnLimit: true });
+  items = [remoteSnap];
+  calls.length = 0;
+  switchMachine(remote);
+  const remoteToggle = await screen.findByTestId(`quota-auto-switch-claude-${remote}`);
+  expect(remoteToggle.getAttribute('aria-checked')).toBe('true');
+
+  fireEvent.click(remoteToggle);
+  await waitFor(() => expect(remoteToggle.getAttribute('aria-checked')).toBe('false'));
+  const remotePatch = writes().find((c) => c.init.method === 'PATCH');
+  expect(remotePatch?.url).toBe(`/api/nodes/${remote}/proxy/api/quota/settings`);
+  expect((remotePatch?.init.headers as Record<string, string> | undefined)?.['X-Friday-Target-Node']).toBe(remote);
+  expect(JSON.parse(String(remotePatch?.init.body))).toEqual({ provider: 'claude', autoSwitchOnLimit: false });
+
+  // Failed PATCH preserves prior state and displays sanitized error notice.
+  mutate = () => json({ ok: false, error: { code: 'NODE_UNREACHABLE', message: 'offline' } }, 502);
+  fireEvent.click(remoteToggle);
+  await screen.findByText('目标机器已离线');
+  expect(remoteToggle.getAttribute('aria-checked')).toBe('false');
+});
+
+test('v3.6.0 Wave 1 switches between 剩余 % and 已用 % across active and standby metrics while preserving remaining-based severity tone and persisting preference', async () => {
+  const snap = snapshot('codex', local, 'A', 7);
+  snap.status = 'ok';
+  snap.groups = [
+    {
+      name: 'Codex Pro',
+      windows: [{ id: 'codex-5h', label: '5h 额度', remainingPercent: 8, usedPercent: 92, resetAt: null }],
+    },
+  ];
+  items = [snap];
+
+  await ready();
+  expect(screen.getByTestId('quota-window-pct-codex-5h').textContent).toBe('8%');
+  expect(screen.getByTestId('quota-window-bar-codex-5h').getAttribute('data-tone')).toBe('critical');
+  expect(screen.getByTestId('quota-standby-B-window-pct-week').textContent).toBe('29%');
+
+  fireEvent.click(screen.getByTestId('quota-percent-mode-used'));
+  expect(screen.getByTestId('quota-percent-mode-used').getAttribute('aria-pressed')).toBe('true');
+  expect(screen.getByTestId('quota-window-pct-codex-5h').textContent).toBe('92%');
+  expect((screen.getByTestId('quota-window-bar-codex-5h') as HTMLElement).style.width).toBe('92%');
+  // Tone remains critical because remaining headroom is still 8%.
+  expect(screen.getByTestId('quota-window-bar-codex-5h').getAttribute('data-tone')).toBe('critical');
+  expect(screen.getByTestId('quota-standby-B-window-pct-week').textContent).toBe('71%');
+  expect(localStorage.getItem(QUOTA_PERCENT_DISPLAY_MODE_KEY)).toBe('used');
+
+  // Remount preserves `used` preference cleanly.
+  cleanup();
+  await ready();
+  expect(screen.getByTestId('quota-window-pct-codex-5h').textContent).toBe('92%');
+  expect(screen.queryByTestId('quota-board-node-switcher')).toBeNull();
+});
+
+test('v3.6.0 Wave 1 renders skippedSessions (busy + shared_session), transitions busy session to idle one-click reopen on poll, and never offers reopen for shared_session', async () => {
+  const beforeSwitch = snapshot('codex', local, 'A', 7);
+  Object.assign(beforeSwitch, { isolationMode: 'directory' });
+  Object.assign(beforeSwitch.accountPool!.sessions, {
+    liveTotal: 2,
+    busyCount: 1,
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: false, busy: true, hasDraft: false, canReopenNow: false, blockedReason: null,
+      },
+      {
+        ptyKey: 'p-shared', agentId: 'a2', agentName: '工程 2 号', taskId: null, sessionId: 's2', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: false, busy: false, hasDraft: false, canReopenNow: false, blockedReason: 'shared_session',
+      },
+    ],
+  });
+
+  const afterSwitchBusy = snapshot('codex', local, 'B', 8);
+  Object.assign(afterSwitchBusy, { isolationMode: 'directory' });
+  Object.assign(afterSwitchBusy.accountPool!.sessions, {
+    liveTotal: 2,
+    staleCount: 2,
+    busyCount: 1,
+    idleReopenableCount: 0,
+    nonResumableCount: 1,
+    pendingSwitchBanner: true,
+    skippedSessions: [
+      { ptyKey: 'p-busy', sessionId: 's1', agentId: 'a1', reason: 'busy', canReopenWhenIdle: true },
+      { ptyKey: 'p-shared', sessionId: 's2', agentId: 'a2', reason: 'shared_session', canReopenWhenIdle: false },
+    ],
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: true, hasDraft: false, canReopenNow: false, blockedReason: 'busy',
+      },
+      {
+        ptyKey: 'p-shared', agentId: 'a2', agentName: '工程 2 号', taskId: null, sessionId: 's2', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: false, hasDraft: false, canReopenNow: false, blockedReason: 'shared_session',
+      },
+    ],
+  });
+
+  const afterIdle = snapshot('codex', local, 'B', 8);
+  Object.assign(afterIdle, { isolationMode: 'directory' });
+  Object.assign(afterIdle.accountPool!.sessions, {
+    liveTotal: 2,
+    staleCount: 2,
+    busyCount: 0,
+    idleReopenableCount: 1,
+    nonResumableCount: 1,
+    pendingSwitchBanner: true,
+    skippedSessions: [
+      { ptyKey: 'p-shared', sessionId: 's2', agentId: 'a2', reason: 'shared_session', canReopenWhenIdle: false },
+    ],
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: false, hasDraft: false, canReopenNow: true, blockedReason: null,
+      },
+      {
+        ptyKey: 'p-shared', agentId: 'a2', agentName: '工程 2 号', taskId: null, sessionId: 's2', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: false, hasDraft: false, canReopenNow: false, blockedReason: 'shared_session',
+      },
+    ],
+  });
+
+  const afterReopen = snapshot('codex', local, 'B', 8);
+  Object.assign(afterReopen, { isolationMode: 'directory' });
+  Object.assign(afterReopen.accountPool!.sessions, {
+    liveTotal: 2,
+    staleCount: 1,
+    busyCount: 0,
+    idleReopenableCount: 0,
+    nonResumableCount: 1,
+    pendingSwitchBanner: true,
+    skippedSessions: [
+      { ptyKey: 'p-shared', sessionId: 's2', agentId: 'a2', reason: 'shared_session', canReopenWhenIdle: false },
+    ],
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'B', launchedIdentityKey: 'B', launchedRevision: 8,
+        needsReopen: false, busy: false, hasDraft: false, canReopenNow: false, blockedReason: null,
+      },
+      {
+        ptyKey: 'p-shared', agentId: 'a2', agentName: '工程 2 号', taskId: null, sessionId: 's2', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: false, hasDraft: false, canReopenNow: false, blockedReason: 'shared_session',
+      },
+    ],
+  });
+
+  items = [beforeSwitch];
+  let reopenBodies: Array<Record<string, unknown>> = [];
+  mutate = (body, url, method) => {
+    if (method === 'POST' && url.endsWith('/api/quota/accounts/B/activate')) {
+      items = [afterSwitchBusy];
+      return json({
+        ok: true,
+        nodeId: local,
+        provider: 'codex',
+        revision: 8,
+        alreadyActive: false,
+        previousAccountId: 'A',
+        previousAccountLabel: 'A',
+        activeAccountId: 'B',
+        account: afterSwitchBusy.accountPool!.accounts[1],
+        snapshot: afterSwitchBusy,
+        sessions: afterSwitchBusy.accountPool!.sessions,
+        skippedSessions: [
+          { ptyKey: 'p-busy', sessionId: 's1', agentId: 'a1', reason: 'busy', canReopenWhenIdle: true },
+          { ptyKey: 'p-shared', sessionId: 's2', agentId: 'a2', reason: 'shared_session', canReopenWhenIdle: false },
+        ],
+      });
+    }
+    if (method === 'POST' && url.endsWith('/api/quota/sessions/reopen')) {
+      reopenBodies.push(body);
+      items = [afterReopen];
+      return json({
+        ok: true,
+        nodeId: local,
+        provider: 'codex',
+        activeAccountId: 'B',
+        revision: 8,
+        summary: { reopened: 1, skippedBusy: 0, skippedDraft: 0, skippedOther: 1, incompatible: 0, failed: 0 },
+        results: [
+          { ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', sessionId: 's1', outcome: 'reopened', bindingPreserved: true, canRollback: false, message: 'ok' },
+        ],
+        sessions: afterReopen.accountPool!.sessions,
+        skippedSessions: [
+          { ptyKey: 'p-shared', sessionId: 's2', agentId: 'a2', reason: 'shared_session', canReopenWhenIdle: false },
+        ],
+        canRollback: false,
+        rollbackAccountId: null,
+        rollbackAccountLabel: null,
+      });
+    }
+    return json({}, 400);
+  };
+
+  await ready();
+  fireEvent.click(within(screen.getByTestId('quota-standby-item-B')).getByRole('button', { name: '切换' }));
+  const modal = screen.getByRole('dialog', { name: '切换账号' });
+  expect(within(modal).getByTestId('quota-activate-session-list').textContent).toContain('共享会话，跳过重开');
+  click('确认切换');
+
+  // After switch, both skipped rows appear; shared_session has no reopen button.
+  const skippedList = await screen.findByTestId(`quota-skipped-sessions-codex-${local}`);
+  expect(within(skippedList).getByTestId('quota-skipped-item-p-busy').textContent).toContain('忙中，转闲后提醒切号');
+  expect(within(skippedList).getByTestId('quota-skipped-item-p-shared').textContent).toContain('共享会话，已跳过防并发写坏');
+  expect(screen.queryByTestId('quota-skipped-reopen-p-shared')).toBeNull();
+
+  // Session p-busy finishes and becomes idle -> refresh updates it to one-click `切到新账号`!
+  items = [afterIdle];
+  fireEvent.click(screen.getByTestId(`quota-active-refresh-codex-${local}`));
+  const readyRow = await screen.findByTestId('quota-skipped-ready-p-busy');
+  expect(readyRow.textContent).toContain('已转闲，可切到新账号');
+  fireEvent.click(screen.getByTestId('quota-skipped-reopen-p-busy'));
+
+  await waitFor(() => expect(reopenBodies).toHaveLength(1));
+  expect(reopenBodies[0]).toEqual({ provider: 'codex', expectedRevision: 8, ptyKeys: ['p-busy'] });
+  await waitFor(() => expect(screen.queryByTestId('quota-skipped-ready-p-busy')).toBeNull());
+  expect(screen.getByTestId('quota-skipped-item-p-shared').textContent).toContain('共享会话，已跳过防并发写坏');
+});
+
+test('v3.6.0 Wave 1 R2: commitProviderAutoSwitch aborts in-flight provider refresh so stale GET never reverts toggle', async () => {
+  const initialSnap = snapshot('codex', local, 'A', 7);
+  Object.assign(initialSnap.accountPool!, { isolationMode: 'directory', autoSwitchOnLimit: false });
+  items = [initialSnap];
+
+  await ready();
+  const toggle = screen.getByTestId(`quota-auto-switch-codex-${local}`);
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+  // Start an in-flight provider refresh that will resolve late with stale autoSwitchOnLimit=false & same revision=7.
+  let resolveStaleRefresh!: (res: Response) => void;
+  let refreshAborted = false;
+  const baseFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.includes('/api/quota') && url.includes('provider=codex')) {
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          refreshAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        resolveStaleRefresh = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }));
+
+  mutate = (body, url, method) => {
+    if (method === 'PATCH' && url.endsWith('/api/quota/settings')) {
+      // Simulate PATCH returning without embedded snapshot and same revision=7.
+      return json({
+        ok: true,
+        nodeId: local,
+        provider: body.provider,
+        autoSwitchOnLimit: body.autoSwitchOnLimit,
+        revision: 7,
+      });
+    }
+    return json({}, 400);
+  };
+
+  const silentPollPromise = fetchProviderQuota('codex', { silent: true });
+  await waitFor(() => expect(typeof resolveStaleRefresh).toBe('function'));
+
+  // Toggle auto-switch while the silent provider refresh is still in flight -> must abort it and stay true.
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+  expect(refreshAborted).toBe(true);
+
+  // Even if the stale promise settled with old false state & same revision, toggle remains true.
+  resolveStaleRefresh(json({ nodeId: local, scope: 'local', queriedAt: now, stale: false, lowestRemainingPercent: 72, items: [initialSnap] }));
+  await silentPollPromise;
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+});
+
+test('v3.6.0 Wave 1 R2: toggling autoSwitchOnLimit (same activeAccountId, revision bump) preserves rememberedSkipped until busy session turns idle', async () => {
+  const beforeSwitch = snapshot('codex', local, 'A', 7);
+  Object.assign(beforeSwitch.accountPool!, { isolationMode: 'directory', autoSwitchOnLimit: false });
+  Object.assign(beforeSwitch.accountPool!.sessions, {
+    liveTotal: 1,
+    busyCount: 1,
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: false, busy: true, hasDraft: false, canReopenNow: false, blockedReason: null,
+      },
+    ],
+  });
+
+  const afterSwitchBusy = snapshot('codex', local, 'B', 8);
+  Object.assign(afterSwitchBusy.accountPool!, { isolationMode: 'directory', autoSwitchOnLimit: false });
+  Object.assign(afterSwitchBusy.accountPool!.sessions, {
+    liveTotal: 1,
+    staleCount: 1,
+    busyCount: 1,
+    idleReopenableCount: 0,
+    pendingSwitchBanner: true,
+    skippedSessions: [
+      { ptyKey: 'p-busy', sessionId: 's1', agentId: 'a1', reason: 'busy', canReopenWhenIdle: true },
+    ],
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: true, hasDraft: false, canReopenNow: false, blockedReason: 'busy',
+      },
+    ],
+  });
+
+  const afterIdleRev9 = snapshot('codex', local, 'B', 9);
+  Object.assign(afterIdleRev9.accountPool!, { isolationMode: 'directory', autoSwitchOnLimit: true });
+  Object.assign(afterIdleRev9.accountPool!.sessions, {
+    liveTotal: 1,
+    staleCount: 1,
+    busyCount: 0,
+    idleReopenableCount: 1,
+    pendingSwitchBanner: true,
+    // Backend drops p-busy from skippedSessions once it turns idle; card relies on rememberedSkipped.
+    skippedSessions: [],
+    sessions: [
+      {
+        ptyKey: 'p-busy', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: false, hasDraft: false, canReopenNow: true, blockedReason: null,
+      },
+    ],
+  });
+
+  items = [beforeSwitch];
+  mutate = (body, url, method) => {
+    if (method === 'POST' && url.endsWith('/api/quota/accounts/B/activate')) {
+      items = [afterSwitchBusy];
+      return json({
+        ok: true,
+        nodeId: local,
+        provider: 'codex',
+        revision: 8,
+        alreadyActive: false,
+        previousAccountId: 'A',
+        previousAccountLabel: 'A',
+        activeAccountId: 'B',
+        account: afterSwitchBusy.accountPool!.accounts[1],
+        snapshot: afterSwitchBusy,
+        sessions: afterSwitchBusy.accountPool!.sessions,
+        skippedSessions: [
+          { ptyKey: 'p-busy', sessionId: 's1', agentId: 'a1', reason: 'busy', canReopenWhenIdle: true },
+        ],
+      });
+    }
+    if (method === 'PATCH' && url.endsWith('/api/quota/settings')) {
+      return json({
+        ok: true,
+        nodeId: local,
+        provider: 'codex',
+        autoSwitchOnLimit: body.autoSwitchOnLimit,
+        revision: 9,
+      });
+    }
+    return json({}, 400);
+  };
+
+  await ready();
+  fireEvent.click(within(screen.getByTestId('quota-standby-item-B')).getByRole('button', { name: '切换' }));
+  click('确认切换');
+  await screen.findByTestId('quota-skipped-item-p-busy');
+
+  // Toggle auto-switch -> bumps revision 8 -> 9 while activeAccountId stays 'B'.
+  const toggle = screen.getByTestId(`quota-auto-switch-codex-${local}`);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+  // Busy session turns idle at revision 9 -> rememberedSkipped is preserved and prompts one-click switch!
+  items = [afterIdleRev9];
+  fireEvent.click(screen.getByTestId(`quota-active-refresh-codex-${local}`));
+  const readyRow = await screen.findByTestId('quota-skipped-ready-p-busy');
+  expect(readyRow.textContent).toContain('已转闲，可切到新账号');
+});
+
+test('v3.6.0 Wave 1 R2: idle skipped session with blockedReason / !canReopenNow is never misclassified as busy and stops silent polling', async () => {
+  const lockedIdleSnap = snapshot('codex', local, 'B', 8);
+  Object.assign(lockedIdleSnap.accountPool!, { isolationMode: 'directory' });
+  Object.assign(lockedIdleSnap.accountPool!.sessions, {
+    liveTotal: 1,
+    staleCount: 1,
+    busyCount: 0,
+    draftCount: 0,
+    idleReopenableCount: 0,
+    nonResumableCount: 1,
+    pendingSwitchBanner: true,
+    autoReopenActive: false,
+    skippedSessions: [
+      { ptyKey: 'p-locked', sessionId: 's1', agentId: 'a1', reason: 'busy', canReopenWhenIdle: true },
+    ],
+    sessions: [
+      {
+        ptyKey: 'p-locked', agentId: 'a1', agentName: '工程 1 号', taskId: null, sessionId: 's1', cwd: null,
+        launchedAccountId: 'A', launchedIdentityKey: 'A', launchedRevision: 7,
+        needsReopen: true, busy: false, hasDraft: false, canReopenNow: false, blockedReason: 'external_locked',
+      },
+    ],
+  });
+  items = [lockedIdleSnap];
+  vi.useFakeTimers();
+  try {
+    render(<QuotaBoardPanel />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Must NOT render as busy or idle_ready.
+    expect(screen.queryByTestId('quota-skipped-item-p-locked')).toBeNull();
+    expect(screen.queryByTestId('quota-skipped-ready-p-locked')).toBeNull();
+
+    // Must NOT spin silent polling timers.
+    const countAfterMount = calls.filter((c) => !c.init.method).length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(calls.filter((c) => !c.init.method).length).toBe(countAfterMount);
+  } finally {
+    vi.useRealTimers();
   }
 });

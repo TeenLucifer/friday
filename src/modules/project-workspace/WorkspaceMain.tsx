@@ -79,6 +79,7 @@ const PRIMARY_DOCK_VIEW_COMPONENTS = new Set([
   'pokedex-board',
 ]);
 const WORKSPACE_FOCUS_TERMINAL_EVENT = 'workbench:focus-existing-terminal';
+const FRIDAY_QUOTE_TO_CHAT_EVENT = 'friday:quote-to-chat';
 
 function readDockPanelComponent(panel: IDockviewPanel | null | undefined): string | null {
   if (!panel) return null;
@@ -189,6 +190,24 @@ function WorkspaceMain({
   const chromeDockApiRef = useRef<DockviewApi | null>(null);
   const lastSyncedDockSizeRef = useRef<{ width: number; height: number } | null>(null);
   const chromeDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
+  const activeComponentRef = useRef<string | null>(null);
+
+  const syncDockChromeState = useCallback((overrideActiveComponent?: string | null) => {
+    const api = chromeDockApiRef.current;
+    if (!api) return;
+    const panels = Array.isArray(api.panels) ? api.panels : [];
+    const groupsCount = Array.isArray(api.groups) && api.groups.length > 0
+      ? api.groups.length
+      : panels.length > 0
+        ? 1
+        : 0;
+    const activePanel = api.activePanel ?? null;
+    const activeComponent = overrideActiveComponent ?? readDockPanelComponent(activePanel);
+    activeComponentRef.current = activeComponent;
+
+    const nextHide = shouldHideDockTabBar(groupsCount, activeComponent);
+    setHideTabBar((prev) => (prev === nextHide ? prev : nextHide));
+  }, []);
 
   /**
    * FRIDAY v3.4.5 (#5): Synchronously layout Dockview inside ResizeObserver (with `disableAutoResizing`
@@ -206,22 +225,6 @@ function WorkspaceMain({
     if (prev && prev.width === width && prev.height === height) return;
     lastSyncedDockSizeRef.current = { width, height };
     api.layout(width, height);
-  }, []);
-
-  const syncDockChromeState = useCallback((overrideActiveComponent?: string | null) => {
-    const api = chromeDockApiRef.current;
-    if (!api) return;
-    const panels = Array.isArray(api.panels) ? api.panels : [];
-    const groupsCount = Array.isArray(api.groups) && api.groups.length > 0
-      ? api.groups.length
-      : panels.length > 0
-        ? 1
-        : 0;
-    const activePanel = api.activePanel ?? null;
-    const activeComponent = overrideActiveComponent ?? readDockPanelComponent(activePanel);
-
-    const nextHide = shouldHideDockTabBar(groupsCount, activeComponent);
-    setHideTabBar((prev) => (prev === nextHide ? prev : nextHide));
   }, []);
 
   const bindChromeListeners = useCallback(
@@ -410,6 +413,22 @@ function WorkspaceMain({
       }
       syncDockChromeState(parsed?.component ?? null);
     };
+    const handleQuoteToChat = () => {
+      // Bring Group Chat forward when quoting from a non-chat view unless chat is already visible in a split pane.
+      const api = chromeDockApiRef.current;
+      const panels = Array.isArray(api?.panels) ? api.panels : [];
+      const chatPanel = panels.find((panel) => readDockPanelComponent(panel) === 'groupChat');
+      const chatPanelVisible = Boolean(
+        chatPanel
+        && !isHomeOverlayOpenRef.current
+        && ((chatPanel.api as { isVisible?: boolean })?.isVisible === true
+          || activeComponentRef.current === 'groupChat'),
+      );
+      if (!chatPanelVisible) {
+        setIsHomeOverlayOpen(false);
+        openGroupChat();
+      }
+    };
     const handleFocusExistingTerminal = () => {
       setIsHomeOverlayOpen(false);
       window.dispatchEvent(new CustomEvent(FRIDAY_FOCUS_COMPANION_TERMINAL_EVENT));
@@ -484,6 +503,7 @@ function WorkspaceMain({
       syncDockChromeState('home');
     };
     window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
+    window.addEventListener(FRIDAY_QUOTE_TO_CHAT_EVENT, handleQuoteToChat);
     window.addEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
     window.addEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
     window.addEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
@@ -493,6 +513,7 @@ function WorkspaceMain({
     window.addEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     return () => {
       window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
+      window.removeEventListener(FRIDAY_QUOTE_TO_CHAT_EVENT, handleQuoteToChat);
       window.removeEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
       window.removeEventListener(FRIDAY_OPEN_WORKBENCH_DETAIL_EVENT, handleOpenWorkbenchDetail);
       window.removeEventListener(FRIDAY_WORKBENCH_DETAIL_RETURN_EVENT, handleWorkbenchDetailReturn);
@@ -501,7 +522,14 @@ function WorkspaceMain({
       window.removeEventListener(FRIDAY_OPEN_FILE_IN_WORKSPACE_EVENT, handleOpenFileInWorkspace);
       window.removeEventListener(FRIDAY_RETURN_HOME_EVENT, handleReturnHome);
     };
-  }, [openFilesWorkspace, openGroupChat, openKanban, openPokedexBoard, openQuotaBoard, syncDockChromeState]);
+  }, [
+    openFilesWorkspace,
+    openGroupChat,
+    openKanban,
+    openPokedexBoard,
+    openQuotaBoard,
+    syncDockChromeState,
+  ]);
 
   // StrictMode-safe subscription lifecycle: dockview-react preserves its instance across React 18's
   // simulated unmount/remount without re-firing `onReady`, so Mount 2 re-attaches listeners to the

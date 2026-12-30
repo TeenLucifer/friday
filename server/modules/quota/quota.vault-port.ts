@@ -238,6 +238,20 @@ export type QuotaAccountVaultPort = {
     renewedInPlace?: boolean;
   }>;
 
+  /** Read-only inspection of per-provider non-secret settings (e.g. `autoSwitchOnLimit`). */
+  getProviderSettings?(provider: QuotaPoolProviderId): Promise<{ autoSwitchOnLimit: boolean }>;
+
+  /** Updates persisted per-provider non-secret settings (e.g. `autoSwitchOnLimit`). */
+  updateProviderSettings?(input: {
+    provider: QuotaPoolProviderId;
+    autoSwitchOnLimit: boolean;
+    expectedRevision?: number;
+  }): Promise<{
+    provider: QuotaPoolProviderId;
+    autoSwitchOnLimit: boolean;
+    revision: number;
+  }>;
+
   /** Read-only pre-flight check verifying whether an existing session can resume under the current active account. */
   checkSessionResumeCompatibility?(
     input: QuotaResumeCompatibilityInput,

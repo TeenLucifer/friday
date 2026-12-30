@@ -11,7 +11,13 @@ import {
 
 import { api, readApiErrorMessage } from '@/shared/api';
 import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
-import { PixelCloseIcon } from '@/shared/ui';
+import {
+  ImeInput,
+  isImeComposingEvent,
+  PixelCloseIcon,
+  restoreFocusSafely,
+  useOverlayLayer,
+} from '@/shared/ui';
 
 type BrowseSuggestion = {
   path: string;
@@ -133,6 +139,19 @@ export function FolderPickerModal({
   const [customTitle, setCustomTitle] = useState('');
 
   const browseSeqRef = useRef(0);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }, []);
+
+  const closeWithFocusReturn = useCallback(() => {
+    const previousFocus = previousFocusRef.current;
+    previousFocusRef.current = null;
+    onClose();
+    restoreFocusSafely(previousFocus);
+  }, [onClose]);
 
   const existingNormalizedSet = useMemo(
     () => new Set(existingPaths.map((p) => normalizeComparePath(p)).filter(Boolean)),
@@ -202,16 +221,14 @@ export function FolderPickerModal({
     void browseDirectory(initialPath?.trim() || null);
   }, [browseDirectory, initialPath]);
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [onClose, submitting]);
+  useOverlayLayer({
+    open: true,
+    kind: 'dialog',
+    closeOnEscape: true,
+    lockBodyScroll: true,
+    canClose: () => !submitting,
+    onClose: closeWithFocusReturn,
+  });
 
   const effectiveTargetPath = pathInput.trim() || currentPath.trim();
   const breadcrumbs = useMemo(() => buildBreadcrumbs(currentPath), [currentPath]);
@@ -252,7 +269,7 @@ export function FolderPickerModal({
         folderPath: target,
         ...(mode === 'open-project' && customTitle.trim() ? { title: customTitle.trim() } : {}),
       });
-      onClose();
+      closeWithFocusReturn();
     } catch (err) {
       setError(err instanceof Error ? err.message : '操作失败，请检查所选目录是否可访问');
     } finally {
@@ -269,11 +286,13 @@ export function FolderPickerModal({
   const modalNode = (
     <div
       data-escape-layer
+      data-overlay-managed="true"
+      data-overlay-kind="dialog"
       data-friday-scrim="true"
       data-testid="folder-picker-backdrop"
       className="fixed inset-0 z-[9920] flex items-center justify-center bg-[var(--surface-scrim)] p-4 backdrop-blur-[1px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !submitting) onClose();
+        if (event.target === event.currentTarget && !submitting) closeWithFocusReturn();
       }}
     >
       <div
@@ -300,7 +319,7 @@ export function FolderPickerModal({
           <button
             type="button"
             disabled={submitting}
-            onClick={onClose}
+            onClick={closeWithFocusReturn}
             aria-label="关闭"
             className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
           >
@@ -323,12 +342,17 @@ export function FolderPickerModal({
             <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
             <span>上级</span>
           </button>
-          <input
+          <ImeInput
             type="text"
             aria-label="目录路径"
             data-testid="folder-picker-path-input"
             value={pathInput}
-            onChange={(event) => setPathInput(event.target.value)}
+            onValueChange={setPathInput}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && isImeComposingEvent(event)) {
+                event.preventDefault();
+              }
+            }}
             placeholder="输入或粘贴绝对路径（支持 ~ 展开）"
             className="friday-gba-input h-9 min-w-0 flex-1 px-3 font-mono text-xs"
           />
@@ -450,11 +474,11 @@ export function FolderPickerModal({
         {mode === 'open-project' && (
           <label className="block space-y-1 text-xs">
             <span className="font-medium text-muted-foreground">项目名称（可选）</span>
-            <input
+            <ImeInput
               type="text"
               data-testid="folder-picker-title-input"
               value={customTitle}
-              onChange={(event) => setCustomTitle(event.target.value)}
+              onValueChange={setCustomTitle}
               placeholder={suggestedName ? `留空默认使用「${suggestedName}」` : '留空自动取文件夹名'}
               className="friday-gba-input h-8 w-full px-3 text-xs"
             />
@@ -484,7 +508,7 @@ export function FolderPickerModal({
             <button
               type="button"
               disabled={submitting}
-              onClick={onClose}
+              onClick={closeWithFocusReturn}
               className="friday-gba-btn-secondary h-9 px-3.5 text-xs"
             >
               取消

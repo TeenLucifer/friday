@@ -6,9 +6,12 @@ import chokidar, { type FSWatcher } from 'chokidar';
 import { sessionSynchronizerService } from '@/modules/providers/services/session-synchronizer.service.js';
 import {
   isCommandInPath,
+  listManagedAccountDirs,
+  onManagedAccountDirCreated,
   resolveAgyDataDir,
   resolveClaudeConfigDir,
   resolveCodexHomeDir,
+  type ManagedAccountProviderId,
 } from '@/shared/cli-paths.js';
 import type { LLMProvider } from '@/shared/types.js';
 import { broadcastRegisteredSessionUpsertedBatch } from '@/shared/websocket-bridge.js';
@@ -135,10 +138,67 @@ const PROJECTS_UPDATE_MAX_WAIT_MS = 2_000;
 
 const watchers: FSWatcher[] = [];
 const activeWatchedProviders: LLMProvider[] = [];
+const watchedRootPaths = new Set<string>();
+let unsubscribeManagedDirCreated: (() => void) | null = null;
+let sessionsWatcherActive = false;
 
 /** Returns the provider names currently watched by active chokidar instances (useful for diagnostics and tests). */
 export function getActiveSessionWatcherProviders(): LLMProvider[] {
   return [...activeWatchedProviders];
+}
+
+function resolveManagedSessionSubdir(provider: ManagedAccountProviderId, accountDir: string): string {
+  return path.join(accountDir, provider === 'claude' ? 'projects' : 'sessions');
+}
+
+async function attachProviderRootWatcher(
+  provider: LLMProvider,
+  rootPath: string,
+  options?: { createRoot?: boolean; trackProvider?: boolean },
+): Promise<void> {
+  const normalizedRoot = path.resolve(rootPath);
+  if (watchedRootPaths.has(normalizedRoot)) {
+    return;
+  }
+  if (options?.createRoot !== false) {
+    await fsPromises.mkdir(normalizedRoot, { recursive: true, mode: 0o700 });
+  }
+  if (watchedRootPaths.has(normalizedRoot)) {
+    return;
+  }
+  watchedRootPaths.add(normalizedRoot);
+
+  const watcher = chokidar.watch(normalizedRoot, {
+    ignored: createWatcherIgnoredMatcher(normalizedRoot),
+    persistent: true,
+    ignoreInitial: true,
+    followSymlinks: false,
+    depth: 6,
+    // Polling reaches filesystems that native events cannot: WSL's /mnt/c,
+    // network shares, some container mounts. Where native events do work,
+    // chokidar's own CHOKIDAR_USEPOLLING=false overrides this and a finished
+    // turn reaches the sidebar at once instead of up to 6 s later.
+    usePolling: true,
+    interval: 6_000,
+    binaryInterval: 6_000,
+  });
+
+  watcher
+    .on('add', (filePath: string) => {
+      void onUpdate('add', filePath, provider);
+    })
+    .on('change', (filePath: string) => {
+      void onUpdate('change', filePath, provider);
+    })
+    .on('error', (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`Session watcher error for provider "${provider}"`, { error: message });
+    });
+
+  watchers.push(watcher);
+  if (options?.trackProvider !== false && !activeWatchedProviders.includes(provider)) {
+    activeWatchedProviders.push(provider);
+  }
 }
 
 type PendingWatcherUpdate = {
@@ -306,6 +366,7 @@ export async function initializeSessionsWatcher(
 
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
+  sessionsWatcherActive = true;
 
   for (const target of getProviderWatchTargets({ homeDir: options.homeDir, env })) {
     const { provider, rootPath } = target;
@@ -317,37 +378,20 @@ export async function initializeSessionsWatcher(
     }
 
     try {
-      await fsPromises.mkdir(rootPath, { recursive: true, mode: 0o700 });
-
-      const watcher = chokidar.watch(rootPath, {
-        ignored: createWatcherIgnoredMatcher(rootPath),
-        persistent: true,
-        ignoreInitial: true,
-        followSymlinks: false,
-        depth: 6,
-        // Polling reaches filesystems that native events cannot: WSL's /mnt/c,
-        // network shares, some container mounts. Where native events do work,
-        // chokidar's own CHOKIDAR_USEPOLLING=false overrides this and a finished
-        // turn reaches the sidebar at once instead of up to 6 s later.
-        usePolling: true,
-        interval: 6_000,
-        binaryInterval: 6_000,
-      });
-
-      watcher
-        .on('add', (filePath: string) => {
-          void onUpdate('add', filePath, provider);
-        })
-        .on('change', (filePath: string) => {
-          void onUpdate('change', filePath, provider);
-        })
-        .on('error', (error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          console.error(`Session watcher error for provider "${provider}"`, { error: message });
+      await attachProviderRootWatcher(provider, rootPath, { createRoot: true, trackProvider: true });
+      if (provider === 'claude' || provider === 'codex') {
+        const managedDirs = listManagedAccountDirs(provider, {
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          env,
         });
-
-      watchers.push(watcher);
-      activeWatchedProviders.push(provider);
+        for (const accountDir of managedDirs) {
+          await attachProviderRootWatcher(
+            provider,
+            resolveManagedSessionSubdir(provider, accountDir),
+            { createRoot: true, trackProvider: false },
+          );
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`Failed to initialize session watcher for provider "${provider}"`, {
@@ -356,12 +400,31 @@ export async function initializeSessionsWatcher(
       });
     }
   }
+
+  unsubscribeManagedDirCreated?.();
+  unsubscribeManagedDirCreated = onManagedAccountDirCreated((provider, accountDir) => {
+    if (!sessionsWatcherActive) return;
+    void attachProviderRootWatcher(
+      provider,
+      resolveManagedSessionSubdir(provider, accountDir),
+      { createRoot: true, trackProvider: false },
+    ).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`Failed to attach managed-account session watcher for "${provider}"`, {
+        accountDir,
+        error: message,
+      });
+    });
+  });
 }
 
 /**
  * Stops all active provider session watchers.
  */
 export async function closeSessionsWatcher(): Promise<void> {
+  sessionsWatcherActive = false;
+  unsubscribeManagedDirCreated?.();
+  unsubscribeManagedDirCreated = null;
   clearPendingWatcherFlushTimer();
 
   await Promise.all(
@@ -376,6 +439,7 @@ export async function closeSessionsWatcher(): Promise<void> {
   );
   watchers.length = 0;
   activeWatchedProviders.length = 0;
+  watchedRootPaths.clear();
   pendingWatcherUpdate = null;
   pendingWatcherUpdateStartedAt = null;
   watcherRefreshInFlight = false;

@@ -7,6 +7,8 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 
 import {
+  listAllClaudeConfigDirs,
+  listAllCodexHomeDirs,
   resolveAgyDataDir,
   resolveClaudeConfigDir,
   resolveCodexHomeDir,
@@ -472,7 +474,7 @@ export function findRecentCodexSessionForCwd(
   const exclude = options?.excludeSessionIds;
   const acceptFresh = options?.acceptFreshCodexSession;
   const cutoffMs = acceptFresh ? sinceMs : sinceMs - 2000;
-  const sessionsRoot = path.join(resolveCodexHomeDir({ homeDir, env }), 'sessions');
+  const codexHomeDirs = listAllCodexHomeDirs({ homeDir, env });
 
   const candidates: Array<{ id: string; ts: number }> = [];
 
@@ -567,7 +569,9 @@ export function findRecentCodexSessionForCwd(
     }
   };
 
-  scanDir(sessionsRoot, 0);
+  for (const codexDir of codexHomeDirs) {
+    scanDir(path.join(codexDir, 'sessions'), 0);
+  }
   if (acceptFresh) {
     const eligible = candidates.filter(({ id }) => acceptFresh(id));
     return eligible.length === 1 ? eligible[0].id : null;
@@ -941,6 +945,49 @@ export function createAgentTokenCollector(dependencies: AgentTokenCollectorDepen
     }
   };
 
+  const isNewerFileStats = (
+    candidate: Pick<Stats, 'mtimeMs' | 'size'>,
+    current: Pick<Stats, 'mtimeMs' | 'size'>,
+  ): boolean => (
+    candidate.mtimeMs > current.mtimeMs
+    || (candidate.mtimeMs === current.mtimeMs && candidate.size > current.size)
+  );
+
+  const findNewestMatchingFileAcrossRoots = async (
+    roots: readonly string[],
+    predicate: (entryName: string, entryPath: string) => boolean | Promise<boolean>,
+    maxDepth: number,
+  ): Promise<{ filePath: string; stats: Pick<Stats, 'mtimeMs' | 'size'> } | null> => {
+    let best: { filePath: string; stats: Pick<Stats, 'mtimeMs' | 'size'> } | null = null;
+    const visit = async (dirPath: string, depth: number): Promise<void> => {
+      if (depth > maxDepth) return;
+      let entries: Dirent[];
+      try {
+        entries = await readDirectory(dirPath);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const entryPath = path.join(dirPath, entry.name);
+        if (entry.isFile() && (await predicate(entry.name, entryPath))) {
+          const stats = await tryStat(entryPath);
+          if (stats && (!best || isNewerFileStats(stats, best.stats))) {
+            best = { filePath: entryPath, stats };
+          }
+        }
+      }
+      if (depth >= maxDepth) return;
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        await visit(path.join(dirPath, entry.name), depth + 1);
+      }
+    };
+    for (const root of roots) {
+      await visit(root, 0);
+    }
+    return best;
+  };
+
   const findMatchingFileRecursive = async (
     dirPath: string,
     predicate: (entryName: string, entryPath: string) => boolean | Promise<boolean>,
@@ -1035,7 +1082,13 @@ export function createAgentTokenCollector(dependencies: AgentTokenCollectorDepen
 
     const cacheKey = `${provider}:${sessionId}`;
     const cachedPath = sessionPathCache.get(cacheKey);
-    if (cachedPath) {
+    const claudeDirs = provider === 'claude' ? listAllClaudeConfigDirs(pathOptions) : null;
+    const codexDirs = provider === 'codex' ? listAllCodexHomeDirs(pathOptions) : null;
+    const hasMultipleIsolatedDirs =
+      (claudeDirs !== null && claudeDirs.length > 1)
+      || (codexDirs !== null && codexDirs.length > 1);
+
+    if (cachedPath && !hasMultipleIsolatedDirs) {
       const stats = await tryStatWithWal(cachedPath);
       if (stats) {
         return { filePath: cachedPath, stats };
@@ -1047,20 +1100,38 @@ export function createAgentTokenCollector(dependencies: AgentTokenCollectorDepen
 
     let foundPath: string | null = null;
     if (provider === 'claude') {
-      const claudeProjectsDir = path.join(resolveClaudeConfigDir(pathOptions), 'projects');
       const expectedFilename = `${sessionId}.jsonl`;
-      foundPath = await findMatchingFileRecursive(
-        claudeProjectsDir,
+      const newest = await findNewestMatchingFileAcrossRoots(
+        (claudeDirs ?? listAllClaudeConfigDirs(pathOptions)).map((configDir) => path.join(configDir, 'projects')),
         (name) => name === expectedFilename,
         MAX_CLAUDE_SEARCH_DEPTH,
       );
+      if (newest) {
+        sessionPathCache.set(cacheKey, newest.filePath);
+        return newest;
+      }
+      if (cachedPath) {
+        sessionPathCache.delete(cacheKey);
+        fileTokenCache.delete(cachedPath);
+        fileTokenCache.delete(`${cachedPath}#${sessionId}`);
+      }
+      return null;
     } else if (provider === 'codex') {
-      const codexSessionsDir = path.join(resolveCodexHomeDir(pathOptions), 'sessions');
-      foundPath = await findMatchingFileRecursive(
-        codexSessionsDir,
+      const newest = await findNewestMatchingFileAcrossRoots(
+        (codexDirs ?? listAllCodexHomeDirs(pathOptions)).map((codexDir) => path.join(codexDir, 'sessions')),
         (name) => name.includes(sessionId) && name.endsWith('.jsonl'),
         MAX_CODEX_SEARCH_DEPTH,
       );
+      if (newest) {
+        sessionPathCache.set(cacheKey, newest.filePath);
+        return newest;
+      }
+      if (cachedPath) {
+        sessionPathCache.delete(cacheKey);
+        fileTokenCache.delete(cachedPath);
+        fileTokenCache.delete(`${cachedPath}#${sessionId}`);
+      }
+      return null;
     } else if (provider === 'pi') {
       const piDir = pathOptions.env?.PI_CODING_AGENT_DIR?.trim()
         ? path.resolve(pathOptions.env.PI_CODING_AGENT_DIR.trim())

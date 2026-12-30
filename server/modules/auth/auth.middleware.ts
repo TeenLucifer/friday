@@ -29,6 +29,7 @@ export type AuthenticatedRequest = Request & {
   isNodeAuth?: boolean;
   isLocalDispatch?: boolean;
   isMcpEndpoint?: boolean;
+  isActorEndpoint?: boolean;
   mcpActor?: McpActorIdentity;
 };
 
@@ -254,11 +255,24 @@ const generateToken = (user: Pick<AuthUserRecord, 'id' | 'username'>): string =>
   );
 };
 
-function isMcpScopedRequest(req: AuthenticatedRequest): boolean {
-  if (req.isMcpEndpoint === true) return true;
+function isActorScopedPath(value: string): boolean {
+  const pathOnly = value.split('?')[0] ?? '';
+  return (
+    pathOnly === '/mcp'
+    || pathOnly.startsWith('/mcp/')
+    || pathOnly === '/actor'
+    || pathOnly.startsWith('/actor/')
+  );
+}
+
+function isActorScopedRequest(req: AuthenticatedRequest): boolean {
+  if (req.isMcpEndpoint === true || req.isActorEndpoint === true) return true;
   const base = typeof req.baseUrl === 'string' ? req.baseUrl : '';
+  if (base) {
+    return isActorScopedPath(base);
+  }
   const orig = typeof req.originalUrl === 'string' ? req.originalUrl : '';
-  return base.startsWith('/mcp/') || base === '/mcp' || orig.startsWith('/mcp/') || orig === '/mcp';
+  return isActorScopedPath(orig);
 }
 
 function hasActorTokenOnRequest(req: Request): boolean {
@@ -279,15 +293,16 @@ function hasActorTokenOnRequest(req: Request): boolean {
 }
 
 // JWT authentication middleware (also accepts valid X-Node-Token from a paired Hub proxy).
-// Strictly rejects FRIDAY_ACTOR_TOKEN on non-MCP `/api/*` admin routes (domain scope isolation).
+// Strictly rejects FRIDAY_ACTOR_TOKEN on non-MCP/non-Actor `/api/*` admin routes (domain scope isolation).
 const authenticateToken = async (
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  if (!isMcpScopedRequest(req) && hasActorTokenOnRequest(req)) {
+  if (!isActorScopedRequest(req) && hasActorTokenOnRequest(req)) {
     res.status(403).json({
-      error: 'FRIDAY_ACTOR_TOKEN is strictly scoped to local /mcp/* endpoints and cannot access /api/* routes.',
+      ok: false,
+      error: 'FRIDAY_ACTOR_TOKEN is strictly scoped to local /mcp/* and /actor/* endpoints and cannot access /api/* routes.',
       code: 'ACTOR_TOKEN_SCOPE_FORBIDDEN',
     });
     return;
@@ -527,25 +542,27 @@ const authenticateWebSocket = (token: string | null | undefined): AuthenticatedW
   }
 };
 
-// Allows standard JWT auth, loopback `X-Dispatch-Token`, or (strictly on `/mcp/*`) verified `FRIDAY_ACTOR_TOKEN`.
+// Allows standard JWT auth, loopback `X-Dispatch-Token`, or (strictly on `/mcp/*` and `/actor/*`) verified `FRIDAY_ACTOR_TOKEN`.
 const authenticateTokenOrLocalDispatch = async (
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  const mcpScoped = isMcpScopedRequest(req);
+  const actorScoped = isActorScopedRequest(req);
   const rawActorToken = extractMcpActorTokenFromHeaders(req.headers);
   if (rawActorToken) {
-    if (!mcpScoped) {
+    if (!actorScoped) {
       res.status(403).json({
-        error: 'FRIDAY_ACTOR_TOKEN is strictly scoped to local /mcp/* endpoints and cannot access /api/* routes.',
+        ok: false,
+        error: 'FRIDAY_ACTOR_TOKEN is strictly scoped to local /mcp/* and /actor/* endpoints and cannot access /api/* routes.',
         code: 'ACTOR_TOKEN_SCOPE_FORBIDDEN',
       });
       return;
     }
     if (!isLoopbackAddress(req.socket?.remoteAddress ?? req.ip) || hasForwardedForHeader(req)) {
       res.status(401).json({
-        error: 'FRIDAY_ACTOR_TOKEN is restricted to direct loopback MCP requests',
+        ok: false,
+        error: 'FRIDAY_ACTOR_TOKEN is restricted to direct loopback MCP/Actor requests',
         code: 'ACTOR_TOKEN_FORBIDDEN',
       });
       return;
@@ -556,6 +573,7 @@ const authenticateTokenOrLocalDispatch = async (
       : '';
     if (headerDispatchToken && !secretsMatch(headerDispatchToken, dispatchSecret)) {
       res.status(401).json({
+        ok: false,
         error: 'Invalid local dispatch token',
         code: 'DISPATCH_TOKEN_INVALID',
       });
@@ -564,6 +582,7 @@ const authenticateTokenOrLocalDispatch = async (
     const verifiedActor = verifyMcpActorToken(rawActorToken, dispatchSecret);
     if (!verifiedActor) {
       res.status(401).json({
+        ok: false,
         error: 'Invalid or tampered FRIDAY_ACTOR_TOKEN',
         code: 'INVALID_ACTOR_TOKEN',
       });

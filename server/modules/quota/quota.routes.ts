@@ -280,6 +280,26 @@ export function createQuotaRouter(
     }
   });
 
+  router.patch('/settings', writeGuard, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const provider = parsePoolProvider(body.provider);
+      if (typeof body.autoSwitchOnLimit !== 'boolean') {
+        throw new QuotaControlError('QUOTA_INVALID_REQUEST', 'autoSwitchOnLimit 必须为布尔值');
+      }
+      const expectedRevision = parseOptionalRevision(body.expectedRevision);
+      const result = await service.updateSettings({
+        provider,
+        autoSwitchOnLimit: body.autoSwitchOnLimit,
+        expectedRevision,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (error) {
+      sendQuotaError(res, error);
+    }
+  });
+
   router.post('/accounts/capture', writeGuard, async (req: AuthenticatedRequest, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;

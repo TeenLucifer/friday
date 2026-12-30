@@ -3,6 +3,13 @@ import crypto from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 
 import {
+  DEFAULT_GROUP_MESSAGE_DELIVERY_MODE,
+  normalizeGroupChannelDefaultResponder,
+  parseGroupMessageDeliveryMode,
+  type GroupChannelDefaultResponder,
+  type GroupMessageDeliveryMode,
+} from '@shared/group-chat-wave3-contract.js';
+import {
   buildLegacyMessageSortKey,
   parseCanonicalAgentKey,
   parseCanonicalDmChannelId,
@@ -53,6 +60,7 @@ type GroupChannelRow = {
   hidden?: number;
   auto_wake_paused_at?: string | null;
   auto_wake_pause_reason?: string | null;
+  default_responder?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -80,8 +88,29 @@ type GroupMessageRow = {
   attachments_json?: string | null;
   mentions_json: string;
   needs_user_attention: number;
+  delivery_mode?: string | null;
   created_at: string;
   deleted_at?: string | null;
+};
+
+export type GroupChannelRecordWithWave3 = GroupChannelRecord & {
+  defaultResponder?: GroupChannelDefaultResponder | null;
+};
+
+export type GroupChannelSummaryWithWave3 = GroupChannelSummary & {
+  defaultResponder?: GroupChannelDefaultResponder | null;
+};
+
+export type GroupMessageRecordWithWave3 = GroupMessageRecord & {
+  deliveryMode?: GroupMessageDeliveryMode;
+};
+
+export type UpsertGroupChannelDbInputWithWave3 = UpsertGroupChannelDbInput & {
+  defaultResponder?: GroupChannelDefaultResponder | null;
+};
+
+export type CreateGroupMessageDbInputWithWave3 = CreateGroupMessageDbInput & {
+  deliveryMode?: GroupMessageDeliveryMode;
 };
 
 function parseStringArrayJson(raw: string | null | undefined): string[] {
@@ -244,10 +273,14 @@ function normalizeStoredPokemonId(value: unknown): number | null {
     : null;
 }
 
-function mapChannelRow(row: GroupChannelRow, replicatedStatus?: WorkbenchTaskStatus | null): GroupChannelRecord {
+function mapChannelRow(
+  row: GroupChannelRow,
+  replicatedStatus?: WorkbenchTaskStatus | null,
+): GroupChannelRecordWithWave3 {
   const projectNodeId = row.project_node_id?.trim() || null;
   const projectId = row.project_id?.trim() || null;
   const projectStatus = replicatedStatus ?? normalizeProjectStatus(row.project_status);
+  const defaultResponder = normalizeGroupChannelDefaultResponder(row.default_responder ?? null) ?? null;
   return {
     id: row.id,
     kind: row.kind,
@@ -262,6 +295,7 @@ function mapChannelRow(row: GroupChannelRow, replicatedStatus?: WorkbenchTaskSta
     hidden: Boolean(row.hidden),
     autoWakePausedAt: row.auto_wake_paused_at ?? null,
     autoWakePauseReason: row.auto_wake_pause_reason ?? null,
+    defaultResponder,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -270,6 +304,30 @@ function mapChannelRow(row: GroupChannelRow, replicatedStatus?: WorkbenchTaskSta
 const V310_STRIP_SESSION_ID_MIGRATION_KEY = 'migration_v310_strip_channel_participant_session_id';
 const v310MigratedDatabases = new WeakSet<Database>();
 const v342GroupMessagesSchemaEnsured = new WeakSet<Database>();
+const v362Wave3GroupChatSchemaEnsured = new WeakSet<Database>();
+
+function ensureV362Wave3GroupChatSchema(db: Database): void {
+  if (v362Wave3GroupChatSchemaEnsured.has(db)) return;
+  try {
+    const channelColumns = db
+      .prepare('PRAGMA table_info(group_channels)')
+      .all() as Array<{ name: string }>;
+    if (channelColumns.length > 0 && !channelColumns.some((col) => col.name === 'default_responder')) {
+      db.exec('ALTER TABLE group_channels ADD COLUMN default_responder TEXT');
+    }
+    const msgColumns = db
+      .prepare('PRAGMA table_info(group_messages)')
+      .all() as Array<{ name: string }>;
+    if (msgColumns.length > 0 && !msgColumns.some((col) => col.name === 'delivery_mode')) {
+      db.exec('ALTER TABLE group_messages ADD COLUMN delivery_mode TEXT');
+    }
+    if (channelColumns.length > 0 && msgColumns.length > 0) {
+      v362Wave3GroupChatSchemaEnsured.add(db);
+    }
+  } catch {
+    // Allow isolated unit tests with minimal schemas to proceed without crashing.
+  }
+}
 
 function ensureV342GroupMessagesSchema(db: Database): void {
   if (v342GroupMessagesSchemaEnsured.has(db)) return;
@@ -373,9 +431,10 @@ function ensureV310GroupChannelsSchemaAndMigrate(db: Database): void {
   }
 }
 
-function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
+function mapMessageRow(row: GroupMessageRow): GroupMessageRecordWithWave3 {
   const avatarPokemonId = normalizeStoredPokemonId(row.avatar_pokemon_id);
   const sortKey = row.sort_key?.trim() || buildLegacyMessageSortKey(row.created_at, row.msg_uid);
+  const deliveryMode = parseGroupMessageDeliveryMode(row.delivery_mode) ?? DEFAULT_GROUP_MESSAGE_DELIVERY_MODE;
   return {
     msgUid: row.msg_uid,
     sortKey,
@@ -398,6 +457,7 @@ function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
     attachments: parseAttachmentsJson(row.attachments_json),
     mentions: parseStringArrayJson(row.mentions_json),
     needsUserAttention: Boolean(row.needs_user_attention),
+    deliveryMode,
     createdAt: row.created_at,
   };
 }
@@ -532,6 +592,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     const db = resolveDbRaw();
     ensureV310GroupChannelsSchemaAndMigrate(db);
     ensureV342GroupMessagesSchema(db);
+    ensureV362Wave3GroupChatSchema(db);
     return db;
   };
   const getDb = resolveDb;
@@ -561,7 +622,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     db: Database,
     row: GroupChannelRow,
     statusMap?: ReadonlyMap<string, WorkbenchTaskStatus>,
-  ): GroupChannelRecord => {
+  ): GroupChannelRecordWithWave3 => {
     const projectNodeId = row.project_node_id?.trim() || null;
     const projectId = row.project_id?.trim() || null;
     if (projectNodeId && projectId) {
@@ -585,7 +646,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       .run(MAIN_GROUP_CHANNEL_ID, MAIN_GROUP_DEFAULT_TITLE);
   };
 
-  const getChannelById = (channelId: string): GroupChannelRecord | null => {
+  const getChannelById = (channelId: string): GroupChannelRecordWithWave3 | null => {
     const normalizedId = normalizeChannelId(channelId);
     if (normalizedId === MAIN_GROUP_CHANNEL_ID) {
       ensureDefaultGroupChannel();
@@ -616,8 +677,8 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   };
 
   const upsertChannel = (
-    input: UpsertGroupChannelDbInput,
-  ): { channel: GroupChannelRecord; created: boolean; projectStatusChanged: boolean } => {
+    input: UpsertGroupChannelDbInputWithWave3,
+  ): { channel: GroupChannelRecordWithWave3; created: boolean; projectStatusChanged: boolean } => {
     const db = getDb();
     const id = normalizeChannelId(input.id);
     const rawExistingRow = db
@@ -640,13 +701,16 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
         : null;
       const insertPausedAt = input.autoWakePausedAt !== undefined ? (input.autoWakePausedAt ?? null) : null;
       const insertPauseReason = input.autoWakePauseReason !== undefined ? (input.autoWakePauseReason ?? null) : null;
+      const insertDefaultResponder = input.defaultResponder !== undefined
+        ? (normalizeGroupChannelDefaultResponder(input.defaultResponder) ?? null)
+        : null;
       const nextRev = (rawExistingRow?.rev ?? 0) + 1;
       db.prepare(
         `INSERT INTO group_channels (
            id, kind, title, avatar, project_node_id, project_id, project_status,
            participants_json, rev, deleted_at, hidden, auto_wake_paused_at, auto_wake_pause_reason,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)
+           default_responder, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            kind = excluded.kind,
            title = excluded.title,
@@ -660,6 +724,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
            hidden = 0,
            auto_wake_paused_at = excluded.auto_wake_paused_at,
            auto_wake_pause_reason = excluded.auto_wake_pause_reason,
+           default_responder = excluded.default_responder,
            updated_at = excluded.updated_at`,
       ).run(
         id,
@@ -673,6 +738,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
         nextRev,
         insertPausedAt,
         insertPauseReason,
+        insertDefaultResponder,
         createdAt,
         now,
       );
@@ -701,12 +767,16 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     const nextPauseReason = input.autoWakePauseReason !== undefined
       ? (input.autoWakePauseReason ?? null)
       : (existing.autoWakePauseReason ?? null);
+    const nextDefaultResponder = input.defaultResponder !== undefined
+      ? (normalizeGroupChannelDefaultResponder(input.defaultResponder) ?? null)
+      : (existing.defaultResponder ?? null);
     const nextRev = (rawExistingRow?.rev ?? 1) + 1;
 
     db.prepare(
       `UPDATE group_channels
        SET title = ?, avatar = ?, project_node_id = ?, project_id = ?, project_status = ?,
            participants_json = ?, rev = ?, auto_wake_paused_at = ?, auto_wake_pause_reason = ?,
+           default_responder = ?,
            updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
        WHERE id = ?`,
     ).run(
@@ -719,6 +789,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       nextRev,
       nextPausedAt,
       nextPauseReason,
+      nextDefaultResponder,
       now,
       now,
       id,
@@ -765,7 +836,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     channelId: string,
     pausedAt: string | null,
     reason: string | null,
-  ): GroupChannelRecord | null => {
+  ): GroupChannelRecordWithWave3 | null => {
     const db = getDb();
     const id = normalizeChannelId(channelId);
     const existing = getChannelById(id);
@@ -780,6 +851,50 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
        WHERE id = ?`,
     ).run(cleanPausedAt, cleanReason, now, now, id);
     return getChannelById(id);
+  };
+
+  /**
+   * Persists or clears the Wave 3 channel `defaultResponder` policy on `group_channels`.
+   * Pass `{ bumpRev: false }` when applying a replicated sync op whose `rev` was already written.
+   */
+  const setChannelDefaultResponder = (
+    channelId: string,
+    defaultResponder: GroupChannelDefaultResponder | null,
+    options?: { bumpRev?: boolean },
+  ): GroupChannelRecordWithWave3 | null => {
+    const db = getDb();
+    const id = normalizeChannelId(channelId);
+    const existing = getChannelById(id);
+    if (!existing) return null;
+    const normalized = normalizeGroupChannelDefaultResponder(defaultResponder);
+    if (normalized === undefined) return null;
+    const now = new Date().toISOString();
+    if (options?.bumpRev === false) {
+      db.prepare('UPDATE group_channels SET default_responder = ? WHERE id = ?').run(normalized, id);
+    } else {
+      db.prepare(
+        `UPDATE group_channels
+         SET default_responder = ?, rev = rev + 1,
+             updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+         WHERE id = ?`,
+      ).run(normalized, now, now, id);
+    }
+    return getChannelById(id);
+  };
+
+  /**
+   * Persists the Wave 3 `delivery_mode` column (`'action' | 'status'`) onto an existing `group_messages` row
+   * (used by sync op hooks so synced messages preserve their wakeup intent across nodes).
+   */
+  const setMessageDeliveryMode = (
+    msgUid: string,
+    deliveryMode: GroupMessageDeliveryMode,
+  ): void => {
+    const cleanUid = msgUid.trim();
+    if (!cleanUid) return;
+    const db = getDb();
+    const normalized = parseGroupMessageDeliveryMode(deliveryMode) ?? DEFAULT_GROUP_MESSAGE_DELIVERY_MODE;
+    db.prepare('UPDATE group_messages SET delivery_mode = ? WHERE msg_uid = ?').run(normalized, cleanUid);
   };
 
   /** Runs or re-verifies the idempotent v3.1.0 `participants_json` `sessionId` stripping migration. */
@@ -831,7 +946,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   const getMessageByUid = (
     msgUid: string,
     options?: { includeDeleted?: boolean },
-  ): GroupMessageRecord | null => {
+  ): GroupMessageRecordWithWave3 | null => {
     const querySql = options?.includeDeleted
       ? 'SELECT * FROM group_messages WHERE msg_uid = ?'
       : 'SELECT * FROM group_messages WHERE msg_uid = ? AND deleted_at IS NULL';
@@ -865,8 +980,8 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   };
 
   const insertMessage = (
-    input: CreateGroupMessageDbInput,
-  ): { message: GroupMessageRecord; deduplicated: boolean } => {
+    input: CreateGroupMessageDbInputWithWave3,
+  ): { message: GroupMessageRecordWithWave3; deduplicated: boolean } => {
     const db = resolveDb();
     const msgUid = input.msgUid?.trim() || crypto.randomUUID();
     const existing = getMessageByUid(msgUid, { includeDeleted: true });
@@ -884,14 +999,15 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     const createdAt = input.createdAt?.trim() || nextLocalCreatedAtIso();
     const sortKey = input.sortKey?.trim() || buildLegacyMessageSortKey(createdAt, msgUid);
     const avatarPokemonId = normalizeStoredPokemonId(input.avatarPokemonId);
+    const deliveryMode = parseGroupMessageDeliveryMode(input.deliveryMode) ?? DEFAULT_GROUP_MESSAGE_DELIVERY_MODE;
 
     db.prepare(
       `INSERT INTO group_messages (
          msg_uid, sort_key, channel_id, sender_type, sender_name, node_id, node_name,
          task_id, task_title, agent_id, session_id, provider, avatar_pokemon_id,
          kind, background, conclusion, content, artifacts_json, attachments_json,
-         mentions_json, needs_user_attention, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         mentions_json, needs_user_attention, delivery_mode, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       msgUid,
       sortKey,
@@ -914,6 +1030,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
       JSON.stringify(attachments),
       JSON.stringify(mentions),
       input.needsUserAttention ? 1 : 0,
+      deliveryMode,
       createdAt,
     );
 
@@ -1398,9 +1515,9 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   };
 
   const buildChannelSummary = (
-    channel: GroupChannelRecord,
+    channel: GroupChannelRecordWithWave3,
     userReaderId: string,
-  ): GroupChannelSummary => {
+  ): GroupChannelSummaryWithWave3 => {
     const latestRow = resolveDb()
       .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND deleted_at IS NULL ORDER BY sort_key DESC LIMIT 1')
       .get(channel.id) as GroupMessageRow | undefined;
@@ -1434,7 +1551,7 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
   const getChannelSummary = (
     channelId: string,
     userReaderId = USER_GLOBAL_ID,
-  ): GroupChannelSummary | null => {
+  ): GroupChannelSummaryWithWave3 | null => {
     const channel = getChannelById(channelId);
     if (!channel) return null;
     return buildChannelSummary(channel, userReaderId);
@@ -1725,6 +1842,8 @@ export function createGroupChatRepository(resolveDbRaw: () => Database = getConn
     updateChannelAvatar,
     setChannelHidden,
     setChannelAutoWakePause,
+    setChannelDefaultResponder,
+    setMessageDeliveryMode,
     stripSessionIdsFromChannelParticipants,
     listChannels,
     touchChannel,

@@ -1715,12 +1715,66 @@ export const runMigrations = (db: Database) => {
     addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'deleted_at', 'TEXT');
     addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'updated_hlc', "TEXT NOT NULL DEFAULT ''");
     addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'hidden', 'INTEGER NOT NULL DEFAULT 0');
+    const addedDefaultResponder = !groupChannelCols.includes('default_responder');
+    addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'default_responder', 'TEXT');
 
     const groupMsgCols = (db.prepare('PRAGMA table_info(group_messages)').all() as TableInfoRow[]).map((c) => c.name);
     addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'sort_key', "TEXT NOT NULL DEFAULT ''");
     addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'deleted_at', 'TEXT');
+    const addedDeliveryMode = !groupMsgCols.includes('delivery_mode');
+    addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'delivery_mode', 'TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_channel_sort_key ON group_messages(channel_id, sort_key DESC)');
     db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
+    if (addedDefaultResponder && tableExists(db, 'sync_ops')) {
+      const channelRows = db
+        .prepare('SELECT id FROM group_channels WHERE default_responder IS NULL')
+        .all() as Array<{ id: string }>;
+      const selectLatestChannelOp = db.prepare(
+        `SELECT payload_json FROM sync_ops
+         WHERE domain = 'channel' AND entity_key = ? AND op_type = 'upsert'
+         ORDER BY hlc DESC, local_change_seq DESC
+         LIMIT 1`,
+      );
+      const updateResponder = db.prepare(
+        'UPDATE group_channels SET default_responder = ? WHERE id = ? AND default_responder IS NULL',
+      );
+      for (const row of channelRows) {
+        const opRow = selectLatestChannelOp.get(row.id) as { payload_json: string } | undefined;
+        if (!opRow?.payload_json) continue;
+        try {
+          const parsed = JSON.parse(opRow.payload_json) as Record<string, unknown>;
+          if (typeof parsed.defaultResponder === 'string' && parsed.defaultResponder.trim()) {
+            updateResponder.run(parsed.defaultResponder.trim(), row.id);
+          }
+        } catch {
+          // Ignore malformed historical sync_ops payloads.
+        }
+      }
+    }
+    if (addedDeliveryMode && tableExists(db, 'sync_ops')) {
+      const msgOps = db
+        .prepare(
+          `SELECT entity_key, payload_json FROM sync_ops
+           WHERE domain = 'message' AND op_type = 'append' AND payload_json LIKE '%deliveryMode%'`,
+        )
+        .all() as Array<{ entity_key: string; payload_json: string }>;
+      const updateDeliveryMode = db.prepare(
+        'UPDATE group_messages SET delivery_mode = ? WHERE msg_uid = ? AND delivery_mode IS NULL',
+      );
+      for (const opRow of msgOps) {
+        try {
+          const parsed = JSON.parse(opRow.payload_json) as Record<string, unknown>;
+          if (parsed.deliveryMode === 'status') {
+            const uid = typeof parsed.msgUid === 'string' && parsed.msgUid.trim()
+              ? parsed.msgUid.trim()
+              : opRow.entity_key;
+            updateDeliveryMode.run('status', uid);
+          }
+        } catch {
+          // Ignore malformed historical sync_ops payloads.
+        }
+      }
+    }
     {
       const repAgentCols = getTableInfo(db, 'replicated_agents').map((col) => col.name);
       const addedServiceTier = !repAgentCols.includes('service_tier');

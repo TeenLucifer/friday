@@ -10,7 +10,11 @@ import http from 'http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 
-import { resolveWorkbenchLayout } from '@/shared/cli-paths.js';
+import {
+    FRIDAY_ENABLE_LEGACY_MCP_REGISTRATION_ENV,
+    isLegacyMcpRegistrationEnabled,
+} from '@shared/friday-cli-contract.js';
+import { listManagedAccountDirs, resolveWorkbenchLayout } from '@/shared/cli-paths.js';
 import { assertNoUnmigratedLegacyDataDir, resolveFridayDataDir } from '@/shared/data-dir.js';
 import { AppError, findApplicationRoot, getErrorMessage, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from '@/shared/utils.js';
 import {
@@ -22,12 +26,15 @@ import {
     broadcastToConnectedClients,
     createWebSocketServer,
     dispatchManagedPtySession,
+    registerHeadlessRuntimeBridge,
     registerQuotaLaunchEnvProvider,
     shutdownManagedPtys,
 } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
+import { createActorApiRouter } from './modules/cli/actor-api.routes.js';
+import { createDefaultHeadlessPoolService } from './modules/headless/index.js';
 import { createGitModule } from './modules/git/index.js';
 import { configureGitFileGutterRuntime } from './modules/git/git-file-gutter.service.js';
 import {
@@ -176,6 +183,8 @@ const quotaModule = createQuotaModule({
     },
 });
 registerQuotaLaunchEnvProvider((provider) => quotaModule.service.getLaunchEnv(provider));
+const headlessPool = createDefaultHeadlessPoolService();
+const unregisterHeadlessBridge = registerHeadlessRuntimeBridge(headlessPool);
 const listDynamicMountedFolders = () => tasksModule.service.listMountedFolderPaths();
 configureFileTreeRuntime({
     getWorkbenchLayout: () => WORKBENCH_LAYOUT,
@@ -435,7 +444,15 @@ app.get('/health', (req, res) => {
     });
 });
 
-// Streamable HTTP MCP endpoints for FRIDAY agent group chat, task ledger & agents (loopback / dispatch token / JWT)
+// Loopback actor-authenticated HTTP API for `friday` CLI (`chat` / `task` / `agent`; zero deletion routes)
+const actorApiRouter = createActorApiRouter({
+    groupChatService: groupChatModule.service,
+    tasksService: tasksModule.service,
+    agentsService: agentsModule.service,
+});
+app.use('/actor', actorApiRouter);
+
+// Streamable HTTP MCP endpoints for FRIDAY agent group chat, task ledger & agents (transitional fallback)
 app.use('/mcp/group', groupChatModule.mcpRouter);
 app.use('/mcp/tasks', tasksModule.mcpRouter);
 app.use('/mcp/agents', agentsModule.mcpRouter);
@@ -726,14 +743,34 @@ async function startServer() {
 
             // Start watching the projects folder for session changes (tasks now live in SQLite)
             await initializeSessionsWatcher();
-            const mcpRegistrationOutcomes = groupChatModule.registerLocalMcpClients();
-            const updatedMcpEntries = mcpRegistrationOutcomes
-                .filter((outcome) => outcome.status === 'updated')
-                .map((outcome) => `${outcome.serverName ?? 'friday-group'}@${outcome.client}`);
-            if (updatedMcpEntries.length > 0) {
-                console.log(
-                    `${terminalTextStyles.info('[INFO]')} Registered workbench MCPs: ${updatedMcpEntries.join(', ')}`,
-                );
+            if (isLegacyMcpRegistrationEnabled(process.env)) {
+                const mcpRegistrationOutcomes = groupChatModule.registerLocalMcpClients();
+                const updatedMcpEntries = mcpRegistrationOutcomes
+                    .filter((outcome) => outcome.status === 'updated')
+                    .map((outcome) => `${outcome.serverName ?? 'friday-group'}@${outcome.client}`);
+                if (updatedMcpEntries.length > 0) {
+                    console.log(
+                        `${terminalTextStyles.info('[INFO]')} Registered legacy workbench MCPs (${FRIDAY_ENABLE_LEGACY_MCP_REGISTRATION_ENV}=1): ${updatedMcpEntries.join(', ')}`,
+                    );
+                }
+            } else {
+                const managedDataDir = WORKBENCH_LAYOUT.fridayDataDir || resolveFridayDataDir();
+                const extraClaudeConfigPaths = listManagedAccountDirs('claude', { dataDir: managedDataDir })
+                    .map((dir) => path.join(dir, '.claude.json'));
+                const extraCodexConfigPaths = listManagedAccountDirs('codex', { dataDir: managedDataDir })
+                    .map((dir) => path.join(dir, 'config.toml'));
+                const cleanupOutcomes = groupChatModule.cleanupLegacyLocalMcpClients({
+                    extraClaudeConfigPaths,
+                    extraCodexConfigPaths,
+                });
+                const cleanedEntries = cleanupOutcomes
+                    .filter((outcome) => outcome.status === 'updated' && outcome.removed.length > 0)
+                    .map((outcome) => `${outcome.client}(${outcome.removed.join(',')})`);
+                if (cleanedEntries.length > 0) {
+                    console.log(
+                        `${terminalTextStyles.info('[INFO]')} Cleaned residual legacy host MCP entries: ${cleanedEntries.join('; ')}`,
+                    );
+                }
             }
             groupChatModule.start();
             agentExpWatcher.start();
@@ -803,9 +840,19 @@ async function startServer() {
                     // Best-effort editor-sync bridge cleanup.
                 }
                 try {
+                    unregisterHeadlessBridge();
+                } catch (err) {
+                    console.error('[Headless] Error unregistering headless bridge during shutdown:', getErrorMessage(err));
+                }
+                try {
                     shutdownManagedPtys();
                 } catch (err) {
                     console.error('[ShellPTY] Error shutting down managed PTYs during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await awaitBounded(headlessPool.shutdownAll(), 2_500);
+                } catch (err) {
+                    console.error('[Headless] Error shutting down headless runners during shutdown:', getErrorMessage(err));
                 }
                 try {
                     for (const client of wss.clients) {

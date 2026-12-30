@@ -148,7 +148,7 @@ function isTestRunnerContext(env: NodeJS.ProcessEnv, hasExplicitEnv: boolean): b
 }
 
 function isTempDirPath(dirPath: string): boolean {
-  const candidates = [os.tmpdir(), '/tmp', '/private/tmp'];
+  const candidates = expandWithRealpath([os.tmpdir(), '/tmp', '/private/tmp']);
   return candidates.some((tmpRoot) => isInsideComparableRoot(tmpRoot, dirPath, { allowEqual: true }));
 }
 
@@ -672,6 +672,161 @@ export function resolveAgyDataDir(options: ResolveCliPathOptions = {}): string {
   }
   const resolvedHome = path.resolve(options.homeDir ?? os.homedir());
   return path.join(resolvedHome, '.gemini', 'antigravity-cli');
+}
+
+export type ManagedAccountProviderId = 'claude' | 'codex';
+
+export type ManagedAccountPathOptions = ResolveCliPathOptions & {
+  /** Override FRIDAY data directory directly (defaults to `resolveEffectiveFridayDataDir`). */
+  dataDir?: string;
+};
+
+const SAFE_MANAGED_ACCOUNT_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Validates that an isolated account directory segment cannot escape `<dataDir>/accounts/<provider>/`. */
+export function isSafeManagedAccountId(accountId: string): boolean {
+  return (
+    typeof accountId === 'string'
+    && SAFE_MANAGED_ACCOUNT_ID_REGEX.test(accountId)
+    && !accountId.includes('..')
+  );
+}
+
+/**
+ * Resolves the root directory holding FRIDAY-managed isolated account directories:
+ * `<dataDir>/accounts/<provider>` (`claude` or `codex`).
+ */
+export function resolveManagedAccountsRootDir(
+  provider: ManagedAccountProviderId,
+  options: ManagedAccountPathOptions = {},
+): string {
+  const baseDataDir = options.dataDir?.trim()
+    ? path.resolve(options.dataDir.trim())
+    : resolveEffectiveFridayDataDir(options);
+  return path.join(baseDataDir, 'accounts', provider);
+}
+
+/**
+ * Resolves a single FRIDAY-managed isolated account directory:
+ * `<dataDir>/accounts/<provider>/<accountId>`.
+ */
+export function resolveManagedAccountDir(
+  provider: ManagedAccountProviderId,
+  accountId: string,
+  options: ManagedAccountPathOptions = {},
+): string {
+  const trimmed = accountId.trim();
+  if (!isSafeManagedAccountId(trimmed)) {
+    throw new Error('UNSAFE_PATH');
+  }
+  return path.join(resolveManagedAccountsRootDir(provider, options), trimmed);
+}
+
+/**
+ * Lists existing non-symlink isolated account subdirectories under `<dataDir>/accounts/<provider>/`.
+ * Strictly read-only (never creates directories on disk).
+ */
+export function listManagedAccountDirs(
+  provider: ManagedAccountProviderId,
+  options: ManagedAccountPathOptions = {},
+): string[] {
+  const rootDir = resolveManagedAccountsRootDir(provider, options);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dirs: string[] = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.isSymbolicLink() || !entry.isDirectory()) {
+      continue;
+    }
+    if (!isSafeManagedAccountId(entry.name)) {
+      continue;
+    }
+    dirs.push(path.join(rootDir, entry.name));
+  }
+  dirs.sort((a, b) => a.localeCompare(b));
+  return dirs;
+}
+
+/**
+ * Lists all Claude config directories to scan for sessions/transcripts/busy probes:
+ * default `CLAUDE_CONFIG_DIR` / `~/.claude` plus all managed `<dataDir>/accounts/claude/<id>`.
+ * When `options.claudeConfigDir` is explicitly passed, restricts to that single explicit directory.
+ */
+export function listAllClaudeConfigDirs(
+  options: ManagedAccountPathOptions & { claudeConfigDir?: string } = {},
+): string[] {
+  if (options.claudeConfigDir?.trim()) {
+    return [path.resolve(options.claudeConfigDir.trim())];
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const pushUnique = (dir: string) => {
+    const resolved = path.resolve(dir);
+    const key = normalizeComparablePath(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(resolved);
+    }
+  };
+  pushUnique(resolveClaudeConfigDir(options));
+  for (const managed of listManagedAccountDirs('claude', options)) {
+    pushUnique(managed);
+  }
+  return result;
+}
+
+/**
+ * Lists all Codex home directories to scan for sessions/transcripts:
+ * default `CODEX_HOME` / `~/.codex` plus all managed `<dataDir>/accounts/codex/<id>`.
+ * When `options.codexHome` is explicitly passed, restricts to that single explicit directory.
+ */
+export function listAllCodexHomeDirs(
+  options: ManagedAccountPathOptions & { codexHome?: string } = {},
+): string[] {
+  if (options.codexHome?.trim()) {
+    return [path.resolve(options.codexHome.trim())];
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const pushUnique = (dir: string) => {
+    const resolved = path.resolve(dir);
+    const key = normalizeComparablePath(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(resolved);
+    }
+  };
+  pushUnique(resolveCodexHomeDir(options));
+  for (const managed of listManagedAccountDirs('codex', options)) {
+    pushUnique(managed);
+  }
+  return result;
+}
+
+type ManagedAccountDirListener = (provider: ManagedAccountProviderId, dir: string) => void;
+const managedAccountDirListeners = new Set<ManagedAccountDirListener>();
+
+/** Registers a listener notified when a FRIDAY-managed isolated account directory is materialized. */
+export function onManagedAccountDirCreated(listener: ManagedAccountDirListener): () => void {
+  managedAccountDirListeners.add(listener);
+  return () => {
+    managedAccountDirListeners.delete(listener);
+  };
+}
+
+/** Notifies registered listeners (such as session watchers) that a managed account directory was created. */
+export function notifyManagedAccountDirCreated(provider: ManagedAccountProviderId, dir: string): void {
+  for (const listener of managedAccountDirListeners) {
+    try {
+      listener(provider, dir);
+    } catch {
+      // Best-effort listener notification must never disrupt account mutations.
+    }
+  }
 }
 
 /** Returns the active PATH environment variable key (preserving Windows `Path` casing when present). */

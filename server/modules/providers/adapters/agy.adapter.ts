@@ -95,7 +95,7 @@ export class AgyProviderAdapter implements AgentProviderAdapter {
       runCliTextProbe(binaryPath, ['models'], {
         env: options?.env,
         platform: options?.platform,
-        timeoutMs: 10_000,
+        timeoutMs: 20_000,
       }),
       runCliTextProbe(binaryPath, ['--help'], {
         env: options?.env,

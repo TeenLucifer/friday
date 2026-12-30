@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
 import c from 'highlight.js/lib/languages/c';
@@ -129,6 +129,14 @@ export function highlightCodeSnippet(code: string, language: string | null): str
   }
 }
 
+export type CodeLineSelectionQuote = {
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  text: string;
+  anchorElement: HTMLElement | null;
+};
+
 export type CodeReadOnlyBodyProps = {
   filePath: string;
   fileName: string;
@@ -138,6 +146,8 @@ export type CodeReadOnlyBodyProps = {
   modified: boolean;
   wrapLines?: boolean;
   gitGutter?: GitFileGutterData | null;
+  clearLineSelectionNonce?: number;
+  onLineSelectionQuote?: (payload: CodeLineSelectionQuote | null) => void;
   onOpenInTerminal?: (target: {
     filePath: string;
     line: number;
@@ -145,7 +155,7 @@ export type CodeReadOnlyBodyProps = {
   }) => void;
 };
 
-/** Pure read-only syntax-highlighted source code viewer with clickable line numbers, VS Code Git gutter bars, and cursor sync highlight. */
+/** Pure read-only syntax-highlighted source code viewer with clickable line numbers, VS Code Git gutter bars, line quote selection, and cursor sync highlight. */
 export function CodeReadOnlyBody({
   filePath,
   fileName,
@@ -155,11 +165,63 @@ export function CodeReadOnlyBody({
   modified,
   wrapLines = false,
   gitGutter = null,
+  clearLineSelectionNonce = 0,
+  onLineSelectionQuote,
   onOpenInTerminal,
 }: CodeReadOnlyBodyProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [selectedRangeState, setSelectedRangeState] = useState<{
+    nonce: number;
+    anchor: number;
+    start: number;
+    end: number;
+  } | null>(null);
+  const selectedRange =
+    selectedRangeState && selectedRangeState.nonce === clearLineSelectionNonce
+      ? selectedRangeState
+      : null;
   const language = useMemo(() => detectHljsLanguage(fileName, filePath), [fileName, filePath]);
+  const rawLines = useMemo(() => content.replace(/\r\n/g, '\n').split('\n'), [content]);
   const linesHtml = useMemo(() => highlightCodeToLines(content, language), [content, language]);
+
+  const handleToggleLineQuote = (
+    lineNumber: number,
+    shiftKey: boolean,
+    anchorElement: HTMLElement | null,
+  ) => {
+    if (!onLineSelectionQuote) return;
+    if (!shiftKey && selectedRange && selectedRange.start === lineNumber && selectedRange.end === lineNumber) {
+      setSelectedRangeState(null);
+      onLineSelectionQuote(null);
+      return;
+    }
+    const nextRange =
+      shiftKey && selectedRange
+        ? {
+            nonce: clearLineSelectionNonce,
+            anchor: selectedRange.anchor,
+            start: Math.min(selectedRange.anchor, lineNumber),
+            end: Math.max(selectedRange.anchor, lineNumber),
+          }
+        : {
+            nonce: clearLineSelectionNonce,
+            anchor: lineNumber,
+            start: lineNumber,
+            end: lineNumber,
+          };
+    setSelectedRangeState(nextRange);
+    const snippet = rawLines.slice(nextRange.start - 1, nextRange.end).join('\n');
+    const resolvedAnchor =
+      containerRef.current?.querySelector<HTMLElement>(`[data-source-line="${nextRange.start}"]`)
+      ?? anchorElement;
+    onLineSelectionQuote({
+      filePath,
+      startLine: nextRange.start,
+      endLine: nextRange.end,
+      text: snippet,
+      anchorElement: resolvedAnchor,
+    });
+  };
   const { addedLineSet, modifiedLineSet, deletedAfterLineSet } = useMemo(() => {
     if (!gitGutter || !gitGutter.isGitRepo) {
       return {
@@ -210,20 +272,52 @@ export function CodeReadOnlyBody({
             const hasTopDeletion = lineNumber === 1 && deletedAfterLineSet.has(0);
             const hasDeletionAfter = deletedAfterLineSet.has(lineNumber);
             const gitLineStatus = isGitAdded ? 'added' : isGitModified ? 'modified' : undefined;
+            const isQuoteSelected = Boolean(
+              selectedRange && lineNumber >= selectedRange.start && lineNumber <= selectedRange.end,
+            );
             return (
               <tr
                 key={lineNumber}
                 data-source-line={lineNumber}
                 data-source-end-line={lineNumber}
                 data-sync-active={isActive ? 'true' : 'false'}
+                data-quote-selected={isQuoteSelected ? 'true' : undefined}
                 {...(gitLineStatus ? { 'data-git-line-status': gitLineStatus } : {})}
                 className={
-                  isActive
-                    ? 'bg-primary/[0.10] shadow-[inset_3px_0_0_var(--gba-brand)] dark:bg-primary/[0.18]'
-                    : 'hover:bg-muted/40'
+                  isQuoteSelected
+                    ? 'group/line bg-[color-mix(in_srgb,var(--gba-blue)_14%,transparent)] shadow-[inset_3px_0_0_var(--gba-blue)]'
+                    : isActive
+                      ? 'group/line bg-primary/[0.10] shadow-[inset_3px_0_0_var(--gba-brand)] dark:bg-primary/[0.18]'
+                      : 'group/line hover:bg-muted/40'
                 }
               >
                 <td className="relative w-[58px] shrink-0 select-none border-r border-[var(--surface-hairline)] pl-2.5 pr-3 text-right align-top">
+                  {onLineSelectionQuote && (
+                    <button
+                      type="button"
+                      data-testid={`code-line-select-${lineNumber}`}
+                      data-quote-ignore="true"
+                      aria-label={`选择第 ${lineNumber} 行用于引用（按住 Shift 多选）`}
+                      aria-pressed={isQuoteSelected}
+                      title="选行引用（Shift+点击可扩展多行）"
+                      onMouseDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleToggleLineQuote(
+                          lineNumber,
+                          event.shiftKey,
+                          event.currentTarget.closest('tr'),
+                        );
+                      }}
+                      className={`absolute left-1 top-0.5 inline-flex h-4 w-4 items-center justify-center font-mono text-[11px] leading-none transition-opacity ${
+                        isQuoteSelected
+                          ? 'bg-[color-mix(in_srgb,var(--gba-blue)_20%,transparent)] font-bold text-primary opacity-100'
+                          : 'text-muted-foreground opacity-0 hover:bg-[var(--surface-hover)] hover:text-primary focus:opacity-100 group-hover/line:opacity-100'
+                      }`}
+                    >
+                      +
+                    </button>
+                  )}
                   {isGitAdded && (
                     <span
                       data-testid={`git-gutter-added-${lineNumber}`}
@@ -264,14 +358,23 @@ export function CodeReadOnlyBody({
                     <button
                       type="button"
                       data-testid={`code-line-number-${lineNumber}`}
-                      title={`在终端中跳转到第 ${lineNumber} 行`}
-                      onClick={() =>
+                      title={`在终端中跳转到第 ${lineNumber} 行（Shift+点击选行引用）`}
+                      onClick={(event) => {
+                        if (event.shiftKey && onLineSelectionQuote) {
+                          event.preventDefault();
+                          handleToggleLineQuote(
+                            lineNumber,
+                            true,
+                            event.currentTarget.closest('tr'),
+                          );
+                          return;
+                        }
                         onOpenInTerminal({
                           filePath,
                           line: lineNumber,
                           source: 'line-number',
-                        })
-                      }
+                        });
+                      }}
                       className={`inline-block w-full cursor-pointer py-0 text-right tabular-nums transition-colors ${
                         isActive
                           ? 'font-semibold text-primary'

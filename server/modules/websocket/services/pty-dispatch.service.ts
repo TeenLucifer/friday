@@ -8,6 +8,7 @@ import {
   prependLazyHandoffPrompt,
   readHandoffSource,
 } from '@/modules/agents/index.js';
+import { redactMcpActorTokens } from '@/modules/auth/index.js';
 import { workbenchAgentsDb } from '@/modules/database/index.js';
 import {
   getProviderAdapter,
@@ -18,6 +19,18 @@ import {
   ensureClaudeProjectTrusted,
   hasClaudeSessionTranscript,
 } from '@/modules/websocket/services/claude-project-trust.js';
+import { ensureCodexProjectTrusted } from '@/modules/websocket/services/codex-project-trust.js';
+import {
+  clearHeadlessRunnerKeyAlias,
+  findPendingHeadlessDispatch,
+  getHeadlessRuntimeBridge,
+  isHeadlessDispatchEnabled,
+  isHeadlessProvider,
+  isPendingHeadlessDispatchValid,
+  registerHeadlessRunnerKeyAlias,
+  releasePendingHeadlessDispatch,
+  reservePendingHeadlessDispatch,
+} from '@/modules/websocket/services/headless-bridge.js';
 import {
   BRACKETED_PASTE_END,
   BRACKETED_PASTE_START,
@@ -26,15 +39,17 @@ import {
   bindIndexedCodexShellSession,
   bindProviderSession,
   cleanupIdleUnboundDispatchPtys,
+  emitManagedPtyLifecycle,
   evictHotPtys,
   findManagedPtyBySessionId,
-  verifyAgentIdentityForShellInit,
   findReusableUnboundDispatchPty,
   isManagedPtyBusy,
   isUserTypingActive,
+  prepareHeadlessAgentLaunchContext,
   ptySessionsMap,
   resolveMaxHotPtys,
   spawnManagedPtyEntry,
+  verifyAgentIdentityForShellInit,
   type PtySessionEntry,
 } from '@/modules/websocket/services/pty-pool.service.js';
 import {
@@ -1300,16 +1315,29 @@ export function dispatchManagedPtySession(
 
     if (agent && !agent.sessionId) throw new Error('人员尚未绑定此会话');
     if (input.provider === 'agy' && resolvedResumeId) {
-      const agySummary = readAgySummary(resolvedResumeId);
-      if (agySummary?.status === 'running') {
-        return logDispatchOutcome({
-          status: 'busy',
-          ptyKey: null,
-          sessionId: resolvedResumeId,
-          provider: 'agy',
-          cwd: resolvedCwd,
-          externalLocked: true,
-        });
+      // Do not misclassify FRIDAY's own busy AGY headless runner as an unrecoverable external lock.
+      const ownHeadlessPending = findPendingHeadlessDispatch({
+        provider: 'agy',
+        sessionId: resolvedResumeId,
+        agentId: input.agentId,
+      });
+      const ownHeadlessStatus = getHeadlessRuntimeBridge()?.findStatus({
+        provider: 'agy',
+        sessionId: resolvedResumeId,
+        agentId: input.agentId,
+      });
+      if (!ownHeadlessPending && !ownHeadlessStatus?.alive) {
+        const agySummary = readAgySummary(resolvedResumeId);
+        if (agySummary?.status === 'running') {
+          return logDispatchOutcome({
+            status: 'busy',
+            ptyKey: null,
+            sessionId: resolvedResumeId,
+            provider: 'agy',
+            cwd: resolvedCwd,
+            externalLocked: true,
+          });
+        }
       }
     }
   } else {
@@ -1374,6 +1402,332 @@ export function dispatchManagedPtySession(
         pendingInjection: unboundSession.pendingInjection,
       });
     }
+  }
+
+  const headlessBridge = getHeadlessRuntimeBridge();
+  if (headlessBridge && isHeadlessProvider(input.provider) && isHeadlessDispatchEnabled()) {
+    const headlessProvider = input.provider;
+    const pendingHeadless = findPendingHeadlessDispatch({
+      provider: headlessProvider,
+      sessionId: resolvedResumeId,
+      agentId: input.agentId,
+      taskId: input.taskId,
+      cwd: resolvedCwd,
+    });
+    if (pendingHeadless) {
+      return logDispatchOutcome({
+        status: 'busy',
+        ptyKey: pendingHeadless.runnerKey,
+        sessionId: pendingHeadless.sessionId ?? resolvedResumeId,
+        provider: headlessProvider,
+        cwd: resolvedCwd,
+      });
+    }
+
+    const existingHeadless = headlessBridge.findStatus({
+      provider: headlessProvider,
+      sessionId: resolvedResumeId,
+      agentId: input.agentId,
+    });
+    if (existingHeadless?.alive && existingHeadless.busy) {
+      return logDispatchOutcome({
+        status: 'busy',
+        ptyKey: existingHeadless.runnerKey,
+        sessionId: existingHeadless.sessionId ?? resolvedResumeId,
+        provider: headlessProvider,
+        cwd: resolvedCwd,
+      });
+    }
+
+    if (input.agentId && resolvedResumeId) {
+      if (
+        binding
+        && (
+          binding.sessionId !== resolvedResumeId
+          || !binding.transcriptPath
+          || !fs.existsSync(binding.transcriptPath)
+          || fs.statSync(binding.transcriptPath).size === 0
+        )
+      ) {
+        throw new Error('上次会话不可读，请重试或选择新建会话');
+      }
+    }
+
+    if (headlessProvider === 'claude') {
+      const preTrustClaudeWorkspace =
+        dependencies.ensureClaudeProjectTrusted
+        ?? ((dir: string) =>
+          ensureClaudeProjectTrusted(dir, {
+            claudeConfigDir: dependencies.claudeConfigDir,
+          }));
+      try {
+        preTrustClaudeWorkspace(resolvedCwd);
+      } catch {
+        // Best-effort pre-trust must never abort headless dispatch.
+      }
+      if (resolvedResumeId) {
+        const checkTranscript =
+          dependencies.hasClaudeSessionTranscript
+          ?? ((dir: string, sid: string) =>
+            hasClaudeSessionTranscript(dir, sid, {
+              claudeConfigDir: dependencies.claudeConfigDir,
+            }));
+        if (!checkTranscript(resolvedCwd, resolvedResumeId)) {
+          if (strictResume || agent) {
+            throw new Error('Claude 原会话不可读，请重试或选择新建');
+          }
+          console.warn(
+            `[WARN] Headless dispatch missing Claude transcript for sessionId=${resolvedResumeId} in cwd=${resolvedCwd}; falling back to fresh session`,
+          );
+          resolvedResumeId = null;
+        }
+      }
+    } else if (headlessProvider === 'codex') {
+      const preTrustCodexWorkspace =
+        dependencies.ensureCodexProjectTrusted
+        ?? ((dir: string) =>
+          ensureCodexProjectTrusted(dir, {
+            codexHome: dependencies.codexHome,
+            homeDir: dependencies.sessionDiscoveryHomeDir,
+            env: dependencies.sessionDiscoveryEnv,
+          }));
+      try {
+        preTrustCodexWorkspace(resolvedCwd);
+      } catch {
+        // Best-effort pre-trust must never abort headless dispatch.
+      }
+    }
+
+    const launchContext = prepareHeadlessAgentLaunchContext({
+      provider: headlessProvider,
+      taskId: input.taskId,
+      agentId: input.agentId,
+      sessionId: resolvedResumeId,
+      resolvedProjectPath: resolvedCwd,
+      dependencies,
+    });
+
+    const dispatchedAt = Date.now();
+    const initialStatus: 'created' | 'reused' = existingHeadless?.alive ? 'reused' : 'created';
+    const reserved = reservePendingHeadlessDispatch({
+      runnerKey: existingHeadless?.alive ? existingHeadless.runnerKey : null,
+      provider: headlessProvider,
+      taskId: launchContext.effectiveTaskId,
+      agentId: launchContext.effectiveAgentId,
+      sessionId: existingHeadless?.sessionId ?? resolvedResumeId,
+      cwd: resolvedCwd,
+      activeChannelId: dispatchChannelId,
+      dispatchedAt,
+    });
+
+    const lifecyclePtyKey = reserved.runnerKey;
+    let boundSessionId: string | null = existingHeadless?.sessionId ?? resolvedResumeId;
+    let lastNotifiedSessionId: string | null = null;
+    const notifySessionBound = (sid: string) => {
+      const clean = sid.trim();
+      if (!clean) return;
+      boundSessionId = clean;
+      reserved.sessionId = clean;
+      if (lastNotifiedSessionId?.toLowerCase() === clean.toLowerCase()) return;
+      lastNotifiedSessionId = clean;
+      try {
+        input.onSessionBound?.(clean);
+      } catch {
+        // Best-effort binding callback must never abort headless dispatch.
+      }
+    };
+
+    const handoffRepo = dependencies.handoffAgentsRepository ?? workbenchAgentsDb;
+    const cleanAgentId = launchContext.effectiveAgentId;
+
+    void (async () => {
+      let effectivePrompt = prompt;
+      let claimedHandoffKey: string | null = null;
+      let bridgeDispatchInvoked = false;
+      const restoreClaimedHandoff = () => {
+        if (!claimedHandoffKey || !cleanAgentId) return;
+        try {
+          if (handoffRepo.getPendingHandoff(cleanAgentId).pendingHandoffAttempts === 1) {
+            handoffRepo.setPendingHandoff?.(cleanAgentId, claimedHandoffKey, 0);
+          }
+        } catch {
+          // Best-effort handoff restoration.
+        }
+        claimedHandoffKey = null;
+      };
+
+      try {
+        if (cleanAgentId && !input.skipPendingHandoff) {
+          let pendingKey: string | null = null;
+          let pendingAttempts = 0;
+          try {
+            const pending = handoffRepo.getPendingHandoff(cleanAgentId);
+            pendingKey = pending.pendingHandoffPath;
+            pendingAttempts = pending.pendingHandoffAttempts;
+          } catch {
+            pendingKey = null;
+          }
+          if (pendingKey && pendingAttempts < 1) {
+            const source = handoffRepo.getHandoffSource?.(cleanAgentId, pendingKey);
+            if (!source) {
+              throw new Error('缺少原会话记录');
+            }
+            const sourceBody = await readHandoffSource(source.provider, source.sessionId, source.transcriptPath);
+            if (!isPendingHeadlessDispatchValid(reserved)) {
+              input.onInjectionAborted?.('aborted');
+              return;
+            }
+            const agentRow = handoffRepo.getAgent(cleanAgentId);
+            if (
+              agentRow
+              && (!agentRow.provider || agentRow.provider === headlessProvider)
+              && handoffRepo.getHandoffSource?.(cleanAgentId, pendingKey)?.id === source.id
+              && handoffRepo.getPendingHandoff(cleanAgentId).pendingHandoffPath === pendingKey
+            ) {
+              const consumed = handoffRepo.consumePendingHandoff(cleanAgentId, 1, pendingKey);
+              if (consumed.consumed && consumed.handoffPath === pendingKey) {
+                claimedHandoffKey = pendingKey;
+                effectivePrompt = prependLazyHandoffPrompt(prompt, pendingKey, {
+                  sourceTranscriptPath: source.transcriptPath,
+                  sourceSessionId: source.sessionId,
+                  sourceBody,
+                });
+              }
+            }
+          }
+        }
+
+        if (!isPendingHeadlessDispatchValid(reserved)) {
+          restoreClaimedHandoff();
+          input.onInjectionAborted?.('aborted');
+          return;
+        }
+
+        bridgeDispatchInvoked = true;
+        const dispatchRes = await headlessBridge.dispatch({
+          taskId: launchContext.effectiveTaskId,
+          ...(cleanAgentId ? { agentId: cleanAgentId } : {}),
+          channelId: dispatchChannelId,
+          provider: headlessProvider,
+          prompt: effectivePrompt,
+          ...(resolvedResumeId ? { sessionId: resolvedResumeId } : {}),
+          ...(strictResume ? { requireResume: true } : {}),
+          cwd: resolvedCwd,
+          ...(input.addDirs ? { addDirs: input.addDirs } : {}),
+          bypassPermissions: input.bypassPermissions ?? true,
+          model: launchContext.model,
+          reasoningEffort: launchContext.reasoningEffort,
+          serviceTier: launchContext.serviceTier,
+          env: launchContext.env,
+          onSessionBound: notifySessionBound,
+          onTurnCompleted: (info) => {
+            releasePendingHeadlessDispatch(reserved.id);
+            clearHeadlessRunnerKeyAlias(lifecyclePtyKey);
+            if (reserved.cancelled) {
+              return;
+            }
+            const finalSid = info.sessionId?.trim() || boundSessionId;
+            if (finalSid) {
+              notifySessionBound(finalSid);
+            }
+            emitManagedPtyLifecycle({
+              type: 'turn_idle',
+              ptyKey: lifecyclePtyKey,
+              taskId: launchContext.effectiveTaskId,
+              provider: info.provider,
+              sessionId: finalSid,
+              cwd: resolvedCwd,
+              recentOutput: info.errorMessage ? redactMcpActorTokens(info.errorMessage) : '',
+              lastDispatchedAt: dispatchedAt,
+              turnOutcome: info.outcome === 'error' ? 'error' : 'completed',
+            });
+          },
+        });
+
+        const invalidatedDuringFlight = !isPendingHeadlessDispatchValid(reserved);
+        releasePendingHeadlessDispatch(reserved.id);
+        if (dispatchRes.status === 'busy') {
+          clearHeadlessRunnerKeyAlias(lifecyclePtyKey);
+          restoreClaimedHandoff();
+          input.onInjectionAborted?.('aborted');
+          return;
+        }
+
+        if (dispatchRes.runnerKey && dispatchRes.runnerKey !== lifecyclePtyKey) {
+          registerHeadlessRunnerKeyAlias(lifecyclePtyKey, dispatchRes.runnerKey);
+        }
+        if (dispatchRes.sessionId) {
+          notifySessionBound(dispatchRes.sessionId);
+        }
+
+        if (invalidatedDuringFlight || reserved.cancelled) {
+          clearHeadlessRunnerKeyAlias(lifecyclePtyKey);
+          restoreClaimedHandoff();
+          void headlessBridge
+            .releaseForPtyTakeover({
+              provider: headlessProvider,
+              sessionId: dispatchRes.sessionId ?? boundSessionId,
+              agentId: cleanAgentId,
+              forceInterrupt: true,
+            })
+            .catch(() => undefined);
+          return;
+        }
+      } catch (error) {
+        const wasCancelled = reserved.cancelled;
+        releasePendingHeadlessDispatch(reserved.id);
+        clearHeadlessRunnerKeyAlias(lifecyclePtyKey);
+        restoreClaimedHandoff();
+        if (wasCancelled) {
+          const hasNewerPending = Boolean(
+            findPendingHeadlessDispatch({
+              provider: headlessProvider,
+              sessionId: boundSessionId,
+              agentId: cleanAgentId,
+            }),
+          );
+          if (bridgeDispatchInvoked && !hasNewerPending) {
+            void headlessBridge
+              .releaseForPtyTakeover({
+                provider: headlessProvider,
+                sessionId: boundSessionId,
+                agentId: cleanAgentId,
+                forceInterrupt: true,
+              })
+              .catch(() => undefined);
+          }
+          input.onInjectionAborted?.('aborted');
+          return;
+        }
+        const message = redactMcpActorTokens(error instanceof Error ? error.message : String(error));
+        console.warn(
+          `[WARN] Headless dispatch failed taskId=${launchContext.effectiveTaskId} provider=${headlessProvider} agentId=${cleanAgentId ?? '-'}: ${message}`,
+        );
+        emitManagedPtyLifecycle({
+          type: 'exit',
+          ptyKey: lifecyclePtyKey,
+          taskId: launchContext.effectiveTaskId,
+          provider: headlessProvider,
+          sessionId: boundSessionId,
+          cwd: resolvedCwd,
+          exitCode: 1,
+          signal: null,
+          recentOutput: message,
+          lastDispatchedAt: dispatchedAt,
+        });
+        input.onInjectionAborted?.('exited');
+      }
+    })();
+
+    return logDispatchOutcome({
+      status: initialStatus,
+      ptyKey: reserved.runnerKey,
+      sessionId: existingHeadless?.sessionId ?? resolvedResumeId,
+      provider: headlessProvider,
+      cwd: resolvedCwd,
+      dispatchedAt,
+      pendingInjection: false,
+    });
   }
 
   if (input.provider === 'claude') {

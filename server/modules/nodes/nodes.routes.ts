@@ -1,15 +1,23 @@
 import express from 'express';
 
+import type { RuntimeHealthCleanupMode } from '@shared/runtime-ops-contract.js';
 import type { LanDiscoveryService } from '@/modules/nodes/nodes.discovery.js';
 import type { NodesService } from '@/modules/nodes/nodes.service.js';
+import {
+  createRuntimeHealthService,
+  type RuntimeHealthService,
+} from '@/modules/nodes/runtime-health.service.js';
+import { AppError } from '@/shared/index.js';
 
 export type NodesRouterOptions = {
   discovery?: LanDiscoveryService;
+  runtimeHealth?: RuntimeHealthService;
 };
 
 /** Express management routes mounted at /api/nodes for listing, pairing, discovery, P2P handshake, CRUD and connectivity testing. */
 export function createNodesRouter(service: NodesService, options: NodesRouterOptions = {}): express.Router {
   const router = express.Router();
+  const runtimeHealth = options.runtimeHealth ?? createRuntimeHealthService({ nodesService: service });
 
   router.get('/', async (_req, res, next) => {
     try {
@@ -39,6 +47,58 @@ export function createNodesRouter(service: NodesService, options: NodesRouterOpt
     try {
       const peers = options.discovery ? options.discovery.getDiscoveredUnpairedPeers() : [];
       res.json({ success: true, peers });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/local/runtime-health', async (_req, res, next) => {
+    try {
+      const snapshot = await runtimeHealth.getRuntimeHealthSnapshot();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(snapshot);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/local/runtime-health/cleanup-ptys', async (req, res, next) => {
+    try {
+      const rawBody = req.body;
+      if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+        throw new AppError('Request body must be a JSON object', {
+          code: 'INVALID_CLEANUP_REQUEST',
+          statusCode: 400,
+        });
+      }
+      const body = rawBody as Record<string, unknown>;
+      const rawMode = body.mode;
+      if (rawMode !== 'orphans' && rawMode !== 'selected') {
+        throw new AppError('mode must be "orphans" or "selected"', {
+          code: 'INVALID_CLEANUP_REQUEST',
+          statusCode: 400,
+        });
+      }
+      const mode: RuntimeHealthCleanupMode = rawMode;
+      let ptyKeys: string[] | undefined;
+      if (body.ptyKeys !== undefined) {
+        if (!Array.isArray(body.ptyKeys) || !body.ptyKeys.every((entry) => typeof entry === 'string')) {
+          throw new AppError('ptyKeys must be an array of strings', {
+            code: 'INVALID_CLEANUP_REQUEST',
+            statusCode: 400,
+          });
+        }
+        ptyKeys = body.ptyKeys.map((entry) => entry.trim()).filter(Boolean);
+      }
+      if (mode === 'selected' && (!ptyKeys || ptyKeys.length === 0)) {
+        throw new AppError('ptyKeys must be a non-empty array when mode is "selected"', {
+          code: 'INVALID_CLEANUP_REQUEST',
+          statusCode: 400,
+        });
+      }
+      const response = await runtimeHealth.cleanupPtys({ mode, ptyKeys });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(response);
     } catch (error) {
       next(error);
     }

@@ -1,4 +1,16 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ArrowLeft,
   ChevronRight,
@@ -15,34 +27,71 @@ import {
   LocateFixed,
   RefreshCw,
   Rows2,
+  Search,
   Terminal,
 } from 'lucide-react';
 
 import { useEditorTerminalSync } from '@/modules/code-editor/hooks/useEditorTerminalSync';
-import { CodeReadOnlyBody } from '@/modules/code-editor/components/CodeReadOnlyBody';
+import {
+  CodeReadOnlyBody,
+  type CodeLineSelectionQuote,
+} from '@/modules/code-editor/components/CodeReadOnlyBody';
 import { DiffReadOnlyBody } from '@/modules/code-editor/components/DiffReadOnlyBody';
 import { MarkdownSplitDivider } from '@/modules/code-editor/components/MarkdownSplitDivider';
 import { MarkdownReadOnlyBody } from '@/modules/code-editor/components/MarkdownReadOnlyBody';
+import { QuoteSelectionFloatingBar } from '@/modules/code-editor/components/QuoteSelectionFloatingBar';
+import { StagedQuotesTray } from '@/modules/code-editor/components/StagedQuotesTray';
+import { ViewerFindBar } from '@/modules/code-editor/components/ViewerFindBar';
+import {
+  addStagedQuote,
+  dispatchQuoteToChat,
+  extractSelectionQuoteFromContainer,
+  QUOTE_DBLCLICK_SUPPRESS_MS,
+  QUOTE_FLOAT_SHOW_DELAY_MS,
+  type QuoteToChatDetail,
+} from '@/modules/code-editor/utils/quoteToChat';
 import type {
   FileReadOnlyViewerProps,
   GitFileGutterData,
   ReadOnlyFileKind,
 } from '@/modules/code-editor/types';
 import {
+  areFileSnapshotsConsistent,
   buildBreadcrumbSegments,
+  classifyFileReadError,
+  CORRUPTED_IMAGE_PREVIEW_MESSAGE,
   countTextLines,
+  createBoundedImagePreviewBlob,
   detectReadOnlyFileKind,
+  extractFileSnapshotMeta,
   extractMarkdownOutline,
+  FILE_CHANGED_DURING_READ_CODE,
+  FILE_CHANGED_DURING_READ_MESSAGE,
   isEditableInTerminalKind,
   isHtmlFileName,
+  MAX_PREVIEW_IMAGE_DIMENSION,
+  MAX_PREVIEW_IMAGE_PIXELS,
   pathsMatch,
+  readChunkedResponseBytesWithGuard,
   resolveProjectIdForNodeFile,
+  validateImagePreviewLimits,
+  type FileReadErrorKind,
 } from '@/modules/code-editor/utils/fileReader';
 import '@/modules/code-editor/viewer.css';
 import { requestRevealFileInTree } from '@/modules/file-tree';
-import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
+import { api, readApiJson } from '@/shared/api';
 import { getCurrentSelfPeerId, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
-import { ImageLightboxModal, PixelBusyMatrix } from '@/shared/ui';
+import {
+  applyTextSearchHighlights,
+  clearTextSearchHighlights,
+  collectTextSearchMatches,
+  getOverlayStackSnapshot,
+  ImageLightboxModal,
+  isImeComposingEvent,
+  PixelBusyMatrix,
+  restoreFocusSafely,
+  scrollSearchRangeIntoView,
+} from '@/shared/ui';
 
 // Mobile and media-only views must not download xterm or start a shell.
 const EditorShell = lazy(() => import('@/modules/standalone-shell').then(({ StandaloneShell }) => ({
@@ -59,6 +108,9 @@ type ReadOnlyLoadState = {
   projectId: string | null;
   loading: boolean;
   error: string;
+  errorKind: FileReadErrorKind | null;
+  errorCode: string | null;
+  errorDetail: string | null;
   notFound: boolean;
 };
 
@@ -111,6 +163,30 @@ function normalizeGitGutterResponse(raw: unknown): GitFileGutterData | null {
   };
 }
 
+function shouldSkipViewerSearchElement(element: Element): boolean {
+  if (element.getAttribute('data-quote-ignore') === 'true') return true;
+  if (element.getAttribute('data-testid') === 'file-viewer-outline') return true;
+  if (element.getAttribute('role') === 'status') return true;
+  if (element.tagName.toUpperCase() === 'TD' && element.classList.contains('select-none')) {
+    return true;
+  }
+  return false;
+}
+
+function isViewerFindShortcutBlockedElement(element: HTMLElement | null): boolean {
+  if (!element) return false;
+  if (
+    element.closest('.xterm')
+    || element.closest('[role="dialog"]')
+    || element.closest('[role="alertdialog"]')
+    || element.closest('[data-testid="group-chat-panel"]')
+  ) {
+    return true;
+  }
+  const tag = element.tagName.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || element.isContentEditable;
+}
+
 /**
  * Used by Files and standalone routes for the primary editor, and by mobile chat for read-only previews.
  * Supports Markdown (GFM + KaTeX + highlight.js + lazy Mermaid + outline), highlighted code,
@@ -161,6 +237,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     projectId: file.projectName?.trim() || null,
     loading: initialKind !== 'diff',
     error: '',
+    errorKind: null,
+    errorCode: null,
+    errorDetail: null,
     notFound: false,
   });
 
@@ -185,8 +264,34 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [manualReloadNonce, setManualReloadNonce] = useState(0);
+  const [activeQuoteBar, setActiveQuoteBar] = useState<{
+    viewKey: string;
+    quote: QuoteToChatDetail;
+    position: { top: number; left: number };
+    mode: 'selection' | 'lines';
+  } | null>(null);
+  const [clearLineSelectionNonce, setClearLineSelectionNonce] = useState(0);
+  // Scopes the in-page find bar to the active file so file switches or background tabs never resurrect a stale bar.
+  const [findOpenFileKey, setFindOpenFileKey] = useState<string | null>(null);
+  // Current in-page find query text entered in ViewerFindBar.
+  const [findQuery, setFindQuery] = useState('');
+  // Case-sensitivity toggle for in-page viewer search highlights.
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  // 0-based active match cursor cycled by Enter / Shift+Enter and prev/next buttons.
+  const [findActiveIndex, setFindActiveIndex] = useState(0);
+  // Monotonic counter incremented on Cmd/Ctrl+F to re-focus and select ViewerFindBar's input.
+  const [findFocusToken, setFindFocusToken] = useState(0);
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const readerContainerRef = useRef<HTMLDivElement | null>(null);
+  const findTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const findPreviousFocusRef = useRef<HTMLElement | null>(null);
+  const findRangesRef = useRef<Range[]>([]);
+  const findMatchCountRef = useRef(0);
+  const findMatchListenersRef = useRef(new Set<() => void>());
+  const viewerHighlightOwnerId = `file-viewer-find:${useId()}`;
+  const quoteShowTimerRef = useRef<number | null>(null);
+  const suppressQuoteUntilRef = useRef<number>(0);
   const generationRef = useRef(0);
   const gutterGenerationRef = useRef(0);
   const prevTargetKeyRef = useRef<string>('');
@@ -201,7 +306,16 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     setShowGitDiff(false);
     setImageLightboxOpen(false);
     setMoreMenuOpen(false);
+    setActiveQuoteBar(null);
+    setClearLineSelectionNonce((prev) => prev + 1);
   }, [activePath, effectiveNodeId, requestId]);
+
+  useEffect(() => () => {
+    if (quoteShowTimerRef.current !== null) {
+      window.clearTimeout(quoteShowTimerRef.current);
+      quoteShowTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (!moreMenuOpen) return undefined;
@@ -231,6 +345,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           fileRev: null,
           loading: false,
           error: '',
+          errorKind: null,
+          errorCode: null,
+          errorDetail: null,
           notFound: false,
         }));
         onLoadedRef.current?.({
@@ -253,6 +370,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             mediaUrl: '',
             loading: true,
             error: '',
+            errorKind: null,
+            errorCode: null,
+            errorDetail: null,
             notFound: false,
           };
         });
@@ -275,6 +395,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             loadedNodeId: effectiveNodeId,
             loading: false,
             error: '无法解析文件所属工作区，请稍后重试',
+            errorKind: 'unknown',
+            errorCode: null,
+            errorDetail: null,
             notFound: false,
           }));
           return;
@@ -288,12 +411,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
           if (!response.ok) {
             const payload = await response.json().catch(() => null);
-            const is404 = response.status === 404;
-            const message = is404
-              ? '文件不存在或已被移除'
-              : response.status === 403
-                ? '无权读取该文件'
-                : readApiErrorMessage(payload) || '读取文件失败';
+            const classified = classifyFileReadError(response.status, payload, { isMedia: false });
             setState((prev) => ({
               ...prev,
               kind: targetKind,
@@ -301,17 +419,41 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               loadedNodeId: effectiveNodeId,
               projectId: resolvedProjectId,
               loading: false,
-              error: message,
-              notFound: is404,
+              error: classified.message,
+              errorKind: classified.kind,
+              errorCode: classified.code,
+              errorDetail: classified.detail ?? null,
+              notFound: classified.kind === 'not_found',
             }));
             return;
           }
 
+          const headerMeta = extractFileSnapshotMeta(response.headers, {
+            ignoreContentLength: true,
+          });
           const data = await readApiJson<{ content?: string; fileRev?: string | null }>(response);
           if (requestId !== generationRef.current) return;
           if (typeof data?.content !== 'string') throw new Error('无法读取文件正文');
           const text = data.content;
           const fileRev = typeof data?.fileRev === 'string' ? data.fileRev : null;
+          const bodyMeta = extractFileSnapshotMeta(null, { fileRev });
+          const consistency = areFileSnapshotsConsistent(headerMeta, bodyMeta);
+          if (!consistency.consistent) {
+            setState((prev) => ({
+              ...prev,
+              kind: targetKind,
+              loadedPath: activePath,
+              loadedNodeId: effectiveNodeId,
+              projectId: resolvedProjectId,
+              loading: false,
+              error: FILE_CHANGED_DURING_READ_MESSAGE,
+              errorKind: 'file_changed',
+              errorCode: FILE_CHANGED_DURING_READ_CODE,
+              errorDetail: null,
+              notFound: false,
+            }));
+            return;
+          }
 
           if (text.includes('\0')) {
             setState((prev) => ({
@@ -324,6 +466,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               projectId: resolvedProjectId,
               loading: false,
               error: '',
+              errorKind: null,
+              errorCode: null,
+              errorDetail: null,
               notFound: false,
             }));
             onLoadedRef.current?.({ filePath: activePath, fileRev, lineCount: 0 });
@@ -340,6 +485,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             projectId: resolvedProjectId,
             loading: false,
             error: '',
+            errorKind: null,
+            errorCode: null,
+            errorDetail: null,
             notFound: false,
           }));
           onLoadedRef.current?.({
@@ -362,19 +510,25 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             projectId: resolvedProjectId,
             loading: false,
             error: '',
+            errorKind: null,
+            errorCode: null,
+            errorDetail: null,
             notFound: false,
           }));
           onLoadedRef.current?.({ filePath: activePath, fileRev: null, lineCount: 0 });
           return;
         }
 
-        // Image / PDF / Video / Audio binary blob fetch
+        // Image / PDF / Video / Audio binary blob fetch with 403 FILE_OUTSIDE_ALLOWED_ROOTS
+        // distinction, chunked mtime/size anti-tearing check, and large-image pixel/Canvas guard.
         const response = isRemote
           ? await api.readFileBlob(resolvedProjectId, activePath, {}, effectiveNodeId)
           : await api.readFileBlob(resolvedProjectId, activePath);
         if (requestId !== generationRef.current) return;
 
         if (!response.ok) {
+          const payload = await response.json().catch(() => null);
+          const classified = classifyFileReadError(response.status, payload, { isMedia: true });
           setState((prev) => ({
             ...prev,
             kind: targetKind,
@@ -382,15 +536,80 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             loadedNodeId: effectiveNodeId,
             projectId: resolvedProjectId,
             loading: false,
-            error: response.status === 404 ? '文件不存在或已被移除' : '无法预览该媒体文件',
-            notFound: response.status === 404,
+            error: classified.message,
+            errorKind: classified.kind,
+            errorCode: classified.code,
+            errorDetail: classified.detail ?? null,
+            notFound: classified.kind === 'not_found',
           }));
           return;
         }
 
-        const blob = await response.blob();
+        const guardedRead = await readChunkedResponseBytesWithGuard({
+          initialResponse: response,
+          fetchRangeChunk: (start, end) =>
+            isRemote
+              ? api.readFileBlob(
+                  resolvedProjectId,
+                  activePath,
+                  { headers: { Range: `bytes=${start}-${end}` } },
+                  effectiveNodeId,
+                )
+              : api.readFileBlob(resolvedProjectId, activePath, {
+                  headers: { Range: `bytes=${start}-${end}` },
+                }),
+          isMedia: true,
+        });
         if (requestId !== generationRef.current) return;
-        const nextUrl = URL.createObjectURL(blob);
+
+        if (!guardedRead.ok) {
+          setState((prev) => ({
+            ...prev,
+            kind: targetKind,
+            loadedPath: activePath,
+            loadedNodeId: effectiveNodeId,
+            projectId: resolvedProjectId,
+            loading: false,
+            error: guardedRead.error.message,
+            errorKind: guardedRead.error.kind,
+            errorCode: guardedRead.error.code,
+            errorDetail: guardedRead.error.detail ?? null,
+            notFound: guardedRead.error.kind === 'not_found',
+          }));
+          return;
+        }
+
+        const rawBytes = guardedRead.bytes;
+        let previewBlob: Blob = new Blob([rawBytes.slice().buffer], {
+          type: guardedRead.contentType,
+        });
+
+        if (targetKind === 'image') {
+          const validation = validateImagePreviewLimits(rawBytes, {
+            byteLength: rawBytes.byteLength,
+          });
+          if (!validation.ok) {
+            setState((prev) => ({
+              ...prev,
+              kind: targetKind,
+              loadedPath: activePath,
+              loadedNodeId: effectiveNodeId,
+              projectId: resolvedProjectId,
+              loading: false,
+              error: validation.message,
+              errorKind: 'image_too_large',
+              errorCode: validation.reason.toUpperCase(),
+              errorDetail: validation.detail,
+              notFound: false,
+            }));
+            return;
+          }
+          const bounded = await createBoundedImagePreviewBlob(previewBlob, validation.dimensions);
+          if (requestId !== generationRef.current) return;
+          previewBlob = bounded.blob;
+        }
+
+        const nextUrl = URL.createObjectURL(previewBlob);
         setState((prev) => {
           if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
           return {
@@ -402,6 +621,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             projectId: resolvedProjectId,
             loading: false,
             error: '',
+            errorKind: null,
+            errorCode: null,
+            errorDetail: null,
             notFound: false,
           };
         });
@@ -415,6 +637,9 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           loadedNodeId: effectiveNodeId,
           loading: false,
           error: err instanceof Error ? err.message : '读取文件失败',
+          errorKind: 'unknown',
+          errorCode: null,
+          errorDetail: null,
           notFound: false,
         }));
       }
@@ -553,8 +778,361 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const isModifiedWaiting = Boolean(editor.view?.modified || live?.modified || (syncMatchesFile && syncState?.modified));
   const syncedActiveLine = isModifiedWaiting ? null
     : editor.view?.line ?? (syncMatchesFile ? syncState?.activeLine : targetLine) ?? null;
+  const quoteViewKey = `${effectiveNodeId}::${activePath}::${showGitDiff ? 1 : 0}::${markdownSourceView ? 1 : 0}::${layout}::${isActive ? 1 : 0}`;
+  const [trackedQuoteViewKey, setTrackedQuoteViewKey] = useState(quoteViewKey);
+  if (trackedQuoteViewKey !== quoteViewKey) {
+    setTrackedQuoteViewKey(quoteViewKey);
+    if (activeQuoteBar !== null) {
+      setActiveQuoteBar(null);
+    }
+  }
+  const visibleQuoteBar =
+    activeQuoteBar && activeQuoteBar.viewKey === quoteViewKey ? activeQuoteBar : null;
   const followEnabled = primaryEditor || Boolean(syncState?.followEnabled);
   const canOpenInTerminal = !primaryEditor && isEditableInTerminalKind(state.kind) && Boolean(openFromPreview);
+  const canQuoteTextContent =
+    isActive
+    && !showLoading
+    && !state.error
+    && !isHtmlPreview
+    && (isShowingGitDiff || state.kind === 'code' || state.kind === 'diff' || state.kind === 'markdown')
+    && (Boolean(split) || !(showEditor && editor.view?.id));
+  const canFindInViewer = canQuoteTextContent;
+  const findFileKey = `${effectiveNodeId}::${activePath}`;
+  const currentFindActiveKey = `${findFileKey}::${isActive ? 1 : 0}::${canFindInViewer ? 1 : 0}`;
+  // Tracks active file/tab/view eligibility to auto-close the find bar on switches, HTML preview, or keep-alive backgrounding.
+  const [trackedFindActiveKey, setTrackedFindActiveKey] = useState(currentFindActiveKey);
+  if (trackedFindActiveKey !== currentFindActiveKey) {
+    setTrackedFindActiveKey(currentFindActiveKey);
+    if (findOpenFileKey !== null) {
+      setFindOpenFileKey(null);
+    }
+  }
+  const isFindBarVisible = Boolean(canFindInViewer && findOpenFileKey === findFileKey);
+
+  const subscribeFindMatchCount = useCallback((listener: () => void) => {
+    findMatchListenersRef.current.add(listener);
+    return () => {
+      findMatchListenersRef.current.delete(listener);
+    };
+  }, []);
+  const findMatchCount = useSyncExternalStore(
+    subscribeFindMatchCount,
+    () => findMatchCountRef.current,
+    () => 0,
+  );
+  const effectiveFindActiveIndex =
+    findMatchCount > 0
+      ? ((findActiveIndex % findMatchCount) + findMatchCount) % findMatchCount
+      : -1;
+
+  const openFindBar = useCallback(() => {
+    if (!canFindInViewer) return;
+    if (findOpenFileKey !== findFileKey) {
+      setFindActiveIndex(0);
+      if (typeof document !== 'undefined') {
+        findPreviousFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+    }
+    setFindOpenFileKey(findFileKey);
+    setFindFocusToken((prev) => prev + 1);
+  }, [canFindInViewer, findFileKey, findOpenFileKey]);
+
+  const closeFindBar = useCallback(
+    (reason: 'escape' | 'button') => {
+      setFindOpenFileKey(null);
+      clearTextSearchHighlights(viewerHighlightOwnerId);
+      const previousFocus = findPreviousFocusRef.current;
+      findPreviousFocusRef.current = null;
+      if (reason === 'escape' || reason === 'button') {
+        restoreFocusSafely(previousFocus, findTriggerBtnRef.current);
+      }
+    },
+    [viewerHighlightOwnerId],
+  );
+
+  const handleFindQueryChange = useCallback((nextValue: string) => {
+    setFindQuery(nextValue);
+    setFindActiveIndex(0);
+  }, []);
+
+  const handleToggleFindCaseSensitive = useCallback(() => {
+    setFindCaseSensitive((prev) => !prev);
+    setFindActiveIndex(0);
+  }, []);
+
+  const handleFindNext = useCallback(() => {
+    const total = findRangesRef.current.length;
+    if (total <= 0) return;
+    setFindActiveIndex((prev) => ((prev % total) + total + 1) % total);
+  }, []);
+
+  const handleFindPrev = useCallback(() => {
+    const total = findRangesRef.current.length;
+    if (total <= 0) return;
+    setFindActiveIndex((prev) => ((prev % total) + total - 1) % total);
+  }, []);
+
+  useEffect(() => {
+    if (!canFindInViewer) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.shiftKey) return;
+      if (!(event.metaKey || event.ctrlKey)) return;
+      if (event.key !== 'f' && event.key !== 'F') return;
+      if (isImeComposingEvent(event)) return;
+
+      const targetEl = event.target instanceof HTMLElement ? event.target : null;
+      const activeEl =
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const insideOwnFindBar = Boolean(
+        targetEl?.closest('[data-testid="file-viewer-find-bar"]')
+        || activeEl?.closest('[data-testid="file-viewer-find-bar"]'),
+      );
+      if (!insideOwnFindBar) {
+        const hasBlockingModalLayer =
+          getOverlayStackSnapshot().some(
+            (layer) => layer.kind === 'dialog' || layer.kind === 'lightbox',
+          )
+          || (typeof document !== 'undefined'
+            && Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]')));
+        if (
+          hasBlockingModalLayer
+          || isViewerFindShortcutBlockedElement(targetEl)
+          || isViewerFindShortcutBlockedElement(activeEl)
+        ) {
+          return;
+        }
+      }
+
+      event.preventDefault();
+      openFindBar();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [canFindInViewer, openFindBar]);
+
+  useLayoutEffect(() => {
+    const notifyMatchCount = (nextCount: number) => {
+      if (findMatchCountRef.current !== nextCount) {
+        findMatchCountRef.current = nextCount;
+        for (const listener of Array.from(findMatchListenersRef.current)) {
+          listener();
+        }
+      }
+    };
+
+    if (!isFindBarVisible || showLoading || !findQuery || !readerContainerRef.current) {
+      findRangesRef.current = [];
+      clearTextSearchHighlights(viewerHighlightOwnerId);
+      notifyMatchCount(0);
+      return () => clearTextSearchHighlights(viewerHighlightOwnerId);
+    }
+
+    const ranges = collectTextSearchMatches(readerContainerRef.current, findQuery, {
+      caseSensitive: findCaseSensitive,
+      shouldSkipElement: shouldSkipViewerSearchElement,
+    });
+    findRangesRef.current = ranges;
+    const nextTotal = ranges.length;
+    const resolvedActive =
+      nextTotal > 0 ? ((findActiveIndex % nextTotal) + nextTotal) % nextTotal : -1;
+
+    applyTextSearchHighlights({
+      ownerId: viewerHighlightOwnerId,
+      ranges,
+      activeIndex: resolvedActive,
+    });
+    if (resolvedActive >= 0) {
+      scrollSearchRangeIntoView(ranges[resolvedActive]);
+    }
+    notifyMatchCount(nextTotal);
+
+    return () => clearTextSearchHighlights(viewerHighlightOwnerId);
+  }, [
+    activeGitGutter?.headContent,
+    file.diffInfo,
+    findActiveIndex,
+    findCaseSensitive,
+    findQuery,
+    isFindBarVisible,
+    layout,
+    markdown,
+    markdownSourceView,
+    showGitDiff,
+    showLoading,
+    state.content,
+    state.kind,
+    state.loadedNodeId,
+    state.loadedPath,
+    viewerHighlightOwnerId,
+  ]);
+
+  const clearQuoteTimer = useCallback(() => {
+    if (quoteShowTimerRef.current !== null) {
+      window.clearTimeout(quoteShowTimerRef.current);
+      quoteShowTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isActive) {
+      clearQuoteTimer();
+    }
+  }, [clearQuoteTimer, isActive]);
+
+  const dismissQuoteBar = useCallback(
+    (clearSelection = false) => {
+      clearQuoteTimer();
+      setActiveQuoteBar(null);
+      setClearLineSelectionNonce((prev) => prev + 1);
+      if (clearSelection && typeof window !== 'undefined') {
+        try {
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // Ignore selection clearing failures.
+        }
+      }
+    },
+    [clearQuoteTimer],
+  );
+
+  useEffect(() => {
+    if (!canQuoteTextContent || visibleQuoteBar?.mode !== 'selection') return undefined;
+    const handleSelectionChange = () => {
+      const container = readerContainerRef.current;
+      const selection = window.getSelection();
+      if (
+        !container
+        || !selection
+        || selection.isCollapsed
+        || selection.rangeCount === 0
+      ) {
+        setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
+        setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+      }
+    };
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => document.removeEventListener('selectionchange', handleSelectionChange);
+  }, [canQuoteTextContent, visibleQuoteBar?.mode]);
+
+  const handleReaderMouseDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (!canQuoteTextContent) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-quote-ignore="true"]')) return;
+      clearQuoteTimer();
+      if (event.detail >= 2) {
+        suppressQuoteUntilRef.current = Date.now() + QUOTE_DBLCLICK_SUPPRESS_MS;
+        setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+        return;
+      }
+      setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+    },
+    [canQuoteTextContent, clearQuoteTimer],
+  );
+
+  const handleReaderDoubleClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-quote-ignore="true"]')) return;
+      clearQuoteTimer();
+      suppressQuoteUntilRef.current = Date.now() + QUOTE_DBLCLICK_SUPPRESS_MS;
+      setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+    },
+    [clearQuoteTimer],
+  );
+
+  const handleReaderMouseUp = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (!canQuoteTextContent) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-quote-ignore="true"]')) return;
+      clearQuoteTimer();
+      if (event.detail >= 2 || Date.now() < suppressQuoteUntilRef.current) {
+        setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+        return;
+      }
+      const quotePath = state.loadedPath || activePath;
+      quoteShowTimerRef.current = window.setTimeout(() => {
+        quoteShowTimerRef.current = null;
+        if (Date.now() < suppressQuoteUntilRef.current) {
+          return;
+        }
+        const extracted = extractSelectionQuoteFromContainer(readerContainerRef.current, quotePath);
+        if (!extracted) {
+          setActiveQuoteBar((prev) => (prev?.mode === 'selection' ? null : prev));
+          return;
+        }
+        setClearLineSelectionNonce((prev) => prev + 1);
+        setActiveQuoteBar({
+          viewKey: quoteViewKey,
+          quote: {
+            text: extracted.text,
+            filePath: extracted.filePath,
+            ...(extracted.startLine !== undefined ? { startLine: extracted.startLine } : {}),
+            ...(extracted.endLine !== undefined ? { endLine: extracted.endLine } : {}),
+          },
+          position: extracted.anchorPosition,
+          mode: 'selection',
+        });
+      }, QUOTE_FLOAT_SHOW_DELAY_MS);
+    },
+    [activePath, canQuoteTextContent, clearQuoteTimer, quoteViewKey, state.loadedPath],
+  );
+
+  const handleLineSelectionQuote = useCallback(
+    (payload: CodeLineSelectionQuote | null) => {
+      clearQuoteTimer();
+      if (!payload) {
+        setActiveQuoteBar((prev) => (prev?.mode === 'lines' ? null : prev));
+        return;
+      }
+      const container = readerContainerRef.current;
+      let top = 12;
+      let left = 72;
+      if (container && payload.anchorElement) {
+        const containerRect = container.getBoundingClientRect();
+        const anchorRect = payload.anchorElement.getBoundingClientRect();
+        const hasRealRect =
+          anchorRect.width > 0 || anchorRect.height > 0 || anchorRect.top !== 0;
+        if (hasRealRect) {
+          top = Math.max(8, anchorRect.top - containerRect.top + container.scrollTop - 38);
+          left = Math.max(64, Math.min(84, Math.max(64, container.clientWidth - 260)));
+        }
+      }
+      setActiveQuoteBar({
+        viewKey: quoteViewKey,
+        quote: {
+          filePath: payload.filePath,
+          startLine: payload.startLine,
+          endLine: payload.endLine,
+          text: payload.text,
+        },
+        position: { top, left },
+        mode: 'lines',
+      });
+    },
+    [clearQuoteTimer, quoteViewKey],
+  );
+
+  const handleSendActiveQuoteToChat = useCallback(() => {
+    if (!visibleQuoteBar) return;
+    dispatchQuoteToChat(visibleQuoteBar.quote);
+    dismissQuoteBar(true);
+  }, [dismissQuoteBar, visibleQuoteBar]);
+
+  const handleStageActiveQuote = useCallback(() => {
+    if (!visibleQuoteBar) return;
+    addStagedQuote(visibleQuoteBar.quote);
+    dismissQuoteBar(true);
+  }, [dismissQuoteBar, visibleQuoteBar]);
 
   const handleDownload = async () => {
     setMoreMenuOpen(false);
@@ -944,6 +1522,33 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             </button>
           )}
 
+          {canFindInViewer && !restoringPath && (
+            <button
+              ref={findTriggerBtnRef}
+              type="button"
+              data-testid="file-viewer-find-btn"
+              aria-label="页内查找"
+              aria-pressed={isFindBarVisible}
+              title="页内查找 (⌘F / Ctrl+F)"
+              onClick={() => {
+                if (isFindBarVisible) {
+                  closeFindBar('button');
+                } else {
+                  openFindBar();
+                }
+              }}
+              className={`inline-flex h-7 w-7 items-center justify-center transition-colors ${
+                isFindBarVisible
+                  ? 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+              }`}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {!restoringPath && <StagedQuotesTray active={isActive} />}
+
           {/* Overflow actions menu (`⋯`) */}
           <div ref={moreMenuRef} hidden={restoringPath} className="relative">
             <button
@@ -1077,7 +1682,22 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       )}
 
       {/* Keep each PTY mounted across node switches, Markdown, Git and media previews. */}
-      <div data-split={split} className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${split === 'columns' ? 'flex-row' : 'flex-col'}`}>
+      <div data-split={split} className={`relative flex min-h-0 min-w-0 flex-1 overflow-hidden ${split === 'columns' ? 'flex-row' : 'flex-col'}`}>
+      {isFindBarVisible && (
+        <ViewerFindBar
+          open={isFindBarVisible}
+          query={findQuery}
+          caseSensitive={findCaseSensitive}
+          matchCount={findMatchCount}
+          activeIndex={effectiveFindActiveIndex}
+          focusToken={findFocusToken}
+          onQueryChange={handleFindQueryChange}
+          onToggleCaseSensitive={handleToggleFindCaseSensitive}
+          onNext={handleFindNext}
+          onPrev={handleFindPrev}
+          onClose={closeFindBar}
+        />
+      )}
       {editor.panes.map((pane) => {
         const visible = showEditor && editor.view?.id === pane.id;
         return (
@@ -1110,9 +1730,23 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       {split && <MarkdownSplitDivider key={split} columns={split === 'columns'} />}
       {(split || !(showEditor && editor.view?.id)) && (
       <div
-        className={`friday-file-reader min-h-0 min-w-0 flex-1 ${isHtmlPreview ? 'overflow-hidden' : 'overflow-auto'}`}
+        ref={readerContainerRef}
+        onMouseDown={handleReaderMouseDown}
+        onMouseUp={handleReaderMouseUp}
+        onDoubleClick={handleReaderDoubleClick}
+        className={`friday-file-reader relative min-h-0 min-w-0 flex-1 ${isHtmlPreview ? 'overflow-hidden' : 'overflow-auto'}`}
         data-testid="file-viewer-reader"
       >
+        {canQuoteTextContent && visibleQuoteBar && (
+          <QuoteSelectionFloatingBar
+            quote={visibleQuoteBar.quote}
+            position={visibleQuoteBar.position}
+            mode={visibleQuoteBar.mode}
+            onSendToChat={handleSendActiveQuoteToChat}
+            onStageQuote={handleStageActiveQuote}
+            onDismiss={() => dismissQuoteBar(false)}
+          />
+        )}
         {previewEnabled && !restoringPath && !live && !showLoading && (
           <div role="status" className="sticky top-0 z-10 bg-[var(--gba-warm)] px-4 py-1 text-xs text-[var(--gba-gold-text)]">
             {fallbackNotice}
@@ -1131,18 +1765,36 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           <div
             role="alert"
             data-testid="file-viewer-error"
+            data-error-kind={state.errorKind ?? undefined}
+            data-error-code={state.errorCode ?? undefined}
             className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
           >
             <p className="text-sm font-medium text-foreground">{state.error}</p>
+            {state.errorDetail && (
+              <p className="max-w-lg text-xs leading-relaxed text-muted-foreground">{state.errorDetail}</p>
+            )}
             <p className="max-w-lg break-all font-mono text-xs text-muted-foreground">{activePath}</p>
-            <button
-              type="button"
-              onClick={() => setManualReloadNonce((prev) => prev + 1)}
-              className="friday-gba-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>重试读取</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {state.errorKind === 'image_too_large' && state.projectId && (
+                <button
+                  type="button"
+                  data-testid="file-viewer-error-download-btn"
+                  onClick={() => void handleDownload()}
+                  className="friday-gba-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>下载到本地</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setManualReloadNonce((prev) => prev + 1)}
+                className="friday-gba-btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>重试读取</span>
+              </button>
+            </div>
           </div>
         ) : isShowingGitDiff && activeGitGutter && typeof activeGitGutter.headContent === 'string' ? (
           <DiffReadOnlyBody
@@ -1157,6 +1809,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               deletions: activeGitGutter.deletions,
             }}
             fallbackContent={state.content}
+            clearLineSelectionNonce={clearLineSelectionNonce}
+            onLineSelectionQuote={handleLineSelectionQuote}
             onOpenInTerminal={onOpenInTerminal}
           />
         ) : state.kind === 'diff' && file.diffInfo ? (
@@ -1165,6 +1819,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             filePath={state.loadedPath}
             diffInfo={file.diffInfo}
             fallbackContent={state.content}
+            clearLineSelectionNonce={clearLineSelectionNonce}
+            onLineSelectionQuote={handleLineSelectionQuote}
             onOpenInTerminal={onOpenInTerminal}
           />
         ) : state.kind === 'markdown' && !markdownSourceView ? (
@@ -1201,6 +1857,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             modified={isModifiedWaiting}
             wrapLines={wrapCodeLines}
             gitGutter={activeGitGutter}
+            clearLineSelectionNonce={clearLineSelectionNonce}
+            onLineSelectionQuote={handleLineSelectionQuote}
             onOpenInTerminal={onOpenInTerminal}
           />
         ) : state.kind === 'image' ? (
@@ -1220,6 +1878,41 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                   key={state.mediaUrl}
                   src={state.mediaUrl}
                   alt={activeName}
+                  onLoad={(event) => {
+                    const img = event.currentTarget;
+                    const width = img.naturalWidth;
+                    const height = img.naturalHeight;
+                    if (
+                      width > MAX_PREVIEW_IMAGE_DIMENSION
+                      || height > MAX_PREVIEW_IMAGE_DIMENSION
+                      || width * height > MAX_PREVIEW_IMAGE_PIXELS
+                    ) {
+                      setState((prev) => {
+                        if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
+                        return {
+                          ...prev,
+                          mediaUrl: '',
+                          error: `图片尺寸过大（${width} × ${height}），超过在线预览安全上限`,
+                          errorKind: 'image_too_large',
+                          errorCode: 'PIXELS_TOO_LARGE',
+                          errorDetail: '为避免解码占用过高显存，已停止在线渲染，请下载到本地查看。',
+                        };
+                      });
+                    }
+                  }}
+                  onError={() => {
+                    setState((prev) => {
+                      if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
+                      return {
+                        ...prev,
+                        mediaUrl: '',
+                        error: CORRUPTED_IMAGE_PREVIEW_MESSAGE,
+                        errorKind: 'corrupted_media',
+                        errorCode: 'MEDIA_DECODE_FAILED',
+                        errorDetail: null,
+                      };
+                    });
+                  }}
                   className="max-h-[78vh] max-w-full object-contain"
                 />
               </button>
@@ -1308,6 +2001,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       </div>
       )}
       </div>
+      {hideHeader && !restoringPath && <StagedQuotesTray active={isActive} floating />}
     </div>
   );
 });

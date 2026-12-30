@@ -7,6 +7,10 @@ import type {
   QuotaDeleteAccountResponse,
   QuotaSessionReopenResponse,
 } from '@shared/quota-contract';
+import {
+  getQuotaSkippedSessions,
+  type QuotaSkippedSessionItem,
+} from '@/modules/sidebar/utils/quotaOfficialLogin';
 import { api, ApiRequestError, readApiJson } from '@/shared/api';
 import type { ProviderQuotaSnapshot, QuotaChange } from '@/shared/types';
 
@@ -73,19 +77,39 @@ export function resolveQuotaErrorMessage(
   return (code && messages[code]) || fallback;
 }
 
+function mergeSkippedSessions(
+  ...lists: ReadonlyArray<readonly QuotaSkippedSessionItem[]>
+): QuotaSkippedSessionItem[] {
+  const merged: QuotaSkippedSessionItem[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    for (const item of list) {
+      if (!item.ptyKey || seen.has(item.ptyKey)) continue;
+      seen.add(item.ptyKey);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 function describeReopen(result: QuotaSessionReopenResponse): string {
   const { summary, results } = result;
+  const skipped = getQuotaSkippedSessions(result);
+  const sharedSkippedCount = skipped.filter((item) => item.reason === 'shared_session').length;
   const blocked = results.filter((row) => row.outcome === 'incompatible' || row.outcome === 'failed');
   const counts = [
     summary.reopened && `原号重开 ${summary.reopened}`,
     summary.skippedBusy && `忙中跳过 ${summary.skippedBusy}`,
     summary.skippedDraft && `草稿跳过 ${summary.skippedDraft}`,
-    summary.skippedOther && `其他跳过 ${summary.skippedOther}`,
+    sharedSkippedCount && `共享会话跳过 ${sharedSkippedCount}`,
+    summary.skippedOther && !sharedSkippedCount && `其他跳过 ${summary.skippedOther}`,
     summary.incompatible && `无法续接 ${summary.incompatible}`,
     summary.failed && `重开失败 ${summary.failed}`,
   ].filter(Boolean).join(' · ');
   if (!blocked.length) {
-    if (!result.ok && !summary.skippedBusy && !summary.skippedDraft && !summary.skippedOther) return '未能确认重开结果，请刷新后检查';
+    if (!result.ok && !summary.skippedBusy && !summary.skippedDraft && !summary.skippedOther && !sharedSkippedCount) {
+      return '未能确认重开结果，请刷新后检查';
+    }
     return counts || '没有可重开的会话';
   }
   const names = blocked.map((row) => row.agentName).filter(Boolean).join('、');
@@ -102,6 +126,11 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
   // Never render arbitrary error messages from a gateway or CLI.
   const [error, setError] = useState('');
   const [notice, setNotice] = useState<{ revision: number; text: string; rollback?: string | null } | null>(null);
+  // Preserves skipped sessions returned on switch/reopen bound to the active account so non-switch revision bumps (e.g. toggling settings) never wipe them.
+  const [rememberedSkipped, setRememberedSkipped] = useState<{
+    activeAccountId: string | null;
+    items: QuotaSkippedSessionItem[];
+  } | null>(null);
   const pool = item.accountPool;
   useLayoutEffect(() => () => { request.current?.abort(); }, []);
   function open(action: Editor['action'], account?: QuotaAccountSummary) {
@@ -129,6 +158,22 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
         if (!('results' in result) || !Array.isArray(result.results) || !result.summary
           || result.summary.reopened !== result.results.filter((row) => row.outcome === 'reopened').length
           || result.activeAccountId !== pool.activeAccountId) throw new Error();
+        const reopenedKeys = new Set(
+          result.results.filter((row) => row.outcome === 'reopened').map((row) => row.ptyKey),
+        );
+        const returnedSkipped = mergeSkippedSessions(
+          getQuotaSkippedSessions(result),
+          getQuotaSkippedSessions(result.sessions),
+        );
+        setRememberedSkipped((prev) => {
+          const retained = prev && prev.activeAccountId === result.activeAccountId
+            ? prev.items.filter((entry) => !reopenedKeys.has(entry.ptyKey))
+            : [];
+          const nextItems = mergeSkippedSessions(returnedSkipped, retained);
+          return nextItems.length > 0
+            ? { activeAccountId: result.activeAccountId, items: nextItems }
+            : null;
+        });
         setNotice({ revision: result.revision, text: describeReopen(result),
           rollback: result.canRollback ? result.rollbackAccountId : null });
         setEditor(null);
@@ -144,6 +189,22 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
         setEditor(null);
         const autoReopen = 'autoReopen' in result ? result.autoReopen : null;
         const nextSessions = result.snapshot.accountPool?.sessions;
+        if (change.action === 'activate') {
+          const nextSkipped = mergeSkippedSessions(
+            getQuotaSkippedSessions(result),
+            getQuotaSkippedSessions(autoReopen),
+            getQuotaSkippedSessions(nextSessions),
+          );
+          const nextActiveAccountId =
+            'activeAccountId' in result
+              ? result.activeAccountId
+              : result.snapshot.accountPool?.activeAccountId ?? null;
+          setRememberedSkipped(
+            nextSkipped.length > 0
+              ? { activeAccountId: nextActiveAccountId, items: nextSkipped }
+              : null,
+          );
+        }
         const blockedAuto = autoReopen?.results?.filter((row) => row.outcome === 'incompatible' || row.outcome === 'failed') ?? [];
         if (autoReopen && blockedAuto.length > 0) {
           setNotice({
@@ -193,7 +254,7 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
         setEditor(null);
         setNotice({ text: message, revision: -1 });
         await reload();
-      } else if (!editor && change.action === 'activate') {
+      } else if (!editor && (change.action === 'activate' || change.action === 'reopen')) {
         setNotice({ text: message, revision: -1 });
       } else {
         setError(message);
@@ -209,6 +270,10 @@ export function useQuotaChange(item: ProviderQuotaSnapshot, reload: (snapshot?: 
   return {
     open, editor: editor?.revision === pool?.revision ? editor : null, close: () => setEditor(null), submit, saving, error,
     notice: notice?.revision === pool?.revision || notice?.revision === -1 ? notice : null,
+    rememberedSkipped:
+      rememberedSkipped && pool && rememberedSkipped.activeAccountId === pool.activeAccountId
+        ? rememberedSkipped.items
+        : [],
     notify: (text: string, revision = -1) => setNotice({ text, revision }),
     dismiss: () => setNotice(null),
   };

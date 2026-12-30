@@ -15,6 +15,8 @@ import {
 import {
   canAutoActivateNewAccount,
   closeOfficialAuthPopup,
+  getQuotaAccountStorageKind,
+  getQuotaSkippedSessions,
   hasIsolatedOfficialLogin,
   isOfficialLoginSessionBlocked,
   isSafeOfficialAuthUrl,
@@ -662,7 +664,13 @@ export default function QuotaAccountDialog({
   // Validation messages use fixed strings and never echo request values.
   const [validation, setValidation] = useState('');
   const { sessions } = pool;
-  const targets = sessions.sessions.filter((s) => s.needsReopen && s.sessionId && s.canReopenNow && !s.busy && !s.hasDraft && !s.blockedReason);
+  const skippedReasonByPty = new Map(
+    getQuotaSkippedSessions(sessions).map((entry) => [entry.ptyKey, entry.reason]),
+  );
+  const targets = sessions.sessions.filter(
+    (s) => s.needsReopen && s.sessionId && s.canReopenNow && !s.busy && !s.hasDraft && !s.blockedReason
+      && skippedReasonByPty.get(s.ptyKey) !== 'shared_session',
+  );
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -729,20 +737,27 @@ export default function QuotaAccountDialog({
                     data-testid="quota-activate-session-list"
                     className="max-h-44 space-y-1 overflow-y-auto text-xs text-muted-foreground"
                   >
-                    {pool.sessions.sessions.map((s, index) => (
-                      <li key={s.ptyKey} className="flex items-center justify-between gap-2">
-                        <span className="truncate">{s.agentName || `会话 ${index + 1}`}</span>
-                        <span className="shrink-0">
-                          {s.blockedReason === 'external_locked' || !s.sessionId
-                            ? '保留原会话'
-                            : s.hasDraft
-                              ? '有草稿，延后重开'
-                              : s.busy
-                                ? '工作中，空闲后重开'
-                                : '可续接时自动重开'}
-                        </span>
-                      </li>
-                    ))}
+                    {pool.sessions.sessions.map((s, index) => {
+                      const isSharedSession =
+                        (s.blockedReason as string | null) === 'shared_session'
+                        || skippedReasonByPty.get(s.ptyKey) === 'shared_session';
+                      return (
+                        <li key={s.ptyKey} className="flex items-center justify-between gap-2">
+                          <span className="truncate">{s.agentName || `会话 ${index + 1}`}</span>
+                          <span className="shrink-0">
+                            {isSharedSession
+                              ? '共享会话，跳过重开'
+                              : s.blockedReason === 'external_locked' || !s.sessionId
+                                ? '保留原会话'
+                                : s.hasDraft
+                                  ? '有草稿，延后重开'
+                                  : s.busy
+                                    ? '工作中，空闲后重开'
+                                    : '可续接时自动重开'}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 <p className="text-xs text-muted-foreground">忙碌或有草稿的会话不会立即中断。</p>
@@ -751,7 +766,11 @@ export default function QuotaAccountDialog({
               <div className="space-y-2 break-words">
                 <p>从这台设备的 FRIDAY 账号列表中移除「{account?.label}」？</p>
                 <p className="text-xs text-muted-foreground">
-                  {account?.isActive ? '当前登录仍然有效，历史会话会保留。' : '当前账号和历史会话不受影响。'}
+                  {getQuotaAccountStorageKind(account) === 'managed_dir'
+                    ? '移除后将清理该账号的独立配置目录与凭据，历史会话会保留。'
+                    : account?.isActive
+                      ? '当前登录仍然有效，历史会话会保留。'
+                      : '当前账号和历史会话不受影响。'}
                 </p>
               </div>
             ) : (

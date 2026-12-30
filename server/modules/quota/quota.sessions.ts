@@ -5,6 +5,10 @@ import { WebSocket } from 'ws';
 
 import { workbenchAgentsDb } from '@/modules/database/index.js';
 import { getProviderAdapter, validateSafeSessionId } from '@/modules/providers/index.js';
+import {
+  copyTranscriptToManagedDirIfNeeded,
+  isDirectoryIsolatedProvider,
+} from '@/modules/quota/accounts/managed-dirs.js';
 import type {
   QuotaPoolProviderId,
   QuotaProviderSessionItemStatus,
@@ -12,6 +16,7 @@ import type {
   QuotaSessionReopenItemResult,
   QuotaSessionReopenResponse,
   QuotaSessionReopenSkipReason,
+  QuotaSkippedSessionItem,
 } from '@/modules/quota/quota.types.js';
 import {
   redactQuotaSecrets,
@@ -30,6 +35,7 @@ import {
   type PtySessionEntry,
   type ShellWebSocketDependencies,
 } from '@/modules/websocket/index.js';
+import { resolveClaudeConfigDir, resolveCodexHomeDir } from '@/shared/cli-paths.js';
 
 export type QuotaLastSwitchRecord = {
   provider: QuotaPoolProviderId;
@@ -94,6 +100,8 @@ export type QuotaSessionsManagerDependencies = {
     input: QuotaSessionReopenExecutorInput,
   ) => Promise<QuotaSessionReopenExecutorResult>;
   shellDependencies?: ShellWebSocketDependencies;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
   reopenVerifyMs?: number;
   now?: () => Date;
 };
@@ -152,14 +160,44 @@ async function defaultResolveTranscriptPath(
   provider: QuotaPoolProviderId,
   sessionId: string,
   cwd: string,
+  options?: { homeDir?: string; env?: NodeJS.ProcessEnv },
 ): Promise<string | null> {
   try {
     const adapter = getProviderAdapter(provider);
     if (!adapter?.resolveTranscriptPath) return null;
-    return (await adapter.resolveTranscriptPath(sessionId, cwd)) ?? null;
+    return (await adapter.resolveTranscriptPath(sessionId, cwd, options)) ?? null;
   } catch {
     return null;
   }
+}
+
+function readTranscriptFileStat(file: string | null): { mtimeMs: number; size: number } | null {
+  if (!file || !path.isAbsolute(file)) return null;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0) return null;
+    fs.accessSync(file, fs.constants.R_OK);
+    return { mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return null;
+  }
+}
+
+function pickNewerTranscriptPath(
+  primary: string | null,
+  candidate: string | null,
+): string | null {
+  const primaryStat = readTranscriptFileStat(primary);
+  const candidateStat = readTranscriptFileStat(candidate);
+  if (!primaryStat) return candidateStat ? candidate : primary ?? candidate;
+  if (!candidateStat) return primary;
+  if (
+    candidateStat.mtimeMs > primaryStat.mtimeMs
+    || (candidateStat.mtimeMs === primaryStat.mtimeMs && candidateStat.size > primaryStat.size)
+  ) {
+    return candidate;
+  }
+  return primary;
 }
 
 function isLiveEntryForProvider(entry: PtySessionEntry, provider: QuotaPoolProviderId): boolean {
@@ -242,23 +280,38 @@ export function inspectProviderSessions(
   const resolveAgentName = deps.getAgentDisplayName ?? defaultGetAgentDisplayName;
 
   const sessions: QuotaProviderSessionItemStatus[] = [];
+  const skippedSessions: QuotaSkippedSessionItem[] = [];
   let staleCount = 0;
   let idleReopenableCount = 0;
   let busyCount = 0;
   let draftCount = 0;
   let nonResumableCount = 0;
 
+  const liveEntries: Array<[string, PtySessionEntry]> = [];
+  const sessionIdCounts = new Map<string, number>();
   for (const [ptyKey, entry] of entries) {
     if (!isLiveEntryForProvider(entry, provider)) continue;
+    liveEntries.push([ptyKey, entry]);
+    const sid = resolveEffectiveSessionId(entry);
+    if (sid) {
+      sessionIdCounts.set(sid, (sessionIdCounts.get(sid) ?? 0) + 1);
+    }
+  }
+
+  for (const [ptyKey, entry] of liveEntries) {
     const sessionId = resolveEffectiveSessionId(entry);
+    const agentName = entry.agentId ? resolveAgentName(entry.agentId) : null;
     const busy = isBusy(entry, nowMs);
     const hasDraft = Boolean(entry.hasUnsubmittedUserInput || isTyping(entry, nowMs));
+    const sharedSession = Boolean(sessionId && (sessionIdCounts.get(sessionId) ?? 0) > 1);
     const externalLocked = Boolean(entry.externalLockDetected);
     const needsReopen = computeNeedsReopen(entry, active, lastSwitch);
 
     let blockedReason: QuotaSessionReopenSkipReason | null = null;
     if (!needsReopen) {
       blockedReason = 'already_on_target_account';
+    } else if (sharedSession) {
+      blockedReason = 'shared_session';
     } else if (busy) {
       blockedReason = 'busy';
     } else if (entry.hasUnsubmittedUserInput) {
@@ -276,10 +329,36 @@ export function inspectProviderSessions(
       staleCount += 1;
       if (canReopenNow) {
         idleReopenableCount += 1;
+      } else if (blockedReason === 'shared_session') {
+        nonResumableCount += 1;
+        skippedSessions.push({
+          ptyKey,
+          sessionId,
+          agentId: entry.agentId ?? null,
+          agentName,
+          reason: 'shared_session',
+          canReopenWhenIdle: false,
+        });
       } else if (busy) {
         busyCount += 1;
+        skippedSessions.push({
+          ptyKey,
+          sessionId,
+          agentId: entry.agentId ?? null,
+          agentName,
+          reason: 'busy',
+          canReopenWhenIdle: Boolean(sessionId),
+        });
       } else if (hasDraft) {
         draftCount += 1;
+        skippedSessions.push({
+          ptyKey,
+          sessionId,
+          agentId: entry.agentId ?? null,
+          agentName,
+          reason: 'draft',
+          canReopenWhenIdle: Boolean(sessionId),
+        });
       } else {
         nonResumableCount += 1;
       }
@@ -288,7 +367,7 @@ export function inspectProviderSessions(
     sessions.push({
       ptyKey,
       agentId: entry.agentId ?? null,
-      agentName: entry.agentId ? resolveAgentName(entry.agentId) : null,
+      agentName,
       taskId: entry.taskId ?? null,
       sessionId,
       cwd: entry.projectPath ?? null,
@@ -314,6 +393,7 @@ export function inspectProviderSessions(
     targetAccountLabel: active.activeAccountLabel ?? lastSwitch?.targetAccountLabel ?? null,
     previousAccountId: lastSwitch?.previousAccountId ?? null,
     previousAccountLabel: lastSwitch?.previousAccountLabel ?? null,
+    skippedSessions,
     sessions,
   };
 }
@@ -475,8 +555,16 @@ export async function reopenProviderSessions(options: {
   const resolveAgentRecord = deps.getAgentRecord ?? defaultGetAgentRecord;
   const resolveAgentName = deps.getAgentDisplayName ?? defaultGetAgentDisplayName;
   const resolveBoundRecord = deps.getBoundResumeRecord ?? defaultGetBoundResumeRecord;
-  const resolveTranscript = deps.resolveTranscriptPath ?? defaultResolveTranscriptPath;
-  const checkClaudeTranscript = deps.checkClaudeTranscript ?? ((cwd, sid) => hasClaudeSessionTranscript(cwd, sid));
+  const pathOptions = deps.homeDir || deps.env
+    ? {
+        ...(deps.homeDir ? { homeDir: deps.homeDir } : {}),
+        ...(deps.env ? { env: deps.env } : {}),
+      }
+    : undefined;
+  const resolveTranscript =
+    deps.resolveTranscriptPath ?? ((p, sid, c) => defaultResolveTranscriptPath(p, sid, c, pathOptions));
+  const checkClaudeTranscript =
+    deps.checkClaudeTranscript ?? ((cwd, sid) => hasClaudeSessionTranscript(cwd, sid, pathOptions));
   const nowFn = deps.now ?? (() => new Date());
 
   const entries = [...listLivePtys()];
@@ -532,6 +620,19 @@ export async function reopenProviderSessions(options: {
       else summary.skippedOther++;
     };
 
+    const hasSharedSessionConflict = () => {
+      if (!sessionId) return false;
+      let count = 0;
+      for (const [, other] of listLivePtys()) {
+        if (!isLiveEntryForProvider(other, provider)) continue;
+        if (resolveEffectiveSessionId(other) === sessionId) {
+          count += 1;
+          if (count > 1) return true;
+        }
+      }
+      return false;
+    };
+
     const canStop = () => {
       const now = nowFn().getTime();
       const current = findCurrentEntryForKey(listLivePtys, ptyKey);
@@ -539,6 +640,8 @@ export async function reopenProviderSessions(options: {
         || current.projectPath !== cwd || (current.agentId ?? null) !== agentId
         || resolveEffectiveSessionId(current) !== sessionId) {
         finish('failed', 'reopen_failed', '原终端或会话已变更，已取消重开。');
+      } else if (hasSharedSessionConflict()) {
+        finish('skipped_shared_session', 'shared_session', '同一会话正由多个终端共享打开，已跳过重开以避免并发写坏记录。');
       } else if (entry.pendingInjection || isBusy(entry, now)) {
         finish('skipped_busy', 'busy', '会话正在运行，已跳过。');
       } else if (entry.hasUnsubmittedUserInput || entry.lastUserInputAt !== lastUserInputAt || isTyping(entry, now)) {
@@ -583,7 +686,12 @@ export async function reopenProviderSessions(options: {
       }
       const historyPath = () => agentId ? resolveBoundRecord(agentId, provider)?.transcriptPath ?? null : null;
       const initialHistory = historyPath();
-      const transcriptPath = initialHistory || await resolveTranscript(provider, sessionId, cwd);
+      const resolvedTranscript = isDirectoryIsolatedProvider(provider) || !initialHistory
+        ? await resolveTranscript(provider, sessionId, cwd)
+        : null;
+      const transcriptPath = isDirectoryIsolatedProvider(provider)
+        ? pickNewerTranscriptPath(initialHistory, resolvedTranscript)
+        : (initialHistory || resolvedTranscript);
       const fingerprint = currentTranscript(transcriptPath);
       if (!fingerprint || (provider === 'claude' && !checkClaudeTranscript(cwd, sessionId))) {
         finish('incompatible', 'transcript_unreadable', '原会话记录不可读，已保留原进程。');
@@ -640,6 +748,20 @@ export async function reopenProviderSessions(options: {
         continue;
       }
       if (!canStop()) continue;
+      if (isDirectoryIsolatedProvider(provider) && transcriptPath) {
+        const targetConfigDir = provider === 'codex'
+          ? (target.set.CODEX_HOME || resolveCodexHomeDir(pathOptions))
+          : (target.set.CLAUDE_CONFIG_DIR || resolveClaudeConfigDir(pathOptions));
+        if (targetConfigDir) {
+          copyTranscriptToManagedDirIfNeeded({
+            provider,
+            targetConfigDir,
+            transcriptPath,
+            sessionId,
+            cwd,
+          });
+        }
+      }
       const input: QuotaSessionReopenExecutorInput = {
         ptyKey, provider, sessionId, cwd, agentId, taskId: entry.taskId ?? null,
         colorScheme: entry.claudeColorScheme ?? null, bypassPermissions: Boolean(entry.bypassPermissions),
@@ -696,6 +818,7 @@ export async function reopenProviderSessions(options: {
     summary,
     results,
     sessions,
+    skippedSessions: sessions.skippedSessions ?? [],
     canRollback: canRollback && (summary.incompatible > 0 || summary.failed > 0 || sessions.nonResumableCount > 0),
     rollbackAccountId: canRollback ? rollbackAccountId : null,
     rollbackAccountLabel: canRollback ? rollbackAccountLabel : null,

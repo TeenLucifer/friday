@@ -13,7 +13,9 @@ type RemoteAuthAwareRequest = Request & {
   isNodeAuth?: boolean;
 };
 
-type FileTreeRouterServices = FileTreeServices & Partial<Pick<FileTreeExtendedServices, 'revealInFileManager' | 'openHtmlPreview'>>;
+type FileTreeRouterServices = Omit<FileTreeServices, 'readTextFile' | 'openFile'>
+  & Pick<FileTreeExtendedServices, 'readTextFile' | 'openFile'>
+  & Partial<Pick<FileTreeExtendedServices, 'revealInFileManager' | 'openHtmlPreview'>>;
 
 type FileTreeUploadLimits = {
   maximumFileSizeMegabytes: number;
@@ -156,12 +158,22 @@ export function createFileTreeRouter(
 
   router.get('/projects/:projectId/file', createRouteHandler(async (request, response) => {
     const filePath = readRequiredString(request.query.filePath, 'filePath', 'Invalid file path');
-    response.json(await services.readTextFile(readProjectId(request), filePath));
+    const grantId = readOptionalString(request.query.grantId)?.trim() || null;
+    const projectId = readProjectId(request);
+    response.json(
+      grantId
+        ? await services.readTextFile(projectId, filePath, { grantId })
+        : await services.readTextFile(projectId, filePath),
+    );
   }, logger));
 
   router.get('/projects/:projectId/files/content', createRouteHandler(async (request, response) => {
     const filePath = readRequiredString(request.query.path, 'path', 'Invalid file path');
-    const file = await services.openFile(readProjectId(request), filePath);
+    const grantId = readOptionalString(request.query.grantId)?.trim() || null;
+    const projectId = readProjectId(request);
+    const file = grantId
+      ? await services.openFile(projectId, filePath, { grantId })
+      : await services.openFile(projectId, filePath);
     response.setHeader('Content-Type', file.contentType);
     file.stream.pipe(response);
     file.stream.on('error', (error) => {
@@ -180,7 +192,11 @@ export function createFileTreeRouter(
         statusCode: 501,
       });
     }
-    const file = await services.openHtmlPreview(readProjectId(request), filePath);
+    const grantId = readOptionalString(request.query.grantId)?.trim() || null;
+    const projectId = readProjectId(request);
+    const file = grantId
+      ? await services.openHtmlPreview(projectId, filePath, { grantId })
+      : await services.openHtmlPreview(projectId, filePath);
     response.setHeader('Content-Type', file.contentType);
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-downloads');

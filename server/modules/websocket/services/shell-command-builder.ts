@@ -22,6 +22,12 @@ import { isExecutableFile } from '@/shared/cli-paths.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import { parseIncomingJsonObject } from '@/shared/utils.js';
 
+export {
+  buildManagedAgentCliEnv,
+  stripAmbientFridayActorEnv,
+  type BuildManagedAgentCliEnvOptions,
+} from '@/shared/friday-cli-bin.js';
+
 export type ShellIncomingMessage = {
   type?: string;
   data?: string;
@@ -589,8 +595,8 @@ function readClaudeThemeFile(filePath: string, maxBytes: number): string | null 
   }
 }
 
-function resolveClaudeTheme(projectPath: string): string {
-  const configDirOverride = process.env.CLAUDE_CONFIG_DIR;
+function resolveClaudeTheme(projectPath: string, claudeConfigDir?: string): string {
+  const configDirOverride = claudeConfigDir?.trim() || process.env.CLAUDE_CONFIG_DIR;
   const configHome = configDirOverride || path.join(os.homedir(), '.claude');
   const legacyGlobalConfigPath = path.join(configHome, '.config.json');
   const configFiles: Array<[string, number]> = [
@@ -644,11 +650,15 @@ type ClaudeThemeLaunch = {
   followsAppTheme: boolean;
 };
 
-function buildClaudeThemeLaunch(colorScheme: ShellColorScheme | null, projectPath: string): ClaudeThemeLaunch {
+function buildClaudeThemeLaunch(
+  colorScheme: ShellColorScheme | null,
+  projectPath: string,
+  claudeConfigDir?: string,
+): ClaudeThemeLaunch {
   if (!colorScheme) {
     return { flag: '', followsAppTheme: false };
   }
-  const userTheme = resolveClaudeTheme(projectPath);
+  const userTheme = resolveClaudeTheme(projectPath, claudeConfigDir);
   if (userTheme === 'auto') {
     return { flag: '', followsAppTheme: true };
   }
@@ -775,7 +785,11 @@ export function buildShellCommand(
   const bypassFlag = readBoolean(message.bypassPermissions)
     ? ' --dangerously-skip-permissions'
     : '';
-  const theme = buildClaudeThemeLaunch(readColorScheme(message.colorScheme), projectPath);
+  const theme = buildClaudeThemeLaunch(
+    readColorScheme(message.colorScheme),
+    projectPath,
+    dependencies.claudeConfigDir,
+  );
   const mcpConfigPath = internalOptions?.claudeMcpConfigPath?.trim() || '';
   const mcpConfigFlag = mcpConfigPath ? ` --mcp-config ${quoteShellArgument(mcpConfigPath)}` : '';
   const launchFlags = `${addDirFlags}${bypassFlag}${modelFlags}${theme.flag}${mcpConfigFlag}`;

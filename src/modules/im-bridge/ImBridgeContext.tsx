@@ -11,13 +11,21 @@ import type {
   FeishuBridgeTestResponse,
 } from '@/shared/types';
 
+export type FeishuBridgeConfigUpdatePatch = FeishuBridgeConfigPatch & {
+  /** Optional explicit override to bypass same-App-ID duplicate binding conflict rejection (409). */
+  force?: boolean;
+};
+
 export type ImBridgeContextValue = {
   status: FeishuBridgeStatusResponse | null;
   isLoading: boolean;
   error: string | null;
   refreshStatus: () => Promise<FeishuBridgeStatusResponse | null>;
   getNodeStatus: (nodeId?: string) => Promise<FeishuBridgeStatusResponse | null>;
-  updateConfig: (patch: FeishuBridgeConfigPatch, nodeId?: string) => Promise<FeishuBridgeStatusResponse | null>;
+  updateConfig: (
+    patch: FeishuBridgeConfigUpdatePatch,
+    nodeId?: string,
+  ) => Promise<FeishuBridgeStatusResponse | null>;
   testConnection: (payload?: FeishuBridgeTestPayload, nodeId?: string) => Promise<FeishuBridgeTestResponse>;
   resetOwner: (nodeId?: string) => Promise<FeishuBridgeStatusResponse | null>;
 };
@@ -118,7 +126,10 @@ export function ImBridgeProvider({ children }: { children: ReactNode }) {
   }, [refreshStatus]);
 
   const updateConfig = useCallback(
-    async (patch: FeishuBridgeConfigPatch, nodeId?: string): Promise<FeishuBridgeStatusResponse | null> => {
+    async (
+      patch: FeishuBridgeConfigUpdatePatch,
+      nodeId?: string,
+    ): Promise<FeishuBridgeStatusResponse | null> => {
       const targetIsLocal = !nodeId || isLocalNode(nodeId);
       const writeVersion = targetIsLocal ? ++localVersionRef.current : 0;
       const response = targetIsLocal

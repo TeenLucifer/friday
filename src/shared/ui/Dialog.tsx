@@ -1,6 +1,12 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 
+import { focusIfNotComposing } from '@/shared/ui/imeGuard';
+import {
+  isOverlayTop,
+  restoreFocusSafely,
+  useOverlayLayer,
+} from '@/shared/ui/overlayStack';
 import { cn } from '@/shared/utils';
 
 type DialogContextValue = {
@@ -94,6 +100,8 @@ DialogTrigger.displayName = 'DialogTrigger';
 type DialogContentProps = {
   onEscapeKeyDown?: () => void;
   onPointerDownOutside?: () => void;
+  /** When false (e.g. ConfirmDialog while loading), Escape is absorbed at this top layer without closing or leaking underneath. */
+  dismissible?: boolean;
   wrapperClassName?: string;
   animationClassName?: string;
 } & React.HTMLAttributes<HTMLDivElement>;
@@ -102,89 +110,112 @@ const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled
 
 /** Focus-trapped panel of Dialog, used by the chat, command-palette, sidebar and skills modules. */
 export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
-  ({ className, children, onEscapeKeyDown, onPointerDownOutside, wrapperClassName, animationClassName, ...props }, ref) => {
+  ({ className, children, onEscapeKeyDown, onPointerDownOutside, dismissible = true, wrapperClassName, animationClassName, ...props }, ref) => {
     const { open, onOpenChange, triggerRef } = useDialog();
     const contentRef = React.useRef<HTMLDivElement | null>(null);
     const previousFocusRef = React.useRef<HTMLElement | null>(null);
+    const wasOpenRef = React.useRef(false);
 
-    // Save the element that had focus before opening, restore on close
+    const handleEscapeClose = React.useCallback(() => {
+      onEscapeKeyDown?.();
+      onOpenChange(false);
+    }, [onEscapeKeyDown, onOpenChange]);
+
+    const overlayId = useOverlayLayer({
+      open,
+      kind: 'dialog',
+      closeOnEscape: true,
+      lockBodyScroll: true,
+      canClose: () => dismissible,
+      onClose: handleEscapeClose,
+    });
+
+    // Save the element that had focus before opening, and safely restore on close
+    // (checking `isConnected` + `{ preventScroll: true }` so detached triggers never throw or jump scroll).
     React.useEffect(() => {
       if (open) {
-        previousFocusRef.current = document.activeElement as HTMLElement;
-      } else if (previousFocusRef.current) {
-        // Prefer the trigger, fall back to whatever was focused before
-        const restoreTarget = triggerRef.current || previousFocusRef.current;
-        restoreTarget?.focus();
+        wasOpenRef.current = true;
+        previousFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      } else if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        const prev = previousFocusRef.current;
         previousFocusRef.current = null;
+        restoreFocusSafely(triggerRef.current, prev);
       }
     }, [open, triggerRef]);
 
+    // Also restore focus safely if the Dialog unmounts while open.
+    React.useEffect(
+      () => () => {
+        if (wasOpenRef.current) {
+          wasOpenRef.current = false;
+          const prev = previousFocusRef.current;
+          previousFocusRef.current = null;
+          restoreFocusSafely(triggerRef.current, prev);
+        }
+      },
+      [triggerRef],
+    );
+
+    // Focus trap: Tab / Shift+Tab cycle within the topmost active dialog.
     React.useEffect(() => {
       if (!open) return;
 
       const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          if (document.querySelector('[data-escape-layer="friday-select"]')) {
-            return;
-          }
-          e.stopPropagation();
-          onEscapeKeyDown?.();
-          onOpenChange(false);
-          return;
-        }
+        if (e.key !== 'Tab' || !contentRef.current) return;
+        if (!isOverlayTop(overlayId)) return;
 
-        // Focus trap: Tab / Shift+Tab cycle within the dialog
-        if (e.key === 'Tab' && contentRef.current) {
-          const focusable = Array.from(
-            contentRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-          );
-          if (focusable.length === 0) return;
+        const focusable = Array.from(
+          contentRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+        );
+        if (focusable.length === 0) return;
 
-          const first = focusable[0];
-          const last = focusable[focusable.length - 1];
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
 
-          if (e.shiftKey && document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          }
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
         }
       };
 
       document.addEventListener('keydown', handleKeyDown, true);
-
-      // Prevent body scroll
-      const prev = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-
       return () => {
         document.removeEventListener('keydown', handleKeyDown, true);
-        document.body.style.overflow = prev;
       };
-    }, [open, onOpenChange, onEscapeKeyDown]);
+    }, [open, overlayId]);
 
-    // Auto-focus first focusable element on open
+    // Auto-focus first focusable element on open without interrupting an active IME composition.
     React.useEffect(() => {
-      if (open && contentRef.current) {
-        // Small delay to let the portal render
-        requestAnimationFrame(() => {
-          const first = contentRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-          first?.focus();
-        });
-      }
+      if (!open) return undefined;
+      const rafId = requestAnimationFrame(() => {
+        const container = contentRef.current;
+        if (!container) return;
+        if (container.contains(document.activeElement)) return;
+        const first = container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        focusIfNotComposing(first, { preventScroll: true });
+      });
+      return () => cancelAnimationFrame(rafId);
     }, [open]);
 
     if (!open) return null;
 
     return createPortal(
-      <div className={cn('fixed inset-0 z-[9910] flex items-center justify-center p-4', wrapperClassName)}>
+      <div
+        data-overlay-managed="true"
+        data-overlay-kind="dialog"
+        className={cn('fixed inset-0 z-[9910] flex items-center justify-center p-4', wrapperClassName)}
+      >
         {/* Overlay */}
         <div
           data-friday-scrim="true"
           className="fixed inset-0 animate-dialog-overlay-show bg-[var(--surface-scrim)] backdrop-blur-sm"
           onClick={() => {
+            if (!dismissible) return;
             onPointerDownOutside?.();
             onOpenChange(false);
           }}
@@ -262,6 +293,7 @@ export function ConfirmDialog({
     <Dialog open={open} onOpenChange={(next) => { if (!loading) onOpenChange(next); }}>
       <DialogContent
         data-testid={testId}
+        dismissible={!loading}
         wrapperClassName="z-[9920]"
         className="max-w-[440px] p-0"
         onEscapeKeyDown={() => {

@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import path from 'node:path';
 
+import type { GroupPendingQueueItem } from '@shared/group-chat-wave3-contract.js';
 import { parseCanonicalAgentKey } from '@shared/sync-contract.js';
 import {
   sessionsDb,
@@ -54,9 +56,11 @@ import {
   isAgentToAgentDm,
   isOwnerParticipant,
   isSameParticipantNode,
+  isStatusDeliveryMessage,
   isTargetStillInProjectChannel,
   parseWakeTargetKey,
   resolveDmWakeTargets,
+  resolveMainGroupDefaultWakeTargets,
   resolveMainGroupOwnerMentionTargets,
   resolveMainGroupUserMentionTargets,
   resolveProjectGroupWakeTargets,
@@ -87,6 +91,7 @@ import type {
   GroupChannelRecord,
   GroupMessageRecord,
 } from '@/shared/types.js';
+import { AppError } from '@/shared/utils.js';
 
 export {
   buildDmWakeupPrompt,
@@ -239,6 +244,33 @@ type DmHopWindowState = {
   windowStartAt: number;
   paused: boolean;
 };
+
+type InternalPendingQueueEntry = {
+  queueId: string;
+  channelId: string;
+  wakeKey: string;
+  target: DmWakeTarget;
+  msgUid: string;
+  sortKey: string;
+  agentId: string | null;
+  agentName: string | null;
+  nodeId: string;
+  content: string;
+  edited: boolean;
+  steered: boolean;
+  priority: number;
+  enqueuedAt: string;
+  seq: number;
+};
+
+const MAX_PENDING_QUEUE_PREVIEW_CHARS = 120;
+const MAX_CANCELLED_QUEUE_UIDS_PER_SCOPE = 500;
+
+function buildPendingQueuePreview(content: string): string {
+  const collapsed = content.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= MAX_PENDING_QUEUE_PREVIEW_CHARS) return collapsed;
+  return `${collapsed.slice(0, MAX_PENDING_QUEUE_PREVIEW_CHARS - 1).trimEnd()}…`;
+}
 
 function isDispatchProvider(value: string | null | undefined): value is DispatchProvider {
   return typeof value === 'string' && VALID_DISPATCH_PROVIDERS.has(value as DispatchProvider);
@@ -579,6 +611,15 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const pendingProjectGroupTriggerUids = new Map<string, Set<string>>();
   const buildProjectTriggerKey = (wakeKey: string, channelId: string): string =>
     `${wakeKey}${WAKE_TARGET_SEP}${channelId}`;
+  const buildQueueScopeKey = (wakeKey: string, channelId: string): string =>
+    `${wakeKey}\0${channelId}`;
+  const buildQueueEntryDedupKey = (wakeKey: string, channelId: string, msgUid: string): string =>
+    `${wakeKey}\0${channelId}\0${msgUid}`;
+  const pendingQueueById = new Map<string, InternalPendingQueueEntry>();
+  const pendingQueueKeyToId = new Map<string, string>();
+  const cancelledQueueMsgUids = new Map<string, Set<string>>();
+  let pendingQueueSeq = 0;
+  let steerPriorityCursor = 0;
   const flushInFlightKeys = new Set<string>();
   const wakeupFailureBackoff = new Map<string, { attempts: number; retryAfterMs: number }>();
   const wakeupDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -650,6 +691,438 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     if (channels.size === 0) {
       pendingWakeups.delete(wakeKey);
     }
+  };
+
+  const resolveQueueAgentDisplay = (target: DmWakeTarget): { agentId: string | null; agentName: string | null } => {
+    const candidateId = target.agentId?.trim() || (target.taskId !== OWNER_TASK_ID ? target.taskId.trim() : '');
+    const agentRecord = candidateId ? safeGetAgent(candidateId) : null;
+    if (agentRecord) {
+      return {
+        agentId: agentRecord.id,
+        agentName: agentRecord.name?.trim() || agentRecord.id,
+      };
+    }
+    if (target.taskId === OWNER_TASK_ID) {
+      return {
+        agentId: target.agentId?.trim() || OWNER_TASK_ID,
+        agentName: OWNER_DISPLAY_NAME,
+      };
+    }
+    return {
+      agentId: candidateId || null,
+      agentName: candidateId || null,
+    };
+  };
+
+  const recordCancelledQueueMsgUid = (wakeKey: string, channelId: string, msgUid: string): void => {
+    const scopeKey = buildQueueScopeKey(wakeKey, channelId);
+    let set = cancelledQueueMsgUids.get(scopeKey);
+    if (!set) {
+      set = new Set<string>();
+      cancelledQueueMsgUids.set(scopeKey, set);
+    }
+    set.add(msgUid);
+    while (set.size > MAX_CANCELLED_QUEUE_UIDS_PER_SCOPE) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  };
+
+  const resolveWakeTargetSessionState = (
+    taskId: string,
+    pinnedSessionId?: string,
+    agentId?: string,
+  ): {
+    cleanAgentId: string | undefined;
+    effectiveRawPinnedSession: string | undefined;
+    agentRecord: CoordinatorAgentRecord | null;
+    cleanPinnedSession: string | undefined;
+    wakeKey: string;
+  } => {
+    const rawPinnedSession = pinnedSessionId?.trim() || undefined;
+    const cleanAgentId = agentId?.trim() || undefined;
+    const effectiveRawPinnedSession =
+      rawPinnedSession && !clearedInvalidSessionIds.has(rawPinnedSession.toLowerCase())
+        ? rawPinnedSession
+        : undefined;
+    let agentRecord: CoordinatorAgentRecord | null = null;
+    if (cleanAgentId) {
+      agentRecord = safeGetAgent(cleanAgentId);
+    } else {
+      const allLocalAgents = safeListAllLocalAgents();
+      if (effectiveRawPinnedSession) {
+        const pinnedLower = effectiveRawPinnedSession.toLowerCase();
+        agentRecord = allLocalAgents.find(
+          (agent) => agent.sessionId?.trim().toLowerCase() === pinnedLower,
+        ) ?? null;
+      } else if (taskId === OWNER_TASK_ID) {
+        const localCoords = allLocalAgents.filter(
+          (agent) => agent.status !== 'archived' && isCoordinatorAgentId(agent.id, { isCoordinator: agent.isCoordinator }),
+        );
+        agentRecord = localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
+          ?? localCoords[0]
+          ?? null;
+      } else if (taskId) {
+        agentRecord = allLocalAgents.find((agent) => agent.id === taskId) ?? null;
+      }
+    }
+    const rawAuthoritativeSession = agentRecord?.sessionId?.trim() || undefined;
+    const authoritativeAgentSession =
+      rawAuthoritativeSession && !clearedInvalidSessionIds.has(rawAuthoritativeSession.toLowerCase())
+        ? rawAuthoritativeSession
+        : undefined;
+    // B28: For any known persistent agent in `workbench_agents`, ALWAYS prefer its current
+    // authoritative `sessionId` over any stale `pinnedSessionId` carried on channel participants.
+    const cleanPinnedSession = agentRecord
+      ? authoritativeAgentSession
+      : effectiveRawPinnedSession;
+    const wakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
+    return {
+      cleanAgentId,
+      effectiveRawPinnedSession,
+      agentRecord,
+      cleanPinnedSession,
+      wakeKey,
+    };
+  };
+
+  const isTargetPtyCurrentlyBusy = (target: DmWakeTarget): boolean => {
+    const { cleanAgentId, cleanPinnedSession: effectiveSession } = resolveWakeTargetSessionState(
+      target.taskId,
+      target.sessionId,
+      target.agentId,
+    );
+    if (cleanAgentId && !effectiveSession) return false;
+    const snapshots: ManagedPtyStatusSnapshot[] = [];
+    const seen = new Set<string>();
+    const addSnapshots = (list: readonly ManagedPtyStatusSnapshot[]) => {
+      for (const snap of list) {
+        if (effectiveSession && snap.sessionId?.toLowerCase() !== effectiveSession.toLowerCase()) continue;
+        const key = snap.ptyKey || `${snap.taskId ?? ''}:${snap.provider}:${snap.sessionId ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        snapshots.push(snap);
+      }
+    };
+    addSnapshots(listTaskPtySnapshots(target.taskId, []));
+    if (effectiveSession && !snapshots.some((s) => s.alive)) {
+      addSnapshots(listAllPtySnapshots());
+    }
+    return snapshots.some((snap) => snap.alive && (snap.busy || snap.state === 'running' || snap.userTypingActive));
+  };
+
+  const pruneStalePendingQueueForChannel = (channelId: string): boolean => {
+    const selfPeerId = getSelfPeerId();
+    const channel = groupChatService.repository.getChannelById(channelId);
+    const isProjectCh = isProjectGroupChannelId(channelId);
+    let mutated = false;
+    for (const [queueId, entry] of [...pendingQueueById.entries()]) {
+      if (entry.channelId !== channelId) continue;
+      const msgExists = groupChatService.repository.getMessageByUid(entry.msgUid);
+      const resolved = resolveWakeTargetSessionState(
+        entry.target.taskId,
+        entry.target.sessionId,
+        entry.target.agentId,
+      );
+      const agentArchived = resolved.agentRecord?.status === 'archived';
+      const leftProject = isProjectCh && (
+        !channel
+        || !isTargetStillInProjectChannel(
+          channel,
+          selfPeerId,
+          entry.target.taskId,
+          resolved.cleanPinnedSession,
+          resolved.cleanAgentId,
+        )
+      );
+      if (!msgExists || agentArchived || leftProject) {
+        pendingQueueById.delete(queueId);
+        pendingQueueKeyToId.delete(buildQueueEntryDedupKey(entry.wakeKey, entry.channelId, entry.msgUid));
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  const listPendingQueue = (channelId: string): GroupPendingQueueItem[] => {
+    const cleanChannelId = channelId.trim();
+    if (!cleanChannelId) return [];
+    pruneStalePendingQueueForChannel(cleanChannelId);
+    const channel = groupChatService.repository.getChannelById(cleanChannelId) as ChannelWithAutoWakePause | null;
+    const isChannelBlocked = Boolean(
+      channel?.autoWakePausedAt
+      || (channel && isProjectGroupChannelId(channel.id) && channel.projectStatus === 'archived'),
+    );
+
+    const matching: InternalPendingQueueEntry[] = [];
+    for (const entry of pendingQueueById.values()) {
+      if (entry.channelId === cleanChannelId) {
+        matching.push(entry);
+      }
+    }
+    matching.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      if (a.sortKey !== b.sortKey) return a.sortKey < b.sortKey ? -1 : 1;
+      return a.seq - b.seq;
+    });
+
+    return matching.map((entry, idx) => ({
+      queueId: entry.queueId,
+      channelId: entry.channelId,
+      targetKey: entry.wakeKey,
+      agentId: entry.agentId,
+      agentName: entry.agentName,
+      nodeId: entry.nodeId,
+      content: entry.content,
+      preview: buildPendingQueuePreview(entry.content),
+      enqueuedAt: entry.enqueuedAt,
+      position: idx + 1,
+      canSteer: !isChannelBlocked,
+    }));
+  };
+
+  const syncBusyQueueForChannel = (
+    target: DmWakeTarget,
+    wakeKey: string,
+    channelId: string,
+    messages: readonly GroupMessageRecord[],
+  ): void => {
+    const selfPeerId = getSelfPeerId();
+    const scopeKey = buildQueueScopeKey(wakeKey, channelId);
+    const cancelledSet = cancelledQueueMsgUids.get(scopeKey);
+    const { agentId, agentName } = resolveQueueAgentDisplay(target);
+    let added = false;
+    for (const msg of messages) {
+      if (isStatusDeliveryMessage(msg)) continue;
+      if (cancelledSet?.has(msg.msgUid)) continue;
+      const dedupKey = buildQueueEntryDedupKey(wakeKey, channelId, msg.msgUid);
+      if (pendingQueueKeyToId.has(dedupKey)) continue;
+      const queueId = `pq_${crypto.randomUUID()}`;
+      pendingQueueSeq += 1;
+      const entry: InternalPendingQueueEntry = {
+        queueId,
+        channelId,
+        wakeKey,
+        target: {
+          taskId: target.taskId,
+          ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+          ...(target.agentId ? { agentId: target.agentId } : {}),
+        },
+        msgUid: msg.msgUid,
+        sortKey: msg.sortKey,
+        agentId,
+        agentName,
+        nodeId: selfPeerId,
+        content: msg.content,
+        edited: false,
+        steered: false,
+        priority: 0,
+        enqueuedAt: new Date(now()).toISOString(),
+        seq: pendingQueueSeq,
+      };
+      pendingQueueById.set(queueId, entry);
+      pendingQueueKeyToId.set(dedupKey, queueId);
+      added = true;
+    }
+    if (added) {
+      groupChatService.broadcastPendingQueueUpdate?.(channelId, listPendingQueue(channelId));
+    }
+  };
+
+  const clearDeliveredPendingQueueEntries = (
+    wakeKey: string,
+    channelId: string,
+    deliveredUids: ReadonlySet<string>,
+  ): void => {
+    let removedAny = false;
+    for (const msgUid of deliveredUids) {
+      const dedupKey = buildQueueEntryDedupKey(wakeKey, channelId, msgUid);
+      const queueId = pendingQueueKeyToId.get(dedupKey);
+      if (!queueId) continue;
+      pendingQueueKeyToId.delete(dedupKey);
+      pendingQueueById.delete(queueId);
+      removedAny = true;
+    }
+    if (removedAny) {
+      groupChatService.broadcastPendingQueueUpdate?.(channelId, listPendingQueue(channelId));
+    }
+  };
+
+  const applyPendingQueueOverridesForDispatch = (
+    wakeKey: string,
+    channelId: string,
+    messages: GroupMessageRecord[],
+  ): GroupMessageRecord[] => {
+    const entryByUid = new Map<string, InternalPendingQueueEntry>();
+    let hasSteered = false;
+    for (const msg of messages) {
+      const queueId = pendingQueueKeyToId.get(buildQueueEntryDedupKey(wakeKey, channelId, msg.msgUid));
+      if (!queueId) continue;
+      const entry = pendingQueueById.get(queueId);
+      if (!entry) continue;
+      entryByUid.set(msg.msgUid, entry);
+      if (entry.steered) hasSteered = true;
+    }
+    const mapped = messages.map((msg) => {
+      const entry = entryByUid.get(msg.msgUid);
+      if (entry && entry.edited) {
+        return { ...msg, content: entry.content };
+      }
+      return msg;
+    });
+    if (!hasSteered) return mapped;
+    return [...mapped].sort((a, b) => {
+      const ea = entryByUid.get(a.msgUid);
+      const eb = entryByUid.get(b.msgUid);
+      const pa = ea ? ea.priority : 0;
+      const pb = eb ? eb.priority : 0;
+      if (pa !== pb) return pa - pb;
+      return a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0;
+    });
+  };
+
+  const updatePendingQueueItem = (
+    channelId: string,
+    queueId: string,
+    content: string,
+  ): GroupPendingQueueItem => {
+    const cleanChannelId = channelId.trim();
+    const cleanQueueId = queueId.trim();
+    pruneStalePendingQueueForChannel(cleanChannelId);
+    const entry = pendingQueueById.get(cleanQueueId);
+    if (!entry || entry.channelId !== cleanChannelId) {
+      throw new AppError(`Pending queue item "${cleanQueueId}" not found in channel "${cleanChannelId}"`, {
+        code: 'QUEUE_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    entry.content = content;
+    entry.edited = true;
+    const items = listPendingQueue(cleanChannelId);
+    groupChatService.broadcastPendingQueueUpdate?.(cleanChannelId, items);
+    const updated = items.find((item) => item.queueId === cleanQueueId);
+    if (!updated) {
+      throw new AppError(`Pending queue item "${cleanQueueId}" not found in channel "${cleanChannelId}"`, {
+        code: 'QUEUE_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    return updated;
+  };
+
+  const deletePendingQueueItem = (
+    channelId: string,
+    queueId: string,
+  ): { removed: boolean; queueId: string } => {
+    const cleanChannelId = channelId.trim();
+    const cleanQueueId = queueId.trim();
+    pruneStalePendingQueueForChannel(cleanChannelId);
+    const entry = pendingQueueById.get(cleanQueueId);
+    if (!entry || entry.channelId !== cleanChannelId) {
+      return { removed: false, queueId: cleanQueueId };
+    }
+
+    pendingQueueById.delete(cleanQueueId);
+    pendingQueueKeyToId.delete(buildQueueEntryDedupKey(entry.wakeKey, entry.channelId, entry.msgUid));
+    recordCancelledQueueMsgUid(entry.wakeKey, entry.channelId, entry.msgUid);
+
+    const isProjectCh = isProjectGroupChannelId(cleanChannelId);
+    if (isProjectCh) {
+      const triggerKey = buildProjectTriggerKey(entry.wakeKey, cleanChannelId);
+      const triggerSet = pendingProjectGroupTriggerUids.get(triggerKey);
+      if (triggerSet) {
+        triggerSet.delete(entry.msgUid);
+        if (triggerSet.size === 0) {
+          pendingProjectGroupTriggerUids.delete(triggerKey);
+        }
+      }
+    } else if (cleanChannelId === MAIN_GROUP_CHANNEL_ID) {
+      const mentionSet = pendingMainGroupMentionUids.get(entry.wakeKey);
+      if (mentionSet) {
+        mentionSet.delete(entry.msgUid);
+        if (mentionSet.size === 0) {
+          pendingMainGroupMentionUids.delete(entry.wakeKey);
+        }
+      }
+    }
+
+    let hasRemainingInScope = false;
+    for (const candidate of pendingQueueById.values()) {
+      if (candidate.wakeKey === entry.wakeKey && candidate.channelId === cleanChannelId) {
+        hasRemainingInScope = true;
+        break;
+      }
+    }
+    if (!hasRemainingInScope) {
+      const selfPeerId = getSelfPeerId();
+      const { cleanPinnedSession: effectiveSessionId, cleanAgentId } = resolveWakeTargetSessionState(
+        entry.target.taskId,
+        entry.target.sessionId,
+        entry.target.agentId,
+      );
+      const targetReaderId = getReaderIdForTarget(
+        selfPeerId,
+        entry.target.taskId,
+        effectiveSessionId,
+        cleanAgentId,
+      );
+      if (isProjectCh) {
+        const triggerSet = pendingProjectGroupTriggerUids.get(buildProjectTriggerKey(entry.wakeKey, cleanChannelId));
+        if (!triggerSet || triggerSet.size === 0) {
+          clearChannelPending(entry.wakeKey, cleanChannelId);
+        }
+      } else if (cleanChannelId === MAIN_GROUP_CHANNEL_ID) {
+        const mentionSet = pendingMainGroupMentionUids.get(entry.wakeKey);
+        if (!mentionSet || mentionSet.size === 0) {
+          clearChannelPending(entry.wakeKey, cleanChannelId);
+        }
+      } else {
+        const cancelledSet = cancelledQueueMsgUids.get(buildQueueScopeKey(entry.wakeKey, cleanChannelId));
+        const rawUnread = groupChatService.repository.listUnreadForReader(targetReaderId, {
+          channelId: cleanChannelId,
+          limit: MAX_CANCELLED_QUEUE_UIDS_PER_SCOPE,
+        });
+        const unreadStillActive = rawUnread.filter((msg) => {
+          if (isStatusDeliveryMessage(msg)) return false;
+          if (cancelledSet?.has(msg.msgUid)) return false;
+          if (
+            !effectiveSessionId
+            && !cleanAgentId
+            && entry.target.taskId === OWNER_TASK_ID
+            && msg.senderType === 'owner'
+          ) {
+            return false;
+          }
+          if (msg.nodeId === selfPeerId && (msg.senderType === 'owner' || msg.senderType === 'member')) {
+            if (cleanAgentId && msg.agentId === cleanAgentId) return false;
+            if (
+              effectiveSessionId
+              && msg.sessionId?.toLowerCase() === effectiveSessionId.toLowerCase()
+            ) {
+              return false;
+            }
+            if (!effectiveSessionId && !cleanAgentId && msg.taskId === entry.target.taskId) {
+              return false;
+            }
+          }
+          return true;
+        });
+        if (unreadStillActive.length === 0) {
+          let maxCursorSortKey = entry.sortKey;
+          for (const msg of rawUnread) {
+            if (msg.sortKey > maxCursorSortKey) {
+              maxCursorSortKey = msg.sortKey;
+            }
+          }
+          groupChatService.repository.setCursor(targetReaderId, maxCursorSortKey, cleanChannelId);
+          clearChannelPending(entry.wakeKey, cleanChannelId);
+        }
+      }
+    }
+
+    groupChatService.broadcastPendingQueueUpdate?.(cleanChannelId, listPendingQueue(cleanChannelId));
+    return { removed: true, queueId: cleanQueueId };
   };
 
   /**
@@ -796,57 +1269,21 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     pinnedSessionId?: string,
     agentId?: string,
   ): Promise<OwnerWakeupResult> => {
-    const rawPinnedSession = pinnedSessionId?.trim() || undefined;
-    const cleanAgentId = agentId?.trim() || undefined;
-    const effectiveRawPinnedSession =
-      rawPinnedSession && !clearedInvalidSessionIds.has(rawPinnedSession.toLowerCase())
-        ? rawPinnedSession
-        : undefined;
-    const resolveAgentRecordForWakeup = (): CoordinatorAgentRecord | null => {
-      if (cleanAgentId) return safeGetAgent(cleanAgentId);
-      const allLocalAgents = safeListAllLocalAgents();
-      if (effectiveRawPinnedSession) {
-        const pinnedLower = effectiveRawPinnedSession.toLowerCase();
-        const bySession = allLocalAgents.find(
-          (agent) => agent.sessionId?.trim().toLowerCase() === pinnedLower,
-        );
-        if (bySession) return bySession;
-      }
-      if (taskId === OWNER_TASK_ID) {
-        const localCoords = allLocalAgents.filter(
-          (agent) => agent.status !== 'archived' && isCoordinatorAgentId(agent.id, { isCoordinator: agent.isCoordinator }),
-        );
-        return localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
-          ?? localCoords[0]
-          ?? null;
-      }
-      if (taskId) {
-        const byTaskAsAgentId = allLocalAgents.find((agent) => agent.id === taskId);
-        if (byTaskAsAgentId) return byTaskAsAgentId;
-      }
-      return null;
-    };
-    const agentRecord = resolveAgentRecordForWakeup();
+    const {
+      cleanAgentId,
+      effectiveRawPinnedSession,
+      agentRecord,
+      cleanPinnedSession,
+      wakeKey,
+    } = resolveWakeTargetSessionState(taskId, pinnedSessionId, agentId);
     // P1-4 double-lock: never wake or cold-launch an archived local agent.
     if ((cleanAgentId && !agentRecord) || agentRecord?.status === 'archived') {
-      const archivedWakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
       if (preferredChannelId) {
-        clearChannelPending(archivedWakeKey, preferredChannelId);
+        clearChannelPending(wakeKey, preferredChannelId);
       }
-      pendingWakeups.delete(archivedWakeKey);
+      pendingWakeups.delete(wakeKey);
       return { status: 'skipped_no_target', pendingCount: 0 };
     }
-    const rawAuthoritativeSession = agentRecord?.sessionId?.trim() || undefined;
-    const authoritativeAgentSession =
-      rawAuthoritativeSession && !clearedInvalidSessionIds.has(rawAuthoritativeSession.toLowerCase())
-        ? rawAuthoritativeSession
-        : undefined;
-    // B28: For any known persistent agent in `workbench_agents`, ALWAYS prefer its current
-    // authoritative `sessionId` over any stale `pinnedSessionId` carried on channel participants.
-    const cleanPinnedSession = agentRecord
-      ? authoritativeAgentSession
-      : effectiveRawPinnedSession;
-    const wakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
 
     if (flushInFlightKeys.has(wakeKey)) {
       if (preferredChannelId) {
@@ -1135,6 +1572,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             }
           }
         }
+        const cancelledForChannel = cancelledQueueMsgUids.get(buildQueueScopeKey(wakeKey, ch));
+        list = list.filter(
+          (msg) => !isStatusDeliveryMessage(msg) && !(cancelledForChannel?.has(msg.msgUid)),
+        );
         if (list.length > 0) {
           selectedChannelId = ch;
           unread = list;
@@ -1192,12 +1633,20 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
       }
 
+      // Preserve exact wakeKey invariant: `buildWakeTargetKey(targetForQueue) === wakeKey`.
+      const targetForQueue: DmWakeTarget = {
+        taskId,
+        ...(effectiveRawPinnedSession ? { sessionId: effectiveRawPinnedSession } : {}),
+        ...(cleanAgentId ? { agentId: cleanAgentId } : {}),
+      };
+
       // Defer wakeup whenever the targeted PTY (or task for task-level DM) is mid-turn or user is typing.
       const busyOrTypingSnapshot = relevantSnapshots.find(
         (snapshot) => snapshot.alive && (snapshot.busy || snapshot.state === 'running' || snapshot.userTypingActive),
       );
       if (busyOrTypingSnapshot) {
         markChannelPending(wakeKey, selectedChannelId);
+        syncBusyQueueForChannel(targetForQueue, wakeKey, selectedChannelId, unread);
         return { status: 'queued_busy', pendingCount: unread.length };
       }
 
@@ -1287,9 +1736,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             pollIntervalMs: blobWaitPollIntervalMs,
           })
         : { allReady: true, pendingSha256s: [] };
-      const hydratedUnread = typeof groupChatService.hydrateMessages === 'function'
+      const hydratedUnreadRaw = typeof groupChatService.hydrateMessages === 'function'
         ? groupChatService.hydrateMessages(unread)
         : unread;
+      const hydratedUnread = applyPendingQueueOverridesForDispatch(
+        wakeKey,
+        selectedChannelId,
+        hydratedUnreadRaw,
+      );
       const recipientMemberRole = isProjectGroupChannel
         ? resolveRecipientProjectMemberRole({
             activeMembers: activeMembersForSelectedProject,
@@ -1351,7 +1805,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const cwd = agentRecord
         ? resolveAgentLaunchCwd(agentRecord)
         : task ? resolveTaskLaunchCwd(task, workbenchRoot, { isNewSession: !targetSessionId }) : workbenchRoot;
-      const maxSortKey = unread[unread.length - 1].sortKey;
+      const maxSortKey = unread.reduce(
+        (max, msg) => (msg.sortKey > max ? msg.sortKey : max),
+        unread[0].sortKey,
+      );
       const latestChannelSortKey = groupChatService.repository.getLatestSortKey(selectedChannelId);
       const baselineSortKey = latestChannelSortKey > maxSortKey ? latestChannelSortKey : maxSortKey;
       const parsedBaselineAgyMs = idleLiveSnapshot?.agySummary?.lastModifiedAt
@@ -1456,8 +1913,15 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
       if (result.status === 'busy') {
         markChannelPending(wakeKey, selectedChannelId);
+        syncBusyQueueForChannel(targetForQueue, wakeKey, selectedChannelId, unread);
         return { status: 'queued_busy', pendingCount: unread.length };
       }
+
+      clearDeliveredPendingQueueEntries(
+        wakeKey,
+        selectedChannelId,
+        new Set(unread.map((msg) => msg.msgUid)),
+      );
 
       if (cleanAgentId && result.ptyKey) {
         ptyKeyToAgentId.set(result.ptyKey, cleanAgentId);
@@ -1510,17 +1974,18 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
       } else {
         const updatedCursor = groupChatService.repository.setCursor(cursorReaderId, maxSortKey, selectedChannelId);
+        const cancelledAfterDispatch = cancelledQueueMsgUids.get(buildQueueScopeKey(wakeKey, selectedChannelId));
         const remainingUnread = filterOutHistoricalReplays(
           filterOutSelfMessages(
             groupChatService.repository.listUnreadForReader(readerId, {
               channelId: selectedChannelId,
               excludeSenderTypes: !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : [],
               excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
-              limit: 1,
+              limit: 20,
             }),
           ),
           updatedCursor,
-        );
+        ).filter((msg) => !isStatusDeliveryMessage(msg) && !(cancelledAfterDispatch?.has(msg.msgUid)));
         if (remainingUnread.length > 0) {
           markChannelPending(wakeKey, selectedChannelId);
         } else {
@@ -1594,9 +2059,92 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const flushOwnerWakeup = (): Promise<OwnerWakeupResult> =>
     flushTaskWakeup(OWNER_TASK_ID, MAIN_GROUP_CHANNEL_ID);
 
-  const scheduleTargetWakeup = (target: DmWakeTarget, channelId: string): void => {
+  const steerPendingQueueItem = async (
+    channelId: string,
+    queueId: string,
+  ): Promise<{ steered: boolean; queueId: string; items: GroupPendingQueueItem[] }> => {
+    const cleanChannelId = channelId.trim();
+    const cleanQueueId = queueId.trim();
+    pruneStalePendingQueueForChannel(cleanChannelId);
+    const entry = pendingQueueById.get(cleanQueueId);
+    if (!entry || entry.channelId !== cleanChannelId) {
+      throw new AppError(`Pending queue item "${cleanQueueId}" not found in channel "${cleanChannelId}"`, {
+        code: 'QUEUE_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const channel = groupChatService.repository.getChannelById(cleanChannelId) as ChannelWithAutoWakePause | null;
+    if (channel?.autoWakePausedAt) {
+      return {
+        steered: false,
+        queueId: cleanQueueId,
+        items: listPendingQueue(cleanChannelId),
+      };
+    }
+
+    steerPriorityCursor -= 1;
+    entry.priority = steerPriorityCursor;
+    entry.steered = true;
+    markChannelPending(entry.wakeKey, cleanChannelId);
+    if (isProjectGroupChannelId(cleanChannelId)) {
+      const triggerKey = buildProjectTriggerKey(entry.wakeKey, cleanChannelId);
+      let triggerSet = pendingProjectGroupTriggerUids.get(triggerKey);
+      if (!triggerSet) {
+        triggerSet = new Set<string>();
+        pendingProjectGroupTriggerUids.set(triggerKey, triggerSet);
+      }
+      for (const candidate of pendingQueueById.values()) {
+        if (candidate.wakeKey === entry.wakeKey && candidate.channelId === cleanChannelId) {
+          triggerSet.add(candidate.msgUid);
+        }
+      }
+    } else if (cleanChannelId === MAIN_GROUP_CHANNEL_ID) {
+      let mentionSet = pendingMainGroupMentionUids.get(entry.wakeKey);
+      if (!mentionSet) {
+        mentionSet = new Set<string>();
+        pendingMainGroupMentionUids.set(entry.wakeKey, mentionSet);
+      }
+      for (const candidate of pendingQueueById.values()) {
+        if (candidate.wakeKey === entry.wakeKey && candidate.channelId === cleanChannelId) {
+          mentionSet.add(candidate.msgUid);
+        }
+      }
+    }
+
+    // Attempt an immediate flush if the target PTY just became idle; if still busy,
+    // the steered entry stays promoted at position 1 to be injected first on next turn.
+    await flushTaskWakeup(
+      entry.target.taskId,
+      cleanChannelId,
+      entry.target.sessionId,
+      entry.target.agentId,
+    );
+    const items = listPendingQueue(cleanChannelId);
+    groupChatService.broadcastPendingQueueUpdate?.(cleanChannelId, items);
+    return {
+      steered: true,
+      queueId: cleanQueueId,
+      items,
+    };
+  };
+
+  groupChatService.setPendingQueueController?.({
+    listPendingQueue,
+    updatePendingQueueItem,
+    deletePendingQueueItem,
+    steerPendingQueueItem,
+  });
+
+  const scheduleTargetWakeup = (
+    target: DmWakeTarget,
+    channelId: string,
+    triggerMessage?: GroupMessageRecord,
+  ): void => {
     const wakeKey = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
     markChannelPending(wakeKey, channelId);
+    if (triggerMessage && !isStatusDeliveryMessage(triggerMessage) && isTargetPtyCurrentlyBusy(target)) {
+      syncBusyQueueForChannel(target, wakeKey, channelId, [triggerMessage]);
+    }
     if (wakeupDebounceMs <= 0) {
       void flushTaskWakeup(target.taskId, channelId, target.sessionId, target.agentId);
       return;
@@ -2768,6 +3316,11 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           recordReplayedMessageUid(message.msgUid);
           return;
         }
+        // Wave 3 hard invariant: `deliveryMode === 'status'` persists & broadcasts normally
+        // but MUST NEVER trigger any automatic agent wakeup or `@` dispatch.
+        if (isStatusDeliveryMessage(message)) {
+          return;
+        }
         const selfPeerId = getSelfPeerId();
         const channelId = message.channelId || MAIN_GROUP_CHANNEL_ID;
         const localAgents = safeListLocalAgents();
@@ -2789,7 +3342,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 pendingMainGroupMentionUids.set(wakeKey, uidSet);
               }
               uidSet.add(message.msgUid);
-              scheduleTargetWakeup(target, MAIN_GROUP_CHANNEL_ID);
+              scheduleTargetWakeup(target, MAIN_GROUP_CHANNEL_ID, message);
             }
           };
 
@@ -2830,14 +3383,35 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           }
 
           const allLocalAgents = safeListAllLocalAgents();
-          const ownerTargets = resolveMainGroupOwnerMentionTargets(message, {
+          const mainChannel = groupChatService.repository.getChannelById(MAIN_GROUP_CHANNEL_ID) ?? meta.channel;
+          const explicitOwnerTargets = resolveMainGroupOwnerMentionTargets(message, {
             selfPeerId,
             localAgents: allLocalAgents,
           });
-          const memberTargets = resolveMainGroupUserMentionTargets(message, {
+          const explicitMemberTargets = resolveMainGroupUserMentionTargets(message, {
             selfPeerId,
             localAgents: allLocalAgents,
           });
+          const defaultMainTargets = resolveMainGroupDefaultWakeTargets(message, mainChannel, {
+            selfPeerId,
+            localAgents: allLocalAgents,
+          });
+          const mergeTargets = (a: DmWakeTarget[], b: DmWakeTarget[]): DmWakeTarget[] => {
+            if (b.length === 0) return a;
+            if (a.length === 0) return b;
+            const seenKeys = new Set(a.map((t) => buildWakeTargetKey(t.taskId, t.sessionId, t.agentId)));
+            const merged = [...a];
+            for (const t of b) {
+              const k = buildWakeTargetKey(t.taskId, t.sessionId, t.agentId);
+              if (!seenKeys.has(k)) {
+                seenKeys.add(k);
+                merged.push(t);
+              }
+            }
+            return merged;
+          };
+          const ownerTargets = mergeTargets(explicitOwnerTargets, defaultMainTargets.ownerTargets);
+          const memberTargets = mergeTargets(explicitMemberTargets, defaultMainTargets.memberTargets);
 
           if (message.senderType === 'user' || message.senderType === 'owner') {
             dmHopStates.delete(MAIN_GROUP_CHANNEL_ID);
@@ -2953,7 +3527,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
               pendingProjectGroupTriggerUids.set(triggerKey, uidSet);
             }
             uidSet.add(message.msgUid);
-            scheduleTargetWakeup(target, channel.id);
+            scheduleTargetWakeup(target, channel.id, message);
           }
           return;
         }
@@ -2976,7 +3550,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
 
         for (const target of targets) {
-          scheduleTargetWakeup(target, channel.id);
+          scheduleTargetWakeup(target, channel.id, message);
         }
       });
     }
@@ -3052,6 +3626,9 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     wakeupFailureBackoff.clear();
     onboardingInFlightKeys.clear();
     offboardingInFlightKeys.clear();
+    pendingQueueById.clear();
+    pendingQueueKeyToId.clear();
+    cancelledQueueMsgUids.clear();
     deliveryConfirmation.clearAll();
     if (pollTimer) {
       clearInterval(pollTimer);
@@ -3087,6 +3664,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     },
     pollManagedPtysOnce,
     handleLifecycleEvent,
+    listPendingQueue,
+    updatePendingQueueItem,
+    deletePendingQueueItem,
+    steerPendingQueueItem,
     isOwnerWakeupPending: () => isTaskWakeupPending(OWNER_TASK_ID),
     isTaskWakeupPending,
   };

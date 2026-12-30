@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -10,6 +11,13 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 
+import { isImeComposingEvent } from '@/shared/ui/imeGuard';
+import {
+  broadcastContextMenuOpen,
+  restoreFocusSafely,
+  subscribeContextMenuOpen,
+  useOverlayLayer,
+} from '@/shared/ui/overlayStack';
 import { cn } from '@/shared/utils';
 
 export type ContextMenuActionItem = {
@@ -120,7 +128,16 @@ function computeClampedMenuPosition(
  * Preserves Shift+Right-Click as an escape hatch for the browser native context menu.
  */
 export function useContextMenu<T = void>() {
+  const ownerId = useId();
   const [state, setState] = useState<ContextMenuState<T> | null>(null);
+
+  useEffect(() => {
+    return subscribeContextMenuOpen((incomingOwnerId) => {
+      if (incomingOwnerId !== ownerId) {
+        setState(null);
+      }
+    });
+  }, [ownerId]);
 
   const open = useCallback(
     (
@@ -133,12 +150,13 @@ export function useContextMenu<T = void>() {
       }
       event.preventDefault();
       event.stopPropagation();
+      broadcastContextMenuOpen(ownerId);
       setState({
         anchor: { x: event.clientX, y: event.clientY },
         data: args[0] as T,
       });
     },
-    [],
+    [ownerId],
   );
 
   const close = useCallback(() => {
@@ -161,12 +179,28 @@ export function AppContextMenu({
 }: AppContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
 
   const sanitizedItems = useMemo(() => sanitizeMenuItems(items), [items]);
+  const isOpen = Boolean(anchor && sanitizedItems.length > 0);
+
+  useOverlayLayer({
+    open: isOpen,
+    kind: 'context-menu',
+    closeOnEscape: true,
+    onClose: (reason) => {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      onCloseRef.current();
+      if (reason !== 'superseded') {
+        restoreFocusSafely(prev);
+      }
+    },
+  });
   const enabledIndices = useMemo(() => {
     const indices: number[] = [];
     for (let i = 0; i < sanitizedItems.length; i += 1) {
@@ -202,8 +236,18 @@ export function AppContextMenu({
         : { left: 0, top: 0 };
 
   useLayoutEffect(() => {
-    if (!anchor) return;
+    if (!anchor) {
+      previousFocusRef.current = null;
+      return;
+    }
     const el = menuRef.current;
+    if (
+      typeof document !== 'undefined'
+      && document.activeElement instanceof HTMLElement
+      && (!el || !el.contains(document.activeElement))
+    ) {
+      previousFocusRef.current = document.activeElement;
+    }
     const rect = el?.getBoundingClientRect();
     const width = rect && rect.width > 0 ? rect.width : FALLBACK_MENU_WIDTH;
     const height = rect && rect.height > 0 ? rect.height : estimateMenuHeight(sanitizedItems);
@@ -270,10 +314,7 @@ export function AppContextMenu({
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        dismiss();
+      if (event.key === 'Escape' || isImeComposingEvent(event)) {
         return;
       }
 
@@ -368,6 +409,8 @@ export function AppContextMenu({
       aria-label={ariaLabel}
       data-testid={testId}
       data-escape-layer
+      data-overlay-managed="true"
+      data-overlay-kind="context-menu"
       tabIndex={-1}
       className={cn(
         'fixed z-[10000] min-w-[184px] max-w-[280px] select-none friday-gba-menu friday-gba-step-enter p-2 text-popover-foreground outline-none',

@@ -11,8 +11,9 @@ function parseMode(raw: unknown): FeishuBridgeMode | undefined {
 }
 
 /**
- * Creates the Express router mounted at `/api/im/feishu` exposing the 4 streamlined v3.2.0
- * coordinator-1v1 REST endpoints (`GET /status`, `PUT /config`, `POST /test`, `POST /reset-owner`).
+ * Creates the Express router mounted at `/api/im/feishu` exposing the coordinator-1v1
+ * REST endpoints (`GET /status`, `GET /setup-template`, `PUT /config`, `POST /test`,
+ * `POST /test-message`, `GET /diagnostics`, `POST /reset-owner`).
  * All retired group-binding endpoints (`/chats`, `/bindings*`, `/sync-channel`, `/sync-all-projects`)
  * return 404 JSON. Consumed by `server/modules/im-bridge/index.ts`.
  */
@@ -26,6 +27,14 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
       config: payload.config,
       coordinator: payload.coordinator,
       runtime: payload.runtime,
+    });
+  }));
+
+  router.get('/setup-template', asyncHandler(async (_req, res) => {
+    const template = service.getSetupTemplate();
+    res.json({
+      ok: true,
+      template,
     });
   }));
 
@@ -46,6 +55,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
       ...(typeof body.appSecret === 'string' ? { appSecret: body.appSecret } : {}),
       ...(typeof body.ownerOpenId === 'string' ? { ownerOpenId: body.ownerOpenId } : {}),
       ...(typeof body.ownerName === 'string' ? { ownerName: body.ownerName } : {}),
+      ...(typeof body.force === 'boolean' ? { force: body.force } : {}),
     });
 
     res.json({
@@ -89,6 +99,22 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
+  router.post('/test-message', asyncHandler(async (_req, res) => {
+    const result = await service.sendTestMessage();
+    res.json({
+      ok: true,
+      ...result,
+    });
+  }));
+
+  router.get('/diagnostics', asyncHandler(async (_req, res) => {
+    const diagnostics = await service.getDiagnostics();
+    res.json({
+      ok: true,
+      diagnostics,
+    });
+  }));
+
   router.post('/reset-owner', asyncHandler(async (_req, res) => {
     const result = service.resetOwner();
     res.json({
@@ -110,10 +136,18 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
 
   router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (error instanceof AppError) {
+      const detailsObj =
+        error.details && typeof error.details === 'object'
+          ? (error.details as Record<string, unknown>)
+          : null;
       res.status(error.statusCode).json({
         ok: false,
         code: error.code,
         error: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+        ...(detailsObj && Array.isArray(detailsObj.conflicts)
+          ? { conflicts: detailsObj.conflicts }
+          : {}),
       });
       return;
     }

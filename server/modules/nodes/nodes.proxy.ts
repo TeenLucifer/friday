@@ -47,10 +47,197 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
 
 const DEFAULT_HTTP_PROXY_TIMEOUT_MS = 30_000;
 const MAX_PENDING_WS_FRAMES = 64;
+const MAX_PENDING_WS_BYTES = 2 * 1024 * 1024;
 const MAX_SYNC_OP_INSPECT_BYTES = 2 * 1024 * 1024;
 const MAX_QUOTA_SECRET_BODY_BYTES = 256 * 1024;
 const SEAL_KEY_FETCH_TIMEOUT_MS = 5_000;
 const WRITE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export const DEFAULT_WS_PROXY_HIGH_WATER_MARK_BYTES = 1024 * 1024;
+export const DEFAULT_WS_PROXY_LOW_WATER_MARK_BYTES = 256 * 1024;
+export const DEFAULT_WS_PROXY_DRAIN_POLL_MS = 20;
+
+export type WsProxyBackpressureOptions = {
+  highWaterMarkBytes?: number;
+  lowWaterMarkBytes?: number;
+  drainPollIntervalMs?: number;
+  maxPendingFrames?: number;
+  maxPendingBytes?: number;
+};
+
+export type NodeWsProxyConnectionOptions = WsProxyBackpressureOptions & {
+  createUpstreamSocket?: (
+    url: string,
+    options: {
+      headers: Record<string, string>;
+      rejectUnauthorized: boolean;
+      handshakeTimeout: number;
+    },
+  ) => WebSocket;
+};
+
+type PausableWsLike = Pick<WebSocket, 'readyState' | 'bufferedAmount' | 'send'> & {
+  pause?: () => void;
+  resume?: () => void;
+  _socket?: {
+    pause?: () => void;
+    resume?: () => void;
+  };
+};
+
+export type WsBackpressureRelay = {
+  forward: (data: RawData, isBinary: boolean) => boolean;
+  isPaused: () => boolean;
+  isHighWater: () => boolean;
+  checkResume: () => void;
+  pauseSource: () => void;
+  dispose: () => void;
+};
+
+function measureRawDataBytes(data: RawData): number {
+  if (typeof data === 'string') return Buffer.byteLength(data, 'utf8');
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const chunk of data) total += chunk.byteLength;
+    return total;
+  }
+  return data.byteLength;
+}
+
+function pauseWsRead(socket: PausableWsLike): void {
+  try {
+    if (typeof socket.pause === 'function') {
+      socket.pause();
+      return;
+    }
+    socket._socket?.pause?.();
+  } catch {
+    // Best-effort TCP backpressure pause on closing/custom sockets.
+  }
+}
+
+function resumeWsRead(socket: PausableWsLike): void {
+  try {
+    if (typeof socket.resume === 'function') {
+      socket.resume();
+      return;
+    }
+    socket._socket?.resume?.();
+  } catch {
+    // Best-effort TCP backpressure resume on closing/custom sockets.
+  }
+}
+
+/**
+ * Enforces high/low watermark `bufferedAmount` backpressure on a single WS relay direction.
+ * Pauses reading from `sourceWs` once `targetWs.bufferedAmount >= highWaterMarkBytes` and
+ * resumes automatically once `targetWs.bufferedAmount <= lowWaterMarkBytes` (or on close).
+ */
+export function createWsBackpressureRelay(
+  sourceWs: PausableWsLike,
+  targetWs: PausableWsLike,
+  options?: WsProxyBackpressureOptions & {
+    onDrain?: () => void;
+    shouldKeepPaused?: () => boolean;
+  },
+): WsBackpressureRelay {
+  const highWaterMark = Math.max(
+    1,
+    Math.floor(options?.highWaterMarkBytes ?? DEFAULT_WS_PROXY_HIGH_WATER_MARK_BYTES),
+  );
+  const lowWaterMark = Math.max(
+    0,
+    Math.min(
+      highWaterMark - 1,
+      Math.floor(options?.lowWaterMarkBytes ?? DEFAULT_WS_PROXY_LOW_WATER_MARK_BYTES),
+    ),
+  );
+  const pollMs = Math.max(
+    5,
+    Math.floor(options?.drainPollIntervalMs ?? DEFAULT_WS_PROXY_DRAIN_POLL_MS),
+  );
+
+  let paused = false;
+  let disposed = false;
+  let drainTimer: ReturnType<typeof setInterval> | null = null;
+
+  const stopDrainTimer = () => {
+    if (drainTimer !== null) {
+      clearInterval(drainTimer);
+      drainTimer = null;
+    }
+  };
+
+  const readBufferedAmount = (): number => {
+    const raw = targetWs.bufferedAmount;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+
+  const isHighWater = (): boolean => readBufferedAmount() >= highWaterMark;
+
+  const checkResume = () => {
+    if (disposed || !paused) return;
+    const isClosingOrClosed =
+      targetWs.readyState === WebSocket.CLOSING || targetWs.readyState === WebSocket.CLOSED;
+    const isOpenAndDrained =
+      targetWs.readyState === WebSocket.OPEN
+      && readBufferedAmount() <= lowWaterMark
+      && !options?.shouldKeepPaused?.();
+    if (isClosingOrClosed || isOpenAndDrained) {
+      paused = false;
+      stopDrainTimer();
+      resumeWsRead(sourceWs);
+      options?.onDrain?.();
+    }
+  };
+
+  const pauseSource = () => {
+    if (disposed || paused) return;
+    paused = true;
+    pauseWsRead(sourceWs);
+    if (drainTimer === null) {
+      drainTimer = setInterval(checkResume, pollMs);
+      drainTimer.unref?.();
+    }
+  };
+
+  const forward = (data: RawData, isBinary: boolean): boolean => {
+    if (disposed || targetWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      targetWs.send(data, { binary: isBinary }, () => {
+        checkResume();
+      });
+    } catch {
+      return false;
+    }
+    if (isHighWater()) {
+      pauseSource();
+    }
+    return true;
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    stopDrainTimer();
+    if (paused) {
+      paused = false;
+      resumeWsRead(sourceWs);
+    }
+  };
+
+  return {
+    forward,
+    isPaused: () => paused,
+    isHighWater,
+    checkResume,
+    pauseSource,
+    dispose,
+  };
+}
 
 function untrustedQuotaTransport() {
   return new QuotaControlError(
@@ -719,8 +906,9 @@ export function createNodeHttpProxyRouter(
 
 /**
  * Transparently relays a browser `/ws/nodes/:nodeId/(shell|editor-sync|file-tree)` WebSocket
- * to the corresponding remote node endpoint, attaching `X-Node-Token` server-side and buffering
- * early client frames until upstream opens.
+ * to the corresponding remote node endpoint, attaching `X-Node-Token` server-side, buffering
+ * early client frames until upstream opens, and applying bidirectional `bufferedAmount`
+ * high/low watermark backpressure so fast producers cannot exhaust proxy memory.
  */
 export function handleNodeWsProxyConnection(
   clientWs: WebSocket,
@@ -728,6 +916,7 @@ export function handleNodeWsProxyConnection(
   targetPath: NodeWsProxyTargetPath,
   incomingSearch: string,
   service: NodesService,
+  options?: NodeWsProxyConnectionOptions,
 ): void {
   const node = service.getStoredNodeById(nodeId);
   if (!node) {
@@ -755,11 +944,18 @@ export function handleNodeWsProxyConnection(
     return;
   }
 
-  const pendingClientFrames: Array<{ data: RawData; isBinary: boolean }> = [];
+  const maxPendingFrames = Math.max(1, Math.floor(options?.maxPendingFrames ?? MAX_PENDING_WS_FRAMES));
+  const maxPendingBytes = Math.max(1024, Math.floor(options?.maxPendingBytes ?? MAX_PENDING_WS_BYTES));
+  const pendingClientFrames: Array<{ data: RawData; isBinary: boolean; bytes: number }> = [];
+  let pendingClientBytes = 0;
   let closed = false;
   let clientClosed = false;
 
-  const upstreamWs = new WebSocket(upstreamUrl, {
+  const createSocket =
+    options?.createUpstreamSocket
+    ?? ((url, socketOptions) => new WebSocket(url, socketOptions));
+
+  const upstreamWs = createSocket(upstreamUrl, {
     headers: {
       'X-Node-Token': node.token,
     },
@@ -777,27 +973,70 @@ export function handleNodeWsProxyConnection(
     }
   };
 
+  let flushingPendingFrames = false;
+  let flushPendingClientFrames = () => {};
+
+  const upstreamToClientRelay = createWsBackpressureRelay(upstreamWs, clientWs, options);
+  const clientToUpstreamRelay = createWsBackpressureRelay(clientWs, upstreamWs, {
+    ...options,
+    shouldKeepPaused: () =>
+      flushingPendingFrames
+      || pendingClientFrames.length >= maxPendingFrames
+      || pendingClientBytes >= maxPendingBytes,
+    onDrain: () => {
+      flushPendingClientFrames();
+    },
+  });
+
+  flushPendingClientFrames = () => {
+    if (flushingPendingFrames) return;
+    flushingPendingFrames = true;
+    try {
+      while (pendingClientFrames.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
+        if (clientToUpstreamRelay.isHighWater()) {
+          clientToUpstreamRelay.pauseSource();
+          return;
+        }
+        const frame = pendingClientFrames.shift()!;
+        pendingClientBytes = Math.max(0, pendingClientBytes - frame.bytes);
+        clientToUpstreamRelay.forward(frame.data, frame.isBinary);
+        if (clientToUpstreamRelay.isHighWater()) {
+          clientToUpstreamRelay.pauseSource();
+          return;
+        }
+      }
+    } finally {
+      flushingPendingFrames = false;
+    }
+    if (pendingClientFrames.length === 0 && !clientToUpstreamRelay.isHighWater()) {
+      clientToUpstreamRelay.checkResume();
+    }
+  };
+
   let stopUpstreamHeartbeat: (() => void) | null = null;
+  const disposeRelays = () => {
+    stopUpstreamHeartbeat?.();
+    stopUpstreamHeartbeat = null;
+    upstreamToClientRelay.dispose();
+    clientToUpstreamRelay.dispose();
+    pendingClientFrames.length = 0;
+    pendingClientBytes = 0;
+  };
+
   upstreamWs.on('open', () => {
     service.markNodeStatus?.(node.id, 'online');
     if (typeof upstreamWs.ping === 'function') {
       stopUpstreamHeartbeat = attachWebSocketHeartbeat(upstreamWs, 15_000);
     }
-    while (pendingClientFrames.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
-      const frame = pendingClientFrames.shift()!;
-      upstreamWs.send(frame.data, { binary: frame.isBinary });
-    }
+    flushPendingClientFrames();
   });
 
   upstreamWs.on('message', (data, isBinary) => {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(data, { binary: isBinary });
-    }
+    upstreamToClientRelay.forward(data, isBinary);
   });
 
   upstreamWs.on('close', (code, reasonBuffer) => {
-    stopUpstreamHeartbeat?.();
-    stopUpstreamHeartbeat = null;
+    disposeRelays();
     if (closed) return;
     closed = true;
     safeClose(clientWs, code, reasonBuffer.toString('utf8'));
@@ -807,8 +1046,7 @@ export function handleNodeWsProxyConnection(
     if (!clientClosed && !service.hasLiveSyncConnection?.(node.id)) {
       service.markNodeStatus?.(node.id, 'offline');
     }
-    stopUpstreamHeartbeat?.();
-    stopUpstreamHeartbeat = null;
+    disposeRelays();
     if (closed) return;
     closed = true;
     if (clientWs.readyState === WebSocket.OPEN) {
@@ -831,15 +1069,26 @@ export function handleNodeWsProxyConnection(
   });
 
   clientWs.on('message', (data, isBinary) => {
-    if (upstreamWs.readyState === WebSocket.OPEN) {
-      upstreamWs.send(data, { binary: isBinary });
-    } else if (upstreamWs.readyState === WebSocket.CONNECTING && pendingClientFrames.length < MAX_PENDING_WS_FRAMES) {
-      pendingClientFrames.push({ data, isBinary });
+    if (upstreamWs.readyState === WebSocket.OPEN && pendingClientFrames.length === 0) {
+      clientToUpstreamRelay.forward(data, isBinary);
+    } else if (
+      (upstreamWs.readyState === WebSocket.CONNECTING || upstreamWs.readyState === WebSocket.OPEN)
+      && pendingClientFrames.length < maxPendingFrames
+    ) {
+      const bytes = measureRawDataBytes(data);
+      if (pendingClientBytes + bytes <= maxPendingBytes) {
+        pendingClientFrames.push({ data, isBinary, bytes });
+        pendingClientBytes += bytes;
+        if (pendingClientFrames.length >= maxPendingFrames || pendingClientBytes >= maxPendingBytes) {
+          clientToUpstreamRelay.pauseSource();
+        }
+      }
     }
   });
 
   clientWs.on('close', (code, reasonBuffer) => {
     clientClosed = true;
+    disposeRelays();
     if (closed) return;
     closed = true;
     safeClose(upstreamWs, code, reasonBuffer.toString('utf8'));
@@ -847,6 +1096,7 @@ export function handleNodeWsProxyConnection(
 
   clientWs.on('error', () => {
     clientClosed = true;
+    disposeRelays();
     if (closed) return;
     closed = true;
     upstreamWs.terminate();

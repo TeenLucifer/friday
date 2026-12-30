@@ -10,6 +10,12 @@ import type {
 } from '@/shared/types.js';
 import { isNewerVersion, terminalTextStyles } from '@/shared/utils.js';
 
+import {
+  isAgentCliCommand,
+  runAgentCliCommand,
+  type AgentCliRuntimeDeps,
+} from './agent-cli.js';
+
 type CliServiceDependencies = {
   applicationRoot: string;
   defaultDatabasePath: string;
@@ -21,6 +27,14 @@ type CliServiceDependencies = {
   getLatestPackageVersion(): Promise<string>;
   updateGlobalPackage(): void;
   startServer(): Promise<void>;
+  /** Optional override for `friday chat|task|agent` subcommands (defaults to built-in `/actor/*` CLI). */
+  runAgentCli?: (argumentsList: readonly string[], deps: AgentCliRuntimeDeps) => Promise<number>;
+  /** Optional stdin reader injected into built-in agent CLI commands for testing. */
+  readStdin?: () => Promise<string>;
+  /** Optional text file reader injected into built-in agent CLI commands for testing. */
+  readTextFile?: (filePath: string) => Promise<string>;
+  /** Optional fetch implementation injected into built-in agent CLI commands for testing. */
+  fetchImpl?: typeof globalThis.fetch;
 };
 
 type ParsedCliArguments = {
@@ -132,6 +146,9 @@ Commands:
   start            Start the FRIDAY server (default)
   status           Show configuration and data locations
   update           Update to the latest version
+  chat             Agent group/DM chat CLI (send, read, channels, members)
+  task             Agent task kanban CLI (list, get, create, update, attach, bind, unbind)
+  agent            Agent directory CLI (list, get, create, update)
   help             Show this help information
   version          Show version information
 
@@ -207,6 +224,17 @@ export function createCliService(dependencies: CliServiceDependencies): CliAppli
 
   return {
     async run(argumentsList) {
+      if (isAgentCliCommand(argumentsList[0])) {
+        const executeAgentCli = dependencies.runAgentCli ?? runAgentCliCommand;
+        return executeAgentCli(argumentsList, {
+          environment: dependencies.environment,
+          output: dependencies.output,
+          readStdin: dependencies.readStdin,
+          readTextFile: dependencies.readTextFile,
+          fetchImpl: dependencies.fetchImpl,
+        });
+      }
+
       const parsedArguments = parseCliArguments(argumentsList);
       if (parsedArguments.options.serverPort) {
         dependencies.environment.SERVER_PORT = parsedArguments.options.serverPort;

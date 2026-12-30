@@ -203,7 +203,7 @@ describe('collab-main-mention: main group explicit structured mentions for all n
       ],
     });
     assert.ok(userPrompt.includes('[总工作群 · 黄皮耗子 @了你 · 共 1 条] 黄皮耗子在总工作群点名了你'));
-    assert.ok(userPrompt.includes('务必调用 `send_group_message` 简短回复'));
+    assert.ok(userPrompt.includes('务必执行 `friday chat send` 简短回复'));
 
     // 6. Same-node coordinator A mentioning coordinator B wakes B (excludes self), and archived coordinator
     //    mentioned by `session:...` is strictly blocked.

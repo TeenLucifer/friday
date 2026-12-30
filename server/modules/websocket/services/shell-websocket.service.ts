@@ -8,19 +8,29 @@ import { WebSocket } from 'ws';
 import { workbenchAgentsDb } from '@/modules/database/index.js';
 import { getProviderAdapter, readAgyConversationSummary } from '@/modules/providers/index.js';
 import { DEC_SYNC_QUERY } from '@/modules/websocket/services/dec2026-sync.service.js';
+import {
+  cancelPendingHeadlessDispatches,
+  findPendingHeadlessDispatch,
+  getHeadlessRuntimeBridge,
+  isHeadlessProvider,
+} from '@/modules/websocket/services/headless-bridge.js';
 import { schedulePendingHandoff } from '@/modules/websocket/services/pty-dispatch.service.js';
 import {
   applyBrowserUserInputState,
   bindIndexedCodexShellSession,
   bindProviderSession,
+  broadcastSessionFrame,
   cleanupSessionResources,
   clearPendingOutput,
+  countOpenSessionClients,
   evictHotPtys,
   findManagedPtyBySessionId,
   findManagedPtyByVerifiedAgent,
+  getOpenSessionSockets,
   isUserTypingActive,
   killPtyProcessTree,
   ptySessionsMap,
+  resetIdleConfirmation,
   resolveAuthoritativeAgentForShell,
   sendExternalLockFrame,
   spawnManagedPtyEntry,
@@ -87,20 +97,42 @@ export {
 } from '@/modules/websocket/services/shell-command-builder.js';
 
 export {
+  FRIDAY_HEADLESS_DISPATCH_ENV,
+  HEADLESS_PROVIDERS,
+  getHeadlessRuntimeBridge,
+  isHeadlessDispatchEnabled,
+  isHeadlessProvider,
+  registerHeadlessRuntimeBridge,
+  type HeadlessDispatchRequest,
+  type HeadlessDispatchResult,
+  type HeadlessInventoryItem,
+  type HeadlessProvider,
+  type HeadlessReleaseForPtyTakeoverResult,
+  type HeadlessRuntimeBridge,
+  type HeadlessRuntimeBridgeStatus,
+  type HeadlessTurnOutcome,
+} from '@/modules/websocket/services/headless-bridge.js';
+
+export {
   BRACKETED_PASTE_END,
   BRACKETED_PASTE_START,
   DEFAULT_HOT_PTY_SWEEP_INTERVAL_MS,
+  DEFAULT_IDLE_CONFIRM_TICKS,
   DEFAULT_IDLE_PTY_TTL_MS,
   DEFAULT_MAX_HOT_PTYS,
   applyBrowserUserInputState,
   bindIndexedCodexShellSession,
   cleanupIdleUnboundDispatchPtys,
   cleanupSessionResources,
+  computeIdlePtyFingerprint,
   evictHotPtys,
   findManagedPtyBySessionId,
   getHotPtyLastActivityAt,
+  getLiveManagedAgentSessionStatus,
   getManagedPtySnapshot,
   getRegisteredQuotaLaunchEnvProvider,
+  hasRecoverableSessionId,
+  interruptManagedAgent,
   isManagedPtyBusy,
   isUserTypingActive,
   killPtyProcessTree,
@@ -108,6 +140,7 @@ export {
   listBusyClaudeShellSessions,
   listBusyCodexShellSessions,
   listManagedPtySnapshotsForTask,
+  prepareHeadlessAgentLaunchContext,
   ptySessionsMap,
   registerHotPtyProtectionCheck,
   registerQuotaLaunchEnvProvider,
@@ -120,6 +153,9 @@ export {
   stopManagedPtysForAgent,
   subscribeManagedPtyLifecycle,
   type EvictHotPtysOptions,
+  type HeadlessAgentLaunchContext,
+  type InterruptManagedAgentResult,
+  type LiveManagedAgentSessionStatus,
   type QuotaLaunchEnvProvider,
   type EvictHotPtysResult,
   type HotPtyEvictionReason,
@@ -258,6 +294,101 @@ export function maybeScheduleInteractivePendingHandoff(options: {
   }
 }
 
+let nextShellClientSeq = 0;
+
+function ensureSessionClientState(session: PtySessionEntry): {
+  clients: Set<WebSocket>;
+  sharedClients: Set<WebSocket>;
+  clientMeta: Map<WebSocket, { clientId: string; cols: number; rows: number; sharedViewport: boolean }>;
+} {
+  if (!session.clients) {
+    session.clients = new Set(session.ws ? [session.ws] : []);
+  }
+  if (!session.sharedClients) {
+    session.sharedClients = new Set();
+  }
+  if (!session.clientMeta) {
+    session.clientMeta = new Map();
+  }
+  return {
+    clients: session.clients,
+    sharedClients: session.sharedClients,
+    clientMeta: session.clientMeta,
+  };
+}
+
+function pruneClosedSessionClients(session: PtySessionEntry): void {
+  const { clients, sharedClients, clientMeta } = ensureSessionClientState(session);
+  for (const client of [...clients]) {
+    if (client.readyState !== WebSocket.OPEN) {
+      clients.delete(client);
+      sharedClients.delete(client);
+      clientMeta.delete(client);
+    }
+  }
+  if (session.viewportOwnerWs && session.viewportOwnerWs.readyState !== WebSocket.OPEN) {
+    session.viewportOwnerWs = null;
+    session.viewportOwnerClientId = null;
+  }
+  if (session.ws && session.ws.readyState !== WebSocket.OPEN) {
+    session.ws = null;
+  }
+}
+
+function sendViewportStateToSocket(
+  session: PtySessionEntry,
+  client: WebSocket,
+  ownerClientId: string | null,
+  cols: number,
+  rows: number,
+  clientCount: number,
+): void {
+  if (client.readyState !== WebSocket.OPEN) return;
+  try {
+    client.send(
+      JSON.stringify({
+        type: 'viewport_state',
+        ownerClientId,
+        isOwner: session.viewportOwnerWs === client,
+        cols,
+        rows,
+        clientCount,
+      }),
+    );
+  } catch {
+    // Ignore transient send errors on closing sockets.
+  }
+}
+
+function broadcastViewportState(session: PtySessionEntry): void {
+  pruneClosedSessionClients(session);
+  const { sharedClients, clientMeta } = ensureSessionClientState(session);
+  if (sharedClients.size === 0) return;
+
+  const openSockets = getOpenSessionSockets(session);
+  if (!session.viewportOwnerWs && openSockets.length > 0) {
+    session.viewportOwnerWs = openSockets[0];
+    session.viewportOwnerClientId = clientMeta.get(openSockets[0])?.clientId ?? null;
+    session.ws = openSockets[0];
+  }
+
+  const cols = session.viewportCols || session.pty.cols || 80;
+  const rows = session.viewportRows || session.pty.rows || 24;
+  const ownerClientId = session.viewportOwnerWs
+    ? (clientMeta.get(session.viewportOwnerWs)?.clientId ?? session.viewportOwnerClientId ?? null)
+    : null;
+  const clientCount = openSockets.length;
+
+  for (const client of sharedClients) {
+    sendViewportStateToSocket(session, client, ownerClientId, cols, rows, clientCount);
+  }
+}
+
+function isAttachedSessionClient(session: PtySessionEntry | undefined, ws: WebSocket): boolean {
+  if (!session) return false;
+  return session.ws === ws || Boolean(session.clients?.has(ws));
+}
+
 export function handleShellConnection(
   ws: WebSocket,
   dependencies: ShellWebSocketDependencies,
@@ -266,6 +397,7 @@ export function handleShellConnection(
 
   let shellProcess: IPty | null = null;
   let ptySessionKey: string | null = null;
+  let initInProgress = false;
   let urlDetectionBuffer = '';
   const announcedAuthUrls = new Set<string>();
 
@@ -276,8 +408,23 @@ export function handleShellConnection(
         throw new Error('Invalid websocket payload');
       }
 
+      if (data.type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          const rawTs = (data as Record<string, unknown>).ts;
+          ws.send(
+            JSON.stringify({
+              type: 'pong',
+              ts: typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : Date.now(),
+            }),
+          );
+        }
+        return;
+      }
+
       if (data.type === 'init') {
-        if (ptySessionKey) return;
+        if (ptySessionKey || initInProgress) return;
+        initInProgress = true;
+        try {
         const sessionId = readString(data.sessionId) || null;
         const terminalId = readString(data.terminalId) || null;
         const requestedAgentId = readString(data.agentId) || null;
@@ -439,14 +586,74 @@ export function handleShellConnection(
           }
         }
 
+        const rawInit = data as Record<string, unknown>;
+        const sharedViewport = readBoolean(rawInit.sharedViewport);
+        const requestedClientId =
+          readString(rawInit.clientId).trim() || `shell-client-${++nextShellClientSeq}`;
+        const requestedCols = clampTerminalDimension(data.cols, 80, 10, 500);
+        const requestedRows = clampTerminalDimension(data.rows, 24, 4, 200);
+
         const attachExistingSession = (targetKey: string, targetSession: PtySessionEntry): void => {
           ptySessionKey = targetKey;
           shellProcess = targetSession.pty;
-          clearPendingOutput(targetSession);
-          if (targetSession.ws && targetSession.ws !== ws && targetSession.ws.readyState === WebSocket.OPEN) {
-            targetSession.ws.send(JSON.stringify({ type: 'superseded' }));
+          resetIdleConfirmation(targetSession);
+          pruneClosedSessionClients(targetSession);
+          const { clients, sharedClients, clientMeta } = ensureSessionClientState(targetSession);
+
+          const existingOpenClients = getOpenSessionSockets(targetSession).filter((client) => client !== ws);
+          const canShareMultiClient =
+            sharedViewport
+            && existingOpenClients.length > 0
+            && existingOpenClients.every((client) => sharedClients.has(client));
+
+          if (!canShareMultiClient) {
+            clearPendingOutput(targetSession);
+            for (const existingClient of existingOpenClients) {
+              try {
+                existingClient.send(JSON.stringify({ type: 'superseded' }));
+              } catch {
+                // Ignore send errors on closing sockets.
+              }
+              clients.delete(existingClient);
+              sharedClients.delete(existingClient);
+              clientMeta.delete(existingClient);
+            }
+            targetSession.ws = ws;
+            targetSession.viewportOwnerWs = ws;
+            targetSession.viewportOwnerClientId = requestedClientId;
+          } else if (!targetSession.viewportOwnerWs || targetSession.viewportOwnerWs.readyState !== WebSocket.OPEN) {
+            targetSession.viewportOwnerWs = existingOpenClients[0] ?? ws;
+            targetSession.viewportOwnerClientId =
+              clientMeta.get(targetSession.viewportOwnerWs)?.clientId ?? requestedClientId;
+            targetSession.ws = targetSession.viewportOwnerWs;
           }
-          targetSession.ws = ws;
+
+          clients.add(ws);
+          if (sharedViewport) {
+            sharedClients.add(ws);
+          }
+          clientMeta.set(ws, {
+            clientId: requestedClientId,
+            cols: requestedCols,
+            rows: requestedRows,
+            sharedViewport,
+          });
+          if (!targetSession.ws) {
+            targetSession.ws = ws;
+          }
+          if (!targetSession.viewportOwnerWs) {
+            targetSession.viewportOwnerWs = ws;
+            targetSession.viewportOwnerClientId = requestedClientId;
+          }
+          targetSession.viewportCols = targetSession.pty.cols || targetSession.viewportCols || requestedCols;
+          targetSession.viewportRows = targetSession.pty.rows || targetSession.viewportRows || requestedRows;
+
+          // Emit `viewport_state` before `replay` so newly attached shared clients know whether
+          // another window owns PTY dimensions before replay completion triggers layout sync.
+          if (sharedClients.size > 0) {
+            broadcastViewportState(targetSession);
+          }
+
           ws.send(
             JSON.stringify({
               type: 'replay',
@@ -538,9 +745,21 @@ export function handleShellConnection(
           for (const keyToKill of keysToKill) {
             const oldSession = ptySessionsMap.get(keyToKill);
             if (!oldSession) continue;
-            if (oldSession.ws && oldSession.ws !== ws && oldSession.ws.readyState === WebSocket.OPEN) {
-              oldSession.ws.send(JSON.stringify({ type: 'superseded' }));
+            for (const oldClient of getOpenSessionSockets(oldSession)) {
+              if (oldClient !== ws) {
+                try {
+                  oldClient.send(JSON.stringify({ type: 'superseded' }));
+                } catch {
+                  // Ignore send errors on closing sockets.
+                }
+              }
             }
+            oldSession.clients?.clear();
+            oldSession.sharedClients?.clear();
+            oldSession.clientMeta?.clear();
+            oldSession.ws = null;
+            oldSession.viewportOwnerWs = null;
+            oldSession.viewportOwnerClientId = null;
             cleanupSessionResources(oldSession);
             killPtyProcessTree(oldSession.pty);
             ptySessionsMap.delete(keyToKill);
@@ -582,22 +801,9 @@ export function handleShellConnection(
           return;
         }
 
-        if (!isPlainShell && provider === 'agy' && effectiveHasSession && effectiveResumeSessionId && !forceRestart) {
-          const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
-          const externalSummary = readAgySummary(effectiveResumeSessionId);
-          if (externalSummary?.status === 'running') {
-            ptySessionKey = null;
-            sendExternalLockFrame(ws, 'agy', effectiveResumeSessionId, externalSummary);
-            return;
-          }
-        }
-
-        evictHotPtys({
-          readAgySummary: dependencies.readAgyConversationSummary,
-          readClaudeSessionBusy: dependencies.readClaudeSessionBusy,
-        });
-
-        const currentKey = ptySessionKey;
+        // Phase 2 mutual-exclusion takeover between headless background runner and interactive PTY.
+        // MUST run BEFORE the AGY `readAgySummary` external-lock probe so an active AGY headless
+        // runner managed by FRIDAY yields `headless_busy` (1-click takeover) instead of `external_lock`.
         const authoritativeAgent = !isPlainShell
           ? verifiedAgent
             ? {
@@ -616,6 +822,175 @@ export function handleShellConnection(
                 resolveAgentForShell: dependencies.resolveAgentForShell,
               })
           : null;
+
+        let adoptedHeadlessSessionId: string | null = null;
+        if (!isPlainShell && !isLoginCommand && isHeadlessProvider(provider)) {
+          const takeoverAgentId = verifiedAgent?.id ?? authoritativeAgent?.agentId ?? null;
+          const takeoverSessionId = effectiveResumeSessionId || effectiveSessionId || null;
+          const headlessBridge = getHeadlessRuntimeBridge();
+
+          if (!forceRestart) {
+            const pendingHeadless = findPendingHeadlessDispatch({
+              provider,
+              sessionId: takeoverSessionId,
+              agentId: takeoverAgentId,
+            });
+            if (pendingHeadless) {
+              ptySessionKey = null;
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'headless_busy',
+                    agentId: takeoverAgentId,
+                    provider,
+                    sessionId: pendingHeadless.sessionId ?? takeoverSessionId,
+                    activeChannelId: pendingHeadless.activeChannelId,
+                    runnerKey: pendingHeadless.runnerKey,
+                    message: '该员工正在后台执行任务，可点击「停止后台并接管终端」中断当前回合后切入交互终端。',
+                  }),
+                );
+              }
+              return;
+            }
+          } else {
+            cancelPendingHeadlessDispatches({
+              provider,
+              sessionId: takeoverSessionId,
+              agentId: takeoverAgentId,
+            });
+          }
+
+          if (headlessBridge) {
+            const statusBeforeRelease = headlessBridge.findStatus({
+              provider,
+              sessionId: takeoverSessionId,
+              agentId: takeoverAgentId,
+            });
+            let takeoverResult: Awaited<ReturnType<typeof headlessBridge.releaseForPtyTakeover>>;
+            try {
+              takeoverResult = await headlessBridge.releaseForPtyTakeover({
+                provider,
+                sessionId: takeoverSessionId,
+                agentId: takeoverAgentId,
+                forceInterrupt: forceRestart,
+              });
+            } catch (takeoverError) {
+              ptySessionKey = null;
+              throw takeoverError;
+            }
+            if (ws.readyState !== WebSocket.OPEN) {
+              ptySessionKey = null;
+              return;
+            }
+            if (!takeoverResult.ok && takeoverResult.reason === 'busy') {
+              ptySessionKey = null;
+              ws.send(
+                JSON.stringify({
+                  type: 'headless_busy',
+                  agentId: takeoverAgentId,
+                  provider,
+                  sessionId: takeoverResult.sessionId ?? takeoverSessionId,
+                  activeChannelId: takeoverResult.activeChannelId,
+                  runnerKey: takeoverResult.runnerKey,
+                  message: '该员工正在后台执行任务，可点击「停止后台并接管终端」中断当前回合后切入交互终端。',
+                }),
+              );
+              return;
+            }
+            const releasedSid = statusBeforeRelease?.sessionId?.trim() || null;
+            if (!effectiveResumeSessionId && releasedSid && SAFE_SESSION_ID_PATTERN.test(releasedSid)) {
+              adoptedHeadlessSessionId = releasedSid;
+              effectiveSessionId = releasedSid;
+              effectiveResumeSessionId = releasedSid;
+              effectiveHasSession = true;
+              effectiveMessage = {
+                ...effectiveMessage,
+                sessionId: releasedSid,
+                hasSession: true,
+                trackNewSession: false,
+              };
+              ptySessionKey = `${normalizedKeyPath}_${provider}_${releasedSid}${commandSuffix}`;
+            }
+
+            // Re-check `ptySessionsMap` after awaiting headless shutdown so concurrent WS clients
+            // racing the takeover window attach to the first-spawned PTY instead of leaking a duplicate.
+            const postTakeoverIds = [effectiveResumeSessionId, effectiveSessionId].filter(
+              (value): value is string => Boolean(value),
+            );
+            let postTakeoverMatch: [string, PtySessionEntry] | null = null;
+            const byDirectKey = ptySessionKey ? ptySessionsMap.get(ptySessionKey) : undefined;
+            if (byDirectKey && !byDirectKey.exited && !byDirectKey.hibernating && !byDirectKey.externalLockDetected) {
+              const agentOk = !verifiedAgent || !byDirectKey.agentId || byDirectKey.agentId.trim() === verifiedAgent.id;
+              const sessionOk =
+                !effectiveResumeSessionId
+                || !byDirectKey.providerSessionId
+                || byDirectKey.providerSessionId === effectiveResumeSessionId;
+              if (agentOk && sessionOk) {
+                postTakeoverMatch = [ptySessionKey, byDirectKey];
+              }
+            }
+            if (!postTakeoverMatch && postTakeoverIds.length > 0) {
+              const bySid = findManagedPtyBySessionId(provider, postTakeoverIds);
+              if (
+                bySid
+                && !bySid[1].externalLockDetected
+                && (!verifiedAgent || !bySid[1].agentId || bySid[1].agentId.trim() === verifiedAgent.id)
+              ) {
+                postTakeoverMatch = bySid;
+              }
+            }
+            if (!postTakeoverMatch && verifiedAgent) {
+              postTakeoverMatch = findManagedPtyByVerifiedAgent({
+                agentId: verifiedAgent.id,
+                provider,
+                projectPath: verifiedAgent.workspaceDir,
+                expectedSessionId: effectiveSessionId,
+              });
+            }
+            if (postTakeoverMatch) {
+              const [racedKey, racedSession] = postTakeoverMatch;
+              if (!forceRestart) {
+                attachExistingSession(racedKey, racedSession);
+                return;
+              }
+              for (const racedClient of getOpenSessionSockets(racedSession)) {
+                if (racedClient !== ws) {
+                  try {
+                    racedClient.send(JSON.stringify({ type: 'superseded' }));
+                  } catch {
+                    // Ignore send errors on closing sockets.
+                  }
+                }
+              }
+              racedSession.clients?.clear();
+              racedSession.sharedClients?.clear();
+              racedSession.clientMeta?.clear();
+              racedSession.ws = null;
+              racedSession.viewportOwnerWs = null;
+              racedSession.viewportOwnerClientId = null;
+              cleanupSessionResources(racedSession);
+              killPtyProcessTree(racedSession.pty);
+              ptySessionsMap.delete(racedKey);
+            }
+          }
+        }
+
+        if (!isPlainShell && provider === 'agy' && effectiveHasSession && effectiveResumeSessionId && !forceRestart) {
+          const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
+          const externalSummary = readAgySummary(effectiveResumeSessionId);
+          if (externalSummary?.status === 'running') {
+            ptySessionKey = null;
+            sendExternalLockFrame(ws, 'agy', effectiveResumeSessionId, externalSummary);
+            return;
+          }
+        }
+
+        evictHotPtys({
+          readAgySummary: dependencies.readAgyConversationSummary,
+          readClaudeSessionBusy: dependencies.readClaudeSessionBusy,
+        });
+
+        const currentKey = ptySessionKey;
         const { sessionEntry, claudeColorScheme } = spawnManagedPtyEntry({
           ptyKey: currentKey,
           message: effectiveMessage,
@@ -663,15 +1038,14 @@ export function handleShellConnection(
                   announcedAuthUrls.clear();
                 }
                 announcedAuthUrls.add(normalizedUrl);
-                if (session.ws && session.ws.readyState === WebSocket.OPEN) {
-                  session.ws.send(
-                    JSON.stringify({
-                      type: 'auth_url',
-                      url: normalizedUrl,
-                      autoOpen,
-                    }),
-                  );
-                }
+                broadcastSessionFrame(
+                  session,
+                  JSON.stringify({
+                    type: 'auth_url',
+                    url: normalizedUrl,
+                    autoOpen,
+                  }),
+                );
               }
             };
 
@@ -695,6 +1069,21 @@ export function handleShellConnection(
           },
         });
         shellProcess = sessionEntry.pty;
+        const spawnedState = ensureSessionClientState(sessionEntry);
+        spawnedState.clients.add(ws);
+        if (sharedViewport) {
+          spawnedState.sharedClients.add(ws);
+        }
+        spawnedState.clientMeta.set(ws, {
+          clientId: requestedClientId,
+          cols: requestedCols,
+          rows: requestedRows,
+          sharedViewport,
+        });
+        sessionEntry.viewportOwnerWs = ws;
+        sessionEntry.viewportOwnerClientId = requestedClientId;
+        sessionEntry.viewportCols = sessionEntry.pty.cols || requestedCols;
+        sessionEntry.viewportRows = sessionEntry.pty.rows || requestedRows;
 
         let welcomeMsg = `\x1b[36mStarting terminal in: ${displayProjectPath}\x1b[0m\r\n`;
         if (!isPlainShell) {
@@ -712,8 +1101,11 @@ export function handleShellConnection(
           }),
         );
         sendClaudeColorScheme(ws, claudeColorScheme);
-        if (!isPlainShell && verifiedAgent && effectiveSessionId && !sessionId) {
+        if (!isPlainShell && (verifiedAgent || adoptedHeadlessSessionId) && effectiveSessionId && !sessionId) {
           ws.send(JSON.stringify({ type: 'session', sessionId: effectiveSessionId, provider }));
+        }
+        if (sharedViewport) {
+          broadcastViewportState(sessionEntry);
         }
         if (!isPlainShell && !isLoginCommand && authoritativeAgent?.agentId) {
           maybeScheduleInteractivePendingHandoff({
@@ -725,13 +1117,17 @@ export function handleShellConnection(
           });
         }
         return;
+        } finally {
+          initInProgress = false;
+        }
       }
 
       if (data.type === 'input') {
         const activeSession = ptySessionKey ? ptySessionsMap.get(ptySessionKey) : undefined;
-        if (shellProcess && activeSession?.ws === ws) {
+        if (shellProcess && activeSession && isAttachedSessionClient(activeSession, ws)) {
           const input = readString(data.data);
           applyBrowserUserInputState(activeSession, input);
+          resetIdleConfirmation(activeSession);
           shellProcess.write(input);
           if (activeSession.pendingClaudeSessionId && /[\r\n]/.test(input)) {
             const committedId = activeSession.pendingClaudeSessionId;
@@ -742,21 +1138,71 @@ export function handleShellConnection(
         return;
       }
 
-      if (data.type === 'resize') {
-        if (shellProcess && ptySessionKey && ptySessionsMap.get(ptySessionKey)?.ws === ws) {
-          shellProcess.resize(
-            clampTerminalDimension(data.cols, 80, 10, 500),
-            clampTerminalDimension(data.rows, 24, 4, 200),
-          );
+      if (data.type === 'resize' || data.type === 'claim_viewport') {
+        const activeSession = ptySessionKey ? ptySessionsMap.get(ptySessionKey) : undefined;
+        if (shellProcess && ptySessionKey && activeSession && isAttachedSessionClient(activeSession, ws)) {
+          pruneClosedSessionClients(activeSession);
+          const { sharedClients, clientMeta } = ensureSessionClientState(activeSession);
+          const nextCols = clampTerminalDimension(data.cols, 80, 10, 500);
+          const nextRows = clampTerminalDimension(data.rows, 24, 4, 200);
+          const existingMeta = clientMeta.get(ws);
+          if (existingMeta) {
+            existingMeta.cols = nextCols;
+            existingMeta.rows = nextRows;
+          }
+
+          const rawResize = data as Record<string, unknown>;
+          const isExplicitClaim =
+            data.type === 'claim_viewport'
+            || readBoolean(rawResize.claimViewport)
+            || readBoolean(rawResize.force);
+          const currentOwner =
+            activeSession.viewportOwnerWs && activeSession.viewportOwnerWs.readyState === WebSocket.OPEN
+              ? activeSession.viewportOwnerWs
+              : null;
+
+          if (isExplicitClaim || !currentOwner || currentOwner === ws) {
+            const ownerChanged = activeSession.viewportOwnerWs !== ws;
+            const sizeChanged = activeSession.viewportCols !== nextCols || activeSession.viewportRows !== nextRows;
+            activeSession.viewportOwnerWs = ws;
+            activeSession.viewportOwnerClientId =
+              existingMeta?.clientId ?? activeSession.viewportOwnerClientId ?? null;
+            activeSession.ws = ws;
+            activeSession.viewportCols = nextCols;
+            activeSession.viewportRows = nextRows;
+            activeSession.termCols = nextCols;
+            activeSession.termRows = nextRows;
+            shellProcess.resize(nextCols, nextRows);
+            if (sharedClients.size > 0 && (isExplicitClaim || ownerChanged || sizeChanged)) {
+              broadcastViewportState(activeSession);
+            }
+          } else if (sharedClients.has(ws)) {
+            const ownerClientId =
+              clientMeta.get(currentOwner)?.clientId ?? activeSession.viewportOwnerClientId ?? null;
+            sendViewportStateToSocket(
+              activeSession,
+              ws,
+              ownerClientId,
+              activeSession.viewportCols || activeSession.pty.cols || 80,
+              activeSession.viewportRows || activeSession.pty.rows || 24,
+              countOpenSessionClients(activeSession),
+            );
+          }
         }
         return;
       }
 
       if (data.type === 'kill') {
         const closingSession = ptySessionKey ? ptySessionsMap.get(ptySessionKey) : undefined;
-        if (shellProcess && ptySessionKey && closingSession?.ws === ws) {
+        if (shellProcess && ptySessionKey && closingSession && isAttachedSessionClient(closingSession, ws)) {
           const closingKey = ptySessionKey;
           ptySessionKey = null;
+          closingSession.clients?.clear();
+          closingSession.sharedClients?.clear();
+          closingSession.clientMeta?.clear();
+          closingSession.ws = null;
+          closingSession.viewportOwnerWs = null;
+          closingSession.viewportOwnerClientId = null;
           cleanupSessionResources(closingSession);
           ptySessionsMap.delete(closingKey);
           killPtyProcessTree(shellProcess);
@@ -787,12 +1233,34 @@ export function handleShellConnection(
       return;
     }
 
-    if (session.ws !== ws) {
+    if (!isAttachedSessionClient(session, ws)) {
+      return;
+    }
+
+    const { clients, sharedClients, clientMeta } = ensureSessionClientState(session);
+    clients.delete(ws);
+    sharedClients.delete(ws);
+    clientMeta.delete(ws);
+    const remainingOpen = getOpenSessionSockets(session).filter((client) => client !== ws);
+    if (remainingOpen.length > 0) {
+      if (session.viewportOwnerWs === ws || !session.viewportOwnerWs || session.viewportOwnerWs.readyState !== WebSocket.OPEN) {
+        const nextOwner = remainingOpen[0];
+        session.viewportOwnerWs = nextOwner;
+        session.viewportOwnerClientId = clientMeta.get(nextOwner)?.clientId ?? null;
+        session.ws = nextOwner;
+      } else if (session.ws === ws) {
+        session.ws = session.viewportOwnerWs;
+      }
+      if (sharedClients.size > 0) {
+        broadcastViewportState(session);
+      }
       return;
     }
 
     clearPendingOutput(session);
     session.ws = null;
+    session.viewportOwnerWs = null;
+    session.viewportOwnerClientId = null;
     evictHotPtys({
       readAgySummary: dependencies.readAgyConversationSummary,
       readClaudeSessionBusy: dependencies.readClaudeSessionBusy,

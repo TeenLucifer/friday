@@ -21,21 +21,30 @@ import type {
 /** Canonical primary key for the single global agent prompt template in `workbench_agent_templates`. */
 export const GLOBAL_AGENT_TEMPLATE_ID = '__global__';
 
-/** Default global agent collaboration & kanban rules seeded into `workbench_agent_templates`. */
-export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
+const GLOBAL_TEMPLATE_SECTION_1_LINES = [
   '1. **全局工作台协作权限**：',
   '   - 个人目录用于存放个人记忆 `memory.md` 与笔记；可按项目需要自由读写全局 Workbench 下的业务仓库与任务目录，不受限于个人文件夹。',
-  '2. **自主维护子任务看板（`friday-tasks` MCP）**：',
-  '   - 接手项目需求后，先调用 `list_tasks` / `get_task` 查阅项目目标、现有子任务与关联仓库；',
-  '   - 领到多步或独立研发需求时，由执行 Agent 自主调用 `create_task`（传入 `parentId` 与 `assigneeAgentId`）拆解子任务、用 `update_task` 登记进度与勾选题单；**几分钟的小微调不刷屏建碎片卡片**；',
-  '   - 自测验证完成后将状态推进到 **`in_review`（待验收）**（5 态流转：`todo` → `in_progress` → `in_review` → `done`），关键产出用 `attach_task_artifact` 挂载；',
+] as const;
+
+const GLOBAL_TEMPLATE_SECTION_2_TITLE = '**自主维护子任务看板（`friday task` CLI · 详见 `friday-cli` skill）**：';
+const GLOBAL_TEMPLATE_SECTION_2_BODY_LINES = [
+  '   - 接手项目需求后，先执行 `friday task list` / `friday task get <taskId>` 查阅项目目标、现有子任务与关联仓库；',
+  '   - 领到多步或独立研发需求时，由执行 Agent 自主执行 `friday task create --parent <projectId> --assignee <agentId>` 拆解子任务、用 `friday task update <taskId>` 登记进度（长描述用 `--description-stdin`）；**几分钟的小微调不刷屏建碎片卡片**；',
+  '   - 自测验证完成后将状态推进到 **`in_review`（待验收）**（5 态流转：`todo` → `in_progress` → `in_review` → `done`），关键产出用 `friday task attach <taskId> --path <path>` 挂载；',
   '   - **项目结项沉淀**：项目结项时将改动清单、关键决策与排查入口沉淀进项目目录文档（如 `SUMMARY.md`），并按下方第 4 条四维规范将跨项目上层经验沉淀进个人 `memory.md`。',
-  '3. **透明沟通规范（`friday-group` MCP · 项目群优先 · 结构化 @）**：',
-  '   - **结构化唤醒铁律**：正文里手打 `@名字` 仅作展示，**不会触发唤醒或通知**！如需唤醒同事或提醒用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<nodeId>:<agentId>`、`session:<nodeId>:<taskId>:<sessionId>`、`<nodeId>:<taskId>:<sessionId>`、`task:<nodeId>:<taskId>`，从 `list_group_members` 的 `mentionId` 或频道成员列表获取；裸显示名会被服务端 `400` 拒绝）；',
-  '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
-  '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五，需唤醒指定节点总控请显式传入对方结构化 ID；',
-  '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
-  '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:global"` 或设置 `needsUserAttention=true`。',
+] as const;
+
+const GLOBAL_TEMPLATE_SECTION_3_TITLE = '**透明沟通规范（`friday chat` CLI · 项目群优先 · 结构化 @）**：';
+const GLOBAL_TEMPLATE_SECTION_3_BODY_LINES = [
+  '   - **结构化唤醒铁律**：正文里手打 `@名字` 仅作展示，**不会触发唤醒或通知**！如需唤醒同事或提醒用户，必须在 `friday chat send` 中通过 `--mention <结构化ID>`（可重复，或 `--mentions`）传入结构化 ID（`agent:<nodeId>:<agentId>`、`session:<nodeId>:<taskId>:<sessionId>`、`<nodeId>:<taskId>:<sessionId>`、`task:<nodeId>:<taskId>`，从 `friday chat members` 的 `mentionId` 或频道成员列表获取；裸显示名会被服务端 `400` 拒绝）；',
+  '   - **跨平台防转义**：多行正文或含反引号/引号内容优先使用 `--stdin`（heredoc / 管道）或 `--content-file <path>` 发送，命令会自动带上 `FRIDAY_ACTOR_TOKEN` 与 `FRIDAY_SESSION_ID`；',
+  '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`--channel project:<uuid>`），用 `--mention` 传目标同事结构化 ID（或 `--mention all` 通知全员）精准唤醒（不传 `--mention` 时默认按频道策略唤醒）；',
+  '   - **工作总群**：`--channel group` 用于跨项目全局同步与重要结论汇报；多机总控对等，总群不传 `--mention` 时不会自动唤醒任何一台机器的星期五，需唤醒指定节点总控请显式传入对方结构化 ID；',
+  '   - **透明单聊**：`--to-agent` / `--to-task` / `dm:...` 仅用于不属于具体项目的零散私事或无项目群场景；',
+  '   - 仅在需要用户拍板、审批或存在阻塞异常时，才加 `--mention user:global` 或 `--needs-user-attention`。',
+] as const;
+
+const GLOBAL_TEMPLATE_SECTION_4_LINES = [
   '4. **长期记忆沉淀规范（`memory.md` · 四维上层沉淀）**：',
   '   - **会话启动习惯**：新会话启动时先读个人 `memory.md`；凡涉及代码、文件或当前状态的记忆，一律先以当下实际为准，发现过时条目立即修正或删除；',
   '   - **主动沉淀 4 个上层维度**（不等结项——每次收到明确纠偏或认可、敲定高层决策、发现关键外部入口或完成阶段里程碑时主动更新）：',
@@ -49,7 +58,237 @@ export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
   '     - 不记 Git 提交历史或改动清单（`git log` 与项目 `SUMMARY.md` 负责）；',
   '     - 不重复抄写 `AGENTS.md` 已有通用规矩；',
   '     - 严禁写入任何明文 API Key / Token / 密码。',
+] as const;
+
+/** Default global agent collaboration & kanban rules seeded into `workbench_agent_templates`. */
+export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
+  ...GLOBAL_TEMPLATE_SECTION_1_LINES,
+  `2. ${GLOBAL_TEMPLATE_SECTION_2_TITLE}`,
+  ...GLOBAL_TEMPLATE_SECTION_2_BODY_LINES,
+  `3. ${GLOBAL_TEMPLATE_SECTION_3_TITLE}`,
+  ...GLOBAL_TEMPLATE_SECTION_3_BODY_LINES,
+  ...GLOBAL_TEMPLATE_SECTION_4_LINES,
 ].join('\n');
+
+const LEGACY_GLOBAL_TASKS_HEADER_RE =
+  /^(\d+)\.\s+\*\*(?:自主维护子任务看板|项目与子任务看板维护)（`friday-tasks`\s*MCP[^）]*）\*\*[:：]\s*$/;
+const LEGACY_GLOBAL_GROUP_HEADER_RE =
+  /^(\d+)\.\s+\*\*(?:透明沟通规范|团队沟通)（`friday-group`\s*MCP[^）]*）\*\*[:：]\s*$/;
+
+const LEGACY_SHIPPED_TASKS_MCP_BULLET_PATTERNS: readonly RegExp[] = [
+  /^-\s+接手项目(?:需求)?后[，,]?\s*先(?:调用|用)\s+(?:`list_tasks`\s*\/\s*`get_task`|`get_task`\s*\/\s*`list_tasks`)[^\n]*(?:关联仓库|子任务)[；;。.]?\s*$/,
+  /^-\s+(?:\*\*多步或独立需求自主建卡\*\*[:：]\s*)?领到多步[或/]独立研发需求时[^\n]*`create_task`[^\n]*`update_task`[^\n]*碎片卡片\*\*[；;。.]?\s*$/,
+  /^-\s+(?:\*\*验收流转（5\s*态看板）\*\*[:：]\s*)?(?:任务)?自测(?:验证)?完成后[^\n]*`in_review`[^\n]*`attach_task_artifact`[^\n]*挂载[；;。.]?\s*$/,
+];
+
+const LEGACY_SHIPPED_TASKS_CLOSING_BULLET_RE =
+  /^-\s+\*\*项目结项沉淀(?:（`SUMMARY\.md`）)?\*\*[:：]\s*项目结项时[^\n]*`SUMMARY\.md`[^\n]*`memory\.md`[；;。.]?\s*$/;
+
+const LEGACY_SHIPPED_GROUP_MCP_BULLET_PATTERNS: readonly RegExp[] = [
+  /^-\s+\*\*结构化唤醒铁律\*\*[:：][^\n]*`send_group_message`[^\n]*`list_group_members`[^\n]*[；;。.]?\s*$/,
+  /^-\s+\*\*(?:项目群优先|项目内协作默认走项目专属群（`project:[^`]+`）)\*\*[:：][^\n]*(?:`channelId="project:|`project:|`mentions`|`sessionId`)[^\n]*[；;。.]?\s*$/,
+  /^-\s+\*\*工作总群\*\*[:：]\s*`channelId="group"`[^\n]*(?:`_friday`|`mentions`)[^\n]*[；;。.]?\s*$/,
+  /^-\s+\*\*(?:透明单聊|单聊（`dm:\.\.\.`）与总群（`group`）)\*\*[:：][^\n]*`dm:\.\.\.`[^\n]*[；;。.]?\s*$/,
+  /^-\s+仅在需要(?:用户|老板)拍板、审批或存在阻塞异常时[^\n]*`needsUserAttention=true`[；;。.]?\s*$/,
+];
+
+type MarkdownFenceState = { char: string; length: number } | null;
+
+function splitLineEol(line: string): { text: string; eol: string } {
+  if (line.endsWith('\r\n')) return { text: line.slice(0, -2), eol: '\r\n' };
+  if (line.endsWith('\n')) return { text: line.slice(0, -1), eol: '\n' };
+  return { text: line, eol: '' };
+}
+
+function advanceFenceState(lineText: string, state: MarkdownFenceState): MarkdownFenceState {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(lineText);
+  if (!match) return state;
+  const marker = match[1];
+  const rest = match[2];
+  if (!state) {
+    if (marker[0] === '`' && rest.includes('`')) return state;
+    return { char: marker[0], length: marker.length };
+  }
+  if (marker[0] === state.char && marker.length >= state.length && rest.trim() === '') {
+    return null;
+  }
+  return state;
+}
+
+function countLeadingIndent(lineText: string): number {
+  let width = 0;
+  for (const ch of lineText) {
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 2;
+    else break;
+  }
+  return width;
+}
+
+type IndentedBulletEntry = {
+  isBullet: boolean;
+  lines: string[];
+};
+
+function groupIndentedSubBullets(bodyLineTexts: readonly string[]): IndentedBulletEntry[] {
+  let baseIndent = Number.POSITIVE_INFINITY;
+  let fence: MarkdownFenceState = null;
+  for (const text of bodyLineTexts) {
+    const nextFence = advanceFenceState(text, fence);
+    if (!fence && /^[ \t]+[-*]\s+/.test(text)) {
+      baseIndent = Math.min(baseIndent, countLeadingIndent(text));
+    }
+    fence = nextFence;
+  }
+
+  const entries: IndentedBulletEntry[] = [];
+  let current: IndentedBulletEntry | null = null;
+  fence = null;
+  for (const text of bodyLineTexts) {
+    const nextFence = advanceFenceState(text, fence);
+    const startsPrimaryBullet =
+      !fence
+      && Number.isFinite(baseIndent)
+      && /^[ \t]+[-*]\s+/.test(text)
+      && countLeadingIndent(text) <= baseIndent + 1;
+    if (startsPrimaryBullet) {
+      if (current) entries.push(current);
+      current = { isBullet: true, lines: [text] };
+    } else if (current) {
+      current.lines.push(text);
+    } else {
+      current = { isBullet: false, lines: [text] };
+    }
+    fence = nextFence;
+  }
+  if (current) entries.push(current);
+  return entries;
+}
+
+function trimEntryTrailingBlankLines(lines: readonly string[]): string[] {
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === '') end -= 1;
+  return lines.slice(0, end);
+}
+
+/**
+ * Surgically and idempotently migrates shipped legacy FRIDAY MCP sections (`friday-tasks` MCP /
+ * `friday-group` MCP) in the global template or an employee `AGENTS.md` to the current `friday` CLI
+ * sections while 100% preserving user-authored sections, custom sub-bullets, BOM, and LF/CRLF endings.
+ */
+export function migrateLegacyGlobalAgentTemplateContent(rawContent: string): string {
+  if (!rawContent || (!rawContent.includes('friday-tasks') && !rawContent.includes('friday-group'))) {
+    return rawContent;
+  }
+
+  const bom = rawContent.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = bom ? rawContent.slice(1) : rawContent;
+  const defaultEol = body.includes('\r\n') ? '\r\n' : '\n';
+  const rawLines = body.split(/(?<=\n)/);
+
+  const output: string[] = [];
+  let changed = false;
+  let fence: MarkdownFenceState = null;
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const { text, eol } = splitLineEol(rawLines[i]);
+    if (fence) {
+      output.push(rawLines[i]);
+      fence = advanceFenceState(text, fence);
+      continue;
+    }
+
+    const nextFence = advanceFenceState(text, fence);
+    if (nextFence) {
+      output.push(rawLines[i]);
+      fence = nextFence;
+      continue;
+    }
+
+    const trimmedEnd = text.trimEnd();
+    const tasksMatch = LEGACY_GLOBAL_TASKS_HEADER_RE.exec(trimmedEnd);
+    const groupMatch = tasksMatch ? null : LEGACY_GLOBAL_GROUP_HEADER_RE.exec(trimmedEnd);
+    const kind: 'tasks' | 'group' | null = tasksMatch ? 'tasks' : groupMatch ? 'group' : null;
+    if (!kind) {
+      output.push(rawLines[i]);
+      continue;
+    }
+
+    const itemNumber = (tasksMatch ?? groupMatch)![1];
+    let blockEnd = i + 1;
+    let blockFence: MarkdownFenceState = null;
+    while (blockEnd < rawLines.length) {
+      const candidateText = splitLineEol(rawLines[blockEnd]).text;
+      if (blockFence) {
+        blockFence = advanceFenceState(candidateText, blockFence);
+        blockEnd += 1;
+        continue;
+      }
+      if (candidateText.trim() === '' || /^[ \t]+/.test(candidateText)) {
+        blockFence = advanceFenceState(candidateText, blockFence);
+        blockEnd += 1;
+        continue;
+      }
+      break;
+    }
+
+    let contentEnd = blockEnd;
+    while (contentEnd > i + 1 && splitLineEol(rawLines[contentEnd - 1]).text.trim() === '') {
+      contentEnd -= 1;
+    }
+
+    const bodyLineTexts = rawLines.slice(i + 1, contentEnd).map((line) => splitLineEol(line).text);
+    const entries = groupIndentedSubBullets(bodyLineTexts);
+
+    let matchedShippedMcp = false;
+    const preservedCustomLines: string[] = [];
+
+    for (const entry of entries) {
+      const trimmedLines = trimEntryTrailingBlankLines(entry.lines);
+      if (trimmedLines.length === 0) continue;
+
+      const singleLineTrimmed = trimmedLines.length === 1 ? trimmedLines[0].trim() : null;
+      if (entry.isBullet && singleLineTrimmed !== null) {
+        if (kind === 'tasks') {
+          if (LEGACY_SHIPPED_TASKS_MCP_BULLET_PATTERNS.some((re) => re.test(singleLineTrimmed))) {
+            matchedShippedMcp = true;
+            continue;
+          }
+          if (LEGACY_SHIPPED_TASKS_CLOSING_BULLET_RE.test(singleLineTrimmed)) {
+            continue;
+          }
+        } else if (LEGACY_SHIPPED_GROUP_MCP_BULLET_PATTERNS.some((re) => re.test(singleLineTrimmed))) {
+          matchedShippedMcp = true;
+          continue;
+        }
+      }
+
+      preservedCustomLines.push(...trimmedLines);
+    }
+
+    if (!matchedShippedMcp) {
+      output.push(rawLines[i]);
+      continue;
+    }
+
+    const blockEol = eol || defaultEol;
+    const endsWithNewline = splitLineEol(rawLines[contentEnd - 1]).eol.length > 0;
+    const replacementLines =
+      kind === 'tasks'
+        ? [`${itemNumber}. ${GLOBAL_TEMPLATE_SECTION_2_TITLE}`, ...GLOBAL_TEMPLATE_SECTION_2_BODY_LINES, ...preservedCustomLines]
+        : [`${itemNumber}. ${GLOBAL_TEMPLATE_SECTION_3_TITLE}`, ...GLOBAL_TEMPLATE_SECTION_3_BODY_LINES, ...preservedCustomLines];
+
+    const renderedBlock = `${replacementLines.join(blockEol)}${endsWithNewline ? blockEol : ''}`;
+    output.push(renderedBlock);
+    for (let k = contentEnd; k < blockEnd; k += 1) {
+      output.push(rawLines[k]);
+    }
+    changed = true;
+    i = blockEnd - 1;
+  }
+
+  return changed ? `${bom}${output.join('')}` : rawContent;
+}
 
 type AgentRow = {
   id: string;
@@ -377,8 +616,23 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
   const ensureDefaultTemplatesSeeded = (): void => {
     const db = resolveDb();
     if (!hasTable(db, 'workbench_agent_templates')) return;
-    db.prepare('INSERT OR IGNORE INTO workbench_agent_templates (id, content) VALUES (?, ?)')
+    const inserted = db
+      .prepare('INSERT OR IGNORE INTO workbench_agent_templates (id, content) VALUES (?, ?)')
       .run(GLOBAL_AGENT_TEMPLATE_ID, DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT);
+    if (inserted.changes > 0) return;
+
+    const existing = db
+      .prepare('SELECT content FROM workbench_agent_templates WHERE id = ?')
+      .get(GLOBAL_AGENT_TEMPLATE_ID) as { content: string } | undefined;
+    if (!existing) return;
+
+    const migrated = migrateLegacyGlobalAgentTemplateContent(existing.content);
+    if (migrated !== existing.content) {
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        'UPDATE workbench_agent_templates SET content = ?, updated_at = ? WHERE id = ? AND content = ?',
+      ).run(migrated, nowIso, GLOBAL_AGENT_TEMPLATE_ID, existing.content);
+    }
   };
   const hasAgent = (id: string): boolean => {
     const db = resolveDb();
@@ -1443,6 +1697,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     listAgentAssignedTasksMap,
     listBorrowedAssignedTasks,
     ensureDefaultTemplatesSeeded,
+    migrateLegacyGlobalTemplateContent: migrateLegacyGlobalAgentTemplateContent,
     getTemplates,
     getGlobalTemplate,
     updateGlobalTemplate,

@@ -30,7 +30,7 @@ it('installs approved bytes only in the provider-specific employee directory for
     syncAgentLocalSkills(root, { id, workspaceDir }, id);
     assert.deepEqual(fs.readdirSync(workspaceDir), [folder]);
     const skills = path.join(workspaceDir, folder, 'skills');
-    assert.deepEqual(fs.readdirSync(skills).sort(), ['friday-dev', 'friday-pm', 'friday-qa']);
+    assert.deepEqual(fs.readdirSync(skills).sort(), ['friday-cli', 'friday-dev', 'friday-pm', 'friday-qa']);
     for (const [name, hash] of Object.entries({
       pm: '0e24f794cd0a7821cb31fd521cc5fcae747e2bb184e05c6d23484b95f39eae83',
       dev: 'ecf79f7dcd47b7e4a736d65d2f99aa53ff74c462e85c2e1ddd0992120cdea5fd',
@@ -39,6 +39,14 @@ it('installs approved bytes only in the provider-specific employee directory for
       const bytes = fs.readFileSync(path.join(skills, 'friday-' + name, 'SKILL.md'));
       assert.equal(createHash('sha256').update(bytes).digest('hex'), hash);
     }
+    const cliSkill = fs.readFileSync(path.join(skills, 'friday-cli', 'SKILL.md'), 'utf8');
+    assert.ok(cliSkill.includes('name: friday-cli'));
+    assert.ok(cliSkill.includes('friday chat send'));
+    assert.ok(cliSkill.includes('--stdin'));
+    assert.ok(cliSkill.includes('--content-file'));
+    assert.ok(cliSkill.includes('--description-stdin'));
+    assert.ok(cliSkill.includes('friday task'));
+    assert.ok(cliSkill.includes('friday agent'));
   }
 });
 

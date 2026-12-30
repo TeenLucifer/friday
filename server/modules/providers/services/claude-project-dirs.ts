@@ -2,17 +2,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveClaudeConfigDir } from '@/shared/cli-paths.js';
+import { listAllClaudeConfigDirs } from '@/shared/cli-paths.js';
 
-type ClaudeConfigPathOptions = { homeDir?: string; env?: NodeJS.ProcessEnv; claudeConfigDir?: string };
+type ClaudeConfigPathOptions = {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  claudeConfigDir?: string;
+  dataDir?: string;
+};
 
-function resolveEffectiveClaudeConfigDir(options: ClaudeConfigPathOptions = {}): string {
+function resolveEffectiveClaudeConfigDirs(options: ClaudeConfigPathOptions = {}): string[] {
   if (options.claudeConfigDir?.trim()) {
-    return path.resolve(options.claudeConfigDir.trim());
+    return [path.resolve(options.claudeConfigDir.trim())];
   }
   const env = options.env ?? process.env;
   const homeDir = options.homeDir?.trim() || env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
-  return resolveClaudeConfigDir({ env, homeDir });
+  return listAllClaudeConfigDirs({
+    env,
+    homeDir,
+    ...(options.dataDir ? { dataDir: options.dataDir } : {}),
+  });
 }
 
 /**
@@ -24,7 +33,8 @@ export function encodeClaudeProjectDirName(cwd: string): string {
 }
 
 /**
- * Returns candidate `~/.claude/projects/<encoded-cwd>` directories for `cwd`
+ * Returns candidate `<claudeConfigDir>/projects/<encoded-cwd>` directories for `cwd`
+ * across both the default `~/.claude` and all FRIDAY-managed isolated Claude account directories
  * (covering symlinked paths such as macOS `/var` -> `/private/var`).
  */
 export function resolveClaudeProjectDirs(
@@ -34,16 +44,26 @@ export function resolveClaudeProjectDirs(
   if (typeof cwd !== 'string' || !cwd.trim()) {
     return [];
   }
-  const projectsRoot = path.join(resolveEffectiveClaudeConfigDir(options), 'projects');
   const resolved = path.resolve(cwd);
-  const candidates = new Set<string>([path.join(projectsRoot, encodeClaudeProjectDirName(resolved))]);
+  let real: string | null = null;
   try {
-    const real = fs.realpathSync(resolved);
-    if (real !== resolved) {
-      candidates.add(path.join(projectsRoot, encodeClaudeProjectDirName(real)));
+    const candidate = fs.realpathSync(resolved);
+    if (candidate !== resolved) {
+      real = candidate;
     }
   } catch {
     // Ignore realpath failures for non-existent directories.
+  }
+
+  const encodedResolved = encodeClaudeProjectDirName(resolved);
+  const encodedReal = real ? encodeClaudeProjectDirName(real) : null;
+  const candidates = new Set<string>();
+  for (const configDir of resolveEffectiveClaudeConfigDirs(options)) {
+    const projectsRoot = path.join(configDir, 'projects');
+    candidates.add(path.join(projectsRoot, encodedResolved));
+    if (encodedReal) {
+      candidates.add(path.join(projectsRoot, encodedReal));
+    }
   }
   return [...candidates];
 }

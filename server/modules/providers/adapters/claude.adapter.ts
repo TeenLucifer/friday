@@ -37,7 +37,8 @@ import {
   validateSafeSessionId,
 } from '@/modules/providers/adapters/adapter.shared.js';
 import { resolveClaudeProjectDirs } from '@/modules/providers/services/claude-project-dirs.js';
-import { resolveClaudeConfigDir } from '@/shared/cli-paths.js';
+import { listAllClaudeConfigDirs, resolveClaudeConfigDir } from '@/shared/cli-paths.js';
+import { isLegacyMcpRegistrationEnabled } from '@/shared/friday-cli-bin.js';
 
 export const CLAUDE_DISPATCH_PROFILE = {
   inputReadyRegex: /(?:❯|›|>\s*$|\x1b\[\?2004h)/,
@@ -178,6 +179,15 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
   }
 
   prepareMcpInjection(ctx: ProviderLaunchContext): ProviderMcpInjectionPlan {
+    const env: Record<string, string> = {
+      [FRIDAY_ACTOR_TOKEN_ENV]: ctx.actorToken,
+    };
+    if (!isLegacyMcpRegistrationEnabled(ctx.env)) {
+      return {
+        env,
+        extraArgs: [],
+      };
+    }
     const configPath = ensurePerAgentClaudeMcpConfigFile({
       agentId: ctx.agentId,
       actorToken: ctx.actorToken,
@@ -186,9 +196,7 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
       dataDir: ctx.dataDir,
     });
     return {
-      env: {
-        [FRIDAY_ACTOR_TOKEN_ENV]: ctx.actorToken,
-      },
+      env,
       extraArgs: ['--mcp-config', configPath],
       privateConfigFiles: [configPath],
     };
@@ -233,12 +241,24 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
     if (!cwd) return resolveTranscriptViaCollector(this.id, sessionId, options);
     const id = validateSafeSessionId(sessionId);
     if (!id) return Promise.resolve(null);
+    let bestPath: string | null = null;
+    let bestMtimeMs = -1;
+    let bestSize = -1;
     for (const dir of resolveClaudeProjectDirs(cwd, options)) {
       const file = path.join(dir, `${id}.jsonl`);
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (stat?.isFile() && stat.size > 0) return Promise.resolve(file);
+      if (!stat?.isFile() || stat.size <= 0) continue;
+      if (
+        bestPath === null
+        || stat.mtimeMs > bestMtimeMs
+        || (stat.mtimeMs === bestMtimeMs && stat.size > bestSize)
+      ) {
+        bestPath = file;
+        bestMtimeMs = stat.mtimeMs;
+        bestSize = stat.size;
+      }
     }
-    return Promise.resolve(null);
+    return Promise.resolve(bestPath);
   }
 
   collectNonCachedTokens(
@@ -257,16 +277,27 @@ export class ClaudeProviderAdapter implements AgentProviderAdapter {
   }
 
   probeBusyState(input: { pid?: number | null; sessionId?: string | null }): ProviderBusyProbeResult | null {
-    const state = readRuntimeStatusBusySync({
-      dirPath: path.join(resolveClaudeConfigDir(), 'sessions'),
-      pid: input.pid,
-      sessionId: input.sessionId,
-    });
-    if (!state) return null;
+    let best: { busy: boolean; updatedAt: number | null } | null = null;
+    for (const configDir of listAllClaudeConfigDirs()) {
+      const state = readRuntimeStatusBusySync({
+        dirPath: path.join(configDir, 'sessions'),
+        pid: input.pid,
+        sessionId: input.sessionId,
+      });
+      if (!state) continue;
+      if (
+        !best
+        || (state.busy && !best.busy)
+        || (state.busy === best.busy && (state.updatedAt ?? 0) > (best.updatedAt ?? 0))
+      ) {
+        best = state;
+      }
+    }
+    if (!best) return null;
     return {
-      busy: state.busy,
+      busy: best.busy,
       source: 'native_status_file',
-      updatedAt: state.updatedAt,
+      updatedAt: best.updatedAt,
     };
   }
 

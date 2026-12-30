@@ -1,9 +1,6 @@
-import { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   ChevronRight,
   MoreHorizontal,
-  Play,
   WifiOff,
 } from 'lucide-react';
 
@@ -12,6 +9,7 @@ import {
   formatOwnerDisplayName,
   type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
+import { GroupChatInlineStatusBanner } from '@/modules/group-chat/components/GroupChatInlineStatusBanner';
 import { GroupChannelAvatar } from '@/modules/group-chat/GroupChatAvatar';
 import type { GroupChatRightSidebarTab } from '@/modules/group-chat/GroupChatMembersSidebar';
 import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
@@ -85,6 +83,8 @@ export type GroupChatHeaderProps = {
   onToggleChannelPin?: (channelId: string) => void;
   onOpenMessageTerminal?: (target: OpenMessageTerminalTarget & { agentId?: string | null }) => void;
   onResumeAutoWakeup?: (channelId: string) => Promise<unknown>;
+  /** When true, parent (`GroupChatSidebar`) mounts `GroupChatInlineStatusBanner` directly below header. */
+  suppressInlineStatusBanner?: boolean;
   searchPanelOpen?: boolean;
   onToggleSearchPanel?: () => void;
 };
@@ -119,33 +119,13 @@ export function GroupChatHeader({
   onRefreshMembersAndChannels,
   onToggleMembersSidebar,
   onResumeAutoWakeup,
+  suppressInlineStatusBanner = false,
 }: GroupChatHeaderProps) {
   const dmPeer = !isGroupChannel ? (channelDisplay.focusAgent ?? channelDisplay.primaryAgent) : null;
   const dmPeerNodeId = dmPeer ? normalizePeerId(dmPeer.nodeId) : null;
   const dmPeerIsOwner = Boolean(dmPeer && (dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID));
   const canOpenDmQuickCard = Boolean(!isGroupChannel && dmPeer && onOpenDmAgentQuickCard);
   const isAvatarEditLocked = isProjectGroup && (isOwnerOffline || isArchivedProjectGroup);
-  const [isResumingAutoWake, setIsResumingAutoWake] = useState(false);
-  const [resumeAutoWakeError, setResumeAutoWakeError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setIsResumingAutoWake(false);
-    setResumeAutoWakeError(null);
-  }, [activeChannelId]);
-
-  const isAutoWakePaused = Boolean(activeChannel.autoWakePausedAt);
-  const handleResumeAutoWakeup = async () => {
-    if (!onResumeAutoWakeup || isResumingAutoWake) return;
-    setIsResumingAutoWake(true);
-    setResumeAutoWakeError(null);
-    try {
-      await onResumeAutoWakeup(activeChannelId);
-    } catch (err) {
-      setResumeAutoWakeError(err instanceof Error ? err.message : '恢复自动唤醒失败');
-    } finally {
-      setIsResumingAutoWake(false);
-    }
-  };
 
   const hasMultipleNodes = nodes.length > 1
     || new Set(members.map((member) => normalizePeerId(member.nodeId))).size > 1;
@@ -393,42 +373,12 @@ export function GroupChatHeader({
         </div>
       </header>
 
-      {isAutoWakePaused && (
-        <div
-          data-testid="chat-auto-wake-paused-banner"
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6CFA0] bg-[#FFF4D8] px-5 py-2 text-xs text-[var(--gba-gold-text,#975800)] dark:border-[#FFD16A]/25 dark:bg-[#FFD16A]/10"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--gba-gold-text,#975800)]" />
-            <span className="min-w-0">
-              {activeChannel.autoWakePauseReason?.trim()
-                || '自动协作达上限，已暂停自动唤醒'}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {resumeAutoWakeError && (
-              <span
-                data-testid="chat-resume-auto-wakeup-error"
-                className="text-[11px] text-destructive"
-              >
-                {resumeAutoWakeError}
-              </span>
-            )}
-            {onResumeAutoWakeup && (
-              <button
-                type="button"
-                data-testid="chat-resume-auto-wakeup-button"
-                disabled={isResumingAutoWake}
-                onClick={() => void handleResumeAutoWakeup()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#E6CFA0] bg-white/80 px-2.5 py-1 text-[11px] font-medium text-[var(--gba-gold-text,#975800)] transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-55 dark:border-[#FFD16A]/30 dark:bg-[#FFD16A]/15 dark:hover:bg-[#FFD16A]/25"
-              >
-                <Play className="h-3 w-3 shrink-0" />
-                <span>{isResumingAutoWake ? '恢复中…' : '恢复自动唤醒'}</span>
-              </button>
-            )}
-          </div>
-        </div>
+      {!suppressInlineStatusBanner && (
+        <GroupChatInlineStatusBanner
+          activeChannel={activeChannel}
+          activeChannelId={activeChannelId}
+          onResumeAutoWakeup={onResumeAutoWakeup}
+        />
       )}
     </div>
   );

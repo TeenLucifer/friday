@@ -393,12 +393,11 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     const groupedUserCard = screen.getByTestId('group-message-u-2');
     assert.equal(groupedUserCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
 
-    // 2. Owner/Agent message in group: 36px avatar + quiet gray name, --surface-bubble fill, zero Lv/创世神/MAC clutter, NO floating hover bar, wide table wrapped.
+    // 2. Owner/Agent message in group: 36px avatar + quiet gray name, frameless document style (v3.7.1), zero Lv/创世神/MAC clutter, NO floating hover bar, wide table wrapped.
     const ownerCard = screen.getByTestId('group-message-a-1');
     const ownerBubble = screen.getByTestId('group-message-bubble-a-1');
-    assert.ok(ownerBubble.className.includes('bg-[var(--surface-peer-bubble,var(--surface-bubble))]'));
-    assert.ok(ownerBubble.className.includes('border-[var(--surface-hairline)]'));
-    assert.ok(ownerBubble.className.includes('dark:border-transparent'));
+    assert.equal(ownerBubble.getAttribute('data-frameless'), 'true');
+    assert.ok(ownerBubble.className.includes('bg-transparent'));
     assert.equal(screen.queryByTestId('group-message-hover-actions-a-1'), null);
     assert.ok(ownerCard.querySelector('[data-avatar-kind="pokemon"]')?.className.includes('h-9 w-9'));
     assert.ok(within(ownerCard).getByText('阿尔宙斯'));

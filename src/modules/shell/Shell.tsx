@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import '@xterm/xterm/css/xterm.css';
 import type { LLMProvider, Project, ProjectSession } from '@/shared/types';
+import { isShellHeadlessBusyLock } from '@/modules/shell/hooks/useShellConnection';
 import { useShellRuntime } from '@/modules/shell/hooks/useShellRuntime';
 import { useShellImages } from '@/modules/shell/hooks/useShellImages';
 import { sendSocketMessage } from '@/modules/shell/utils/socket';
@@ -87,8 +88,11 @@ export default function Shell({
     runtimeNotice,
     isScrolledUp,
     externalLock,
+    viewportState,
+    hasViewportMismatch,
     connectToShell,
     retryExternalLock,
+    claimViewport,
     syncTerminalLayout,
     scrollToBottom,
   } = useShellRuntime({
@@ -286,18 +290,23 @@ export default function Shell({
       })
     : t('shell.startCli', { projectName: selectedProject.displayName });
 
+  const headlessBusyLock = isShellHeadlessBusyLock(externalLock) ? externalLock : null;
+  const standardExternalLock = headlessBusyLock ? null : externalLock;
+
   const overlayMode = !isInitialized
     ? 'loading'
-    : connectionError
-      ? 'error'
-      : isConnecting
-        ? 'connecting'
-        : !isConnected
-          ? 'connect'
-          : null;
+    : headlessBusyLock
+      ? 'headless_busy'
+      : connectionError
+        ? 'error'
+        : isConnecting
+          ? 'connecting'
+          : !isConnected
+            ? 'connect'
+            : null;
   const overlayDescription = overlayMode === 'connecting' ? connectingDescription : readyDescription;
 
-  const connectionOverlayNode = overlayMode && !externalLock ? (
+  const connectionOverlayNode = overlayMode && !standardExternalLock ? (
     <ShellConnectionOverlay
       mode={overlayMode}
       description={overlayDescription}
@@ -306,6 +315,9 @@ export default function Shell({
       connectTitle={t('shell.actions.connectTitle')}
       connectingLabel={t('shell.connecting')}
       errorMessage={connectionError}
+      headlessBusyInfo={headlessBusyLock}
+      onForceTakeover={() => retryExternalLock({ forceRestart: true })}
+      onRetryTakeover={() => retryExternalLock({ forceRestart: false })}
       onConnect={() => {
         if (overlayMode === 'error') {
           retryExternalLock();
@@ -316,20 +328,40 @@ export default function Shell({
     />
   ) : null;
 
-  const runtimeNoticeNode = runtimeNotice && !externalLock ? (
+  const runtimeNoticeNode = runtimeNotice && !standardExternalLock && !headlessBusyLock ? (
     <div
       role="status"
       data-testid="shell-runtime-notice"
-      className="pointer-events-none absolute right-3 top-2 z-20"
+      className="friday-gba-card pointer-events-none inline-flex items-center gap-1.5 bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm"
     >
-      <div className="friday-gba-card inline-flex items-center gap-1.5 bg-[var(--surface-card)] px-2.5 py-1 text-[11px] font-medium text-foreground shadow-sm">
-        <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-        <span>{runtimeNotice}</span>
-      </div>
+      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+      <span>{runtimeNotice}</span>
     </div>
   ) : null;
 
-  const startingIndicatorNode = isConnected && !hasReceivedOutput && !overlayMode && !externalLock ? (
+  const viewportFitChipNode =
+    isConnected && !overlayMode && !standardExternalLock && hasViewportMismatch && viewportState ? (
+      <div
+        role="status"
+        data-testid="shell-viewport-owner-chip"
+        data-owner-cols={viewportState.cols}
+        data-owner-rows={viewportState.rows}
+        className="friday-gba-card pointer-events-auto inline-flex items-center gap-2 border border-[var(--surface-hairline)] bg-[color-mix(in_srgb,var(--surface-card)_94%,transparent)] px-2.5 py-1 text-[11px] text-foreground shadow-sm"
+      >
+        <span className="text-muted-foreground">由其他窗口控制尺寸</span>
+        <span aria-hidden="true" className="text-muted-foreground">·</span>
+        <button
+          type="button"
+          data-testid="shell-viewport-fit-btn"
+          onClick={claimViewport}
+          className="friday-gba-btn-secondary inline-flex items-center px-2 py-0.5 text-[11px] font-medium text-primary"
+        >
+          适应此窗口
+        </button>
+      </div>
+    ) : null;
+
+  const startingIndicatorNode = isConnected && !hasReceivedOutput && !overlayMode && !standardExternalLock ? (
     <div
       role="status"
       data-testid="shell-starting-indicator"
@@ -342,6 +374,13 @@ export default function Shell({
     </div>
   ) : null;
 
+  const topRightStatusStackNode = (viewportFitChipNode || (!startingIndicatorNode && runtimeNoticeNode)) ? (
+    <div className="pointer-events-none absolute right-3 top-2 z-20 flex flex-col items-end gap-1.5">
+      {viewportFitChipNode}
+      {!startingIndicatorNode && runtimeNoticeNode}
+    </div>
+  ) : null;
+
   const pasteSessionKey = `${selectedProject?.projectId ?? ''}:${selectedSession?.id ?? ''}:${terminalId ?? ''}:${nodeId ?? ''}:${isConnected ? '1' : '0'}`;
 
   if (minimal) {
@@ -350,7 +389,8 @@ export default function Shell({
         <ShellMinimalView
           terminalContainerRef={terminalContainerRef}
           overlay={connectionOverlayNode}
-          startingIndicator={startingIndicatorNode ?? runtimeNoticeNode}
+          viewportChip={topRightStatusStackNode}
+          startingIndicator={startingIndicatorNode}
         />
         {isActive && (
           <ShellContextMenu
@@ -401,7 +441,7 @@ export default function Shell({
           style={{ outline: 'none' }}
         />
 
-        {!startingIndicatorNode && runtimeNoticeNode}
+        {topRightStatusStackNode}
 
         {isConnected && !overlayMode && (
           <div className="pointer-events-none absolute bottom-3 right-5 z-10 flex items-center gap-1.5">
@@ -418,7 +458,14 @@ export default function Shell({
             )}
             <button
               type="button"
-              onClick={() => syncTerminalLayout({ forceSendResize: true, nudgePtyRedraw: !isPlainShell, scrollToBottom: true })}
+              onClick={() =>
+                syncTerminalLayout({
+                  forceSendResize: true,
+                  claimViewport: true,
+                  nudgePtyRedraw: !isPlainShell,
+                  scrollToBottom: true,
+                })
+              }
               title="重新适配终端尺寸并重绘"
               aria-label="重新适配终端尺寸并重绘"
               className="friday-gba-btn-secondary pointer-events-auto inline-flex h-6 w-6 items-center justify-center text-muted-foreground opacity-55 shadow-sm transition-opacity hover:text-foreground hover:opacity-100"
@@ -428,7 +475,7 @@ export default function Shell({
           </div>
         )}
 
-        {externalLock && (
+        {standardExternalLock && (
           <div
             role="alert"
             data-testid="shell-external-lock-overlay"
@@ -439,31 +486,31 @@ export default function Shell({
                 <div>
                   <h3 className="text-sm font-semibold text-foreground">会话正在其他终端使用</h3>
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                    {externalLock.message}
+                    {standardExternalLock.message}
                   </p>
                 </div>
-                {(externalLock.title || externalLock.sessionId) && (
+                {(standardExternalLock.title || standardExternalLock.sessionId) && (
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                    {externalLock.title && (
-                      <span className="font-medium text-foreground">{externalLock.title}</span>
+                    {standardExternalLock.title && (
+                      <span className="font-medium text-foreground">{standardExternalLock.title}</span>
                     )}
-                    {externalLock.sessionId && (
+                    {standardExternalLock.sessionId && (
                       <code className="bg-[var(--surface-bubble)] px-1.5 py-0.5 font-mono text-[10px]">
-                        {externalLock.sessionId}
+                        {standardExternalLock.sessionId}
                       </code>
                     )}
                   </div>
                 )}
-                {externalLock.summary && (
+                {standardExternalLock.summary && (
                   <div className="bg-[var(--gba-cta)] p-2.5 text-xs text-foreground">
                     <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
                       <span>最近记录</span>
-                      {externalLock.lastModifiedAt && (
-                        <span>{new Date(externalLock.lastModifiedAt).toLocaleTimeString()}</span>
+                      {standardExternalLock.lastModifiedAt && (
+                        <span>{new Date(standardExternalLock.lastModifiedAt).toLocaleTimeString()}</span>
                       )}
                     </div>
                     <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed">
-                      {externalLock.summary}
+                      {standardExternalLock.summary}
                     </p>
                   </div>
                 )}

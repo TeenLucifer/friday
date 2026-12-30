@@ -6,6 +6,10 @@ import type { Readable } from 'node:stream';
 import ignore from 'ignore';
 
 import {
+  FILE_OUTSIDE_ALLOWED_ROOTS_CODE,
+  verifyFileGrant,
+} from '@/modules/assets/index.js';
+import {
   SENSITIVE_BROWSE_HIDDEN_NAMES,
   isSensitiveFridayOrSystemPath,
   listAllowedWorkspaceDocRoots,
@@ -82,13 +86,31 @@ export type FileTreeServiceExtendedDependencies = FileTreeServiceDependencies & 
   revealExecutor?: FileTreeRevealExecutor;
 };
 
-export type FileTreeExtendedServices = FileTreeServices & {
+export type FileTreeReadOptions = {
+  grantId?: string | null;
+};
+
+export type FileTreeExtendedServices = Omit<FileTreeServices, 'readTextFile' | 'openFile'> & {
+  readTextFile(
+    projectId: string,
+    filePath: string,
+    options?: FileTreeReadOptions,
+  ): ReturnType<FileTreeServices['readTextFile']>;
+  openFile(
+    projectId: string,
+    filePath: string,
+    options?: FileTreeReadOptions,
+  ): ReturnType<FileTreeServices['openFile']>;
   revealInFileManager(input: {
     path: string;
     type: 'file' | 'directory';
     projectId?: string | null;
   }): Promise<{ success: true; path: string; type: 'file' | 'directory'; command: string }>;
-  openHtmlPreview(projectId: string, filePath: string): Promise<{
+  openHtmlPreview(
+    projectId: string,
+    filePath: string,
+    options?: FileTreeReadOptions,
+  ): Promise<{
     contentType: 'text/html; charset=utf-8';
     stream: Readable;
   }>;
@@ -403,19 +425,23 @@ export function createFileTreeService(
     }
   }
 
-  async function resolveProjectRoot(projectId: string): Promise<string> {
+  async function resolveProjectRoot(
+    projectId: string,
+    options?: { forRead?: boolean },
+  ): Promise<string> {
     const projectRoot = await dependencies.projects.getProjectPathById(projectId);
     if (!projectRoot) {
       throw createFileTreeError('Project not found', 404, 'PROJECT_NOT_FOUND');
     }
+    const deniedCode = options?.forRead ? FILE_OUTSIDE_ALLOWED_ROOTS_CODE : 'PATH_OUTSIDE_PROJECT';
     const { layout, homeDir, fridayDataDir } = resolveSecurityContext();
-    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories({ homeDir }));
     const canonicalProjectRoot = await resolveCanonicalReadPath(projectRoot);
     if (
       isSensitiveReadPath(projectRoot, safeAssetRoots, { homeDir, fridayDataDir })
       || isSensitiveReadPath(canonicalProjectRoot, safeAssetRoots, { homeDir, fridayDataDir })
     ) {
-      throw createFileTreeError('Access to sensitive project path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
+      throw createFileTreeError('Access to sensitive project path is forbidden', 403, deniedCode);
     }
     // In fresh `~/.friday` mode, a stale `projectId` left in SQLite after unmounting or archiving
     // a folder must no longer grant read/write/tree/reveal access once removed from dynamic roots.
@@ -433,7 +459,7 @@ export function createFileTreeService(
         throw createFileTreeError(
           'Project root is not mounted or outside allowed workspace directories',
           403,
-          'PATH_OUTSIDE_PROJECT',
+          deniedCode,
         );
       }
     }
@@ -705,29 +731,43 @@ export function createFileTreeService(
    * - Allows reads only under safe allowlisted roots (`projectRoot`,
    *   `workspace.rootPath`, asset/artifact directories, and read-only temp/transcript roots).
    */
-  async function resolveReadablePath(projectRoot: string, targetPath: string): Promise<string> {
+  async function resolveReadablePath(
+    projectRoot: string,
+    targetPath: string,
+    options?: FileTreeReadOptions,
+  ): Promise<string> {
     if (targetPath.includes('\0')) {
       throw createFileTreeError('Invalid file path', 400, 'INVALID_FILE_PATH');
     }
 
     if (hasParentTraversalSegment(targetPath)) {
-      throw createFileTreeError('Path traversal is not allowed', 403, 'PATH_OUTSIDE_PROJECT');
+      throw createFileTreeError('Path traversal is not allowed', 403, FILE_OUTSIDE_ALLOWED_ROOTS_CODE);
     }
 
     const { homeDir, fridayDataDir } = resolveSecurityContext();
     const expandedPath = expandHomePath(targetPath, homeDir);
-    const lexicalPath = path.isAbsolute(expandedPath)
-      ? path.resolve(expandedPath)
-      : resolvePathInsideProject(projectRoot, expandedPath);
+    let lexicalPath: string;
+    if (path.isAbsolute(expandedPath)) {
+      lexicalPath = path.resolve(expandedPath);
+    } else {
+      try {
+        lexicalPath = resolvePathInsideProject(projectRoot, expandedPath);
+      } catch (error) {
+        if (error instanceof AppError && error.statusCode === 403) {
+          throw createFileTreeError('Path must be under project root', 403, FILE_OUTSIDE_ALLOWED_ROOTS_CODE);
+        }
+        throw error;
+      }
+    }
 
     const canonicalPath = await resolveCanonicalReadPath(lexicalPath);
-    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories());
+    const safeAssetRoots = await expandCanonicalRoots(listFridayAssetDirectories({ homeDir }));
 
     if (
       isSensitiveReadPath(lexicalPath, safeAssetRoots, { homeDir, fridayDataDir })
       || isSensitiveReadPath(canonicalPath, safeAssetRoots, { homeDir, fridayDataDir })
     ) {
-      throw createFileTreeError('Access to sensitive path is forbidden', 403, 'PATH_OUTSIDE_PROJECT');
+      throw createFileTreeError('Access to sensitive path is forbidden', 403, FILE_OUTSIDE_ALLOWED_ROOTS_CODE);
     }
 
     const allowedReadRoots = await expandCanonicalRoots([
@@ -747,7 +787,18 @@ export function createFileTreeService(
       return readOnlyResolved;
     }
 
-    throw createFileTreeError('Path is outside allowed readable directories', 403, 'PATH_OUTSIDE_PROJECT');
+    const grantId = options?.grantId?.trim();
+    if (grantId) {
+      const verified = verifyFileGrant(grantId, canonicalPath, { homeDir, fridayDataDir });
+      if (
+        verified.ok
+        && !isSensitiveReadPath(verified.realPath, safeAssetRoots, { homeDir, fridayDataDir })
+      ) {
+        return verified.realPath;
+      }
+    }
+
+    throw createFileTreeError('Path is outside allowed readable directories', 403, FILE_OUTSIDE_ALLOWED_ROOTS_CODE);
   }
 
   async function cleanupTemporaryFiles(files: FileTreeUploadedFile[]): Promise<void> {
@@ -892,9 +943,9 @@ export function createFileTreeService(
       return { success: true, path: targetPath };
     },
 
-    async readTextFile(projectId, filePath) {
-      const projectRoot = await resolveProjectRoot(projectId);
-      const resolvedPath = await resolveReadablePath(projectRoot, filePath);
+    async readTextFile(projectId, filePath, options) {
+      const projectRoot = await resolveProjectRoot(projectId, { forRead: true });
+      const resolvedPath = await resolveReadablePath(projectRoot, filePath, options);
       try {
         const content = await fileSystem.readTextFile(resolvedPath);
         let fileRev: string | undefined;
@@ -923,9 +974,9 @@ export function createFileTreeService(
       }
     },
 
-    async openFile(projectId, filePath) {
-      const projectRoot = await resolveProjectRoot(projectId);
-      const resolvedPath = await resolveReadablePath(projectRoot, filePath);
+    async openFile(projectId, filePath, options) {
+      const projectRoot = await resolveProjectRoot(projectId, { forRead: true });
+      const resolvedPath = await resolveReadablePath(projectRoot, filePath, options);
       let stats;
       try {
         await fileSystem.access(resolvedPath);
@@ -948,7 +999,7 @@ export function createFileTreeService(
       };
     },
 
-    async openHtmlPreview(projectId, filePath) {
+    async openHtmlPreview(projectId, filePath, options) {
       const cleanName = filePath.trim().split(/[?#]/)[0] ?? '';
       if (!HTML_PREVIEW_EXTENSION_REGEX.test(cleanName)) {
         throw createFileTreeError(
@@ -958,8 +1009,8 @@ export function createFileTreeService(
         );
       }
 
-      const projectRoot = await resolveProjectRoot(projectId);
-      const resolvedPath = await resolveReadablePath(projectRoot, filePath);
+      const projectRoot = await resolveProjectRoot(projectId, { forRead: true });
+      const resolvedPath = await resolveReadablePath(projectRoot, filePath, options);
       if (!HTML_PREVIEW_EXTENSION_REGEX.test(resolvedPath)) {
         throw createFileTreeError(
           'Only .html and .htm files can be opened in HTML preview',

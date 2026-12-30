@@ -1,9 +1,18 @@
-import { cloneElement, memo, useCallback, useEffect, useRef, useState } from 'react';
+import { cloneElement, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, ReactElement, ReactNode } from 'react';
 import { Settings } from 'lucide-react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
+import NeedsYouInboxDrawer from '@/modules/sidebar/NeedsYouInboxDrawer';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
+import {
+  aggregateNeedsYouItems,
+  fetchNeedsYouQuotaSnapshot,
+  useNeedsYouQuotaSnapshot,
+  type NeedsYouItem,
+} from '@/shared/needsYouAggregation';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import {
   PixelRailBagIcon,
   PixelRailChatIcon,
@@ -162,6 +171,32 @@ function PixelRailFilesIcon({ className = 'h-6 w-6 shrink-0' }: { className?: st
       <path d="M2 7h12v5H2V7z" fill="#E8A236" />
       <path d="M2 12h12v1H2v-1z" fill="#B8741E" />
       <rect x="3" y="8" width="2" height="1" fill="#FFE8A3" />
+    </svg>
+  );
+}
+
+function PixelNeedsYouBellIcon({
+  className = 'h-[18px] w-[18px] shrink-0',
+  hasAlerts = false,
+}: {
+  className?: string;
+  hasAlerts?: boolean;
+}) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className={className}
+    >
+      <path
+        d="M7 2h2v1h2v1h1v4h1v2h1v2H2v-2h1V8h1V4h1V3h2V2z"
+        fill={hasAlerts ? '#E8A236' : 'currentColor'}
+      />
+      <rect x="6" y="13" width="4" height="1" fill={hasAlerts ? '#B8741E' : 'currentColor'} />
+      <rect x="7" y="14" width="2" height="1" fill={hasAlerts ? '#B8741E' : 'currentColor'} />
+      {hasAlerts && <rect x="6" y="4" width="2" height="3" fill="#FFE8A3" />}
     </svg>
   );
 }
@@ -343,6 +378,135 @@ function SidebarActivityRail({
   onOpenSettings,
 }: SidebarActivityRailProps) {
   const groupChat = useGroupChatOptional();
+  const { nodes, selfPeerId, activeNodeId, activeNode } = useNodes();
+  const [needsYouOpen, setNeedsYouOpen] = useState(false);
+  const [refreshingNeedsYou, setRefreshingNeedsYou] = useState(false);
+  const needsYouTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const selectedOnlineNodeId = useMemo(() => {
+    if (!selfPeerId) return '';
+    const candidate = normalizePeerId(activeNodeId, selfPeerId);
+    const matched = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === candidate);
+    if (!matched) return '';
+    return matched.isLocal || matched.status === 'online' ? candidate : '';
+  }, [activeNodeId, nodes, selfPeerId]);
+
+  const needsYouQuotaSnapshot = useNeedsYouQuotaSnapshot(selectedOnlineNodeId, {
+    fetchIfMissing: true,
+  });
+
+  // Hydrate fast SWR quota cache with a short 5s freshness window whenever the drawer opens
+  // so account switches or resolved quota errors reflect immediately without 90s ghost lag.
+  useEffect(() => {
+    if (!needsYouOpen || !selectedOnlineNodeId) return;
+    void fetchNeedsYouQuotaSnapshot(selectedOnlineNodeId, { maxAgeMs: 5_000 });
+  }, [needsYouOpen, selectedOnlineNodeId]);
+
+  // Lightweight 60s visibility-aware refresh so the left rail badge detects newly exhausted quotas
+  // without requiring the user to open the drawer first.
+  useEffect(() => {
+    if (!selectedOnlineNodeId || typeof window === 'undefined') return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void fetchNeedsYouQuotaSnapshot(selectedOnlineNodeId, { maxAgeMs: 55_000 });
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [selectedOnlineNodeId]);
+
+  const needsYouAggregation = useMemo(
+    () =>
+      aggregateNeedsYouItems({
+        channels: groupChat?.channels,
+        messagesByChannel: groupChat?.messagesByChannel,
+        notifications: groupChat?.notifications,
+        members: groupChat?.members,
+        memberNodes: groupChat?.memberNodes,
+        workbenchNodes: nodes,
+        quotaSnapshot: needsYouQuotaSnapshot,
+        selfPeerId,
+        activeNodeId: selectedOnlineNodeId || activeNodeId,
+      }),
+    [
+      activeNodeId,
+      groupChat?.channels,
+      groupChat?.memberNodes,
+      groupChat?.members,
+      groupChat?.messagesByChannel,
+      groupChat?.notifications,
+      needsYouQuotaSnapshot,
+      nodes,
+      selectedOnlineNodeId,
+      selfPeerId,
+    ],
+  );
+
+  const activeNodeLabel = useMemo(() => {
+    const label = activeNode?.displayName?.trim() || activeNode?.name?.trim();
+    if (label) return label;
+    const matched = nodes.find(
+      (n) => normalizePeerId(n.id, selfPeerId) === normalizePeerId(activeNodeId, selfPeerId),
+    );
+    return matched?.displayName?.trim() || matched?.name?.trim() || null;
+  }, [activeNode, activeNodeId, nodes, selfPeerId]);
+
+  const handleRefreshNeedsYou = useCallback(() => {
+    if (refreshingNeedsYou) return;
+    setRefreshingNeedsYou(true);
+    const tasks: Promise<unknown>[] = [];
+    if (selectedOnlineNodeId) {
+      tasks.push(fetchNeedsYouQuotaSnapshot(selectedOnlineNodeId, { force: true }));
+    }
+    if (groupChat?.refreshChannels) {
+      tasks.push(groupChat.refreshChannels({ silent: true }).catch(() => undefined));
+    }
+    if (groupChat?.refreshMembers) {
+      tasks.push(groupChat.refreshMembers({ silent: true }).catch(() => undefined));
+    }
+    void Promise.allSettled(tasks).finally(() => {
+      setRefreshingNeedsYou(false);
+    });
+  }, [groupChat, refreshingNeedsYou, selectedOnlineNodeId]);
+
+  const handleJumpToNeedsYouItem = useCallback(
+    (item: NeedsYouItem) => {
+      const target = item.actionTarget;
+      if (target.kind === 'quota') {
+        onOpenQuotaBoard?.();
+        return;
+      }
+      if (target.kind === 'agent') {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('friday:open-workbench-detail', {
+              detail: {
+                kind: 'agent',
+                id: target.agentId,
+                nodeId: target.nodeId,
+              },
+            }),
+          );
+        }
+        return;
+      }
+      if (target.kind === 'channel') {
+        if (groupChat?.openGroupChat) {
+          groupChat.openGroupChat(target.channelId);
+        } else {
+          groupChat?.selectChannel?.(target.channelId);
+          if (activeDockPanel !== 'groupChat') {
+            onSelectMode('chat');
+          }
+        }
+        if (target.msgUid && groupChat?.jumpToMessageAround) {
+          void groupChat.jumpToMessageAround(target.channelId, target.msgUid);
+        }
+      }
+    },
+    [activeDockPanel, groupChat, onOpenQuotaBoard, onSelectMode],
+  );
+
   const normalizedMode = normalizeSidebarMode(activeMode);
   const totalUnread = groupChat?.totalUnreadCount ?? 0;
   const activeRailItem = resolveActiveRailItem({
@@ -463,8 +627,53 @@ function SidebarActivityRail({
 
       <RailNavigation entries={entries} />
 
-      {/* Lower utility dock: Settings only */}
+      {/* Lower utility dock: Needs You Inbox + Settings */}
       <div className="flex w-full shrink-0 flex-col items-center gap-1 py-2">
+        <button
+          ref={needsYouTriggerRef}
+          type="button"
+          data-testid="rail-needs-you-trigger"
+          aria-label={
+            needsYouAggregation.totalCount > 0
+              ? `等你拍板（${needsYouAggregation.totalCount} 项待处理）`
+              : '等你拍板（暂无待处理阻塞）'
+          }
+          aria-haspopup="dialog"
+          aria-expanded={needsYouOpen}
+          title={
+            needsYouAggregation.totalCount > 0
+              ? `等你拍板 · ${needsYouAggregation.totalCount} 项待处理`
+              : '等你拍板 · 暂无待处理'
+          }
+          onClick={() => setNeedsYouOpen((prev) => !prev)}
+          className="relative flex h-8 w-8 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)] active:translate-y-px"
+          style={{
+            clipPath: 'var(--gba-cut-sm)',
+            ...(needsYouOpen
+              ? {
+                  backgroundColor: 'color-mix(in srgb, var(--gba-blue, #2563EB) 14%, transparent)',
+                  color: 'var(--gba-blue, #2563EB)',
+                }
+              : {}),
+          }}
+        >
+          <PixelNeedsYouBellIcon hasAlerts={needsYouAggregation.totalCount > 0} />
+          {needsYouAggregation.totalCount > 0 && (
+            <span
+              data-testid="rail-needs-you-badge"
+              className="absolute right-0 top-0 z-10 flex h-3.5 min-w-[14px] items-center justify-center px-1 text-[9px] font-semibold tabular-nums leading-none text-white outline outline-1 outline-[var(--surface-rail)]"
+              style={{
+                clipPath: 'var(--gba-cut-sm)',
+                backgroundColor: needsYouAggregation.items.some((it) => it.severity === 'critical')
+                  ? '#D73447'
+                  : '#C87A19',
+              }}
+            >
+              {needsYouAggregation.totalCount > 99 ? '99+' : needsYouAggregation.totalCount}
+            </span>
+          )}
+        </button>
+
         <button
           type="button"
           data-testid="rail-open-settings"
@@ -477,6 +686,18 @@ function SidebarActivityRail({
           <Settings className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
+
+      <NeedsYouInboxDrawer
+        open={needsYouOpen}
+        onClose={() => setNeedsYouOpen(false)}
+        aggregation={needsYouAggregation}
+        triggerRef={needsYouTriggerRef}
+        activeNodeLabel={activeNodeLabel}
+        isRefreshing={refreshingNeedsYou}
+        onRefresh={handleRefreshNeedsYou}
+        onJumpToItem={handleJumpToNeedsYouItem}
+        onResumeAutoWakeup={groupChat?.resumeAutoWakeup}
+      />
     </nav>
   );
 }

@@ -45,6 +45,114 @@
   padding-inline-start: 0.65rem;
 }
 
+/* v3.7.1: Frameless document-style typography for Agent rich-text messages */
+.group-chat-markdown--document {
+  line-height: 1.68;
+}
+
+.group-chat-markdown--document > :first-child {
+  margin-top: 0;
+}
+
+.group-chat-markdown--document > :last-child {
+  margin-bottom: 0;
+}
+
+.group-chat-markdown--document p {
+  margin-top: 0.55rem;
+  margin-bottom: 0.55rem;
+}
+
+.group-chat-markdown--document h1,
+.group-chat-markdown--document h2,
+.group-chat-markdown--document h3,
+.group-chat-markdown--document h4 {
+  margin-top: 0.95rem;
+  margin-bottom: 0.4rem;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
+}
+
+.group-chat-markdown--document h1 {
+  font-size: 1.125rem;
+}
+
+.group-chat-markdown--document h2 {
+  font-size: 1.025rem;
+}
+
+.group-chat-markdown--document h3 {
+  font-size: 0.95rem;
+}
+
+.group-chat-markdown--document ul {
+  padding-inline-start: 1.25rem;
+  margin-top: 0.45rem;
+  margin-bottom: 0.55rem;
+}
+
+.group-chat-markdown--document ol {
+  padding-inline-start: 1.35rem;
+  margin-top: 0.45rem;
+  margin-bottom: 0.55rem;
+}
+
+.group-chat-markdown--document li {
+  margin-top: 0.24rem;
+  margin-bottom: 0.24rem;
+}
+
+.group-chat-markdown--document blockquote {
+  margin-top: 0.65rem;
+  margin-bottom: 0.65rem;
+  padding-inline-start: 0.85rem;
+  border-inline-start: 3px solid var(--surface-hairline);
+}
+
+.group-chat-markdown--document hr {
+  margin-top: 0.9rem;
+  margin-bottom: 0.9rem;
+  border-color: var(--surface-hairline);
+}
+
+/* Rounded light-bordered GFM table wrapper */
+.group-chat-table-wrap {
+  background-color: color-mix(in srgb, var(--surface-card) 72%, transparent);
+}
+
+.group-chat-markdown .group-chat-table-wrap table {
+  width: 100%;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.group-chat-markdown .group-chat-table-wrap thead {
+  background-color: color-mix(in srgb, var(--surface-hover) 60%, transparent);
+  border-bottom: 1px solid var(--surface-hairline);
+}
+
+.group-chat-markdown .group-chat-table-wrap th {
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.group-chat-markdown .group-chat-table-wrap td {
+  padding: 0.48rem 0.75rem;
+  vertical-align: top;
+}
+
+.group-chat-markdown .group-chat-table-wrap tbody tr {
+  border-top: 1px solid var(--surface-hairline);
+}
+
+.group-chat-markdown .group-chat-table-wrap tbody tr:first-child {
+  border-top: 0;
+}
+
 /* Fenced code blocks: always pair dark surface with high-contrast foreground and reset inline prose-code pill background */
 .group-chat-markdown pre {
   background-color: #1f2937;
@@ -56,6 +164,39 @@
 .dark .group-chat-markdown pre {
   background-color: #111827;
   color: #f3f4f6;
+}
+
+.group-chat-code-block {
+  border: 1px solid color-mix(in srgb, #94a3b8 28%, transparent);
+  background-color: #1f2937;
+}
+
+.dark .group-chat-code-block {
+  border-color: color-mix(in srgb, #94a3b8 22%, transparent);
+  background-color: #111827;
+}
+
+.group-chat-code-header {
+  background-color: #161e2b;
+  border-bottom: 1px solid color-mix(in srgb, #94a3b8 20%, transparent);
+}
+
+.dark .group-chat-code-header {
+  background-color: #0d131f;
+}
+
+.group-chat-markdown .group-chat-code-block > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 0.75rem 0.9rem;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  font-size: 0.78125rem;
+  line-height: 1.55;
+  white-space: pre;
 }
 
 .group-chat-markdown pre code {

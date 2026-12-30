@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Users } from 'lucide-react';
+import { Users, WifiOff } from 'lucide-react';
 
 import {
   isArchivedAgentTarget,
@@ -977,14 +977,17 @@ export function GroupChatMentionMenu({
                   : `mention-option-${candidate.taskId}`;
           const showNodeBadge = Boolean(
             !candidate.isAll
+            && !candidate.isNodeOffline
             && candidate.nodeTag
             && (!isLocalCandidate || hasMultipleNodes),
           );
-          const compactSubtitle = candidate.isAll || candidate.isNodeOffline
+          const compactSubtitle = candidate.isAll
             ? null
-            : candidate.isOwner && !candidate.sessionId && isLocalCandidate
-              ? '总管'
-              : null;
+            : candidate.isNodeOffline
+              ? '节点离线，暂不触发唤醒'
+              : candidate.isOwner && !candidate.sessionId && isLocalCandidate
+                ? '总管'
+                : null;
 
           return (
             <button
@@ -1055,9 +1058,16 @@ export function GroupChatMentionMenu({
                   {candidate.isNodeOffline && (
                     <span
                       data-testid={`mention-option-offline-badge-${candidate.key}`}
-                      className="shrink-0 bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+                      className="inline-flex shrink-0 items-center gap-1 border border-[var(--surface-hairline)] px-1.5 py-0.5 text-[9px] font-medium leading-none text-muted-foreground [clip-path:var(--gba-cut-sm)]"
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--gba-red, #BF2926) 10%, transparent)',
+                      }}
                     >
-                      离线
+                      <WifiOff className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        离线
+                        {candidate.nodeName ? ` · ${candidate.nodeName}` : ''}
+                      </span>
                     </span>
                   )}
                   {showNodeBadge && (
@@ -1070,7 +1080,14 @@ export function GroupChatMentionMenu({
                   )}
                 </div>
                 {compactSubtitle && (
-                  <div className="truncate text-[10px] text-muted-foreground">
+                  <div
+                    data-testid={
+                      candidate.isNodeOffline
+                        ? `mention-option-offline-hint-${candidate.key}`
+                        : undefined
+                    }
+                    className="truncate text-[10px] text-muted-foreground"
+                  >
                     {compactSubtitle}
                   </div>
                 )}

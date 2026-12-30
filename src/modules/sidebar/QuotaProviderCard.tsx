@@ -14,13 +14,20 @@ import { resolveQuotaErrorMessage, useQuotaChange } from '@/modules/sidebar/hook
 import {
   formatEndpointHost,
   formatRelativeUpdatedAt,
+  type QuotaPercentDisplayMode,
 } from '@/modules/sidebar/utils/quotaFormat';
 import {
+  canRefreshStandbyAccount,
   closeOfficialAuthPopup,
+  getQuotaAccountStorageKind,
+  getQuotaAutoSwitchOnLimit,
+  getQuotaIsolationMode,
+  getQuotaSkippedSessions,
   hasIsolatedOfficialLogin,
   isOfficialLoginSessionBlocked,
+  patchQuotaSettings,
   preopenOfficialAuthWindow,
-  supportsStandbyOfficialRefresh,
+  type QuotaSkippedSessionItem,
 } from '@/modules/sidebar/utils/quotaOfficialLogin';
 import { api, ApiRequestError, readApiJson } from '@/shared/api';
 import type { ProviderQuotaSnapshot } from '@/shared/types';
@@ -33,9 +40,11 @@ type CardProps = {
   item: ProviderQuotaSnapshot;
   machine: string;
   nowMs: number;
+  percentMode?: QuotaPercentDisplayMode;
   onRefresh: (snapshot?: ProviderQuotaSnapshot) => Promise<unknown>;
   onRefreshProvider?: (provider: QuotaProviderId, options?: { silent?: boolean }) => Promise<unknown>;
   onCommitSnapshot?: (snapshot: ProviderQuotaSnapshot) => boolean;
+  onCommitAutoSwitch?: (provider: QuotaProviderId, autoSwitchOnLimit: boolean, revision?: number) => boolean;
   children?: ReactNode;
   compact?: boolean;
   unavailable?: boolean;
@@ -57,9 +66,11 @@ export default function QuotaProviderCard({
   machine,
   children,
   compact,
+  percentMode = 'remaining',
   onRefresh,
   onRefreshProvider,
   onCommitSnapshot,
+  onCommitAutoSwitch,
   nowMs,
   unavailable,
   isProviderRefreshing = false,
@@ -68,8 +79,9 @@ export default function QuotaProviderCard({
   const title = item.provider === 'claude' ? 'Claude Code' : item.displayName;
   const provider = isQuotaPoolProvider(item.provider) ? item.provider : null;
   const pool = provider && item.installed && item.supportsAccountPool ? item.accountPool : null;
-  const isolatedOfficialLogin = hasIsolatedOfficialLogin(pool);
-  const standbyOfficialRefreshSupported = supportsStandbyOfficialRefresh(provider, pool);
+  const isolationMode = getQuotaIsolationMode(item);
+  const autoSwitchOnLimit = getQuotaAutoSwitchOnLimit(item);
+  const isolatedOfficialLogin = hasIsolatedOfficialLogin(pool) || isolationMode === 'directory';
   const accounts = pool?.accounts.filter((account) => account.provider === provider) ?? [];
   const active = accounts.find((account) => account.id === pool?.activeAccountId);
   const standby = accounts.filter((account) => account !== active && !account.isActive);
@@ -87,13 +99,16 @@ export default function QuotaProviderCard({
   const secondary = detail.filter((v) => v && v !== label && v !== planTag);
   if (longPlan && planTag && planTag !== label) secondary.push(planTag.replace(/_/g, ' '));
 
-  const { open, editor, close, submit, saving, error, notice, notify, dismiss } = useQuotaChange(item, onRefresh);
+  const { open, editor, close, submit, saving, error, notice, rememberedSkipped, notify, dismiss } = useQuotaChange(item, onRefresh);
   const [guide, setGuide] = useState<{ popup: Window | null; renew?: { id?: string; label: string } } | null>(null);
   const firstQuotaRequests = useRef(new Set<string>());
   const [refreshingAccounts, setRefreshingAccounts] = useState<Partial<Record<string, boolean>>>({});
+  // Tracks an in-flight PATCH /api/quota/settings request for this card to avoid duplicate toggles.
+  const [togglingAutoSwitch, setTogglingAutoSwitch] = useState(false);
   const mountedRef = useRef(true);
   const pendingPopupRef = useRef<Window | null>(null);
   const accountRefreshControllersRef = useRef(new Map<string, AbortController>());
+  const autoSwitchControllerRef = useRef<AbortController | null>(null);
   const onRefreshProviderRef = useRef(onRefreshProvider);
 
   useLayoutEffect(() => {
@@ -117,15 +132,94 @@ export default function QuotaProviderCard({
         controller.abort();
       }
       controllers.clear();
+      autoSwitchControllerRef.current?.abort();
+      autoSwitchControllerRef.current = null;
     };
   }, [item.nodeId]);
+
+  const backendSkippedSessions = getQuotaSkippedSessions(sessions);
+  const backendSkippedKeys = new Set(backendSkippedSessions.map((entry) => entry.ptyKey));
+  const mergedSkippedSessions: QuotaSkippedSessionItem[] = [];
+  const seenSkippedKeys = new Set<string>();
+  for (const list of [backendSkippedSessions, rememberedSkipped]) {
+    for (const entry of list) {
+      if (seenSkippedKeys.has(entry.ptyKey)) continue;
+      seenSkippedKeys.add(entry.ptyKey);
+      mergedSkippedSessions.push(entry);
+    }
+  }
+  const liveSessionByKey = new Map((sessions?.sessions ?? []).map((s) => [s.ptyKey, s]));
+  const resolvedSkippedSessions = mergedSkippedSessions
+    .map((entry, idx) => {
+      const live = liveSessionByKey.get(entry.ptyKey) ?? null;
+      if (live && !live.needsReopen) {
+        return null;
+      }
+      if (!live && !backendSkippedKeys.has(entry.ptyKey)) {
+        return null;
+      }
+      const displayName = live?.agentName || entry.agentName || `会话 ${idx + 1}`;
+      const isShared = entry.reason === 'shared_session' || (live?.blockedReason as string | null) === 'shared_session';
+      if (isShared) {
+        return {
+          ...entry,
+          displayName,
+          state: 'shared_session' as const,
+        };
+      }
+      if (live) {
+        if (live.busy) {
+          return {
+            ...entry,
+            displayName,
+            state: 'busy' as const,
+          };
+        }
+        if (live.hasDraft) {
+          return {
+            ...entry,
+            displayName,
+            state: 'draft' as const,
+          };
+        }
+        if (live.canReopenNow && !live.blockedReason && Boolean(live.sessionId) && entry.canReopenWhenIdle) {
+          return {
+            ...entry,
+            displayName,
+            state: 'idle_ready' as const,
+          };
+        }
+        // Session turned idle but is blocked or not resumable -> do not misclassify as busy or spin silent polling.
+        return null;
+      }
+      if (entry.reason === 'draft') {
+        return {
+          ...entry,
+          displayName,
+          state: 'draft' as const,
+        };
+      }
+      return {
+        ...entry,
+        displayName,
+        state: 'busy' as const,
+      };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+  const hasWaitingSkippedSessions = resolvedSkippedSessions.some(
+    (entry) => entry.canReopenWhenIdle && (entry.state === 'busy' || entry.state === 'draft'),
+  );
 
   const shouldPollAutoReopen = Boolean(
     provider
     && !compact
-    && sessions?.pendingSwitchBanner
-    && sessions.staleCount > 0
-    && (sessions.busyCount > 0 || sessions.draftCount > 0 || Boolean(sessions.autoReopenActive)),
+    && (
+      (sessions?.pendingSwitchBanner
+        && sessions.staleCount > 0
+        && (sessions.busyCount > 0 || sessions.draftCount > 0 || Boolean(sessions.autoReopenActive)))
+      || hasWaitingSkippedSessions
+    ),
   );
 
   useEffect(() => {
@@ -149,7 +243,51 @@ export default function QuotaProviderCard({
   const guideUnavailable = !isolatedOfficialLogin && Boolean(unavailable || item.stale);
 
   function isStandbyRefreshBlocked(account: QuotaAccountSummary): boolean {
-    return account.kind === 'official' && !standbyOfficialRefreshSupported;
+    return !canRefreshStandbyAccount(account, provider, item);
+  }
+
+  async function handleToggleAutoSwitch() {
+    if (!provider || !pool || !item.nodeId || togglingAutoSwitch || saving) return;
+    const nextValue = !autoSwitchOnLimit;
+    autoSwitchControllerRef.current?.abort();
+    const controller = new AbortController();
+    autoSwitchControllerRef.current = controller;
+    setTogglingAutoSwitch(true);
+    try {
+      const result = await patchQuotaSettings(
+        item.nodeId,
+        { provider, autoSwitchOnLimit: nextValue },
+        controller.signal,
+      );
+      if (controller.signal.aborted || !mountedRef.current) return;
+      if (result.snapshot && result.snapshot.nodeId === item.nodeId) {
+        if (!onCommitSnapshot?.(result.snapshot)) {
+          await onRefresh(result.snapshot);
+        }
+      } else if (!onCommitAutoSwitch?.(provider, result.autoSwitchOnLimit, result.revision)) {
+        await onRefresh();
+      }
+    } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return;
+      notify(resolveQuotaErrorMessage(err, '更新撞限自动切号设置失败，请稍后重试'), -1);
+    } finally {
+      if (autoSwitchControllerRef.current === controller) {
+        autoSwitchControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setTogglingAutoSwitch(false);
+      }
+    }
+  }
+
+  function reopenSkippedSession(ptyKey: string) {
+    if (!pool || !provider || saving) return;
+    void submit({
+      action: 'reopen',
+      provider,
+      expectedRevision: pool.revision,
+      ptyKeys: [ptyKey],
+    });
   }
 
   function activateAccount(account: QuotaAccountSummary) {
@@ -285,7 +423,7 @@ export default function QuotaProviderCard({
       || compact || accountRefreshControllersRef.current.size) return;
     for (const account of standby) {
       if (account.cachedQuota) continue;
-      if (account.kind === 'official' && !standbyOfficialRefreshSupported) continue;
+      if (!canRefreshStandbyAccount(account, provider, item)) continue;
       const reqKey = [item.nodeId, provider, account.id, account.updatedAt].join('/');
       if (firstQuotaRequests.current.has(reqKey)) continue;
       firstQuotaRequests.current.add(reqKey);
@@ -380,7 +518,8 @@ export default function QuotaProviderCard({
       className="friday-gba-card flex min-w-0 flex-col gap-3.5 p-3 lg:p-4">
       <div className="flex min-h-[28px] flex-wrap items-center gap-1 lg:gap-2">
         <LLMProviderLogo provider={item.provider} className="h-5 w-5 shrink-0" />
-        <h2 className="mr-auto text-sm font-semibold tracking-tight lg:text-[16px]">{title}</h2>
+        <h2 className="text-sm font-semibold tracking-tight lg:text-[16px]">{title}</h2>
+        <span className="mr-auto" />
         {isProviderRefreshing ? (
           <span aria-live="polite" data-testid={`quota-refreshing-badge-${key}`} className="text-xs text-muted-foreground">
             更新额度中…
@@ -473,6 +612,54 @@ export default function QuotaProviderCard({
         </div>
       )}
 
+      {resolvedSkippedSessions.length > 0 && (
+        <ul
+          data-testid={`quota-skipped-sessions-${key}`}
+          className="space-y-1.5 rounded-sm border border-[var(--surface-hairline)] bg-[color-mix(in_srgb,var(--surface-hover)_45%,transparent)] px-2.5 py-2 text-xs"
+        >
+          {resolvedSkippedSessions.map((entry) => (
+            <li
+              key={entry.ptyKey}
+              data-testid={
+                entry.state === 'idle_ready'
+                  ? `quota-skipped-ready-${entry.ptyKey}`
+                  : `quota-skipped-item-${entry.ptyKey}`
+              }
+              data-skip-state={entry.state}
+              className={`flex items-center justify-between gap-2 rounded-sm px-1.5 py-1 ${
+                entry.state === 'idle_ready'
+                  ? 'bg-[color-mix(in_srgb,var(--gba-blue)_10%,transparent)]'
+                  : ''
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <span className="font-medium text-foreground">{entry.displayName}</span>
+                <span className="ml-1.5 text-[11px] text-muted-foreground">
+                  {entry.state === 'idle_ready'
+                    ? '已转闲，可切到新账号'
+                    : entry.state === 'shared_session'
+                      ? '共享会话，已跳过防并发写坏'
+                      : entry.state === 'draft'
+                        ? '有草稿，转闲后提醒切号'
+                        : '忙中，转闲后提醒切号'}
+                </span>
+              </div>
+              {entry.state === 'idle_ready' && (
+                <button
+                  type="button"
+                  data-testid={`quota-skipped-reopen-${entry.ptyKey}`}
+                  disabled={saving}
+                  onClick={() => reopenSkippedSession(entry.ptyKey)}
+                  className="friday-gba-btn-secondary shrink-0 px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
+                >
+                  切到新账号
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
       {notice && (
         <div role="status" className="flex items-start justify-between gap-2 text-xs leading-5 text-muted-foreground">
           <span className="min-w-0 break-words">{notice.text}</span>
@@ -493,6 +680,7 @@ export default function QuotaProviderCard({
             const cached = account.cachedQuota;
             const expired = account.kind === 'official' && cached?.status === 'auth_expired';
             const capturedText = formatRelativeUpdatedAt(cached?.capturedAt, nowMs);
+            const isManagedDirStandby = getQuotaAccountStorageKind(account) === 'managed_dir';
             const standbyHost = account.kind === 'api' ? formatEndpointHost(account.baseUrl) : null;
             const standbyDetail = [standbyHost, account.model].filter((v) => v && v !== account.label);
             const emptyHint = standbyBlocked
@@ -502,7 +690,9 @@ export default function QuotaProviderCard({
                 : '额度待刷新';
             const refreshTooltip = standbyBlocked
               ? AGY_STANDBY_REFRESH_TOOLTIP
-              : `刷新 ${account.label} 额度`;
+              : isManagedDirStandby
+                ? `刷新 ${account.label} 实时额度`
+                : `刷新 ${account.label} 额度`;
 
             return (
               <li
@@ -543,6 +733,7 @@ export default function QuotaProviderCard({
                     balances={cached.balances}
                     errorMessage={cached.errorMessage}
                     nowMs={nowMs}
+                    percentMode={percentMode}
                     testIdPrefix={`quota-standby-${account.id}`}
                     emptyHint={emptyHint}
                   />
@@ -553,7 +744,7 @@ export default function QuotaProviderCard({
                 {!expired && (
                   <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                     <span className="truncate" data-testid={`quota-standby-time-${account.id}`}>
-                      {capturedText ? `${capturedText} 快照` : ''}
+                      {capturedText ? `${capturedText} ${isManagedDirStandby ? '实时' : '快照'}` : ''}
                     </span>
                     <button
                       type="button"
@@ -576,6 +767,37 @@ export default function QuotaProviderCard({
             );
           })}
         </ul>
+      )}
+      {pool && provider && (
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--surface-hairline)] pt-2.5 text-xs">
+          <span
+            className="min-w-0 truncate text-muted-foreground"
+            title="当前账号撞限后自动切换到下一个可用账号"
+          >
+            撞限自动切号
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoSwitchOnLimit}
+            aria-label={`${title} 撞限自动切号`}
+            data-testid={`quota-auto-switch-${key}`}
+            disabled={togglingAutoSwitch || saving || unavailable}
+            onClick={() => void handleToggleAutoSwitch()}
+            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              autoSwitchOnLimit
+                ? 'border-primary bg-primary'
+                : 'border-[var(--surface-hairline)] bg-[var(--gba-slot)]'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                autoSwitchOnLimit ? 'translate-x-[17px]' : 'translate-x-[2px]'
+              }`}
+            />
+          </button>
+        </div>
       )}
     </section>
   );

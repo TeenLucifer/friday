@@ -63,8 +63,12 @@ import type {
 } from '@/shared/types';
 import {
   FridaySelect,
+  ImeInput,
+  ImeTextarea,
   PixelBusyMatrix,
   PixelTerminalIcon,
+  restoreFocusSafely,
+  useOverlayLayer,
   type FridaySelectOption,
 } from '@/shared/ui';
 
@@ -214,6 +218,8 @@ export default function TaskDetailDrawer({
   const [memberActionBusy, setMemberActionBusy] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const bodyScrollRef = useRef<HTMLDivElement | null>(null);
   const progressScrollTopRef = useRef<number>(savedProgressState?.scrollTop ?? 0);
 
@@ -277,6 +283,12 @@ export default function TaskDetailDrawer({
     }
   }, [activeTab, hidden, isTopLevelProject]);
 
+  useEffect(() => {
+    if (hidden) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }, [hidden]);
+
   const handleBackAction = useCallback(() => {
     if (!isTopLevelProject) {
       if (onReturnToParent) {
@@ -288,52 +300,62 @@ export default function TaskDetailDrawer({
         return;
       }
     }
+    const previousFocus = previousFocusRef.current;
+    previousFocusRef.current = null;
     onClose();
+    restoreFocusSafely(previousFocus);
   }, [isTopLevelProject, onClose, onReturnToParent, onSelectTask, parentTask]);
 
-  // Close drawer on Escape key (respect IME composition, FridaySelect menus, overflow menu, description edit draft guard, and subtask return stack).
-  useEffect(() => {
-    if (hidden) return undefined;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if (document.querySelector('[data-escape-layer="friday-select"]')) return;
-      if (moreMenuOpen) {
-        event.preventDefault();
-        event.stopPropagation();
-        setMoreMenuOpen(false);
+  const handleDrawerEscape = useCallback(() => {
+    if (moreMenuOpen) {
+      setMoreMenuOpen(false);
+      restoreFocusSafely(moreMenuBtnRef.current);
+      return;
+    }
+    if (editingDescription) {
+      if (descriptionDiscardConfirm) {
+        setDescriptionDiscardConfirm(false);
         return;
       }
-      if (avatarPickerOpen || folderPickerOpen) return;
-      if (editingDescription) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (descriptionDiscardConfirm) {
-          setDescriptionDiscardConfirm(false);
-          return;
-        }
-        const hasUnsavedChanges = descriptionDraft !== (task.description ?? '');
-        if (hasUnsavedChanges) {
-          setDescriptionDiscardConfirm(true);
-        } else {
-          setEditingDescription(false);
-        }
-        return;
+      const hasUnsavedChanges = descriptionDraft !== (task.description ?? '');
+      if (hasUnsavedChanges) {
+        setDescriptionDiscardConfirm(true);
+      } else {
+        setEditingDescription(false);
       }
-      handleBackAction();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+      return;
+    }
+    handleBackAction();
   }, [
-    avatarPickerOpen,
     descriptionDiscardConfirm,
     descriptionDraft,
     editingDescription,
-    folderPickerOpen,
     handleBackAction,
-    hidden,
     moreMenuOpen,
     task.description,
   ]);
+
+  // Register drawer and overflow menu onto Wave 1 overlayStack for LIFO Escape & IME protection.
+  // Keep `closeOnEscape: true` while gating `canClose` on `!avatarPickerOpen` so Escape stops at
+  // this layer (never penetrating to underlying overlayStack layers) while legacy PokemonAvatarPickerModal's
+  // own window capture listener still runs and closes only itself.
+  useOverlayLayer({
+    open: !hidden,
+    kind: 'dialog',
+    closeOnEscape: true,
+    canClose: () => !avatarPickerOpen && !folderPickerOpen && !deletingTask && !closingMode,
+    onClose: handleDrawerEscape,
+  });
+
+  useOverlayLayer({
+    open: !hidden && moreMenuOpen,
+    kind: 'popover',
+    closeOnEscape: true,
+    onClose: () => {
+      setMoreMenuOpen(false);
+      restoreFocusSafely(moreMenuBtnRef.current);
+    },
+  });
 
   // Close overflow menu on outside pointer click.
   useEffect(() => {
@@ -1174,6 +1196,8 @@ export default function TaskDetailDrawer({
   return (
     <div
       data-escape-layer
+      data-overlay-managed="true"
+      data-overlay-kind="dialog"
       data-testid="task-detail-drawer-backdrop"
       className="fixed top-0 left-0 z-[9400] flex flex-col bg-[var(--surface-chat)] text-foreground md:left-[44px]"
       style={{
@@ -1219,17 +1243,15 @@ export default function TaskDetailDrawer({
               </div>
             )}
 
-            <input
+            <ImeInput
               type="text"
               aria-label="编辑任务标题"
               disabled={isNodeOffline}
               value={titleDraft}
-              onChange={(event) => setTitleDraft(event.target.value)}
+              onValueChange={setTitleDraft}
               onBlur={() => void handleCommitTitle()}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.currentTarget.blur();
-                }
+              onEnter={(event) => {
+                event.currentTarget.blur();
               }}
               className="min-w-0 flex-1 rounded-sm border border-transparent bg-transparent px-1.5 py-0.5 text-[15px] font-semibold text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:border-primary/60 focus:bg-[var(--surface-bubble)] focus:outline-none disabled:cursor-default disabled:hover:bg-transparent"
             />
@@ -1298,6 +1320,7 @@ export default function TaskDetailDrawer({
             {!isFriday && (
               <div ref={moreMenuRef} className="relative">
                 <button
+                  ref={moreMenuBtnRef}
                   type="button"
                   data-testid="task-detail-more-btn"
                   aria-label="更多操作"
@@ -1310,6 +1333,8 @@ export default function TaskDetailDrawer({
                 {moreMenuOpen && (
                   <div
                     role="menu"
+                    data-overlay-managed="true"
+                    data-overlay-kind="popover"
                     data-testid="task-detail-more-menu"
                     className="friday-gba-menu friday-gba-step-enter absolute right-0 top-full z-[9500] mt-1.5 min-w-[168px] p-2.5"
                   >
@@ -1758,13 +1783,13 @@ export default function TaskDetailDrawer({
 
                       {editingDescription ? (
                         <div className="space-y-2.5">
-                          <textarea
+                          <ImeTextarea
                             aria-label="编辑任务描述"
                             rows={6}
                             autoFocus
                             value={descriptionDraft}
-                            onChange={(event) => {
-                              setDescriptionDraft(event.target.value);
+                            onValueChange={(nextValue) => {
+                              setDescriptionDraft(nextValue);
                               if (descriptionDiscardConfirm) setDescriptionDiscardConfirm(false);
                             }}
                             placeholder="添加描述…"

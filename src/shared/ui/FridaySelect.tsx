@@ -3,6 +3,9 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } fr
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 
+import { isImeComposingEvent } from '@/shared/ui/imeGuard';
+import { restoreFocusSafely, useOverlayLayer } from '@/shared/ui/overlayStack';
+
 export type FridaySelectOption = {
   value: string;
   label: string;
@@ -306,9 +309,16 @@ export function FridaySelect({
     setOpen(false);
     setHighlightedIndex(-1);
     if (restoreFocus) {
-      triggerRef.current?.focus();
+      restoreFocusSafely(triggerRef.current);
     }
   }, []);
+
+  useOverlayLayer({
+    open,
+    kind: 'select',
+    closeOnEscape: true,
+    onClose: () => closeMenu(true),
+  });
 
   const openMenu = useCallback(() => {
     if (disabled) return;
@@ -344,11 +354,7 @@ export function FridaySelect({
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        closeMenu(true);
+      if (event.key === 'Escape' || isImeComposingEvent(event)) {
         return;
       }
       if (event.key === 'Tab') {
@@ -441,6 +447,8 @@ export function FridaySelect({
         role="listbox"
         aria-label={ariaLabel}
         data-escape-layer="friday-select"
+        data-overlay-managed="true"
+        data-overlay-kind="select"
         data-testid={testId ? `${testId}-menu` : undefined}
         data-placement={menuPlacement.placement}
         style={menuPlacement.style}

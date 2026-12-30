@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants, chmodSync, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { QuotaControlError } from '@/modules/quota/quota.vault-port.js';
@@ -215,6 +215,12 @@ function checkDir(dir: string, create: boolean, privateDir: boolean): boolean {
   if (!info) {
     if (!create) return false;
     mkdirSync(dir, { mode: 0o700 });
+    if (process.platform !== 'win32') {
+      const createdInfo = lstatSync(dir);
+      if (createdInfo.mode & 0o077) {
+        chmodSync(dir, 0o700);
+      }
+    }
     if (privateDir) privateAcl(dir, true);
     info = lstatSync(dir);
   }
@@ -229,6 +235,14 @@ function checkDir(dir: string, create: boolean, privateDir: boolean): boolean {
 /** Local vault only. Never change permissions on a pre-existing directory. */
 export function hasLedger(dir: string, provider: string) {
   return inspect(path.join(dir, provider + '.vault')) !== null && checkDir(dir, false, true);
+}
+
+/**
+ * Ensures `dir` exists as a strictly private non-symlink directory (`0o700` on POSIX,
+ * owner-only ACL on Windows) while validating all ancestor directories against group/world write.
+ */
+export function ensurePrivateDir(dir: string): void {
+  checkDir(dir, true, true);
 }
 
 /** Native adapter file slot, with bounded reads and a compare-before-replace guard. */

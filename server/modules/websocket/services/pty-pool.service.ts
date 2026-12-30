@@ -17,6 +17,11 @@ import {
   type QuotaLaunchEnvPatch,
   type QuotaPoolProviderId,
 } from '@shared/quota-contract.js';
+import {
+  type RuntimeHealthCleanupMode,
+  type RuntimeHealthCleanupSkippedItem,
+  type RuntimeHealthCleanupSkipReason,
+} from '@shared/runtime-ops-contract.js';
 import { syncAgentLocalSkills } from '@/modules/agents/index.js';
 import {
   FRIDAY_ACTOR_TOKEN_ENV,
@@ -52,6 +57,16 @@ import {
   type Dec2026SyncEmitMeta,
 } from '@/modules/websocket/services/dec2026-sync.service.js';
 import {
+  cancelPendingHeadlessDispatches,
+  clearAllPendingHeadlessDispatches,
+  findPendingHeadlessDispatch,
+  getHeadlessRuntimeBridge,
+  listPendingHeadlessDispatches,
+  resolveHeadlessRunnerKeyAlias,
+  type HeadlessInventoryItem,
+  type HeadlessProvider,
+} from '@/modules/websocket/services/headless-bridge.js';
+import {
   detectHeuristicBusyFromOutput,
   extractRecentOutput,
   isTerminalProtocolNoise,
@@ -67,6 +82,7 @@ import {
   type ReadPiSessionBusyFn,
 } from '@/modules/websocket/services/provider-busy-probe.js';
 import {
+  buildManagedAgentCliEnv,
   buildShellCommand,
   clampTerminalDimension,
   isSafeAgentId,
@@ -75,12 +91,14 @@ import {
   resolvePlainShellLaunch,
   resolveResumeSessionId,
   resolveWindowsPowerShellPath,
+  stripAmbientFridayActorEnv,
   type ShellBuildInternalOptions,
   type ShellColorScheme,
   type ShellIncomingMessage,
   type ShellWebSocketDependencies,
 } from '@/modules/websocket/services/shell-command-builder.js';
 import { buildAugmentedCliEnv, getPathEnvKey } from '@/shared/cli-paths.js';
+import { isLegacyMcpRegistrationEnabled } from '@/shared/friday-cli-bin.js';
 import { findApplicationRoot, getModuleDirectory, stripAnsiSequences } from '@/shared/utils.js';
 import { registerShellBusySessionReaders } from '@/shared/websocket-bridge.js';
 
@@ -115,10 +133,30 @@ export const DEFAULT_IDLE_PTY_TTL_MS = 30 * 60 * 1_000;
 /** Default periodic sweep interval (60 seconds) for idle hot PTY reclamation. */
 export const DEFAULT_HOT_PTY_SWEEP_INTERVAL_MS = 60_000;
 
+/** Default number of consecutive idle sweeps with identical fingerprint required before eviction. */
+export const DEFAULT_IDLE_CONFIRM_TICKS = 2;
+
+/** Grace window after a PTY dispatch/wakeup during which cleanup treats the PTY as freshly claimed. */
+export const DEFAULT_PTY_CLAIM_GRACE_MS = 15_000;
+
+export type PtyClientViewportMeta = {
+  clientId: string;
+  cols: number;
+  rows: number;
+  sharedViewport: boolean;
+};
+
 export type PtySessionEntry = {
   ptyKey: string;
   pty: IPty;
   ws: WebSocket | null;
+  clients?: Set<WebSocket>;
+  sharedClients?: Set<WebSocket>;
+  clientMeta?: Map<WebSocket, PtyClientViewportMeta>;
+  viewportOwnerWs?: WebSocket | null;
+  viewportOwnerClientId?: string | null;
+  viewportCols?: number;
+  viewportRows?: number;
   buffer: string[];
   bufferBytes: number;
   projectPath: string;
@@ -173,6 +211,9 @@ export type PtySessionEntry = {
   bypassPermissions?: boolean;
   termCols?: number;
   termRows?: number;
+  /** Consecutive idle-sweep fingerprint confirmation state for safe hibernation. */
+  lastIdleFingerprint?: string | null;
+  idleConfirmCount?: number;
 };
 
 export type HotPtyEvictionReason = 'idle_ttl' | 'lru_cap';
@@ -202,6 +243,10 @@ export type EvictHotPtysOptions = {
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   busyGraceMs?: number;
   isProtected?: HotPtyProtectionCheck;
+  /** Consecutive idle-sweep ticks with identical fingerprint required before eviction (default 2). */
+  minIdleConfirmTicks?: number;
+  /** When true, permits evicting sessions that lack a recoverable `sessionId` (default false). */
+  allowUnrecoverableEviction?: boolean;
 };
 
 export type EvictHotPtysResult = {
@@ -352,7 +397,7 @@ export function subscribeManagedPtyLifecycle(
   };
 }
 
-function emitManagedPtyLifecycle(event: ManagedPtyLifecycleEvent): void {
+export function emitManagedPtyLifecycle(event: ManagedPtyLifecycleEvent): void {
   for (const listener of [...managedPtyLifecycleListeners]) {
     try {
       listener(event);
@@ -378,6 +423,56 @@ export function clearPendingOutput(session: PtySessionEntry | undefined): void {
   session.lastOutputSentAt = 0;
 }
 
+export function getOpenSessionSockets(session: PtySessionEntry): WebSocket[] {
+  const result: WebSocket[] = [];
+  const seen = new Set<WebSocket>();
+  if (session.clients) {
+    for (const client of session.clients) {
+      if (client.readyState === WebSocket.OPEN && !seen.has(client)) {
+        seen.add(client);
+        result.push(client);
+      }
+    }
+  }
+  if (session.ws && session.ws.readyState === WebSocket.OPEN && !seen.has(session.ws)) {
+    seen.add(session.ws);
+    result.push(session.ws);
+  }
+  return result;
+}
+
+export function hasOpenSessionClient(session: PtySessionEntry): boolean {
+  if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+    return true;
+  }
+  if (session.clients) {
+    for (const client of session.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function countOpenSessionClients(session: PtySessionEntry): number {
+  return getOpenSessionSockets(session).length;
+}
+
+export function broadcastSessionFrame(session: PtySessionEntry, payload: string): number {
+  const sockets = getOpenSessionSockets(session);
+  let sent = 0;
+  for (const client of sockets) {
+    try {
+      client.send(payload);
+      sent += 1;
+    } catch {
+      // One broken viewer socket must never drop output for sibling viewers.
+    }
+  }
+  return sent;
+}
+
 function flushRawPendingOutput(session: PtySessionEntry): void {
   if (session.pendingOutputTimer) {
     clearTimeout(session.pendingOutputTimer);
@@ -388,9 +483,9 @@ function flushRawPendingOutput(session: PtySessionEntry): void {
   if (!session.pendingOutput) return;
   const payload = session.pendingOutput;
   session.pendingOutput = '';
-  if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+  if (hasOpenSessionClient(session)) {
     session.lastOutputSentAt = Date.now();
-    session.ws.send(JSON.stringify({ type: 'output', data: payload }));
+    broadcastSessionFrame(session, JSON.stringify({ type: 'output', data: payload }));
   }
 }
 
@@ -404,7 +499,7 @@ function sendCoalescedShellOutput(
   outputData: string,
   meta?: Dec2026SyncEmitMeta,
 ): void {
-  if (!outputData || !session.ws || session.ws.readyState !== WebSocket.OPEN) {
+  if (!outputData || !hasOpenSessionClient(session)) {
     return;
   }
 
@@ -417,7 +512,7 @@ function sendCoalescedShellOutput(
       return;
     }
     session.lastOutputSentAt = now;
-    session.ws.send(JSON.stringify({ type: 'output', data: outputData }));
+    broadcastSessionFrame(session, JSON.stringify({ type: 'output', data: outputData }));
     return;
   }
 
@@ -428,7 +523,7 @@ function sendCoalescedShellOutput(
     && !TUI_REDRAW_CONTROL_REGEX.test(outputData);
   if (canSendLeadingEdge) {
     session.lastOutputSentAt = now;
-    session.ws.send(JSON.stringify({ type: 'output', data: outputData }));
+    broadcastSessionFrame(session, JSON.stringify({ type: 'output', data: outputData }));
     return;
   }
 
@@ -497,9 +592,7 @@ export function bindProviderSession(
   if (session.providerSessionId) session.busyStartedAt = null;
   session.providerSessionId = nativeId;
   session.sessionId = nativeId;
-  if (session.ws?.readyState === WebSocket.OPEN) {
-    session.ws.send(JSON.stringify({ type: 'session', sessionId: nativeId, provider: session.provider }));
-  }
+  broadcastSessionFrame(session, JSON.stringify({ type: 'session', sessionId: nativeId, provider: session.provider }));
   if (session.onSessionBound) {
     try {
       session.onSessionBound(nativeId);
@@ -600,35 +693,393 @@ export function bindIndexedCodexShellSession(nativeId: string): void {
   }
 }
 
-/** Used by providers' running-sessions poll to report actual Codex work, including detached terminal sessions. */
-export function listBusyCodexShellSessions() {
-  return [...ptySessionsMap.values()].flatMap((session) =>
-    session.provider === 'codex' && session.sessionId && session.busyStartedAt !== null
-      ? [{ sessionId: session.sessionId, provider: 'codex' as const, startedAt: session.busyStartedAt }]
-      : [],
+function listActiveHeadlessInventory(): HeadlessInventoryItem[] {
+  const bridge = getHeadlessRuntimeBridge();
+  const fromBridge = bridge
+    ? bridge.listInventory().filter((item) => item.state !== 'exited')
+    : [];
+  const seenKeys = new Set(fromBridge.map((item) => item.runnerKey));
+  const seenAgents = new Set(
+    fromBridge
+      .filter((item) => item.agentId)
+      .map((item) => `${item.provider}:${item.agentId}`),
   );
+  const seenSessions = new Set(
+    fromBridge
+      .filter((item) => item.sessionId)
+      .map((item) => `${item.provider}:${item.sessionId!.toLowerCase()}`),
+  );
+
+  const pendingItems: HeadlessInventoryItem[] = [];
+  const now = Date.now();
+  for (const pending of listPendingHeadlessDispatches()) {
+    if (seenKeys.has(pending.runnerKey)) continue;
+    if (pending.agentId && seenAgents.has(`${pending.provider}:${pending.agentId}`)) continue;
+    if (pending.sessionId && seenSessions.has(`${pending.provider}:${pending.sessionId.toLowerCase()}`)) continue;
+    pendingItems.push({
+      runnerKey: pending.runnerKey,
+      pid: null,
+      provider: pending.provider,
+      agentId: pending.agentId,
+      taskId: pending.taskId,
+      sessionId: pending.sessionId,
+      cwd: pending.cwd,
+      busy: true,
+      activeChannelId: pending.activeChannelId,
+      idleMs: Math.max(0, now - pending.dispatchedAt),
+      state: 'starting',
+      lastActivity: new Date(pending.dispatchedAt).toISOString(),
+    });
+  }
+
+  return [...fromBridge, ...pendingItems];
 }
 
-/** Lists currently busy managed Claude PTY sessions (mirroring `listBusyCodexShellSessions`). */
+function resolveHeadlessActivityIso(item: HeadlessInventoryItem): string {
+  if (item.lastActivity) {
+    const parsed = Date.parse(item.lastActivity);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toISOString();
+    }
+  }
+  return new Date(Date.now() - Math.max(0, item.idleMs)).toISOString();
+}
+
+function buildHeadlessSnapshot(
+  item: HeadlessInventoryItem,
+  fallbackTaskId?: string | null,
+): ManagedPtyStatusSnapshot {
+  const busy = item.busy || item.state === 'busy' || item.state === 'starting';
+  const activityIso = resolveHeadlessActivityIso(item);
+  return {
+    taskId: item.taskId ?? fallbackTaskId ?? null,
+    agentId: item.agentId ?? null,
+    provider: item.provider,
+    sessionId: item.sessionId ?? null,
+    ptyKey: item.runnerKey,
+    cwd: item.cwd || null,
+    alive: item.state !== 'exited',
+    attachedClients: 0,
+    busy,
+    activeChannelId: busy ? (item.activeChannelId ?? null) : null,
+    state: item.state === 'exited' ? 'exited' : busy ? 'running' : 'idle',
+    turnCompleted: item.state === 'idle' && !busy ? true : null,
+    recentOutput: '',
+    lastOutputAt: activityIso,
+    lastDispatchedAt: activityIso,
+    userTypingActive: false,
+    externalLockDetected: false,
+    agySummary: null,
+    pendingInjection: false,
+    lastInjectionCompletedAt: activityIso,
+    claudeStatusUpdatedAt: null,
+  };
+}
+
+/** Used by providers' running-sessions poll to report actual Codex work, including detached terminal & headless sessions. */
+export function listBusyCodexShellSessions() {
+  const results: Array<{ sessionId: string; provider: 'codex'; startedAt: number }> = [];
+  const seen = new Set<string>();
+  for (const session of ptySessionsMap.values()) {
+    if (session.provider === 'codex' && session.sessionId && session.busyStartedAt !== null) {
+      seen.add(session.sessionId.toLowerCase());
+      results.push({ sessionId: session.sessionId, provider: 'codex' as const, startedAt: session.busyStartedAt });
+    }
+  }
+  for (const item of listActiveHeadlessInventory()) {
+    if (item.provider !== 'codex' || !item.sessionId) continue;
+    if (!item.busy && item.state !== 'busy' && item.state !== 'starting') continue;
+    const key = item.sessionId.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parsedActivity = item.lastActivity ? Date.parse(item.lastActivity) : Number.NaN;
+    results.push({
+      sessionId: item.sessionId,
+      provider: 'codex' as const,
+      startedAt: Number.isFinite(parsedActivity) ? parsedActivity : Date.now(),
+    });
+  }
+  return results;
+}
+
+/** Lists currently busy managed Claude PTY & headless sessions (mirroring `listBusyCodexShellSessions`). */
 export function listBusyClaudeShellSessions(options?: {
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   now?: number;
 }) {
-  return [...ptySessionsMap.values()].flatMap((session) => {
-    if (session.provider !== 'claude') return [];
+  const results: Array<{ sessionId: string; provider: 'claude'; startedAt: number }> = [];
+  const seen = new Set<string>();
+  for (const session of ptySessionsMap.values()) {
+    if (session.provider !== 'claude') continue;
     const sessionId = session.providerSessionId ?? session.sessionId ?? session.pendingClaudeSessionId;
-    if (!sessionId) return [];
+    if (!sessionId) continue;
     if (!isManagedPtyBusy(session, { readClaudeSessionBusy: options?.readClaudeSessionBusy, now: options?.now })) {
-      return [];
+      continue;
     }
-    return [
-      {
-        sessionId,
-        provider: 'claude' as const,
-        startedAt: session.busyStartedAt ?? session.lastDispatchedAt ?? session.createdAt,
-      },
-    ];
+    seen.add(sessionId.toLowerCase());
+    results.push({
+      sessionId,
+      provider: 'claude' as const,
+      startedAt: session.busyStartedAt ?? session.lastDispatchedAt ?? session.createdAt,
+    });
+  }
+  for (const item of listActiveHeadlessInventory()) {
+    if (item.provider !== 'claude' || !item.sessionId) continue;
+    if (!item.busy && item.state !== 'busy' && item.state !== 'starting') continue;
+    const key = item.sessionId.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parsedActivity = item.lastActivity ? Date.parse(item.lastActivity) : Number.NaN;
+    results.push({
+      sessionId: item.sessionId,
+      provider: 'claude' as const,
+      startedAt: Number.isFinite(parsedActivity) ? parsedActivity : (options?.now ?? Date.now()),
+    });
+  }
+  return results;
+}
+
+export type LiveManagedAgentSessionStatus = {
+  alive: boolean;
+  busy: boolean;
+  runtimeMode: 'pty' | 'headless' | null;
+  ptyKey: string | null;
+  runnerKey: string | null;
+  provider: string | null;
+  sessionId: string | null;
+  agentId: string | null;
+  activeChannelId: string | null;
+  pid: number | null;
+  state: 'running' | 'idle' | 'exited' | 'external_locked' | 'unknown';
+};
+
+/**
+ * Unified live runtime status lookup across both interactive managed PTYs and headless runners.
+ * Interactive PTYs take precedence when both exist; falls back to headless bridge + in-flight dispatches.
+ */
+export function getLiveManagedAgentSessionStatus(query: {
+  agentId?: string | null;
+  provider?: string | null;
+  sessionId?: string | null;
+  readAgySummary?: (conversationId: string) => AgyConversationStatusSummary | null;
+  readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+  busyGraceMs?: number;
+}): LiveManagedAgentSessionStatus {
+  const cleanAgentId = query.agentId?.trim() || null;
+  const cleanProvider = normalizeComparableProvider(query.provider);
+  const cleanSessionId = query.sessionId?.trim() || null;
+
+  let matchedPty: [string, PtySessionEntry] | null = null;
+  if (cleanSessionId) {
+    if (cleanProvider) {
+      matchedPty = findManagedPtyBySessionId(cleanProvider, [cleanSessionId]);
+    } else {
+      for (const candidateProvider of [...SUPPORTED_AGENT_PROVIDERS, 'cursor']) {
+        const found = findManagedPtyBySessionId(candidateProvider, [cleanSessionId]);
+        if (found) {
+          matchedPty = found;
+          break;
+        }
+      }
+    }
+  }
+  if (!matchedPty && cleanAgentId) {
+    for (const entry of ptySessionsMap.entries()) {
+      const [, session] = entry;
+      if (session.exited || session.hibernating) continue;
+      if (session.agentId?.trim() !== cleanAgentId) continue;
+      if (cleanProvider && normalizeComparableProvider(session.provider) !== cleanProvider) continue;
+      matchedPty = entry;
+      break;
+    }
+  }
+
+  if (matchedPty) {
+    const [ptyKey, session] = matchedPty;
+    const busy = isManagedPtyBusy(session, {
+      readAgySummary: query.readAgySummary,
+      readClaudeSessionBusy: query.readClaudeSessionBusy,
+      busyGraceMs: query.busyGraceMs,
+    });
+    const resolvedSid =
+      session.providerSessionId ?? session.sessionId ?? session.pendingClaudeSessionId ?? cleanSessionId;
+    return {
+      alive: true,
+      busy,
+      runtimeMode: 'pty',
+      ptyKey,
+      runnerKey: null,
+      provider: session.provider,
+      sessionId: resolvedSid,
+      agentId: session.agentId ?? cleanAgentId,
+      activeChannelId: busy ? (session.activeChannelId ?? null) : null,
+      pid: resolvePtyPid(session),
+      state: session.externalLockDetected ? 'external_locked' : busy ? 'running' : 'idle',
+    };
+  }
+
+  const bridge = getHeadlessRuntimeBridge();
+  const headlessStatus = bridge?.findStatus({
+    provider: cleanProvider || undefined,
+    sessionId: cleanSessionId,
+    agentId: cleanAgentId,
+  }) ?? null;
+  if (headlessStatus && headlessStatus.alive) {
+    const invMatch = bridge
+      ?.listInventory()
+      .find((item) => item.runnerKey === headlessStatus.runnerKey);
+    return {
+      alive: true,
+      busy: headlessStatus.busy,
+      runtimeMode: 'headless',
+      ptyKey: headlessStatus.runnerKey,
+      runnerKey: headlessStatus.runnerKey,
+      provider: invMatch?.provider ?? (cleanProvider || null),
+      sessionId: headlessStatus.sessionId ?? invMatch?.sessionId ?? cleanSessionId,
+      agentId: invMatch?.agentId ?? cleanAgentId,
+      activeChannelId: headlessStatus.busy ? (headlessStatus.activeChannelId ?? null) : null,
+      pid: headlessStatus.pid,
+      state: headlessStatus.busy ? 'running' : 'idle',
+    };
+  }
+
+  const pending = findPendingHeadlessDispatch({
+    provider: cleanProvider || undefined,
+    sessionId: cleanSessionId,
+    agentId: cleanAgentId,
   });
+  if (pending) {
+    return {
+      alive: true,
+      busy: true,
+      runtimeMode: 'headless',
+      ptyKey: pending.runnerKey,
+      runnerKey: pending.runnerKey,
+      provider: pending.provider,
+      sessionId: pending.sessionId ?? cleanSessionId,
+      agentId: pending.agentId ?? cleanAgentId,
+      activeChannelId: pending.activeChannelId,
+      pid: null,
+      state: 'running',
+    };
+  }
+
+  return {
+    alive: false,
+    busy: false,
+    runtimeMode: null,
+    ptyKey: null,
+    runnerKey: null,
+    provider: cleanProvider || null,
+    sessionId: cleanSessionId,
+    agentId: cleanAgentId,
+    activeChannelId: null,
+    pid: null,
+    state: 'unknown',
+  };
+}
+
+export type InterruptManagedAgentResult = {
+  interrupted: boolean;
+  runtimeMode: 'headless' | 'pty' | null;
+  runnerKey?: string;
+  ptyKey?: string;
+};
+
+/**
+ * Interrupts an actively running turn for an agent across headless runners first, then managed PTYs.
+ */
+export async function interruptManagedAgent(query: {
+  agentId: string;
+  provider?: string | null;
+  sessionId?: string | null;
+}): Promise<InterruptManagedAgentResult> {
+  const cleanAgentId = query.agentId.trim();
+  const cleanProvider = normalizeComparableProvider(query.provider) || undefined;
+  const cleanSessionId = query.sessionId?.trim() || null;
+
+  const cancelledPendingKeys = cancelPendingHeadlessDispatches({
+    agentId: cleanAgentId,
+    provider: cleanProvider,
+    sessionId: cleanSessionId,
+  });
+
+  const bridge = getHeadlessRuntimeBridge();
+  if (bridge) {
+    try {
+      const res = await bridge.interrupt({
+        agentId: cleanAgentId,
+        provider: cleanProvider,
+        sessionId: cleanSessionId,
+      });
+      if (res.interrupted) {
+        return {
+          interrupted: true,
+          runtimeMode: 'headless',
+          ...(res.runnerKey ? { runnerKey: res.runnerKey } : {}),
+        };
+      }
+    } catch (error) {
+      console.warn(
+        '[WARN] Failed to interrupt headless runner:',
+        redactMcpActorTokens(error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+
+  if (cancelledPendingKeys.length > 0) {
+    return {
+      interrupted: true,
+      runtimeMode: 'headless',
+      runnerKey: cancelledPendingKeys[0],
+    };
+  }
+
+  let matchedPty: [string, PtySessionEntry] | null = null;
+  for (const entry of ptySessionsMap.entries()) {
+    const [, session] = entry;
+    if (session.exited || session.hibernating) continue;
+    const matchesAgent = Boolean(cleanAgentId && session.agentId?.trim() === cleanAgentId);
+    const sessionIds = [
+      normalizeSessionLookupId(session.providerSessionId),
+      normalizeSessionLookupId(session.sessionId),
+      normalizeSessionLookupId(session.pendingClaudeSessionId),
+    ];
+    const matchesSession = Boolean(
+      cleanSessionId
+      && (!cleanProvider || normalizeComparableProvider(session.provider) === cleanProvider)
+      && sessionIds.includes(cleanSessionId.toLowerCase()),
+    );
+    if (matchesAgent || matchesSession) {
+      matchedPty = entry;
+      break;
+    }
+  }
+
+  if (matchedPty) {
+    const [ptyKey, session] = matchedPty;
+    const busy = session.pendingInjection || isManagedPtyBusy(session, { busyGraceMs: 0 });
+    if (busy) {
+      session.cancelPendingInjection?.();
+      session.cancelPostSubmitNudge?.();
+      session.activeChannelId = null;
+      try {
+        session.pty.write('\x03');
+      } catch {
+        // Ignore write failures if the PTY exited concurrently.
+      }
+      return {
+        interrupted: true,
+        runtimeMode: 'pty',
+        ptyKey,
+      };
+    }
+  }
+
+  return {
+    interrupted: false,
+    runtimeMode: null,
+  };
 }
 
 function normalizeSessionLookupId(value: string | null | undefined): string | null {
@@ -1615,6 +2066,197 @@ export function prepareManagedCodexLaunch(
   return { command: [...command, '--no-daemon'], model: target, reasoningEffort, serviceTier };
 }
 
+export type HeadlessAgentLaunchContext = {
+  env: NodeJS.ProcessEnv;
+  model: string | null;
+  reasoningEffort: string | null;
+  serviceTier: string | null;
+  effectiveAgentId: string | null;
+  effectiveTaskId: string;
+  actorToken?: string;
+};
+
+/**
+ * Prepares the full isolated environment, skills, signed `FRIDAY_ACTOR_TOKEN`, `<dataDir>/bin` PATH,
+ * quota account patch, and authoritative model/effort/serviceTier for a headless CLI runner —
+ * guaranteeing 100% parity with `spawnManagedPtyEntry` without spawning a PTY.
+ */
+export function prepareHeadlessAgentLaunchContext(options: {
+  provider: HeadlessProvider;
+  taskId: string;
+  agentId?: string | null;
+  sessionId?: string | null;
+  resolvedProjectPath: string;
+  dependencies: ShellWebSocketDependencies;
+}): HeadlessAgentLaunchContext {
+  const { provider, taskId, resolvedProjectPath, dependencies } = options;
+  const agentId = options.agentId?.trim() || null;
+  const sessionId = options.sessionId?.trim() || null;
+
+  if (agentId) {
+    const localNode = dependencies.getLocalNodeId?.() || resolveLocalSelfPeerIdForPty();
+    const agent = lookupAgent(agentId, dependencies.getAgentById);
+    if (
+      agent?.id === agentId
+      && agent.status === 'active'
+      && normalizeComparableProvider(agent.provider) === provider
+      && (agent.nodeId === localNode || agent.nodeId === 'local')
+      && agent.workspaceDir
+    ) {
+      const workbenchRoot =
+        process.env.WORKBENCH_ROOT || path.resolve(findApplicationRoot(getModuleDirectory(import.meta.url)), '..');
+      syncAgentLocalSkills(workbenchRoot, { id: agentId, workspaceDir: agent.workspaceDir }, provider);
+    }
+  }
+
+  let actorToken: string | undefined;
+  let resolvedActorPeerId: string | undefined;
+  let resolvedActorAgentId: string | undefined;
+  let effectiveAgentId: string | null = agentId;
+  let effectiveTaskId = taskId;
+  let model: string | null = null;
+  let reasoningEffort: string | null = null;
+  let serviceTier: string | null = null;
+  const serverPort =
+    Number.parseInt(process.env.FRIDAY_SERVER_PORT || process.env.SERVER_PORT || '3001', 10) || 3001;
+
+  const actorIdentity = resolveActorIdentityForManagedPty({
+    provider,
+    agentId,
+    taskId,
+    sessionId,
+    resumeSessionId: sessionId,
+    resolvedProjectPath,
+    resolveAgentForShell: dependencies.resolveAgentForShell,
+  });
+
+  if (actorIdentity) {
+    resolvedActorPeerId = actorIdentity.peerId;
+    resolvedActorAgentId = actorIdentity.agentId;
+    if (!actorIdentity.isSyntheticTaskFallback) {
+      effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
+    }
+    effectiveTaskId = effectiveTaskId || actorIdentity.agentId;
+
+    try {
+      const persistedAgent = dependencies.getAgentById
+        ? dependencies.getAgentById(actorIdentity.agentId)
+        : workbenchAgentsDb.getAgent(actorIdentity.agentId);
+      const matchesProvider =
+        !persistedAgent?.provider
+        || normalizeComparableProvider(persistedAgent.provider) === provider;
+      if (persistedAgent && matchesProvider) {
+        if (persistedAgent.model) model = persistedAgent.model;
+        if (persistedAgent.reasoningEffort) reasoningEffort = persistedAgent.reasoningEffort;
+        if (persistedAgent.serviceTier) serviceTier = persistedAgent.serviceTier;
+      }
+    } catch {
+      // Isolated tests without an initialized DB fall through safely.
+    }
+
+    const mockMatchesProvider =
+      !actorIdentity.provider
+      || normalizeComparableProvider(actorIdentity.provider) === provider;
+    if (mockMatchesProvider) {
+      if (!model && actorIdentity.model) model = actorIdentity.model;
+      if (!reasoningEffort && actorIdentity.reasoningEffort) reasoningEffort = actorIdentity.reasoningEffort;
+      if (!serviceTier && actorIdentity.serviceTier) serviceTier = actorIdentity.serviceTier;
+    }
+
+    try {
+      const dispatchSecret = getOrCreateLocalDispatchToken();
+      actorToken = mintMcpActorToken(actorIdentity, dispatchSecret);
+    } catch (error) {
+      console.warn(
+        '[WARN] Headless: failed to mint FRIDAY_ACTOR_TOKEN:',
+        redactMcpActorTokens(error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+
+  const quotaLaunchPatch = isQuotaPoolProvider(provider) ? readQuotaLaunchPatch(provider) : null;
+  if (provider === 'codex' && quotaLaunchPatch?.accountId != null) {
+    const launch = prepareManagedCodexLaunch(
+      quotaLaunchPatch,
+      model,
+      Boolean(sessionId),
+      dependencies.resolveCodexCommandLine,
+      {
+        reasoningEffort,
+        serviceTier,
+        codexHome: dependencies.codexHome,
+        homeDir: dependencies.sessionDiscoveryHomeDir,
+        env: dependencies.sessionDiscoveryEnv,
+      },
+    );
+    model = launch.model;
+    reasoningEffort = launch.reasoningEffort;
+    serviceTier = launch.serviceTier;
+  }
+
+  const augmentedEnv = buildAugmentedCliEnv({
+    env: process.env,
+    platform: os.platform(),
+    prioritizeNpmGlobal: true,
+  });
+  delete augmentedEnv[FRIDAY_ACTOR_TOKEN_ENV];
+  delete augmentedEnv[OPENCODE_CONFIG_ENV];
+  delete augmentedEnv[FRIDAY_PI_SESSION_ID_ENV];
+  stripAmbientFridayActorEnv(augmentedEnv);
+
+  const managedCliEnvResult = actorToken
+    ? buildManagedAgentCliEnv({
+        baseEnv: augmentedEnv,
+        serverPort,
+        sessionId: sessionId || null,
+        agentId: resolvedActorAgentId || effectiveAgentId || null,
+        peerId: resolvedActorPeerId || null,
+        platform: os.platform(),
+      })
+    : null;
+  const baseSpawnEnv = managedCliEnvResult ? managedCliEnvResult.env : augmentedEnv;
+  const spawnPathKey = getPathEnvKey(baseSpawnEnv);
+
+  const spawnEnv: NodeJS.ProcessEnv = {
+    ...baseSpawnEnv,
+    ...(actorToken ? { [FRIDAY_ACTOR_TOKEN_ENV]: actorToken } : {}),
+    [spawnPathKey]: baseSpawnEnv[spawnPathKey],
+  };
+
+  if (quotaLaunchPatch) {
+    for (const unsetKey of quotaLaunchPatch.unset) {
+      delete spawnEnv[unsetKey];
+    }
+    for (const [key, value] of Object.entries(quotaLaunchPatch.set)) {
+      spawnEnv[key] = value;
+    }
+  }
+
+  if (provider === 'codex' && quotaLaunchPatch?.accountId != null) {
+    const latest = readQuotaLaunchPatch(provider);
+    if (
+      !latest
+      || latest.accountId !== quotaLaunchPatch.accountId
+      || latest.identityKey !== quotaLaunchPatch.identityKey
+      || latest.revision !== quotaLaunchPatch.revision
+      || latest.kind !== quotaLaunchPatch.kind
+      || latest.model !== quotaLaunchPatch.model
+    ) {
+      throw new Error('Codex 当前账号或模型已变化，已取消启动。请刷新后重试。');
+    }
+  }
+
+  return {
+    env: spawnEnv,
+    model,
+    reasoningEffort,
+    serviceTier,
+    effectiveAgentId,
+    effectiveTaskId,
+    actorToken,
+  };
+}
+
 export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   sessionEntry: PtySessionEntry;
   claudeColorScheme: ShellColorScheme | null;
@@ -1668,6 +2310,9 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     }
   }
   let actorToken: string | undefined;
+  let resolvedActorPeerId: string | undefined;
+  let resolvedActorAgentId: string | undefined;
+  let resolvedServerPort = Number.parseInt(process.env.FRIDAY_SERVER_PORT || process.env.SERVER_PORT || '3001', 10) || 3001;
   // Server-generated only; NEVER read from external WS `message` payload (v3.1.0 P0-2 / v3.3.0 CR-1).
   let adapterEnv: Record<string, string> = {};
   const internalBuildOptions: ShellBuildInternalOptions = { agentWorkspace: Boolean(agentId && !options.isLoginCommand) };
@@ -1685,6 +2330,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       resolveAgentForShell: dependencies.resolveAgentForShell,
     });
     if (actorIdentity) {
+      resolvedActorPeerId = actorIdentity.peerId;
+      resolvedActorAgentId = actorIdentity.agentId;
       if (!actorIdentity.isSyntheticTaskFallback) {
         effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
       }
@@ -1728,7 +2375,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       try {
         const dispatchSecret = getOrCreateLocalDispatchToken();
         actorToken = mintMcpActorToken(actorIdentity, dispatchSecret);
-        const serverPort = Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001;
+        const serverPort = Number.parseInt(process.env.FRIDAY_SERVER_PORT || process.env.SERVER_PORT || '3001', 10) || 3001;
+        resolvedServerPort = serverPort;
         const adapter = getProviderAdapter(provider);
         if (adapter) {
           const effectivePiSessionId =
@@ -1771,7 +2419,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
               adapterEnv[FRIDAY_PI_SESSION_ID_ENV] = effectivePiSessionId;
             }
           }
-          if (injection.ensureGlobalBridge && provider === 'gemini') {
+          if (injection.ensureGlobalBridge && provider === 'gemini' && isLegacyMcpRegistrationEnabled()) {
             try {
               injection.ensureGlobalBridge();
             } catch (bridgeError) {
@@ -1892,7 +2540,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   delete augmentedEnv[FRIDAY_ACTOR_TOKEN_ENV];
   delete augmentedEnv[OPENCODE_CONFIG_ENV];
   delete augmentedEnv[FRIDAY_PI_SESSION_ID_ENV];
-  const pathKey = getPathEnvKey(augmentedEnv);
+  stripAmbientFridayActorEnv(augmentedEnv);
   const isPlainInteractiveShell =
     (readBoolean(message.isPlainShell) || provider === 'plain-shell') && !shellCommand;
   const plainShellLaunch = isPlainInteractiveShell
@@ -1913,12 +2561,26 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   const termCols = clampTerminalDimension(message.cols, 80, 10, 500);
   const termRows = clampTerminalDimension(message.rows, 24, 4, 200);
 
+  const managedCliEnvResult =
+    !isPlainShellProvider && !isPlainInteractiveShell && !options.isLoginCommand && actorToken
+      ? buildManagedAgentCliEnv({
+          baseEnv: augmentedEnv,
+          serverPort: resolvedServerPort,
+          sessionId: resumeSessionId || pendingClaudeSessionId || pendingPiSessionId || sessionId || null,
+          agentId: resolvedActorAgentId || effectiveAgentId || null,
+          peerId: resolvedActorPeerId || null,
+          platform: os.platform(),
+        })
+      : null;
+  const baseSpawnEnv = managedCliEnvResult ? managedCliEnvResult.env : augmentedEnv;
+  const spawnPathKey = getPathEnvKey(baseSpawnEnv);
+
   const spawnEnv: Record<string, string | undefined> = {
-    ...augmentedEnv,
+    ...baseSpawnEnv,
     ...(plainShellLaunch?.envShell ? { SHELL: plainShellLaunch.envShell } : {}),
     ...adapterEnv,
     ...(actorToken ? { [FRIDAY_ACTOR_TOKEN_ENV]: actorToken } : {}),
-    [pathKey]: augmentedEnv[pathKey],
+    [spawnPathKey]: baseSpawnEnv[spawnPathKey],
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
     FORCE_COLOR: '3',
@@ -1959,6 +2621,13 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     ptyKey,
     pty: shellProcess,
     ws,
+    clients: new Set(ws ? [ws] : []),
+    sharedClients: new Set(),
+    clientMeta: new Map(),
+    viewportOwnerWs: ws,
+    viewportOwnerClientId: null,
+    viewportCols: termCols,
+    viewportRows: termRows,
     buffer: [],
     bufferBytes: 0,
     projectPath: displayProjectPath,
@@ -1980,6 +2649,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     },
     set lastDispatchedAt(value: number | null) {
       lastDispatchedAtValue = value;
+      sessionEntry.lastIdleFingerprint = null;
+      sessionEntry.idleConfirmCount = 0;
       if (
         provider === 'codex'
         && (value === null || (!sessionEntry.pendingInjection && sessionEntry.busyStartedAt === null))
@@ -2018,6 +2689,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     bypassPermissions: readBoolean(message.bypassPermissions),
     termCols,
     termRows,
+    lastIdleFingerprint: null,
+    idleConfirmCount: 0,
     syncCoalescer: createDec2026SyncCoalescer({
       stripSyncMarkers: true,
       onModeQuery: (reply) => {
@@ -2173,6 +2846,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     }
 
     session.lastOutputAt = Date.now();
+    session.lastIdleFingerprint = null;
+    session.idleConfirmCount = 0;
 
     session.buffer.push(chunk);
     session.bufferBytes += chunk.length;
@@ -2271,11 +2946,13 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       if (AGY_EXTERNAL_LOCK_REGEX.test(recentPlain)) {
         session.externalLockDetected = true;
         session.cancelPendingInjection?.();
-        if (session.ws && session.ws.readyState === WebSocket.OPEN && !session.externalLockNotified) {
+        if (hasOpenSessionClient(session) && !session.externalLockNotified) {
           session.externalLockNotified = true;
           const lockId = session.providerSessionId ?? session.sessionId ?? '';
           const summary = lockId ? readAgySummary(lockId) : null;
-          sendExternalLockFrame(session.ws, 'agy', lockId, summary);
+          for (const client of getOpenSessionSockets(session)) {
+            sendExternalLockFrame(client, 'agy', lockId, summary);
+          }
         }
       }
     }
@@ -2288,7 +2965,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       ? chunk.replace(/OPEN_URL:\s*(https?:\/\/[^\s\x1b\x07]+)/g, '[INFO] Opening in browser: $1')
       : chunk;
 
-    if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+    if (hasOpenSessionClient(session)) {
       onSocketAuthOutput?.(session, chunk);
     }
     enqueueShellOutput(session, outputData);
@@ -2307,9 +2984,10 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       return;
     }
 
-    if (session && session.ws && session.ws.readyState === WebSocket.OPEN) {
+    if (session && hasOpenSessionClient(session)) {
       flushPendingOutput(session);
-      session.ws.send(
+      broadcastSessionFrame(
+        session,
         JSON.stringify({
           type: 'output',
           data: `\r\n\x1b[33mProcess exited with code ${exitCode.exitCode}${
@@ -2361,8 +3039,47 @@ function isUnboundHeadlessSession(session: PtySessionEntry): boolean {
     !session.providerSessionId
     && !session.sessionId
     && !session.pendingClaudeSessionId
-    && session.ws === null
+    && !hasOpenSessionClient(session)
   );
+}
+
+/**
+ * Returns whether a managed PTY has a committed, cold-resumable provider session ID.
+ * Plain shells and unbound CLI sessions without a committed `sessionId` cannot be
+ * losslessly resumed if killed, so automatic idle hibernation skips them by default.
+ */
+export function hasRecoverableSessionId(session: Pick<PtySessionEntry, 'provider' | 'providerSessionId' | 'sessionId'>): boolean {
+  if (session.provider === 'plain-shell') {
+    return false;
+  }
+  const committedId = (session.providerSessionId ?? session.sessionId)?.trim() ?? '';
+  return committedId.length > 0;
+}
+
+/**
+ * Computes a deterministic idle activity fingerprint across output, input, dispatch,
+ * and busy-state markers so idle hibernation requires two consecutive matching sweeps.
+ */
+export function computeIdlePtyFingerprint(session: PtySessionEntry): string {
+  return [
+    session.lastOutputAt ?? 0,
+    session.bufferBytes,
+    session.buffer.length,
+    session.lastUserInputAt ?? 0,
+    session.hasUnsubmittedUserInput ? 1 : 0,
+    session.lastDispatchedAt ?? 0,
+    session.lastInjectionCompletedAt ?? 0,
+    session.lastClaudeStatusUpdatedAt ?? 0,
+    session.busyStartedAt ?? 0,
+    session.pendingInjection ? 1 : 0,
+    session.providerSessionId ?? '',
+    session.sessionId ?? '',
+  ].join('|');
+}
+
+export function resetIdleConfirmation(session: PtySessionEntry): void {
+  session.lastIdleFingerprint = null;
+  session.idleConfirmCount = 0;
 }
 
 export function findReusableUnboundDispatchPty(
@@ -2465,12 +3182,14 @@ function isHotPtyProtected(
     readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
     busyGraceMs?: number;
     isProtected?: HotPtyProtectionCheck;
+    allowUnrecoverableEviction?: boolean;
   },
 ): boolean {
   if (session.hibernating) return true;
   if (options.excludedKeys.has(ptyKey)) return true;
   if (session.taskId === PINNED_COORDINATOR_TASK_ID) return true;
-  if (session.ws !== null && session.ws.readyState === WebSocket.OPEN) return true;
+  if (hasOpenSessionClient(session)) return true;
+  if (!options.allowUnrecoverableEviction && !hasRecoverableSessionId(session)) return true;
   if (session.pendingInjection) return true;
   if (isUserTypingActive(session, options.now)) return true;
   if (
@@ -2558,9 +3277,18 @@ export function evictHotPtys(options?: EvictHotPtysOptions): EvictHotPtysResult 
     typeof options?.idleTtlMs === 'number' && Number.isFinite(options.idleTtlMs)
       ? Math.max(1_000, Math.floor(options.idleTtlMs))
       : resolveIdlePtyTtlMs();
+  const minIdleConfirmTicks =
+    typeof options?.minIdleConfirmTicks === 'number' && Number.isFinite(options.minIdleConfirmTicks)
+      ? Math.max(1, Math.floor(options.minIdleConfirmTicks))
+      : DEFAULT_IDLE_CONFIRM_TICKS;
   const excludedKeys = new Set(options?.excludePtyKeys ?? []);
 
-  const candidates: Array<{ ptyKey: string; session: PtySessionEntry; lastActivityAt: number }> = [];
+  const unprotected: Array<{
+    ptyKey: string;
+    session: PtySessionEntry;
+    lastActivityAt: number;
+    confirmed: boolean;
+  }> = [];
   for (const [ptyKey, session] of [...ptySessionsMap.entries()]) {
     if (
       isHotPtyProtected(ptyKey, session, {
@@ -2570,22 +3298,34 @@ export function evictHotPtys(options?: EvictHotPtysOptions): EvictHotPtysResult 
         readClaudeSessionBusy: options?.readClaudeSessionBusy,
         busyGraceMs: options?.busyGraceMs,
         isProtected: options?.isProtected,
+        allowUnrecoverableEviction: options?.allowUnrecoverableEviction,
       })
     ) {
+      resetIdleConfirmation(session);
       continue;
     }
-    candidates.push({
+
+    const fingerprint = computeIdlePtyFingerprint(session);
+    if (session.lastIdleFingerprint === fingerprint) {
+      session.idleConfirmCount = (session.idleConfirmCount ?? 1) + 1;
+    } else {
+      session.lastIdleFingerprint = fingerprint;
+      session.idleConfirmCount = 1;
+    }
+
+    unprotected.push({
       ptyKey,
       session,
       lastActivityAt: getHotPtyLastActivityAt(session),
+      confirmed: (session.idleConfirmCount ?? 0) >= minIdleConfirmTicks,
     });
   }
 
   const evicted: HotPtyEvictionRecord[] = [];
-  const stillHot: typeof candidates = [];
+  const stillHot: typeof unprotected = [];
 
-  for (const candidate of candidates) {
-    if (now - candidate.lastActivityAt >= idleTtlMs) {
+  for (const candidate of unprotected) {
+    if (candidate.confirmed && now - candidate.lastActivityAt >= idleTtlMs) {
       evicted.push(
         hibernateHotPtyEntry(candidate.ptyKey, candidate.session, 'idle_ttl', candidate.lastActivityAt),
       );
@@ -2594,18 +3334,23 @@ export function evictHotPtys(options?: EvictHotPtysOptions): EvictHotPtysResult 
     }
   }
 
+  let lruEvictedCount = 0;
   if (stillHot.length > maxHotPtys) {
-    stillHot.sort((a, b) => {
-      if (a.lastActivityAt !== b.lastActivityAt) return a.lastActivityAt - b.lastActivityAt;
-      if (a.session.createdAt !== b.session.createdAt) return a.session.createdAt - b.session.createdAt;
-      return a.ptyKey.localeCompare(b.ptyKey);
-    });
     const excessCount = stillHot.length - maxHotPtys;
-    for (let i = 0; i < excessCount; i += 1) {
-      const victim = stillHot[i];
+    const confirmedVictims = stillHot
+      .filter((candidate) => candidate.confirmed)
+      .sort((a, b) => {
+        if (a.lastActivityAt !== b.lastActivityAt) return a.lastActivityAt - b.lastActivityAt;
+        if (a.session.createdAt !== b.session.createdAt) return a.session.createdAt - b.session.createdAt;
+        return a.ptyKey.localeCompare(b.ptyKey);
+      });
+    const toEvict = Math.min(excessCount, confirmedVictims.length);
+    for (let i = 0; i < toEvict; i += 1) {
+      const victim = confirmedVictims[i];
       evicted.push(
         hibernateHotPtyEntry(victim.ptyKey, victim.session, 'lru_cap', victim.lastActivityAt),
       );
+      lruEvictedCount += 1;
     }
   }
 
@@ -2615,7 +3360,7 @@ export function evictHotPtys(options?: EvictHotPtysOptions): EvictHotPtysResult 
 
   return {
     evicted,
-    remainingEvictableCount: Math.max(0, stillHot.length - Math.max(0, stillHot.length - maxHotPtys)),
+    remainingEvictableCount: Math.max(0, stillHot.length - lruEvictedCount),
     totalLiveCount: ptySessionsMap.size,
   };
 }
@@ -2690,9 +3435,14 @@ export function stopManagedPtysForAgent(options: {
     session.busyStartedAt = null;
     cleanupSessionResources(session);
     ptySessionsMap.delete(key);
-    const attachedWs = session.ws;
+    const attachedSockets = getOpenSessionSockets(session);
     session.ws = null;
-    if (attachedWs && attachedWs.readyState === WebSocket.OPEN) {
+    session.viewportOwnerWs = null;
+    session.viewportOwnerClientId = null;
+    session.clients?.clear();
+    session.sharedClients?.clear();
+    session.clientMeta?.clear();
+    for (const attachedWs of attachedSockets) {
       try {
         attachedWs.close(1000, closeReason);
       } catch {
@@ -2711,12 +3461,50 @@ export function stopManagedPtysForAgent(options: {
     stopHotPtyPoolSweeper();
   }
 
+  const cancelledPendingKeys = cancelPendingHeadlessDispatches({
+    agentId: targetAgentId,
+    sessionId: options.sessionId,
+    provider: targetProvider,
+  });
+  for (const key of cancelledPendingKeys) {
+    if (!stoppedKeys.includes(key)) {
+      stoppedKeys.push(key);
+    }
+  }
+
+  const bridge = getHeadlessRuntimeBridge();
+  if (bridge) {
+    const activeHeadless = bridge.findStatus({
+      agentId: targetAgentId,
+      sessionId: options.sessionId,
+      provider: targetProvider ?? undefined,
+    });
+    if (activeHeadless?.alive) {
+      if (!stoppedKeys.includes(activeHeadless.runnerKey)) {
+        stoppedKeys.push(activeHeadless.runnerKey);
+      }
+      void bridge
+        .releaseForPtyTakeover({
+          agentId: targetAgentId,
+          sessionId: options.sessionId,
+          provider: targetProvider ?? undefined,
+          forceInterrupt: true,
+        })
+        .catch((error) => {
+          console.warn(
+            '[WARN] Failed to stop headless runner for agent:',
+            redactMcpActorTokens(error instanceof Error ? error.message : String(error)),
+          );
+        });
+    }
+  }
+
   return { stoppedCount: stoppedKeys.length, ptyKeys: stoppedKeys };
 }
 
 /**
- * Gracefully terminates all active managed PTY sessions and stops the hot-PTY pool sweeper
- * during server shutdown so child CLI processes are not orphaned.
+ * Gracefully terminates all active managed PTY sessions, stops the hot-PTY pool sweeper,
+ * and shuts down all headless runners during server shutdown so child CLI processes are not orphaned.
  */
 export function shutdownManagedPtys(): number {
   stopHotPtyPoolSweeper();
@@ -2724,9 +3512,14 @@ export function shutdownManagedPtys(): number {
   for (const [key, session] of [...ptySessionsMap.entries()]) {
     cleanupSessionResources(session);
     ptySessionsMap.delete(key);
-    const attachedWs = session.ws;
+    const attachedSockets = getOpenSessionSockets(session);
     session.ws = null;
-    if (attachedWs && attachedWs.readyState === WebSocket.OPEN) {
+    session.viewportOwnerWs = null;
+    session.viewportOwnerClientId = null;
+    session.clients?.clear();
+    session.sharedClients?.clear();
+    session.clientMeta?.clear();
+    for (const attachedWs of attachedSockets) {
       try {
         attachedWs.close(1001, 'Server shutting down');
       } catch {
@@ -2739,6 +3532,20 @@ export function shutdownManagedPtys(): number {
       // Best-effort process tree cleanup during shutdown.
     }
     closedCount += 1;
+  }
+  const cancelledPending = clearAllPendingHeadlessDispatches();
+  const bridge = getHeadlessRuntimeBridge();
+  if (bridge) {
+    const activeHeadlessCount = bridge.listInventory().filter((item) => item.state !== 'exited').length;
+    closedCount += Math.max(activeHeadlessCount, cancelledPending);
+    void bridge.shutdownAll().catch((error) => {
+      console.warn(
+        '[WARN] Failed to shut down headless runners cleanly:',
+        redactMcpActorTokens(error instanceof Error ? error.message : String(error)),
+      );
+    });
+  } else {
+    closedCount += cancelledPending;
   }
   return closedCount;
 }
@@ -2795,6 +3602,30 @@ export function getManagedPtySnapshot(options: {
   const agySummary = provider === 'agy' && sessionId ? readAgySummary(sessionId) : null;
 
   if (!matchedSession) {
+    const activeHeadless = listActiveHeadlessInventory();
+    const targetSessionLower = normalizeSessionLookupId(options.sessionId);
+    const targetProviderLower = normalizeComparableProvider(options.provider);
+    const resolvedTargetPtyKey = options.ptyKey ? resolveHeadlessRunnerKeyAlias(options.ptyKey) : null;
+    const matchedHeadless = activeHeadless.find((item) => {
+      if (
+        options.ptyKey
+        && (item.runnerKey === options.ptyKey || item.runnerKey === resolvedTargetPtyKey)
+      ) {
+        return true;
+      }
+      if (
+        targetSessionLower
+        && item.sessionId?.trim().toLowerCase() === targetSessionLower
+        && (!targetProviderLower || item.provider === targetProviderLower)
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (matchedHeadless) {
+      return buildHeadlessSnapshot(matchedHeadless, options.taskId);
+    }
+
     const externalRunning = agySummary?.status === 'running';
     const turnCompleted = agySummary
       ? agySummary.status === 'idle'
@@ -2860,7 +3691,7 @@ export function getManagedPtySnapshot(options: {
     ptyKey: matchedKey,
     cwd: matchedSession.projectPath,
     alive: true,
-    attachedClients: matchedSession.ws && matchedSession.ws.readyState === WebSocket.OPEN ? 1 : 0,
+    attachedClients: countOpenSessionClients(matchedSession),
     busy,
     activeChannelId: busy ? (matchedSession.activeChannelId ?? null) : null,
     state,
@@ -2922,28 +3753,475 @@ export function listManagedPtySnapshotsForTask(
     );
   }
 
+  for (const item of listActiveHeadlessInventory()) {
+    if (item.taskId !== taskId) continue;
+    const dedupeKey = item.runnerKey;
+    const sessionKey = item.sessionId ? `${item.provider}:${item.sessionId}` : null;
+    if (seenKeys.has(dedupeKey) || (sessionKey && seenKeys.has(sessionKey))) continue;
+    seenKeys.add(dedupeKey);
+    if (sessionKey) seenKeys.add(sessionKey);
+    snapshots.push(buildHeadlessSnapshot(item, taskId));
+  }
+
   return snapshots;
 }
 
-/** Lists status snapshots for every live managed PTY currently tracked in `ptySessionsMap`. */
+/** Lists status snapshots for every live managed PTY & headless runner currently tracked. */
 export function listAllManagedPtySnapshots(options?: {
   readAgySummary?: (conversationId: string) => AgyConversationStatusSummary | null;
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
 }): ManagedPtyStatusSnapshot[] {
   const snapshots: ManagedPtyStatusSnapshot[] = [];
+  const seenKeys = new Set<string>();
+  const seenSessionKeys = new Set<string>();
   for (const [ptyKey, session] of ptySessionsMap.entries()) {
-    snapshots.push(
-      getManagedPtySnapshot({
-        taskId: session.taskId,
-        provider: session.provider,
-        sessionId: session.providerSessionId ?? session.sessionId ?? session.pendingClaudeSessionId,
-        ptyKey,
-        readAgySummary: options?.readAgySummary,
-        readClaudeSessionBusy: options?.readClaudeSessionBusy,
-      }),
-    );
+    const snap = getManagedPtySnapshot({
+      taskId: session.taskId,
+      provider: session.provider,
+      sessionId: session.providerSessionId ?? session.sessionId ?? session.pendingClaudeSessionId,
+      ptyKey,
+      readAgySummary: options?.readAgySummary,
+      readClaudeSessionBusy: options?.readClaudeSessionBusy,
+    });
+    seenKeys.add(ptyKey);
+    if (snap.sessionId) {
+      seenSessionKeys.add(`${snap.provider}:${snap.sessionId.toLowerCase()}`);
+    }
+    snapshots.push(snap);
+  }
+  for (const item of listActiveHeadlessInventory()) {
+    if (seenKeys.has(item.runnerKey)) continue;
+    if (item.sessionId && seenSessionKeys.has(`${item.provider}:${item.sessionId.toLowerCase()}`)) continue;
+    seenKeys.add(item.runnerKey);
+    snapshots.push(buildHeadlessSnapshot(item));
   }
   return snapshots;
+}
+
+export type RuntimeHealthPtyInventoryOptions = {
+  now?: number;
+  claimedGraceMs?: number;
+  busyGraceMs?: number;
+  readAgySummary?: (conversationId: string) => AgyConversationStatusSummary | null;
+  readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+  isProtected?: HotPtyProtectionCheck;
+};
+
+export type RuntimeHealthPtyInventoryRecord = {
+  ptyKey: string;
+  pid: number | null;
+  provider: string | null;
+  agentId: string | null;
+  taskId: string | null;
+  sessionId: string | null;
+  cwd: string | null;
+  hasActiveWs: boolean;
+  wsCount: number;
+  busy: boolean;
+  hasDraft: boolean;
+  isOrphan: boolean;
+  idleMs: number;
+  protected: boolean;
+  protectedReason: string | null;
+  runtimeMode?: 'pty' | 'headless';
+};
+
+export type CleanupRuntimeHealthPtysOptions = RuntimeHealthPtyInventoryOptions & {
+  mode: RuntimeHealthCleanupMode;
+  ptyKeys?: readonly string[];
+};
+
+export type CleanupRuntimeHealthPtysResult = {
+  terminated: string[];
+  skipped: RuntimeHealthCleanupSkippedItem[];
+};
+
+function resolvePtyPid(session: PtySessionEntry): number | null {
+  const raw = session.pty?.pid;
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : null;
+}
+
+function inspectPtyRuntimeSafety(
+  ptyKey: string,
+  session: PtySessionEntry,
+  options: {
+    now: number;
+    claimedGraceMs: number;
+    busyGraceMs?: number;
+    readAgySummary?: (conversationId: string) => AgyConversationStatusSummary | null;
+    readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+    isProtected?: HotPtyProtectionCheck;
+  },
+): {
+  wsCount: number;
+  hasActiveWs: boolean;
+  busy: boolean;
+  hasDraft: boolean;
+  claimed: boolean;
+  idleMs: number;
+  protected: boolean;
+  protectedReason: string | null;
+  skipReason: RuntimeHealthCleanupSkipReason | null;
+} {
+  const wsCount = countOpenSessionClients(session);
+  const hasActiveWs = wsCount > 0;
+  const busy = isManagedPtyBusy(session, {
+    readAgySummary: options.readAgySummary,
+    readClaudeSessionBusy: options.readClaudeSessionBusy,
+    busyGraceMs: options.busyGraceMs,
+    now: options.now,
+  });
+  const hasDraft = Boolean(session.hasUnsubmittedUserInput || isUserTypingActive(session, options.now));
+  const claimed = Boolean(
+    session.pendingInjection
+    || (
+      session.lastDispatchedAt !== null
+      && options.now - session.lastDispatchedAt < options.claimedGraceMs
+      && session.busyStartedAt === null
+    )
+    || (!session.tuiStarted && options.now - session.createdAt < options.claimedGraceMs),
+  );
+  const unrecoverable = !hasRecoverableSessionId(session);
+  const lastActivityAt = getHotPtyLastActivityAt(session);
+  const idleMs = Math.max(0, options.now - lastActivityAt);
+
+  const sessionId = session.providerSessionId ?? session.sessionId ?? session.pendingClaudeSessionId ?? null;
+  const descriptor = {
+    ptyKey,
+    taskId: session.taskId,
+    provider: session.provider,
+    sessionId,
+  };
+
+  let externallyProtected = false;
+  if (options.isProtected) {
+    try {
+      externallyProtected = Boolean(options.isProtected(descriptor));
+    } catch {
+      externallyProtected = false;
+    }
+  }
+  if (!externallyProtected) {
+    for (const predicate of hotPtyProtectionChecks) {
+      try {
+        if (predicate(descriptor)) {
+          externallyProtected = true;
+          break;
+        }
+      } catch {
+        // Ignore misbehaving protection predicates rather than breaking inspection.
+      }
+    }
+  }
+
+  let isProtected = false;
+  let protectedReason: string | null = null;
+  let skipReason: RuntimeHealthCleanupSkipReason | null = null;
+
+  if (
+    session.taskId === PINNED_COORDINATOR_TASK_ID
+    || session.agentId === PINNED_COORDINATOR_TASK_ID
+  ) {
+    isProtected = true;
+    protectedReason = 'coordinator';
+    skipReason = 'protected';
+  } else if (hasActiveWs) {
+    isProtected = true;
+    protectedReason = 'attached';
+    skipReason = 'attached';
+  } else if (claimed) {
+    isProtected = true;
+    protectedReason = 'claimed';
+    skipReason = 'claimed';
+  } else if (busy) {
+    isProtected = true;
+    protectedReason = 'busy';
+    skipReason = 'busy';
+  } else if (hasDraft) {
+    isProtected = true;
+    protectedReason = 'has_draft';
+    skipReason = 'has_draft';
+  } else if (unrecoverable) {
+    isProtected = true;
+    protectedReason = 'unrecoverable';
+    skipReason = 'protected';
+  } else if (externallyProtected) {
+    isProtected = true;
+    protectedReason = 'protected';
+    skipReason = 'protected';
+  }
+
+  return {
+    wsCount,
+    hasActiveWs,
+    busy,
+    hasDraft,
+    claimed,
+    idleMs,
+    protected: isProtected,
+    protectedReason,
+    skipReason,
+  };
+}
+
+/**
+ * Returns a read-only runtime health inventory of every live PTY currently tracked
+ * in `ptySessionsMap` (excluding already exited/hibernating entries).
+ */
+export function listRuntimeHealthPtys(
+  options?: RuntimeHealthPtyInventoryOptions,
+): RuntimeHealthPtyInventoryRecord[] {
+  const now = options?.now ?? Date.now();
+  const claimedGraceMs =
+    typeof options?.claimedGraceMs === 'number' && Number.isFinite(options.claimedGraceMs)
+      ? Math.max(0, Math.floor(options.claimedGraceMs))
+      : DEFAULT_PTY_CLAIM_GRACE_MS;
+
+  const records: RuntimeHealthPtyInventoryRecord[] = [];
+  for (const [ptyKey, session] of ptySessionsMap.entries()) {
+    if (session.exited || session.hibernating) continue;
+    const safety = inspectPtyRuntimeSafety(ptyKey, session, {
+      now,
+      claimedGraceMs,
+      busyGraceMs: options?.busyGraceMs,
+      readAgySummary: options?.readAgySummary,
+      readClaudeSessionBusy: options?.readClaudeSessionBusy,
+      isProtected: options?.isProtected,
+    });
+    const sessionId =
+      session.providerSessionId
+      ?? session.sessionId
+      ?? session.pendingClaudeSessionId
+      ?? null;
+    records.push({
+      ptyKey,
+      pid: resolvePtyPid(session),
+      provider: session.provider?.trim() || null,
+      agentId: session.agentId ?? null,
+      taskId: session.taskId ?? null,
+      sessionId,
+      cwd: session.projectPath || null,
+      hasActiveWs: safety.hasActiveWs,
+      wsCount: safety.wsCount,
+      busy: safety.busy,
+      hasDraft: safety.hasDraft,
+      isOrphan: !safety.hasActiveWs && !safety.protected,
+      idleMs: safety.idleMs,
+      protected: safety.protected,
+      protectedReason: safety.protectedReason,
+      runtimeMode: 'pty',
+    });
+  }
+
+  for (const item of listActiveHeadlessInventory()) {
+    const busy = item.busy || item.state === 'busy' || item.state === 'starting';
+    const isCoordinator =
+      item.taskId === PINNED_COORDINATOR_TASK_ID || item.agentId === PINNED_COORDINATOR_TASK_ID;
+    const descriptor = {
+      ptyKey: item.runnerKey,
+      taskId: item.taskId,
+      provider: item.provider,
+      sessionId: item.sessionId,
+    };
+    let externallyProtected = false;
+    if (options?.isProtected) {
+      try {
+        externallyProtected = Boolean(options.isProtected(descriptor));
+      } catch {
+        externallyProtected = false;
+      }
+    }
+    if (!externallyProtected) {
+      for (const predicate of hotPtyProtectionChecks) {
+        try {
+          if (predicate(descriptor)) {
+            externallyProtected = true;
+            break;
+          }
+        } catch {
+          // Ignore misbehaving protection predicates.
+        }
+      }
+    }
+    const isProtected = isCoordinator || busy || externallyProtected;
+    const protectedReason = isCoordinator
+      ? 'coordinator'
+      : busy
+        ? 'busy'
+        : externallyProtected
+          ? 'protected'
+          : null;
+    records.push({
+      ptyKey: item.runnerKey,
+      pid: item.pid,
+      provider: item.provider,
+      agentId: item.agentId,
+      taskId: item.taskId,
+      sessionId: item.sessionId,
+      cwd: item.cwd || null,
+      hasActiveWs: false,
+      wsCount: 0,
+      busy,
+      hasDraft: false,
+      isOrphan: false,
+      idleMs: Math.max(0, item.idleMs),
+      protected: isProtected,
+      protectedReason,
+      runtimeMode: 'headless',
+    });
+  }
+
+  records.sort((a, b) => {
+    if (a.isOrphan !== b.isOrphan) return a.isOrphan ? -1 : 1;
+    if (a.idleMs !== b.idleMs) return b.idleMs - a.idleMs;
+    return a.ptyKey.localeCompare(b.ptyKey);
+  });
+  return records;
+}
+
+/**
+ * Safely terminates orphan or selected PTYs with synchronous per-entry live safety re-checks
+ * immediately before killing each process tree. Refuses to kill `_friday`, attached WS,
+ * busy, draft-holding, freshly claimed/dispatched, or protected PTYs and records exact skip reasons.
+ */
+export function cleanupRuntimeHealthPtys(
+  options: CleanupRuntimeHealthPtysOptions,
+): CleanupRuntimeHealthPtysResult {
+  const now = options.now ?? Date.now();
+  const claimedGraceMs =
+    typeof options.claimedGraceMs === 'number' && Number.isFinite(options.claimedGraceMs)
+      ? Math.max(0, Math.floor(options.claimedGraceMs))
+      : DEFAULT_PTY_CLAIM_GRACE_MS;
+
+  const terminated: string[] = [];
+  const skipped: RuntimeHealthCleanupSkippedItem[] = [];
+
+  const candidateKeys: string[] = [];
+  const seen = new Set<string>();
+  if (options.mode === 'selected') {
+    for (const rawKey of options.ptyKeys ?? []) {
+      const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      candidateKeys.push(key);
+    }
+  } else if (Array.isArray(options.ptyKeys) && options.ptyKeys.length > 0) {
+    for (const rawKey of options.ptyKeys) {
+      const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      candidateKeys.push(key);
+    }
+  } else {
+    for (const [key, session] of ptySessionsMap.entries()) {
+      if (session.exited || session.hibernating) continue;
+      seen.add(key);
+      candidateKeys.push(key);
+    }
+  }
+
+  const bridge = getHeadlessRuntimeBridge();
+  const activeHeadlessByKey = new Map<string, HeadlessInventoryItem>();
+  for (const item of listActiveHeadlessInventory()) {
+    activeHeadlessByKey.set(item.runnerKey, item);
+  }
+
+  for (const ptyKey of candidateKeys) {
+    const liveSession = ptySessionsMap.get(ptyKey);
+    if (!liveSession || liveSession.exited || liveSession.hibernating) {
+      const headlessItem = activeHeadlessByKey.get(ptyKey);
+      if (headlessItem && bridge) {
+        const busy = headlessItem.busy || headlessItem.state === 'busy' || headlessItem.state === 'starting';
+        const isCoordinator =
+          headlessItem.taskId === PINNED_COORDINATOR_TASK_ID
+          || headlessItem.agentId === PINNED_COORDINATOR_TASK_ID;
+        if (isCoordinator) {
+          skipped.push({ ptyKey, reason: 'protected' });
+          continue;
+        }
+        if (busy) {
+          skipped.push({ ptyKey, reason: 'busy' });
+          continue;
+        }
+        if (options.mode === 'orphans') {
+          skipped.push({ ptyKey, reason: 'protected' });
+          continue;
+        }
+        const descriptor = {
+          ptyKey: headlessItem.runnerKey,
+          taskId: headlessItem.taskId,
+          provider: headlessItem.provider,
+          sessionId: headlessItem.sessionId,
+        };
+        let externallyProtected = false;
+        if (options.isProtected) {
+          try {
+            externallyProtected = Boolean(options.isProtected(descriptor));
+          } catch {
+            externallyProtected = false;
+          }
+        }
+        if (!externallyProtected) {
+          for (const predicate of hotPtyProtectionChecks) {
+            try {
+              if (predicate(descriptor)) {
+                externallyProtected = true;
+                break;
+              }
+            } catch {
+              // Ignore misbehaving protection predicates.
+            }
+          }
+        }
+        if (externallyProtected) {
+          skipped.push({ ptyKey, reason: 'protected' });
+          continue;
+        }
+        void bridge
+          .releaseForPtyTakeover({
+            provider: headlessItem.provider,
+            sessionId: headlessItem.sessionId,
+            agentId: headlessItem.agentId,
+            forceInterrupt: false,
+          })
+          .catch(() => undefined);
+        terminated.push(ptyKey);
+        continue;
+      }
+      skipped.push({ ptyKey, reason: 'not_found' });
+      continue;
+    }
+
+    // Synchronous real-time safety re-check right before termination (anti-miskill invariant).
+    const safety = inspectPtyRuntimeSafety(ptyKey, liveSession, {
+      now,
+      claimedGraceMs,
+      busyGraceMs: options.busyGraceMs,
+      readAgySummary: options.readAgySummary,
+      readClaudeSessionBusy: options.readClaudeSessionBusy,
+      isProtected: options.isProtected,
+    });
+    if (safety.skipReason !== null) {
+      skipped.push({ ptyKey, reason: safety.skipReason });
+      continue;
+    }
+
+    liveSession.busyStartedAt = null;
+    liveSession.ws = null;
+    liveSession.viewportOwnerWs = null;
+    liveSession.viewportOwnerClientId = null;
+    liveSession.clients?.clear();
+    liveSession.sharedClients?.clear();
+    liveSession.clientMeta?.clear();
+    hibernateHotPtyEntry(ptyKey, liveSession, 'idle_ttl', getHotPtyLastActivityAt(liveSession));
+    terminated.push(ptyKey);
+  }
+
+  if (ptySessionsMap.size === 0) {
+    stopHotPtyPoolSweeper();
+  }
+
+  return { terminated, skipped };
 }
 
 registerShellBusySessionReaders({

@@ -1664,8 +1664,13 @@ export function createAgentsService(options: AgentsServiceOptions) {
       const stat = await fs.lstat(agentsMdPath);
       if (!stat.isFile() || stat.nlink > 1) return false;
       const current = await fs.readFile(agentsMdPath, 'utf8');
-      const migrated = profile ? migrateGeneratedProfile(current, profile.id, profile.isCoordinator) : current;
-      const next = upsertPokemonPersonaInAgentsMd(migrated, avatarPokemonId, syncOptions);
+      const profileMigrated = profile ? migrateGeneratedProfile(current, profile.id, profile.isCoordinator) : current;
+      const templateMigrated = profile
+        ? (agentsRepository.migrateLegacyGlobalTemplateContent ?? workbenchAgentsDb.migrateLegacyGlobalTemplateContent)(
+            profileMigrated,
+          )
+        : profileMigrated;
+      const next = upsertPokemonPersonaInAgentsMd(templateMigrated, avatarPokemonId, syncOptions);
       if (next !== current) {
         await fs.writeFile(agentsMdPath, next, 'utf8');
         await refreshManagedRulesMirrors(workspaceDir).catch(() => undefined);
@@ -1678,9 +1683,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
-   * Idempotently backfills or refreshes the marker-delimited Pokémon persona section in `AGENTS.md`
-   * and cleans generated profile metadata for local employees, strictly preserving
-   * every hand-written section and never touching `memory.md`.
+   * Idempotently backfills or refreshes the marker-delimited Pokémon persona section in `AGENTS.md`,
+   * cleans generated profile metadata, and migrates shipped legacy FRIDAY MCP sections to `friday` CLI
+   * for local employees, strictly preserving every hand-written section and never touching `memory.md`.
    */
   const syncExistingAgentsPokemonPersonas = async (): Promise<{ syncedAgentIds: string[] }> => {
     const localAgents = agentsRepository.listAgents({ nodeId, includeArchived: true });

@@ -523,9 +523,10 @@ test('ensureFridayBootstrap never overwrites existing AGENTS.md or memory.md and
       platform: 'darwin',
     });
     assert.ok(darwinAgents.includes('/Users/alice/workbench/tasks/_friday'));
-    assert.ok(darwinAgents.includes('http://127.0.0.1:4123/mcp/group'));
-    assert.ok(darwinAgents.includes('http://127.0.0.1:4123/mcp/tasks'));
-    assert.ok(darwinAgents.includes('friday-tasks'));
+    assert.ok(darwinAgents.includes('FRIDAY_SERVER_URL=http://127.0.0.1:4123'));
+    assert.ok(darwinAgents.includes('friday task'));
+    assert.ok(darwinAgents.includes('friday chat send'));
+    assert.ok(darwinAgents.includes('friday-cli'));
     assert.ok(darwinAgents.includes('in_review'));
     assert.ok(darwinAgents.includes('SUMMARY.md'));
     assert.equal(darwinAgents.includes('/api/tasks/<taskId>/dispatch'), false);
@@ -539,8 +540,8 @@ test('ensureFridayBootstrap never overwrites existing AGENTS.md or memory.md and
       platform: 'win32',
     });
     assert.ok(taskAgents.includes('E:\\my-workbench\\tasks\\demo-task'));
-    assert.ok(taskAgents.includes('friday-group'));
-    assert.ok(taskAgents.includes('friday-tasks'));
+    assert.ok(taskAgents.includes('friday chat send'));
+    assert.ok(taskAgents.includes('friday task'));
     assert.ok(taskAgents.includes('in_review'));
     assert.ok(taskAgents.includes('SUMMARY.md'));
     assert.ok(taskAgents.includes('不刷屏建碎片卡片'));

@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 
 import {
   deriveNodeDisplayName,
@@ -44,6 +46,7 @@ import {
   type QuotaCaptureAccountRequest,
   type QuotaCreateApiAccountRequest,
   type QuotaDeleteAccountResponse,
+  type QuotaIsolationMode,
   type QuotaOfficialLoginCancelResponse,
   type QuotaOfficialLoginFlowSnapshot,
   type QuotaOfficialLoginPasteRequest,
@@ -57,6 +60,8 @@ import {
   type QuotaResponse,
   type QuotaScope,
   type QuotaSessionReopenResponse,
+  type QuotaSettingsUpdateRequest,
+  type QuotaSettingsUpdateResponse,
   type QuotaUpdateAccountRequest,
 } from '@/modules/quota/quota.types.js';
 import {
@@ -84,6 +89,20 @@ const DEFAULT_OFFLINE_REMOTE_TIMEOUT_MS = 2_000;
 const DEFAULT_AUTO_REOPEN_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_AUTO_REOPEN_MAX_DURATION_MS = 30 * 60 * 1000;
 const DEFAULT_AUTO_REOPEN_IDLE_DEBOUNCE_TICKS = 2;
+const DEFAULT_AUTO_SWITCH_COOLDOWN_MS = 60 * 1000;
+const AGY_LOGIN_WATCH_DEBOUNCE_MS = 400;
+
+const AGY_WATCHED_FILENAMES = new Set([
+  'antigravity-unified-session',
+  'antigravity-oauth-token',
+  'antigravity-oauth-token-unified',
+  'antigravity-oauth-token-unified-session',
+  'config.json',
+]);
+
+function resolveIsolationModeForProvider(provider: QuotaPoolProviderId): QuotaIsolationMode {
+  return provider === 'agy' ? 'native_slot' : 'directory';
+}
 
 const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
   agy: 0,
@@ -133,6 +152,10 @@ export type QuotaServiceOptions = {
   autoReopenMaxDurationMs?: number;
   /** Consecutive idle+draft-free ticks required before background auto-reopen triggers (default 2). */
   autoReopenIdleDebounceTicks?: number;
+  /** Minimum cooldown in ms between automatic limit-triggered account switches per provider (default 60_000ms). */
+  autoSwitchCooldownMs?: number;
+  /** Enables lightweight filesystem watching for external AGY login changes (default true outside tests). */
+  enableAgyLoginWatcher?: boolean;
 };
 
 type CacheEntry = {
@@ -231,6 +254,7 @@ function makeFallbackErrorSnapshot(
     installed: true,
     enabled: true,
     supportsAccountPool: isQuotaPoolProvider(provider),
+    ...(isQuotaPoolProvider(provider) ? { isolationMode: resolveIsolationModeForProvider(provider) } : {}),
     status: 'error',
     source: `${provider}-collector`,
     groups: [],
@@ -288,6 +312,10 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     1,
     Math.floor(options.autoReopenIdleDebounceTicks ?? DEFAULT_AUTO_REOPEN_IDLE_DEBOUNCE_TICKS),
   );
+  const autoSwitchCooldownMs = Math.max(
+    0,
+    Math.floor(options.autoSwitchCooldownMs ?? DEFAULT_AUTO_SWITCH_COOLDOWN_MS),
+  );
   const resolveNow = options.now ?? (() => new Date());
   const resolveLocalNodeName = options.getLocalNodeName ?? (() => getLocalMachineName());
   const resolveLocalPlatform = options.getLocalPlatform ?? (() => process.platform);
@@ -296,6 +324,9 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   const cache = new Map<string, CacheEntry>();
   const inFlight = new Map<string, Promise<QuotaResponse>>();
   const lastKnownLocalItems = new Map<QuotaProviderId, ProviderQuotaSnapshot>();
+  const autoSwitchOverrideByProvider = new Map<QuotaPoolProviderId, boolean>();
+  const autoSwitchInProgress = new Set<QuotaPoolProviderId>();
+  const lastAutoSwitchAtByProvider = new Map<QuotaPoolProviderId, number>();
   const providerEpochs: Record<QuotaPoolProviderId, number> = {
     codex: 0,
     agy: 0,
@@ -447,6 +478,19 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     return getProviderAccountPoolCapabilities(provider, agyIsolated ? 'linux' : 'other', () => agyIsolated);
   }
 
+  function resolveAutoSwitchOnLimit(
+    provider: QuotaPoolProviderId,
+    poolSnapshot?: { autoSwitchOnLimit?: boolean } | null,
+  ): boolean {
+    if (autoSwitchOverrideByProvider.has(provider)) {
+      return autoSwitchOverrideByProvider.get(provider)!;
+    }
+    if (typeof poolSnapshot?.autoSwitchOnLimit === 'boolean') {
+      return poolSnapshot.autoSwitchOnLimit;
+    }
+    return false;
+  }
+
   function attachPoolAndSessions(
     rawSnap: ProviderQuotaSnapshot,
     provider: QuotaPoolProviderId,
@@ -471,9 +515,13 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     );
 
     const caps = getProviderCapabilities(provider);
+    const isolationMode = poolSnapshot?.isolationMode ?? resolveIsolationModeForProvider(provider);
+    const autoSwitchOnLimit = resolveAutoSwitchOnLimit(provider, poolSnapshot);
     const fullPool: QuotaAccountPoolState | null = poolSnapshot
       ? {
           ...poolSnapshot,
+          isolationMode,
+          autoSwitchOnLimit,
           isolatedOfficialLogin: caps.isolatedOfficialLogin,
           supportsStandbyOfficialRefresh: caps.supportsStandbyOfficialRefresh,
           sessions,
@@ -483,6 +531,8 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     return {
       ...rawSnap,
       supportsAccountPool: true,
+      isolationMode,
+      autoSwitchOnLimit,
       activeAccountId: poolSnapshot?.activeAccountId ?? rawSnap.activeAccountId ?? null,
       activeAccountLabel: activeAccount?.label ?? rawSnap.activeAccountLabel ?? null,
       activeAccountKind: poolSnapshot?.activeKind ?? rawSnap.activeAccountKind ?? null,
@@ -499,6 +549,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     provider: QuotaProviderId,
     vault: QuotaAccountVaultPort | null,
     baseCtx: QuotaCollectorContext,
+    collectOptions?: { skipAutoSwitch?: boolean },
   ): Promise<ProviderQuotaSnapshot> {
     const runners: Record<
       QuotaProviderId,
@@ -544,6 +595,8 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         provider, displayName: spec.displayName,
         nodeId: providerCtx.nodeId, nodeName: providerCtx.nodeName, platform: providerCtx.platform,
         installed: false, enabled: false, supportsAccountPool: true,
+        isolationMode: resolveIsolationModeForProvider(provider),
+        autoSwitchOnLimit: resolveAutoSwitchOnLimit(provider),
         status: 'unconfigured', source: provider + '-cli',
         fetchedAt: resolveNow().toISOString(), groups: [], balances: [], lowestRemainingPercent: null,
         errorMessage: `未安装 ${spec.displayName} CLI`,
@@ -633,7 +686,10 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
           return attachPoolAndSessions(discardedSnap, provider, completed.pool);
         }
 
-        return attachPoolAndSessions(rawSnap, provider, completed.pool);
+        const finalizedSnap = attachPoolAndSessions(rawSnap, provider, completed.pool);
+        return collectOptions?.skipAutoSwitch
+          ? finalizedSnap
+          : maybeAutoSwitchOnLimit(provider, finalizedSnap, vault);
       }
 
       // Fallback path for synthetic/mock vaults that do not implement merged collection hooks.
@@ -690,10 +746,129 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         }
       }
 
-      return attachPoolAndSessions(rawSnap, provider, finalPool);
+      const finalizedSnap = attachPoolAndSessions(rawSnap, provider, finalPool);
+      return collectOptions?.skipAutoSwitch
+        ? finalizedSnap
+        : maybeAutoSwitchOnLimit(provider, finalizedSnap, vault);
     }
 
     return makeFallbackErrorSnapshot(provider, spec.displayName, providerCtx);
+  }
+
+  function hasAllExhaustedWindowsReset(cached: QuotaCachedSnapshot, nowMs: number): boolean {
+    const exhaustedWindows = cached.groups
+      .flatMap((g) => g.windows)
+      .filter((w) => typeof w.remainingPercent === 'number' && w.remainingPercent <= 0);
+    if (exhaustedWindows.length === 0) return false;
+    return exhaustedWindows.every((w) => {
+      if (!w.resetAt) return false;
+      const resetMs = Date.parse(w.resetAt);
+      return Number.isFinite(resetMs) && resetMs <= nowMs;
+    });
+  }
+
+  /**
+   * Automatically switches a rate-limited / exhausted provider (`lowestRemainingPercent <= 0`)
+   * to the healthiest standby account when `autoSwitchOnLimit === true`, with loop/cooldown guards.
+   */
+  async function maybeAutoSwitchOnLimit(
+    provider: QuotaPoolProviderId,
+    exhaustedSnap: ProviderQuotaSnapshot,
+    vault: QuotaAccountVaultPort,
+  ): Promise<ProviderQuotaSnapshot> {
+    if (exhaustedSnap.status !== 'ok') return exhaustedSnap;
+    if (typeof exhaustedSnap.lowestRemainingPercent !== 'number' || exhaustedSnap.lowestRemainingPercent > 0) {
+      return exhaustedSnap;
+    }
+    const pool = exhaustedSnap.accountPool;
+    if (!pool || !resolveAutoSwitchOnLimit(provider, pool)) {
+      return exhaustedSnap;
+    }
+    const currentActiveId = pool.activeAccountId;
+    if (!currentActiveId || pool.accounts.length < 2) {
+      return exhaustedSnap;
+    }
+    if (autoSwitchInProgress.has(provider)) {
+      return exhaustedSnap;
+    }
+    const nowMs = resolveNow().getTime();
+    const lastSwitchedAt = lastAutoSwitchAtByProvider.get(provider);
+    if (lastSwitchedAt !== undefined && nowMs - lastSwitchedAt < autoSwitchCooldownMs) {
+      return exhaustedSnap;
+    }
+
+    autoSwitchInProgress.add(provider);
+    try {
+      const candidates = pool.accounts.filter((acc) => acc.id !== currentActiveId);
+      const supportsStandbyOfficial = getProviderCapabilities(provider).supportsStandbyOfficialRefresh;
+      let bestCandidate: { accountId: string; score: number; cachedQuota?: QuotaCachedSnapshot | null } | null = null;
+      let latestRevision = pool.revision;
+
+      for (const candidate of candidates) {
+        let cq = candidate.cachedQuota ?? null;
+        const capturedMs = cq?.capturedAt ? Date.parse(cq.capturedAt) : Number.NaN;
+        const isFresh = Boolean(cq && Number.isFinite(capturedMs) && nowMs - capturedMs < cacheTtlMs);
+        const resetElapsed = Boolean(cq && hasAllExhaustedWindowsReset(cq, nowMs));
+        const canProbeStandby =
+          Boolean(vault.resolveAccountCollectorTarget && vault.saveAccountQuotaSnapshot)
+          && (candidate.kind === 'api' || supportsStandbyOfficial);
+
+        if (canProbeStandby && (!cq || !isFresh || resetElapsed)) {
+          try {
+            const refreshed = await refreshAccount(candidate.id, {
+              provider,
+              expectedRevision: latestRevision,
+            });
+            latestRevision = refreshed.revision;
+            cq = refreshed.account.cachedQuota ?? cq;
+          } catch {
+            // Skip candidates whose standby refresh fails or hits a concurrent revision change.
+          }
+        }
+
+        if (!cq) {
+          // For AGY official on macOS/Windows where standby refresh is unsupported, allow unprobed
+          // standby accounts only with low fallback score so users with a clean backup can still rotate.
+          if (provider === 'agy' && candidate.kind === 'official' && !supportsStandbyOfficial) {
+            const score = 0.25;
+            if (!bestCandidate || score > bestCandidate.score) {
+              bestCandidate = { accountId: candidate.id, score, cachedQuota: null };
+            }
+          }
+          continue;
+        }
+        if (cq.status === 'auth_expired' || cq.status === 'error') {
+          continue;
+        }
+        if (typeof cq.lowestRemainingPercent === 'number' && Number.isFinite(cq.lowestRemainingPercent)) {
+          if (cq.lowestRemainingPercent <= 0) continue;
+          const score = cq.lowestRemainingPercent;
+          if (!bestCandidate || score > bestCandidate.score) {
+            bestCandidate = { accountId: candidate.id, score, cachedQuota: cq };
+          }
+        } else if (candidate.kind === 'api' && (cq.status === 'ok' || cq.status === 'unsupported')) {
+          const score = 0.5;
+          if (!bestCandidate || score > bestCandidate.score) {
+            bestCandidate = { accountId: candidate.id, score, cachedQuota: cq };
+          }
+        }
+      }
+
+      if (!bestCandidate) {
+        return exhaustedSnap;
+      }
+
+      lastAutoSwitchAtByProvider.set(provider, resolveNow().getTime());
+      const switched = await activateAccount(bestCandidate.accountId, {
+        provider,
+        expectedRevision: latestRevision,
+      });
+      return switched.snapshot;
+    } catch {
+      return exhaustedSnap;
+    } finally {
+      autoSwitchInProgress.delete(provider);
+    }
   }
 
   async function runLocalCollectors(providerFilter?: QuotaProviderId): Promise<ProviderQuotaSnapshot[]> {
@@ -969,6 +1144,8 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
           installed: false,
           enabled: false,
           supportsAccountPool: true,
+          isolationMode: resolveIsolationModeForProvider(provider),
+          autoSwitchOnLimit: resolveAutoSwitchOnLimit(provider),
           status: 'unconfigured',
           source: `${provider}-cli`,
           fetchedAt: resolveNow().toISOString(),
@@ -1099,7 +1276,12 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
 
   function withLiveLocalSessions(response: QuotaResponse): QuotaResponse {
     const localNodeId = resolveLocalNodeId();
-    const deps = { ...options.sessionsDeps, now: resolveNow };
+    const deps: QuotaSessionsManagerDependencies = {
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...options.sessionsDeps,
+      now: resolveNow,
+    };
     let changed = false;
     const nextItems = response.items.map((item) => {
       if (item.nodeId !== localNodeId || !isQuotaPoolProvider(item.provider) || !item.accountPool) {
@@ -1246,7 +1428,12 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         expectedRevision: input.expectedRevision,
       });
       bumpProviderEpoch(input.provider);
-      const snapshot = await collectSingleLocalProvider(input.provider, vault, buildBaseCollectorContext());
+      const snapshot = await collectSingleLocalProvider(
+        input.provider,
+        vault,
+        buildBaseCollectorContext(),
+        { skipAutoSwitch: true },
+      );
       const updatedAccount =
         snapshot.accountPool?.accounts.find((a) => a.id === captured.account.id) ?? captured.account;
       return {
@@ -1317,7 +1504,12 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
           }
         }
 
-        const deps = { ...options.sessionsDeps, now: resolveNow };
+        const deps: QuotaSessionsManagerDependencies = {
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+          ...(options.env ? { env: options.env } : {}),
+          ...options.sessionsDeps,
+          now: resolveNow,
+        };
         const currentSummary = inspectProviderSessions(watcher.provider, watcher.active, watcher.lastSwitch, deps);
         const liveKeys = new Set<string>();
         const readyPtyKeys: string[] = [];
@@ -1375,6 +1567,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
                 row.outcome === 'failed'
                 || row.outcome === 'incompatible'
                 || row.outcome === 'skipped_locked'
+                || row.outcome === 'skipped_shared_session'
               ) {
                 watcher.ignoredPtyKeys.add(row.ptyKey);
                 watcher.idleStreakByPtyKey.delete(row.ptyKey);
@@ -1418,7 +1611,12 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     autoReopen: QuotaSessionReopenResponse | null;
     sessions: QuotaProviderSessionSummary;
   }> {
-    const deps = { ...options.sessionsDeps, now: resolveNow };
+    const deps: QuotaSessionsManagerDependencies = {
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...options.sessionsDeps,
+      now: resolveNow,
+    };
     const initialSessions = inspectProviderSessions(params.provider, params.active, params.lastSwitch, deps);
     if (initialSessions.liveTotal === 0 || initialSessions.staleCount === 0) {
       cancelAutoReopenWatcher(params.provider);
@@ -1456,6 +1654,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
             row.outcome === 'failed'
             || row.outcome === 'incompatible'
             || row.outcome === 'skipped_locked'
+            || row.outcome === 'skipped_shared_session'
           ) {
             ignoredPtyKeys.add(row.ptyKey);
           }
@@ -1957,7 +2156,101 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         account: latestAccount,
         snapshot,
         sessions,
+        skippedSessions: sessions.skippedSessions ?? [],
         autoReopen,
+      };
+    });
+  }
+
+  async function updateSettings(
+    input: QuotaSettingsUpdateRequest,
+  ): Promise<QuotaSettingsUpdateResponse> {
+    if (!isQuotaPoolProvider(input.provider)) {
+      throw new QuotaControlError('QUOTA_INVALID_REQUEST', '仅 Codex、AGY、Claude Code 支持账号池设置');
+    }
+    if (typeof input.autoSwitchOnLimit !== 'boolean') {
+      throw new QuotaControlError('QUOTA_INVALID_REQUEST', 'autoSwitchOnLimit 必须为布尔值');
+    }
+    return withProviderLock(input.provider, async () => {
+      let revision = 0;
+      if (vaultPort?.updateProviderSettings) {
+        const updated = await vaultPort.updateProviderSettings({
+          provider: input.provider,
+          autoSwitchOnLimit: input.autoSwitchOnLimit,
+          expectedRevision: input.expectedRevision,
+        });
+        revision = updated.revision;
+        autoSwitchOverrideByProvider.set(input.provider, updated.autoSwitchOnLimit);
+      } else {
+        if (vaultPort) {
+          const pool = await vaultPort.getProviderPoolState(input.provider);
+          if (input.expectedRevision !== undefined && pool.revision !== input.expectedRevision) {
+            throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '账号列表已变化，请刷新。', {
+              revision: pool.revision,
+            });
+          }
+          revision = pool.revision;
+        } else if (input.expectedRevision !== undefined && input.expectedRevision !== 0) {
+          throw new QuotaControlError('QUOTA_REVISION_CONFLICT', '账号列表已变化，请刷新。', { revision: 0 });
+        }
+        autoSwitchOverrideByProvider.set(input.provider, input.autoSwitchOnLimit);
+      }
+
+      const localNodeId = resolveLocalNodeId();
+      const applySettingsFlag = (item: ProviderQuotaSnapshot): ProviderQuotaSnapshot => {
+        if (item.nodeId !== localNodeId || item.provider !== input.provider) return item;
+        return {
+          ...item,
+          isolationMode: resolveIsolationModeForProvider(input.provider),
+          autoSwitchOnLimit: input.autoSwitchOnLimit,
+          ...(item.accountPool
+            ? {
+                accountPool: {
+                  ...item.accountPool,
+                  isolationMode: resolveIsolationModeForProvider(input.provider),
+                  autoSwitchOnLimit: input.autoSwitchOnLimit,
+                },
+              }
+            : {}),
+        };
+      };
+
+      const existingKnown = lastKnownLocalItems.get(input.provider);
+      if (existingKnown) {
+        lastKnownLocalItems.set(input.provider, applySettingsFlag(existingKnown));
+      }
+      for (const [key, entry] of cache.entries()) {
+        const idx = entry.response.items.findIndex(
+          (item) => item.nodeId === localNodeId && item.provider === input.provider,
+        );
+        if (idx === -1) continue;
+        cache.set(key, {
+          ...entry,
+          response: {
+            ...entry.response,
+            items: entry.response.items.map(applySettingsFlag),
+          },
+        });
+      }
+
+      let snapshot: ProviderQuotaSnapshot | undefined;
+      if (vaultPort) {
+        try {
+          snapshot = await snapshotAfterLocalChange(input.provider, vaultPort);
+        } catch {
+          snapshot = lastKnownLocalItems.get(input.provider);
+        }
+      } else {
+        snapshot = lastKnownLocalItems.get(input.provider);
+      }
+
+      return {
+        ok: true,
+        nodeId: localNodeId,
+        provider: input.provider,
+        autoSwitchOnLimit: input.autoSwitchOnLimit,
+        revision,
+        ...(snapshot ? { snapshot } : {}),
       };
     });
   }
@@ -1994,14 +2287,21 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
         },
         lastSwitch,
         vault,
-        deps: { ...options.sessionsDeps, now: resolveNow },
+        deps: {
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+          ...(options.env ? { env: options.env } : {}),
+          ...options.sessionsDeps,
+          now: resolveNow,
+        },
       });
       if (reopened.sessions.staleCount === 0) {
         cancelAutoReopenWatcher(input.provider);
       }
+      const decoratedSessions = withAutoReopenFlag(input.provider, reopened.sessions);
       return {
         ...reopened,
-        sessions: withAutoReopenFlag(input.provider, reopened.sessions),
+        sessions: decoratedSessions,
+        skippedSessions: decoratedSessions.skippedSessions ?? [],
       };
     });
   }
@@ -2095,11 +2395,77 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     return officialLoginManager.cancelLogin(flowId, provider);
   }
 
+  // Lightweight passive filesystem watcher for AGY external login changes (auto-sync self-healing).
+  const agyWatchers: fs.FSWatcher[] = [];
+  let agyWatchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let agySyncInFlight = false;
+  let serviceDisposed = false;
+
+  const scheduleAgyExternalLoginSync = (): void => {
+    if (serviceDisposed || !vaultPort?.prepareQuotaCollection) return;
+    if (agyWatchDebounceTimer) clearTimeout(agyWatchDebounceTimer);
+    agyWatchDebounceTimer = setTimeout(() => {
+      agyWatchDebounceTimer = null;
+      if (serviceDisposed || agySyncInFlight || !vaultPort?.prepareQuotaCollection) return;
+      agySyncInFlight = true;
+      void withProviderLock('agy', async () => {
+        if (serviceDisposed || !vaultPort?.prepareQuotaCollection) return;
+        const prevKey = lastKnownLocalItems.get('agy')?.accountPool?.activeIdentityKey ?? null;
+        const prepared = await vaultPort.prepareQuotaCollection('agy');
+        if (prepared.autoRecorded || (prevKey !== null && prepared.pool.activeIdentityKey !== prevKey)) {
+          bumpProviderEpoch('agy');
+        }
+      })
+        .catch(() => {
+          // Best-effort background sync; never crash or surface transient file-write noise.
+        })
+        .finally(() => {
+          agySyncInFlight = false;
+        });
+    }, AGY_LOGIN_WATCH_DEBOUNCE_MS);
+    agyWatchDebounceTimer.unref();
+  };
+
+  const shouldWatchAgyLogin =
+    Boolean(vaultPort?.prepareQuotaCollection)
+    && (options.enableAgyLoginWatcher === true || (!isTestEnvironment() && options.enableAgyLoginWatcher !== false));
+  if (shouldWatchAgyLogin) {
+    const agyHome = options.homeDir ?? os.homedir();
+    const watchDirs = [
+      path.join(agyHome, '.gemini'),
+      path.join(agyHome, '.gemini', 'antigravity-cli'),
+      path.join(agyHome, '.gemini', 'config'),
+    ];
+    for (const dir of watchDirs) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+          const name = typeof filename === 'string' ? filename : '';
+          if (!name || AGY_WATCHED_FILENAMES.has(name)) {
+            scheduleAgyExternalLoginSync();
+          }
+        });
+        watcher.on('error', () => { /* ignore transient fs.watch errors */ });
+        agyWatchers.push(watcher);
+      } catch {
+        // Non-fatal on filesystems where fs.watch is unavailable.
+      }
+    }
+  }
+
   function clearCache(): void {
     cache.clear();
   }
 
   function dispose(): void {
+    serviceDisposed = true;
+    if (agyWatchDebounceTimer) {
+      clearTimeout(agyWatchDebounceTimer);
+      agyWatchDebounceTimer = null;
+    }
+    for (const watcher of agyWatchers.splice(0)) {
+      try { watcher.close(); } catch { /* ignore */ }
+    }
     cancelAllAutoReopenWatchers();
     officialLoginManager.dispose();
     unsubscribeNodesChanged?.();
@@ -2116,6 +2482,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     activateAccount,
     refreshAccount,
     reopenSessions,
+    updateSettings,
     startOfficialLogin,
     getOfficialLoginFlow,
     submitOfficialLoginPaste,

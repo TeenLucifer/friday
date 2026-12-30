@@ -18,6 +18,7 @@ import {
   parseShellMessage,
   sendSocketMessage,
   type ShellExternalLockInfo,
+  type ShellViewportState,
 } from '@/modules/shell/utils/socket';
 import { readSelectedProvider } from '@/shared/selectedProvider';
 import { resolveSessionProvider } from '@/shared/utils';
@@ -25,6 +26,17 @@ import { resolveSessionProvider } from '@/shared/utils';
 const RECONNECT_BASE_DELAY_MS = 500;
 const RECONNECT_MAX_DELAY_MS = 10_000;
 const MAX_HIDDEN_OUTPUT_BYTES = 512 * 1024;
+
+export const SHELL_HEARTBEAT_INTERVAL_MS = 15_000;
+export const SHELL_HEARTBEAT_TIMEOUT_MS = 10_000;
+export const SHELL_WAKE_GRACE_MS = 6_000;
+export const SHELL_CLOCK_JUMP_THRESHOLD_MS = 5_000;
+
+let nextClientInstanceSeq = 0;
+function createShellClientId(): string {
+  nextClientInstanceSeq += 1;
+  return `shell-win-${Date.now().toString(36)}-${nextClientInstanceSeq.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
 
 /**
  * Resolves the `projectPath` sent in `/shell` WS `init`.
@@ -49,6 +61,7 @@ type PendingReplayPayload = {
   cols?: number;
   rows?: number;
   socket: WebSocket;
+  generation: number;
 };
 
 const ANSI_ESCAPE_REGEX =
@@ -76,12 +89,39 @@ type UseShellConnectionOptions = {
   isActive?: boolean;
   closeSocket: () => void;
   clearTerminalScreen: () => void;
-  onSyncLayout?: (options?: { forceSendResize?: boolean; nudgePtyRedraw?: boolean; scrollToBottom?: boolean }) => void;
+  onSyncLayout?: (options?: {
+    forceSendResize?: boolean;
+    nudgePtyRedraw?: boolean;
+    scrollToBottom?: boolean;
+    claimViewport?: boolean;
+  }) => void;
   onOutputRef?: MutableRefObject<(() => void) | null>;
+  onViewportHeldByOtherChange?: (heldByOther: boolean) => void;
 };
 
 export const RUNTIME_CONFIG_UPDATED_CLOSE_REASON = 'runtime_config_updated';
 const RUNTIME_NOTICE_DISMISS_MS = 3500;
+
+/**
+ * Typed subtype of `ShellExternalLockInfo` emitted when a `/shell` init hits an actively
+ * running on-demand headless turn (`type: 'headless_busy'`). Assignable to `ShellExternalLockInfo`
+ * so intermediate runtime hooks forward it without breaking existing contracts.
+ */
+export type ShellHeadlessBusyLockInfo = ShellExternalLockInfo & {
+  lockKind: 'headless_busy';
+  agentId: string | null;
+  activeChannelId: string | null;
+};
+
+/** Narrows an external lock state to the v3.7.1 `headless_busy` takeover prompt payload. */
+export function isShellHeadlessBusyLock(
+  lock: ShellExternalLockInfo | null | undefined,
+): lock is ShellHeadlessBusyLockInfo {
+  return Boolean(
+    lock
+    && (lock as Partial<ShellHeadlessBusyLockInfo>).lockKind === 'headless_busy',
+  );
+}
 
 type UseShellConnectionResult = {
   isConnected: boolean;
@@ -91,10 +131,16 @@ type UseShellConnectionResult = {
   runtimeNotice: string | null;
   claudeLaunchColorScheme: 'light' | 'dark' | null;
   externalLock: ShellExternalLockInfo | null;
+  headlessBusy: ShellHeadlessBusyLockInfo | null;
+  viewportState: ShellViewportState | null;
+  hasViewportMismatch: boolean;
+  connectionGeneration: number;
   closeSocket: () => void;
   connectToShell: (options?: { forceRestart?: boolean }) => void;
   retryExternalLock: (options?: { forceRestart?: boolean }) => void;
   disconnectFromShell: (options?: { suppressAutoConnect?: boolean }) => void;
+  claimViewport: () => void;
+  reportLocalViewportSize: (cols: number, rows: number) => void;
 };
 
 export function useShellConnection({
@@ -120,6 +166,7 @@ export function useShellConnection({
   clearTerminalScreen,
   onSyncLayout,
   onOutputRef,
+  onViewportHeldByOtherChange,
 }: UseShellConnectionOptions): UseShellConnectionResult {
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -133,6 +180,9 @@ export function useShellConnection({
   const [claudeLaunchColorScheme, setClaudeLaunchColorScheme] = useState<'light' | 'dark' | null>(null);
   // Populated when an AGY conversation is held by a process outside CloudCLI's managed PTY pool.
   const [externalLock, setExternalLock] = useState<ShellExternalLockInfo | null>(null);
+  const [viewportState, setViewportState] = useState<ShellViewportState | null>(null);
+  const [localViewportSize, setLocalViewportSize] = useState<{ cols: number; rows: number } | null>(null);
+  const [connectionGeneration, setConnectionGeneration] = useState(0);
   const hasReceivedOutputRef = useRef(false);
   const connectingRef = useRef(false);
   const forceRestartOnInitRef = useRef(false);
@@ -141,6 +191,23 @@ export function useShellConnection({
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectingForRuntimeConfigRef = useRef(false);
   const runtimeNoticeTimerRef = useRef<number | null>(null);
+  // Monotonic connection generation guard: stale events/timers from older sockets are ignored.
+  const connectionGenerationRef = useRef(0);
+  const [clientId] = useState(createShellClientId);
+  const isViewportHeldByOtherRef = useRef(false);
+  const onViewportHeldByOtherChangeRef = useRef(onViewportHeldByOtherChange);
+  useEffect(() => {
+    onViewportHeldByOtherChangeRef.current = onViewportHeldByOtherChange;
+  }, [onViewportHeldByOtherChange]);
+  const setViewportHeldByOther = useCallback((heldByOther: boolean) => {
+    isViewportHeldByOtherRef.current = heldByOther;
+    onViewportHeldByOtherChangeRef.current?.(heldByOther);
+  }, []);
+  const heartbeatIntervalRef = useRef<number | null>(null);
+  const pongTimeoutRef = useRef<number | null>(null);
+  const lastHeartbeatWallAtRef = useRef<number>(0);
+  const awaitingPongRef = useRef(false);
+  const wakeCleanupRef = useRef<(() => void) | null>(null);
   // Only the newest replay may reveal the terminal and re-enable its input.
   const replayTokenRef = useRef<object | null>(null);
   const isActiveRef = useRef(isActive);
@@ -151,6 +218,45 @@ export function useShellConnection({
   useEffect(() => {
     isActiveRef.current = isActive;
   }, [isActive]);
+
+  const isCurrentConnection = useCallback(
+    (generation: number, socket: WebSocket) =>
+      connectionGenerationRef.current === generation && wsRef.current === socket,
+    [wsRef],
+  );
+
+  const stopHeartbeat = useCallback(() => {
+    if (heartbeatIntervalRef.current !== null) {
+      window.clearInterval(heartbeatIntervalRef.current);
+      heartbeatIntervalRef.current = null;
+    }
+    if (pongTimeoutRef.current !== null) {
+      window.clearTimeout(pongTimeoutRef.current);
+      pongTimeoutRef.current = null;
+    }
+    awaitingPongRef.current = false;
+    if (wakeCleanupRef.current) {
+      wakeCleanupRef.current();
+      wakeCleanupRef.current = null;
+    }
+  }, []);
+
+  const markServerHeartbeatAlive = useCallback(() => {
+    awaitingPongRef.current = false;
+    if (pongTimeoutRef.current !== null) {
+      window.clearTimeout(pongTimeoutRef.current);
+      pongTimeoutRef.current = null;
+    }
+  }, []);
+
+  const reportLocalViewportSize = useCallback((cols: number, rows: number) => {
+    if (!Number.isInteger(cols) || cols <= 0 || !Number.isInteger(rows) || rows <= 0) {
+      return;
+    }
+    setLocalViewportSize((prev) =>
+      prev && prev.cols === cols && prev.rows === rows ? prev : { cols, rows },
+    );
+  }, []);
 
   const isTerminalHidden = useCallback(() => !isActiveRef.current, []);
 
@@ -222,7 +328,7 @@ export function useShellConnection({
   const applyReplayPayload = useCallback(
     (payload: PendingReplayPayload, trailingOutput = '') => {
       const terminal = terminalRef.current;
-      if (!terminal) return;
+      if (!terminal || !isCurrentConnection(payload.generation, payload.socket)) return;
       const token = {};
       replayTokenRef.current = token;
       // Reset before replaying so reconnects never duplicate scrollback or inherit stale TUI modes.
@@ -231,7 +337,9 @@ export function useShellConnection({
       // history restoration these would become unsolicited input in the CLI.
       terminal.options.disableStdin = true;
       if (terminal.element) terminal.element.style.visibility = 'hidden';
-      const { cols, rows, socket } = payload;
+      const { cols, rows, socket, generation } = payload;
+      const preReplayCols = terminal.cols;
+      const preReplayRows = terminal.rows;
       if (typeof cols === 'number' && Number.isInteger(cols) && cols > 0
         && typeof rows === 'number' && Number.isInteger(rows) && rows > 0) terminal.resize(cols, rows);
       const replayText = (trailingOutput ? `${payload.data}${trailingOutput}` : payload.data)
@@ -241,40 +349,73 @@ export function useShellConnection({
       sgrNormalizer.reset();
       const normalizedReplay = sgrNormalizer.push(replayText);
       terminal.write(normalizedReplay, () => {
-        if (terminalRef.current !== terminal || replayTokenRef.current !== token) return;
+        if (
+          terminalRef.current !== terminal
+          || replayTokenRef.current !== token
+          || !isCurrentConnection(generation, socket)
+        ) {
+          return;
+        }
         terminal.options.disableStdin = false;
         const isVisible = !terminal.element || (terminal.element.clientWidth !== 0 && terminal.element.clientHeight !== 0);
         if (isVisible) fitAddonRef.current?.fit();
         if (terminal.element) terminal.element.style.visibility = '';
         terminal.refresh(0, terminal.rows - 1);
         terminal.scrollToBottom?.();
-        if (wsRef.current === socket) {
-          if (isVisible && onSyncLayout) {
-            const unchangedSize = cols === terminal.cols && rows === terminal.rows;
-            onSyncLayout({
-              forceSendResize: true,
-              nudgePtyRedraw: !isPlainShellRef.current && unchangedSize,
-              scrollToBottom: true,
-            });
-          } else {
-            const provider = resolveSessionProvider(selectedSessionRef.current, providerRef?.current) || readSelectedProvider();
-            if (!isPlainShellRef.current && provider === 'codex' && cols === terminal.cols && rows === terminal.rows) {
-              // An unchanged ConPTY size produces no resize event, so an idle
-              // Codex never repaints the prompt missing from its replay buffer.
-              sendSocketMessage(socket, { type: 'resize', cols: terminal.cols + 1, rows: terminal.rows });
-              window.setTimeout(() => {
-                if (terminalRef.current !== terminal || replayTokenRef.current !== token || wsRef.current !== socket) return;
-                sendSocketMessage(socket, { type: 'resize', cols: terminal.cols, rows: terminal.rows });
-              }, 50);
+        const proposed = (fitAddonRef.current as (FitAddon & { proposeDimensions?: () => { cols: number; rows: number } | undefined }) | null)?.proposeDimensions?.();
+        const measuredCols = proposed?.cols ?? (terminal.cols === cols ? preReplayCols : terminal.cols);
+        const measuredRows = proposed?.rows ?? (terminal.rows === rows ? preReplayRows : terminal.rows);
+        reportLocalViewportSize(measuredCols, measuredRows);
+
+        if (isCurrentConnection(generation, socket)) {
+          // Do not steal PTY dimensions when another window holds the shared viewport.
+          if (!isViewportHeldByOtherRef.current) {
+            if (isVisible && onSyncLayout) {
+              const unchangedSize = cols === terminal.cols && rows === terminal.rows;
+              onSyncLayout({
+                forceSendResize: true,
+                nudgePtyRedraw: !isPlainShellRef.current && unchangedSize,
+                scrollToBottom: true,
+              });
             } else {
-              sendSocketMessage(socket, { type: 'resize', cols: terminal.cols, rows: terminal.rows });
+              const provider = resolveSessionProvider(selectedSessionRef.current, providerRef?.current) || readSelectedProvider();
+              if (!isPlainShellRef.current && provider === 'codex' && cols === terminal.cols && rows === terminal.rows) {
+                // An unchanged ConPTY size produces no resize event, so an idle
+                // Codex never repaints the prompt missing from its replay buffer.
+                sendSocketMessage(socket, { type: 'resize', cols: terminal.cols + 1, rows: terminal.rows });
+                window.setTimeout(() => {
+                  if (
+                    terminalRef.current !== terminal
+                    || replayTokenRef.current !== token
+                    || !isCurrentConnection(generation, socket)
+                    || isViewportHeldByOtherRef.current
+                  ) {
+                    return;
+                  }
+                  sendSocketMessage(socket, { type: 'resize', cols: terminal.cols, rows: terminal.rows });
+                }, 50);
+              } else {
+                sendSocketMessage(socket, { type: 'resize', cols: terminal.cols, rows: terminal.rows });
+              }
             }
           }
           onOutputRef?.current?.();
         }
       });
     },
-    [fitAddonRef, getSgrNormalizer, isPlainShellRef, onOutputRef, onSyncLayout, providerRef, selectedSessionRef, terminalRef, wsRef],
+    [
+      fitAddonRef,
+      getSgrNormalizer,
+      isCurrentConnection,
+      isPlainShellRef,
+      isViewportHeldByOtherRef,
+      onOutputRef,
+      onSyncLayout,
+      providerRef,
+      reportLocalViewportSize,
+      selectedSessionRef,
+      terminalRef,
+    ],
   );
 
   const handleProcessCompletion = useCallback(
@@ -309,10 +450,49 @@ export function useShellConnection({
   );
 
   const handleSocketMessage = useCallback(
-    (rawPayload: string, socket: WebSocket) => {
+    (rawPayload: string, socket: WebSocket, generation: number) => {
+      if (!isCurrentConnection(generation, socket)) {
+        return;
+      }
       const message = parseShellMessage(rawPayload);
       if (!message) {
         console.error('[Shell] Error handling WebSocket message:', rawPayload);
+        return;
+      }
+
+      // Any valid server frame proves the transport is alive.
+      markServerHeartbeatAlive();
+
+      if (message.type === 'pong') {
+        return;
+      }
+
+      if (message.type === 'viewport_state') {
+        const nextIsOwner = message.isOwner !== false;
+        const nextCols = typeof message.cols === 'number' && Number.isFinite(message.cols) ? message.cols : 80;
+        const nextRows = typeof message.rows === 'number' && Number.isFinite(message.rows) ? message.rows : 24;
+        const nextClientCount =
+          typeof message.clientCount === 'number' && Number.isFinite(message.clientCount)
+            ? Math.max(1, Math.trunc(message.clientCount))
+            : 1;
+        const nextState: ShellViewportState = {
+          ownerClientId: typeof message.ownerClientId === 'string' ? message.ownerClientId : null,
+          isOwner: nextIsOwner,
+          cols: nextCols,
+          rows: nextRows,
+          clientCount: nextClientCount,
+        };
+        const wasHeldByOther = isViewportHeldByOtherRef.current;
+        setViewportHeldByOther(!nextIsOwner);
+        setViewportState(nextState);
+        const currentTerminal = terminalRef.current;
+        if (currentTerminal) {
+          const proposed = (fitAddonRef.current as (FitAddon & { proposeDimensions?: () => { cols: number; rows: number } | undefined }) | null)?.proposeDimensions?.();
+          reportLocalViewportSize(proposed?.cols ?? currentTerminal.cols, proposed?.rows ?? currentTerminal.rows);
+        }
+        if (wasHeldByOther && nextIsOwner) {
+          onSyncLayout?.({ forceSendResize: true });
+        }
         return;
       }
 
@@ -334,6 +514,7 @@ export function useShellConnection({
           hasReceivedOutputRef.current = true;
           setHasReceivedOutput(true);
         }
+        setExternalLock(null);
         setConnectionError(null);
         handleProcessCompletion(output);
         const terminal = terminalRef.current;
@@ -361,6 +542,7 @@ export function useShellConnection({
           cols: typeof message.cols === 'number' ? message.cols : undefined,
           rows: typeof message.rows === 'number' ? message.rows : undefined,
           socket,
+          generation,
         };
         if (isTerminalHidden()) {
           clearPendingHiddenState();
@@ -369,6 +551,40 @@ export function useShellConnection({
         }
         clearPendingHiddenState();
         applyReplayPayload(payload);
+        return;
+      }
+
+      if (message.type === 'headless_busy') {
+        suppressAutoConnectRef.current = true;
+        setConnectionError(null);
+        const providerName =
+          typeof message.provider === 'string' && message.provider.trim()
+            ? message.provider.trim()
+            : (resolveSessionProvider(selectedSessionRef.current, providerRef?.current) || 'claude');
+        const nextHeadlessLock: ShellHeadlessBusyLockInfo = {
+          lockKind: 'headless_busy',
+          provider: providerName,
+          sessionId:
+            typeof message.sessionId === 'string'
+              ? message.sessionId
+              : (selectedSessionRef.current?.id ?? ''),
+          agentId:
+            typeof message.agentId === 'string' && message.agentId.trim()
+              ? message.agentId.trim()
+              : (agentIdRef?.current?.trim() || null),
+          activeChannelId:
+            typeof message.activeChannelId === 'string' && message.activeChannelId.trim()
+              ? message.activeChannelId.trim()
+              : null,
+          message:
+            typeof message.message === 'string' && message.message.trim()
+              ? message.message.trim()
+              : '该员工当前正在后台执行任务，接管交互终端将先中断当前后台回合，再自动续接原会话。',
+          title: null,
+          summary: null,
+          lastModifiedAt: null,
+        };
+        setExternalLock(nextHeadlessLock);
         return;
       }
 
@@ -405,7 +621,134 @@ export function useShellConnection({
         setClaudeLaunchColorScheme(colorScheme === 'light' || colorScheme === 'dark' ? colorScheme : null);
       }
     },
-    [applyReplayPayload, clearPendingHiddenState, drainHiddenOutput, enqueueHiddenOutput, getSyncCoalescer, handleProcessCompletion, isTerminalHidden, onSessionIdentifiedRef, selectedSessionRef, terminalRef],
+    [
+      applyReplayPayload,
+      clearPendingHiddenState,
+      drainHiddenOutput,
+      enqueueHiddenOutput,
+      fitAddonRef,
+      getSyncCoalescer,
+      handleProcessCompletion,
+      isCurrentConnection,
+      isTerminalHidden,
+      markServerHeartbeatAlive,
+      onSessionIdentifiedRef,
+      onSyncLayout,
+      providerRef,
+      reportLocalViewportSize,
+      selectedSessionRef,
+      setViewportHeldByOther,
+      terminalRef,
+      agentIdRef,
+    ],
+  );
+
+  const startHeartbeat = useCallback(
+    (socket: WebSocket, generation: number) => {
+      stopHeartbeat();
+      lastHeartbeatWallAtRef.current = Date.now();
+
+      const sendProbe = (timeoutMs: number) => {
+        if (!isCurrentConnection(generation, socket) || socket.readyState !== WebSocket.OPEN) {
+          stopHeartbeat();
+          return;
+        }
+        if (pongTimeoutRef.current !== null) {
+          window.clearTimeout(pongTimeoutRef.current);
+          pongTimeoutRef.current = null;
+        }
+        awaitingPongRef.current = true;
+        const probeStartedAt = Date.now();
+        sendSocketMessage(socket, { type: 'ping', ts: probeStartedAt });
+
+        pongTimeoutRef.current = window.setTimeout(() => {
+          pongTimeoutRef.current = null;
+          if (!isCurrentConnection(generation, socket) || !awaitingPongRef.current) {
+            return;
+          }
+          const elapsedWall = Date.now() - probeStartedAt;
+          // If the system slept or clock jumped during the wait, grant one fresh wake grace probe
+          // rather than prematurely tearing down a potentially healthy connection.
+          if (elapsedWall < 0 || elapsedWall > timeoutMs + SHELL_CLOCK_JUMP_THRESHOLD_MS) {
+            lastHeartbeatWallAtRef.current = Date.now();
+            sendProbe(SHELL_WAKE_GRACE_MS);
+            return;
+          }
+
+          // Confirmed half-open/dead transport after grace period: detach and let reconnect recover.
+          stopHeartbeat();
+          connectionGenerationRef.current += 1;
+          setConnectionGeneration(connectionGenerationRef.current);
+          if (wsRef.current === socket) {
+            wsRef.current = null;
+          }
+          socket.onopen = null;
+          socket.onmessage = null;
+          socket.onclose = null;
+          socket.onerror = null;
+          try {
+            socket.close();
+          } catch {
+            // Ignore close errors on dead sockets.
+          }
+          reconnectAttemptRef.current += 1;
+          setViewportHeldByOther(false);
+          setViewportState(null);
+          setIsConnected(false);
+          setIsConnecting(false);
+          setClaudeLaunchColorScheme(null);
+          connectingRef.current = false;
+        }, timeoutMs);
+      };
+
+      heartbeatIntervalRef.current = window.setInterval(() => {
+        if (!isCurrentConnection(generation, socket)) {
+          stopHeartbeat();
+          return;
+        }
+        const nowWall = Date.now();
+        const wallDelta = nowWall - lastHeartbeatWallAtRef.current;
+        lastHeartbeatWallAtRef.current = nowWall;
+
+        // Detect lid-close sleep or NTP clock jump (forward or backward): cancel any stale deadline
+        // and send an immediate wake-grace probe instead of declaring a false timeout.
+        if (wallDelta < 0 || wallDelta > SHELL_HEARTBEAT_INTERVAL_MS + SHELL_CLOCK_JUMP_THRESHOLD_MS) {
+          sendProbe(SHELL_WAKE_GRACE_MS);
+          return;
+        }
+
+        if (!awaitingPongRef.current) {
+          sendProbe(SHELL_HEARTBEAT_TIMEOUT_MS);
+        }
+      }, SHELL_HEARTBEAT_INTERVAL_MS);
+
+      const handleWakeCheck = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        if (!isCurrentConnection(generation, socket) || socket.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        lastHeartbeatWallAtRef.current = Date.now();
+        sendProbe(SHELL_WAKE_GRACE_MS);
+      };
+
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleWakeCheck);
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('online', handleWakeCheck);
+      }
+      wakeCleanupRef.current = () => {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleWakeCheck);
+        }
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('online', handleWakeCheck);
+        }
+      };
+    },
+    [isCurrentConnection, setViewportHeldByOther, stopHeartbeat, wsRef],
   );
 
   const connectWebSocket = useCallback(
@@ -428,12 +771,18 @@ export function useShellConnection({
 
         connectingRef.current = true;
         setConnectionError(null);
+        stopHeartbeat();
+        setViewportHeldByOther(false);
+        setViewportState(null);
+
+        const generation = ++connectionGenerationRef.current;
+        setConnectionGeneration(generation);
 
         const socket = new WebSocket(wsUrl);
         wsRef.current = socket;
 
         socket.onopen = () => {
-          if (wsRef.current !== socket) return;
+          if (!isCurrentConnection(generation, socket)) return;
           sgrNormalizerRef.current?.reset();
           reconnectAttemptRef.current = 0;
           setIsConnected(true);
@@ -452,6 +801,7 @@ export function useShellConnection({
             }, RUNTIME_NOTICE_DISMISS_MS);
           }
           connectingRef.current = false;
+          startHeartbeat(socket, generation);
 
           const currentTerminal = terminalRef.current;
           const currentFitAddon = fitAddonRef.current;
@@ -463,6 +813,7 @@ export function useShellConnection({
           if (currentTerminal.element?.clientWidth !== 0 && currentTerminal.element?.clientHeight !== 0) {
             currentFitAddon.fit();
           }
+          reportLocalViewportSize(currentTerminal.cols, currentTerminal.rows);
           const forceRestart = forceRestartOnInitRef.current;
           forceRestartOnInitRef.current = false;
           const resolvedAgentId =
@@ -476,6 +827,8 @@ export function useShellConnection({
             sessionId: isPlainShellRef.current ? null : selectedSessionRef.current?.id || null,
             terminalId: terminalIdRef?.current,
             ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+            clientId,
+            sharedViewport: true,
             hasSession: isPlainShellRef.current ? false : Boolean(selectedSessionRef.current),
             provider: isPlainShellRef.current
               ? 'plain-shell'
@@ -495,14 +848,17 @@ export function useShellConnection({
         };
 
         socket.onmessage = (event) => {
-          if (wsRef.current !== socket) return;
+          if (!isCurrentConnection(generation, socket)) return;
           const rawPayload = typeof event.data === 'string' ? event.data : String(event.data ?? '');
-          handleSocketMessage(rawPayload, socket);
+          handleSocketMessage(rawPayload, socket, generation);
         };
 
         socket.onclose = (event) => {
-          if (wsRef.current !== socket) return;
+          if (!isCurrentConnection(generation, socket)) return;
+          stopHeartbeat();
           wsRef.current = null;
+          setViewportHeldByOther(false);
+          setViewportState(null);
           setIsConnected(false);
           setIsConnecting(false);
           setClaudeLaunchColorScheme(null);
@@ -532,8 +888,11 @@ export function useShellConnection({
         };
 
         socket.onerror = () => {
-          if (wsRef.current !== socket) return;
+          if (!isCurrentConnection(generation, socket)) return;
+          stopHeartbeat();
           wsRef.current = null;
+          setViewportHeldByOther(false);
+          setViewportState(null);
           reconnectAttemptRef.current += 1;
           socket.close();
           setIsConnected(false);
@@ -543,6 +902,7 @@ export function useShellConnection({
           connectingRef.current = false;
         };
       } catch {
+        stopHeartbeat();
         setIsConnected(false);
         setIsConnecting(false);
         setConnectionError('无法建立终端连接，请重试。');
@@ -555,17 +915,23 @@ export function useShellConnection({
       bypassPermissionsRef,
       clearPendingHiddenState,
       clearTerminalScreen,
+      clientId,
       fitAddonRef,
       handleSocketMessage,
       initialCommandRef,
       isConnected,
       isConnecting,
+      isCurrentConnection,
       isDarkModeRef,
       isPlainShellRef,
       nodeIdRef,
       providerRef,
+      reportLocalViewportSize,
       selectedProjectRef,
       selectedSessionRef,
+      setViewportHeldByOther,
+      startHeartbeat,
+      stopHeartbeat,
       terminalIdRef,
       terminalRef,
       wsRef,
@@ -599,6 +965,11 @@ export function useShellConnection({
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    stopHeartbeat();
+    connectionGenerationRef.current += 1;
+    setConnectionGeneration(connectionGenerationRef.current);
+    setViewportHeldByOther(false);
+    setViewportState(null);
     setExternalLock(null);
     setConnectionError(null);
     hasReceivedOutputRef.current = false;
@@ -614,7 +985,7 @@ export function useShellConnection({
     forceRestartOnInitRef.current = Boolean(options?.forceRestart);
     connectingRef.current = true;
     connectWebSocket(true, true);
-  }, [clearPendingHiddenState, clearTerminalScreen, closeSocket, connectWebSocket, isInitialized]);
+  }, [clearPendingHiddenState, clearTerminalScreen, closeSocket, connectWebSocket, isInitialized, setViewportHeldByOther, stopHeartbeat]);
 
   const disconnectFromShell = useCallback((options?: { suppressAutoConnect?: boolean }) => {
     if (reconnectTimerRef.current !== null) {
@@ -625,6 +996,11 @@ export function useShellConnection({
       window.clearTimeout(runtimeNoticeTimerRef.current);
       runtimeNoticeTimerRef.current = null;
     }
+    stopHeartbeat();
+    connectionGenerationRef.current += 1;
+    setConnectionGeneration(connectionGenerationRef.current);
+    setViewportHeldByOther(false);
+    setViewportState(null);
     suppressAutoConnectRef.current = Boolean(options?.suppressAutoConnect);
     reconnectAttemptRef.current = 0;
     reconnectingForRuntimeConfigRef.current = false;
@@ -643,7 +1019,39 @@ export function useShellConnection({
     setExternalLock(null);
     connectingRef.current = false;
     forceRestartOnInitRef.current = false;
-  }, [clearPendingHiddenState, clearTerminalScreen, closeSocket]);
+  }, [clearPendingHiddenState, clearTerminalScreen, closeSocket, setViewportHeldByOther, stopHeartbeat]);
+
+  const claimViewport = useCallback(() => {
+    const socket = wsRef.current;
+    const terminal = terminalRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !terminal) {
+      return;
+    }
+    const isVisible = !terminal.element || (terminal.element.clientWidth !== 0 && terminal.element.clientHeight !== 0);
+    if (isVisible) {
+      fitAddonRef.current?.fit();
+    }
+    reportLocalViewportSize(terminal.cols, terminal.rows);
+    setViewportHeldByOther(false);
+    setViewportState((prev) =>
+      prev
+        ? { ...prev, ownerClientId: clientId, isOwner: true, cols: terminal.cols, rows: terminal.rows }
+        : prev,
+    );
+    if (onSyncLayout) {
+      onSyncLayout({
+        forceSendResize: true,
+        claimViewport: true,
+        nudgePtyRedraw: !isPlainShellRef.current,
+      });
+    } else {
+      sendSocketMessage(socket, {
+        type: 'claim_viewport',
+        cols: terminal.cols,
+        rows: terminal.rows,
+      });
+    }
+  }, [clientId, fitAddonRef, isPlainShellRef, onSyncLayout, reportLocalViewportSize, setViewportHeldByOther, terminalRef, wsRef]);
 
   // Flush output or replay deferred while this Dockview tab was hidden once it becomes visible again.
   useEffect(() => {
@@ -657,7 +1065,7 @@ export function useShellConnection({
       if (pendingReplay) {
         pendingReplayRef.current = null;
         const trailing = drainHiddenOutput();
-        if (wsRef.current === pendingReplay.socket) {
+        if (isCurrentConnection(pendingReplay.generation, pendingReplay.socket)) {
           applyReplayPayload(pendingReplay, trailing);
         }
         return;
@@ -675,16 +1083,18 @@ export function useShellConnection({
     return () => {
       window.cancelAnimationFrame(animationFrameId);
     };
-  }, [applyReplayPayload, drainHiddenOutput, getSgrNormalizer, isActive, isInitialized, isTerminalHidden, onOutputRef, onSyncLayout, terminalRef, wsRef]);
+  }, [applyReplayPayload, drainHiddenOutput, getSgrNormalizer, isActive, isCurrentConnection, isInitialized, isTerminalHidden, onOutputRef, onSyncLayout, terminalRef]);
 
   useEffect(() => {
     return () => {
+      stopHeartbeat();
+      connectionGenerationRef.current += 1;
       if (runtimeNoticeTimerRef.current !== null) {
         window.clearTimeout(runtimeNoticeTimerRef.current);
         runtimeNoticeTimerRef.current = null;
       }
     };
-  }, []);
+  }, [stopHeartbeat]);
 
   useEffect(() => {
     if (
@@ -703,9 +1113,13 @@ export function useShellConnection({
       return;
     }
 
+    const scheduledGeneration = connectionGenerationRef.current;
     const delay = Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * (2 ** (attempt - 1)));
     reconnectTimerRef.current = window.setTimeout(() => {
       reconnectTimerRef.current = null;
+      if (connectionGenerationRef.current !== scheduledGeneration) {
+        return;
+      }
       connectToShell();
     }, delay);
 
@@ -717,6 +1131,19 @@ export function useShellConnection({
     };
   }, [autoConnect, connectToShell, isConnected, isConnecting, isInitialized, pendingRuntimeReconnect]);
 
+  const hasViewportMismatch = Boolean(
+    isConnected
+    && viewportState
+    && !viewportState.isOwner
+    && (
+      localViewportSize === null
+      || localViewportSize.cols !== viewportState.cols
+      || localViewportSize.rows !== viewportState.rows
+    ),
+  );
+
+  const headlessBusy = isShellHeadlessBusyLock(externalLock) ? externalLock : null;
+
   return {
     isConnected,
     isConnecting,
@@ -725,9 +1152,15 @@ export function useShellConnection({
     runtimeNotice,
     claudeLaunchColorScheme,
     externalLock,
+    headlessBusy,
+    viewportState,
+    hasViewportMismatch,
+    connectionGeneration,
     closeSocket,
     connectToShell,
     retryExternalLock,
     disconnectFromShell,
+    claimViewport,
+    reportLocalViewportSize,
   };
 }

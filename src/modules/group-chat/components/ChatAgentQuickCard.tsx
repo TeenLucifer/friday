@@ -13,6 +13,7 @@ import {
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
 import { dispatchOpenWorkbenchDetail } from '@/modules/group-chat/ChatContextActionModals';
+import { AgentNeedsYouBadge } from '@/modules/group-chat/components/AgentNeedsYouBadge';
 import {
   findMatchingAgentRecord,
   usePublishedAgentsSnapshot,
@@ -43,6 +44,11 @@ import {
   normalizePeerId,
   toSupportedProvider,
 } from '@/shared/nodeRouting';
+import {
+  aggregateNeedsYouItems,
+  getNeedsYouItemsForAgent,
+  useNeedsYouQuotaSnapshot,
+} from '@/shared/needsYouAggregation';
 import {
   fetchAndCacheNodeProviderProbes,
   getNodeProviderProbes,
@@ -130,7 +136,12 @@ export function ChatAgentQuickCard({
   const groupChatCtx = useGroupChatOptional();
   const publishedAgents = usePublishedAgentsSnapshot();
   const busySessionIds = useBusySessionIdSetOptional();
-  const { nodes: workbenchNodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
+  const {
+    nodes: workbenchNodes,
+    selfPeerId,
+    activeNodeId,
+    isNodeOffline: contextIsNodeOffline,
+  } = useNodes();
 
   const [localAgentOverride, setLocalAgentOverride] = useState<Partial<AgentRecord> | null>(null);
   const [updatingRuntime, setUpdatingRuntime] = useState(false);
@@ -206,7 +217,13 @@ export function ChatAgentQuickCard({
     if (!target) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
-      if (document.querySelector('[data-escape-layer="friday-select"]')) return;
+      if (
+        document.querySelector(
+          '[data-escape-layer="friday-select"], [data-escape-layer="agent-needs-you-popover"]',
+        )
+      ) {
+        return;
+      }
 
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -424,6 +441,61 @@ export function ChatAgentQuickCard({
     if (matchedMember?.alive || resolvedAgent.alive) return 'idle';
     return 'offline';
   }, [agentNodeOffline, busySessionIds, matchedMember?.alive, matchedMember?.busy, resolvedAgent]);
+
+  const activeQuotaNodeId = useMemo(() => {
+    if (!selfPeerId) return '';
+    const candidate = normalizePeerId(nodeId || activeNodeId, selfPeerId);
+    const matched = workbenchNodes.find((n) => normalizePeerId(n.id, selfPeerId) === candidate);
+    if (!matched) return '';
+    return matched.isLocal || matched.status === 'online' ? candidate : '';
+  }, [activeNodeId, nodeId, selfPeerId, workbenchNodes]);
+
+  const needsYouQuotaSnapshot = useNeedsYouQuotaSnapshot(activeQuotaNodeId, {
+    fetchIfMissing: false,
+  });
+
+  const agentNeedsYouItems = useMemo(() => {
+    if (!target || !resolvedAgent || resolvedAgent.status === 'archived') return [];
+    const aggregation = aggregateNeedsYouItems({
+      channels: groupChatCtx?.channels,
+      messagesByChannel: groupChatCtx?.messagesByChannel,
+      notifications: groupChatCtx?.notifications,
+      members: groupChatCtx?.members ?? members,
+      memberNodes: groupChatCtx?.memberNodes ?? chatNodes,
+      workbenchNodes,
+      quotaSnapshot: needsYouQuotaSnapshot,
+      selfPeerId,
+      activeNodeId: activeQuotaNodeId || activeNodeId,
+    });
+    return getNeedsYouItemsForAgent(aggregation, {
+      nodeId,
+      agentId: resolvedAgent.id,
+      sessionId: resolvedAgent.sessionId,
+      taskId: target.isOwner ? COORDINATOR_TASK_ID : target.taskId,
+      provider: resolvedAgent.provider,
+      isOffline: agentNodeOffline,
+      isBusy: liveStatus === 'busy',
+      selfPeerId,
+    });
+  }, [
+    activeNodeId,
+    activeQuotaNodeId,
+    agentNodeOffline,
+    chatNodes,
+    groupChatCtx?.channels,
+    groupChatCtx?.memberNodes,
+    groupChatCtx?.members,
+    groupChatCtx?.messagesByChannel,
+    groupChatCtx?.notifications,
+    liveStatus,
+    members,
+    needsYouQuotaSnapshot,
+    nodeId,
+    resolvedAgent,
+    selfPeerId,
+    target,
+    workbenchNodes,
+  ]);
 
   const handleUpdateRuntime = useCallback(
     async (patch: {
@@ -691,6 +763,16 @@ export function ChatAgentQuickCard({
               >
                 {subtitleText}
               </p>
+            )}
+            {agentNeedsYouItems.length > 0 && (
+              <div className="mt-1.5 flex items-center">
+                <AgentNeedsYouBadge
+                  items={agentNeedsYouItems}
+                  agentName={resolvedAgent.name}
+                  testId="chat-agent-quick-card-needs-you-badge"
+                  onBeforeNavigate={handleCloseWithoutComposerRestore}
+                />
+              </div>
             )}
           </div>
 

@@ -1302,3 +1302,26 @@
     -webkit-backdrop-filter: none !important;
   }
 }
+
+/* Native CSS Custom Highlight API search matches (zero DOM mutation, light & dark themes) */
+::highlight(friday-search-match) {
+  background-color: color-mix(in srgb, #f6c445 38%, transparent);
+  color: #1f2937;
+}
+
+::highlight(friday-search-active) {
+  background-color: #f59e0b;
+  color: #ffffff;
+}
+
+.dark ::highlight(friday-search-match),
+:root.dark::highlight(friday-search-match) {
+  background-color: color-mix(in srgb, #ffd16a 34%, transparent);
+  color: #fff4d8;
+}
+
+.dark ::highlight(friday-search-active),
+:root.dark::highlight(friday-search-active) {
+  background-color: #f59e0b;
+  color: #0b1220;
+}

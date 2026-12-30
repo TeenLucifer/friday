@@ -269,10 +269,21 @@ test('never evicts protected PTYs (_friday, busy/working, browser WS attached, o
     const ordinaryProc = spawned[spawned.length - 1];
     ordinaryProc.emitData('\x1b[?2004h');
 
-    // Clear any pending injection timers synchronously by completing ready wait via evicting with far-future `now`.
+    // Tick 1: records idle fingerprint on unprotected idle PTY without prematurely evicting it.
     const farFuture = Date.now() + 2 * 60 * 60 * 1_000;
-    const result = evictHotPtys({
+    const firstSweep = evictHotPtys({
       now: farFuture,
+      maxHotPtys: 0,
+      idleTtlMs: DEFAULT_IDLE_PTY_TTL_MS,
+      busyGraceMs: 0,
+      readAgySummary: baseDeps.readAgyConversationSummary,
+    });
+    assert.equal(firstSweep.evicted.length, 0, 'first idle sweep must only record fingerprint');
+    assert.equal(ordinaryProc.killed, false, 'single sweep must not evict before 2-tick confirmation');
+
+    // Tick 2: consecutive matching idle fingerprint confirms hibernation of ordinary idle PTY only.
+    const result = evictHotPtys({
+      now: farFuture + 60_000,
       maxHotPtys: 0,
       idleTtlMs: DEFAULT_IDLE_PTY_TTL_MS,
       busyGraceMs: 0,
@@ -284,7 +295,7 @@ test('never evicts protected PTYs (_friday, busy/working, browser WS attached, o
     assert.equal(runningAgyProc.killed, false, 'running AGY PTY must never be evicted');
     assert.equal(browserProc.killed, false, 'browser-attached PTY must never be evicted');
     assert.equal(pendingWakeupProc.killed, false, 'pending-wakeup PTY must never be evicted');
-    assert.equal(ordinaryProc.killed, true, 'unprotected idle PTY must be evicted');
+    assert.equal(ordinaryProc.killed, true, 'unprotected idle PTY must be evicted on 2nd matching sweep');
 
     assert.equal(result.evicted.length, 1);
     assert.equal(result.evicted[0].ptyKey, ordinaryRes.ptyKey);
@@ -559,6 +570,125 @@ test('dispatchManagedPtySession automatically reserves a hot-pool slot via FRIDA
     } else {
       process.env.FRIDAY_MAX_HOT_PTYS = prevMax;
     }
+    drainAllLivePtys(spawned);
+  }
+});
+
+test('v3.6.0 2-tick idle fingerprint resets on intervening activity and protects unrecoverable sessions without sessionId by default', () => {
+  const spawned: FakePty[] = [];
+  const spawnPty = () => {
+    const p = createFakePty({ killExitCode: 143, killSignal: 15 });
+    spawned.push(p);
+    return p as never;
+  };
+  const deps = {
+    resolveProviderSessionId: (id: string) => id,
+    spawnPty,
+    readAgyConversationSummary: () => null,
+  };
+
+  try {
+    // 1. Recoverable Codex session with committed sessionId.
+    const recoverableRes = dispatchManagedPtySession(
+      {
+        taskId: 'task-two-tick',
+        provider: 'codex',
+        sessionId: 'sess-two-tick-1',
+        cwd: os.tmpdir(),
+        prompt: 'check two tick',
+        timing: { busyGraceMs: 0, readySettleMs: 0, submitDelayMs: 0, maxWaitMs: 1 },
+      },
+      deps,
+    );
+    const recoverableProc = spawned[spawned.length - 1];
+    recoverableProc.emitData('\x1b[?2004h');
+
+    // 2. Detached plain-shell PTY (unrecoverable: no sessionId resume possible).
+    const plainSocket = createFakeSocket();
+    handleShellConnection(plainSocket as never, deps);
+    plainSocket.emit(
+      'message',
+      JSON.stringify({
+        type: 'init',
+        projectPath: os.tmpdir(),
+        provider: 'plain-shell',
+        isPlainShell: true,
+        terminalId: `plain-unrecoverable-${Date.now()}`,
+      }),
+    );
+    const plainProc = spawned[spawned.length - 1];
+    plainSocket.emit('close');
+
+    // 3. Detached fresh Codex PTY with NO bound sessionId yet (unrecoverable).
+    const unboundSocket = createFakeSocket();
+    handleShellConnection(unboundSocket as never, { ...deps, resolveProviderSessionId: () => null });
+    unboundSocket.emit(
+      'message',
+      JSON.stringify({
+        type: 'init',
+        projectPath: os.tmpdir(),
+        provider: 'codex',
+        hasSession: false,
+        terminalId: `codex-unbound-${Date.now()}`,
+      }),
+    );
+    const unboundProc = spawned[spawned.length - 1];
+    unboundSocket.emit('close');
+
+    const baseNow = Date.now() + 2 * 60 * 60 * 1_000;
+
+    // Sweep 1: records initial idle fingerprint for recoverable session -> NOT evicted yet.
+    const sweep1 = evictHotPtys({
+      now: baseNow,
+      maxHotPtys: 0,
+      idleTtlMs: DEFAULT_IDLE_PTY_TTL_MS,
+      busyGraceMs: 0,
+      readAgySummary: () => null,
+    });
+    assert.equal(sweep1.evicted.length, 0);
+    assert.equal(recoverableProc.killed, false);
+
+    // Intervening output changes the idle fingerprint -> resets 2-tick streak!
+    recoverableProc.emitData('late tool output\r\n');
+
+    // Sweep 2 (after activity): fingerprint changed, streak restarts at 1 -> MUST NOT evict!
+    const sweep2 = evictHotPtys({
+      now: baseNow + 60_000,
+      maxHotPtys: 0,
+      idleTtlMs: DEFAULT_IDLE_PTY_TTL_MS,
+      busyGraceMs: 0,
+      readAgySummary: () => null,
+    });
+    assert.equal(sweep2.evicted.length, 0);
+    assert.equal(recoverableProc.killed, false, 'activity between sweeps must reset 2-tick idle confirmation');
+
+    // Sweep 3 (same fingerprint for 2nd consecutive sweep): recoverable session IS evicted,
+    // while unrecoverable plain-shell & unbound Codex sessions remain strictly protected!
+    const sweep3 = evictHotPtys({
+      now: baseNow + 2 * 60_000,
+      maxHotPtys: 0,
+      idleTtlMs: DEFAULT_IDLE_PTY_TTL_MS,
+      busyGraceMs: 0,
+      readAgySummary: () => null,
+    });
+    assert.equal(sweep3.evicted.length, 1);
+    assert.equal(sweep3.evicted[0]?.ptyKey, recoverableRes.ptyKey);
+    assert.equal(recoverableProc.killed, true);
+    assert.equal(plainProc.killed, false, 'plain-shell without recoverable sessionId must not be auto-killed');
+    assert.equal(unboundProc.killed, false, 'unbound CLI without sessionId must not be auto-killed');
+
+    // Even a 4th sweep never kills unrecoverable sessions by default.
+    const sweep4 = evictHotPtys({
+      now: baseNow + 3 * 60_000,
+      maxHotPtys: 0,
+      idleTtlMs: DEFAULT_IDLE_PTY_TTL_MS,
+      busyGraceMs: 0,
+      readAgySummary: () => null,
+    });
+    assert.equal(sweep4.evicted.length, 0);
+    assert.equal(plainProc.killed, false);
+    assert.equal(unboundProc.killed, false);
+  } finally {
     drainAllLivePtys(spawned);
   }
 });

@@ -6,7 +6,17 @@ import path from 'node:path';
 import type { WebSocket } from 'ws';
 
 import {
+  DEFAULT_GROUP_MESSAGE_DELIVERY_MODE,
+  normalizeGroupChannelDefaultResponder,
+  parseDefaultResponderAgentTarget,
+  parseGroupMessageDeliveryMode,
+  type GroupChannelDefaultResponder,
+  type GroupMessageDeliveryMode,
+  type GroupPendingQueueItem,
+} from '@shared/group-chat-wave3-contract.js';
+import {
   buildLegacyMessageSortKey,
+  CHANNEL_READ_ONLY_OVERSIGHT_CODE,
   OWNER_NODE_OFFLINE_CODE,
   parseCanonicalAgentKey,
   parseCanonicalDmChannelId,
@@ -160,6 +170,7 @@ function buildContentDedupFingerprint(params: {
   mentions: ReadonlyArray<string>;
   attachments: ReadonlyArray<GroupArtifactInput>;
   defaultNodeId: string;
+  deliveryMode?: GroupMessageDeliveryMode;
 }): string {
   const sortedMentions = [...params.mentions].sort();
   const sortedAttachments = params.attachments
@@ -183,6 +194,9 @@ function buildContentDedupFingerprint(params: {
         content: params.content,
         mentions: sortedMentions,
         attachments: sortedAttachments,
+        ...(params.deliveryMode && params.deliveryMode !== DEFAULT_GROUP_MESSAGE_DELIVERY_MODE
+          ? { deliveryMode: params.deliveryMode }
+          : {}),
       }),
     )
     .digest('hex');
@@ -257,6 +271,7 @@ export type SendGroupMessageInput = DmTargetInput & {
   artifacts?: GroupArtifactInput[];
   attachments?: GroupArtifactInput[];
   mentions?: string[];
+  deliveryMode?: GroupMessageDeliveryMode;
   needsUserAttention?: boolean;
   msgUid?: string;
   /** Optional caller-supplied idempotency key (scoped per channel + sender). */
@@ -318,6 +333,17 @@ export type EmitMemberErrorNotificationInput = {
   senderName?: string | null;
   title: string;
   body: string;
+};
+
+export type GroupPendingQueueController = {
+  listPendingQueue: (channelId: string) => GroupPendingQueueItem[];
+  updatePendingQueueItem: (channelId: string, queueId: string, content: string) => GroupPendingQueueItem;
+  deletePendingQueueItem: (channelId: string, queueId: string) => { removed: boolean; queueId: string };
+  steerPendingQueueItem: (channelId: string, queueId: string) => Promise<{
+    steered: boolean;
+    queueId: string;
+    items: GroupPendingQueueItem[];
+  }>;
 };
 
 export type ReadGroupMessagesInput = {
@@ -1284,11 +1310,52 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
     syncService.onOpsApplied((appliedOps: SyncOpRecord[]) => {
       const selfPeerId = getNodeId();
+      let lookupCache: ReadonlyMap<string, AgentDisplayMeta> | null = null;
+      const getLookup = () => {
+        if (!lookupCache) lookupCache = buildAgentMetaIndex();
+        return lookupCache;
+      };
+
+      // Wave 3 sync persistence hook: runs synchronously BEFORE `onLiveOpsApplied` and BEFORE
+      // `emitLocalOp` returns, keeping `group_channels.default_responder` and `group_messages.delivery_mode`
+      // consistent across both local writes and cross-node sync ops without editing `sync.db.ts`.
+      for (const op of appliedOps) {
+        if (op.domain === 'channel' && op.opType === 'upsert' && 'defaultResponder' in op.payload) {
+          const chId =
+            (typeof op.payload.id === 'string' && op.payload.id.trim())
+            || (typeof op.payload.channelId === 'string' && op.payload.channelId.trim())
+            || op.entityKey;
+          const parsedResponder = normalizeGroupChannelDefaultResponder(op.payload.defaultResponder);
+          if (chId && parsedResponder !== undefined) {
+            repository.setChannelDefaultResponder(chId, parsedResponder, { bumpRev: false });
+            if (op.originPeerId !== selfPeerId) {
+              const rawSummary = repository.getChannelSummary(chId, USER_GLOBAL_ID);
+              if (rawSummary) {
+                const summary = hydrateChannelSummary(rawSummary, getLookup(), USER_GLOBAL_ID);
+                broadcastWsFrame({
+                  type: 'group_chat.channel',
+                  channel: summary,
+                  totalUnreadCount: getUserUnreadCount(),
+                });
+              }
+            }
+          }
+        } else if (op.domain === 'message' && op.opType === 'append' && 'deliveryMode' in op.payload) {
+          const msgUid =
+            (typeof op.payload.msgUid === 'string' && op.payload.msgUid.trim())
+            || op.entityKey;
+          const parsedMode = parseGroupMessageDeliveryMode(op.payload.deliveryMode);
+          if (msgUid && parsedMode) {
+            repository.setMessageDeliveryMode(msgUid, parsedMode);
+          }
+        }
+      }
+
       const deleteOps = appliedOps.filter(
         (op) => op.domain === 'message' && op.opType === 'delete' && op.originPeerId !== selfPeerId,
       );
       if (deleteOps.length === 0) return;
-      const lookup = buildAgentMetaIndex();
+      const lookup = getLookup();
       for (const op of deleteOps) {
         const msgUid = typeof op.payload.msgUid === 'string' && op.payload.msgUid.trim()
           ? op.payload.msgUid.trim()
@@ -1411,9 +1478,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     autoWakePausedAt?: string | null;
     autoWakePauseReason?: string | null;
     autoWakeResumed?: boolean;
+    defaultResponder?: GroupChannelDefaultResponder | null;
     createdAt?: string;
     updatedAt?: string;
-  }): { channel: GroupChannelRecord; created: boolean; syncOp?: SyncOpRecord } => {
+  }): { channel: GroupChannelRecord & { defaultResponder?: GroupChannelDefaultResponder | null }; created: boolean; syncOp?: SyncOpRecord } => {
     const existing = repository.getChannelById(input.id);
     const cleanParticipants = stripSessionIdFromParticipants(input.participants);
     const hasExplicitPauseUpdate = input.autoWakePausedAt !== undefined || input.autoWakePauseReason !== undefined;
@@ -1423,8 +1491,15 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const nextPauseReason = input.autoWakePauseReason !== undefined
       ? (input.autoWakePauseReason ?? null)
       : (existing?.autoWakePauseReason ?? null);
+    const hasExplicitDefaultResponderUpdate = input.defaultResponder !== undefined;
+    const nextDefaultResponder = hasExplicitDefaultResponderUpdate
+      ? (input.defaultResponder ?? null)
+      : (existing?.defaultResponder ?? null);
     if (syncService) {
-      const rev = syncService.repository.getNextChannelRev(input.id);
+      const rev = Math.max(
+        syncService.repository.getNextChannelRev(input.id),
+        (existing?.rev ?? 0) + 1,
+      );
       const nowIso = new Date().toISOString();
       const payload: Record<string, unknown> = {
         id: input.id,
@@ -1448,6 +1523,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           payload.autoWakeResumed = true;
         }
       }
+      if (hasExplicitDefaultResponderUpdate || nextDefaultResponder !== null) {
+        payload.defaultResponder = nextDefaultResponder;
+      }
       const { op } = syncService.emitLocalOp({
         domain: 'channel',
         entityKey: input.id,
@@ -1463,6 +1541,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       participants: cleanParticipants,
       autoWakePausedAt: nextPausedAt,
       autoWakePauseReason: nextPauseReason,
+      defaultResponder: nextDefaultResponder,
     });
     return { channel: upserted.channel, created: upserted.created };
   };
@@ -1967,6 +2046,283 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
+  let pendingQueueController: GroupPendingQueueController | null = null;
+
+  const setPendingQueueController = (controller: GroupPendingQueueController | null): void => {
+    pendingQueueController = controller;
+  };
+
+  const broadcastPendingQueueUpdate = (channelId: string, items: GroupPendingQueueItem[]): void => {
+    broadcastWsFrame({
+      type: 'group_chat.pending_queue',
+      channelId,
+      items,
+    });
+  };
+
+  const resolveAuthorizedChannelForQueue = (
+    rawChannelId: string,
+    action: 'read' | 'write',
+    callerActorKey = USER_GLOBAL_ID,
+  ) => {
+    const effectiveActor = callerActorKey.trim() || USER_GLOBAL_ID;
+    const channelId = rawChannelId.trim();
+    if (!channelId) {
+      throw new AppError('channelId is required', { code: 'INVALID_CHANNEL_ID', statusCode: 400 });
+    }
+    if (channelId === MAIN_GROUP_CHANNEL_ID) {
+      repository.ensureDefaultGroupChannel();
+    }
+    const channel = repository.getChannelById(channelId);
+    if (!channel || channel.deletedAt) {
+      if (effectiveActor !== USER_GLOBAL_ID && channelId !== MAIN_GROUP_CHANNEL_ID) {
+        assertChannelAccess({
+          actorKey: effectiveActor,
+          channel: {
+            id: channelId,
+            kind: (channelId.startsWith('dm:') ? 'dm' : 'group') as 'dm' | 'group',
+            participants: [],
+          },
+          action,
+        });
+      }
+      throw new AppError(`Channel "${channelId}" not found`, { code: 'CHANNEL_NOT_FOUND', statusCode: 404 });
+    }
+    assertChannelAccess({
+      actorKey: effectiveActor,
+      channel,
+      action,
+    });
+    if (action === 'write') {
+      if (effectiveActor === USER_GLOBAL_ID && isAgentToAgentDmChannel(channel)) {
+        throw new AppError('Agent-to-agent DM channels are read-only oversight for the user', {
+          code: CHANNEL_READ_ONLY_OVERSIGHT_CODE,
+          statusCode: 403,
+        });
+      }
+      if (isProjectGroupChannelId(channel.id) && channel.projectStatus === 'archived') {
+        throw new AppError('Project channel is archived (read-only)', {
+          code: 'CHANNEL_ARCHIVED_READONLY',
+          statusCode: 403,
+        });
+      }
+      if (isChannelOwnerOffline(channel, effectiveActor)) {
+        throw new AppError('Owner node is offline (read-only)', {
+          code: OWNER_NODE_OFFLINE_CODE,
+          statusCode: 403,
+        });
+      }
+    }
+    return channel;
+  };
+
+  const updateChannelSettings = (
+    rawChannelId: string,
+    input: { defaultResponder: unknown },
+    options?: { callerActorKey?: string },
+  ): {
+    ok: true;
+    channelId: string;
+    defaultResponder: GroupChannelDefaultResponder | null;
+    channel: GroupChannelSummary & { defaultResponder?: GroupChannelDefaultResponder | null };
+    syncOp?: SyncOpRecord;
+  } => {
+    const callerActorKey = options?.callerActorKey?.trim() || USER_GLOBAL_ID;
+    const channelId = rawChannelId.trim();
+    if (!channelId) {
+      throw new AppError('channelId is required', { code: 'INVALID_CHANNEL_ID', statusCode: 400 });
+    }
+    if (channelId === MAIN_GROUP_CHANNEL_ID) {
+      repository.ensureDefaultGroupChannel();
+    }
+    const existing = repository.getChannelById(channelId);
+    if (!existing || existing.deletedAt) {
+      if (callerActorKey !== USER_GLOBAL_ID && channelId !== MAIN_GROUP_CHANNEL_ID) {
+        assertChannelAccess({
+          actorKey: callerActorKey,
+          channel: {
+            id: channelId,
+            kind: (channelId.startsWith('dm:') ? 'dm' : 'group') as 'dm' | 'group',
+            participants: [],
+          },
+          action: 'write',
+        });
+      }
+      throw new AppError(`Channel "${channelId}" not found`, { code: 'CHANNEL_NOT_FOUND', statusCode: 404 });
+    }
+    assertChannelAccess({
+      actorKey: callerActorKey,
+      channel: existing,
+      action: 'write',
+    });
+    if (existing.kind === 'dm') {
+      throw new AppError('Channel settings (defaultResponder) are only supported on group channels', {
+        code: 'CHANNEL_SETTINGS_NOT_SUPPORTED',
+        statusCode: 400,
+      });
+    }
+    if (isProjectGroupChannelId(existing.id) && existing.projectStatus === 'archived') {
+      throw new AppError('Project channel is archived (read-only)', {
+        code: 'CHANNEL_ARCHIVED_READONLY',
+        statusCode: 403,
+      });
+    }
+    if (isChannelOwnerOffline(existing, callerActorKey)) {
+      throw new AppError('Owner node is offline (read-only)', {
+        code: OWNER_NODE_OFFLINE_CODE,
+        statusCode: 403,
+      });
+    }
+
+    const normalizedResponder = normalizeGroupChannelDefaultResponder(input.defaultResponder);
+    if (normalizedResponder === undefined) {
+      throw new AppError(
+        'Invalid defaultResponder. Expected "pm", "mentions_only", "all", "agent:<peerId>:<agentId>", or null.',
+        { code: 'INVALID_DEFAULT_RESPONDER', statusCode: 400 },
+      );
+    }
+
+    const lookup = buildAgentMetaIndex();
+    if (typeof normalizedResponder === 'string' && normalizedResponder.startsWith('agent:')) {
+      const parsedTarget = parseDefaultResponderAgentTarget(normalizedResponder);
+      if (!parsedTarget || !isValidPeerId(parsedTarget.peerId)) {
+        throw new AppError(
+          `Invalid defaultResponder agent target "${normalizedResponder}". Peer ID must be a valid permanent peerId.`,
+          { code: 'INVALID_DEFAULT_RESPONDER', statusCode: 400 },
+        );
+      }
+      if (isProjectGroupChannelId(existing.id)) {
+        const isMember = existing.participants.some((p) => {
+          if (p.kind === 'user') return false;
+          const pAgentId = p.agentId?.trim() || parseCanonicalAgentKey(p.key)?.agentId || '';
+          return p.nodeId === parsedTarget.peerId && pAgentId === parsedTarget.agentId;
+        });
+        if (!isMember) {
+          throw new AppError(
+            `Default responder "${normalizedResponder}" is not a member of project channel "${existing.id}".`,
+            { code: 'INVALID_DEFAULT_RESPONDER', statusCode: 400 },
+          );
+        }
+      }
+      const targetMeta = resolveAgentMeta(lookup, parsedTarget.peerId, parsedTarget.agentId, null);
+      if (targetMeta?.status === 'archived') {
+        throw new AppError(
+          `Default responder "${normalizedResponder}" refers to an archived agent.`,
+          { code: 'INVALID_DEFAULT_RESPONDER', statusCode: 400 },
+        );
+      }
+    }
+
+    const res = persistAndSyncChannel({
+      id: existing.id,
+      kind: existing.kind,
+      title: existing.title,
+      avatar: existing.avatar,
+      projectNodeId: existing.projectNodeId,
+      projectId: existing.projectId,
+      projectStatus: existing.projectStatus,
+      participants: existing.participants,
+      defaultResponder: normalizedResponder,
+    });
+    const rawSummary = repository.getChannelSummary(res.channel.id, USER_GLOBAL_ID)!;
+    const summary = hydrateChannelSummary(rawSummary, lookup, USER_GLOBAL_ID);
+    broadcastWsFrame({
+      type: 'group_chat.channel',
+      channel: summary,
+      totalUnreadCount: getUserUnreadCount(),
+    });
+    return {
+      ok: true,
+      channelId: res.channel.id,
+      defaultResponder: normalizedResponder,
+      channel: summary,
+      ...(res.syncOp ? { syncOp: res.syncOp } : {}),
+    };
+  };
+
+  const listPendingQueue = (
+    channelId: string,
+    options?: { callerActorKey?: string },
+  ): { ok: true; channelId: string; items: GroupPendingQueueItem[] } => {
+    const channel = resolveAuthorizedChannelForQueue(channelId, 'read', options?.callerActorKey);
+    const items = pendingQueueController ? pendingQueueController.listPendingQueue(channel.id) : [];
+    return {
+      ok: true,
+      channelId: channel.id,
+      items,
+    };
+  };
+
+  const updatePendingQueueItem = (
+    channelId: string,
+    queueId: string,
+    rawContent: string,
+    options?: { callerActorKey?: string },
+  ): { ok: true; item: GroupPendingQueueItem } => {
+    const channel = resolveAuthorizedChannelForQueue(channelId, 'write', options?.callerActorKey);
+    const cleanQueueId = queueId.trim();
+    if (!cleanQueueId) {
+      throw new AppError('queueId is required', { code: 'INVALID_QUEUE_ID', statusCode: 400 });
+    }
+    const content = rawContent.trim();
+    if (!content || content.length > 64_000) {
+      throw new AppError('content must be a non-empty string within 64000 characters', {
+        code: 'INVALID_QUEUE_CONTENT',
+        statusCode: 400,
+      });
+    }
+    if (!pendingQueueController) {
+      throw new AppError(`Pending queue item "${cleanQueueId}" not found`, {
+        code: 'QUEUE_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const item = pendingQueueController.updatePendingQueueItem(channel.id, cleanQueueId, content);
+    return { ok: true, item };
+  };
+
+  const deletePendingQueueItem = (
+    channelId: string,
+    queueId: string,
+    options?: { callerActorKey?: string },
+  ): { ok: true; removed: boolean; queueId: string } => {
+    const channel = resolveAuthorizedChannelForQueue(channelId, 'write', options?.callerActorKey);
+    const cleanQueueId = queueId.trim();
+    if (!cleanQueueId) {
+      throw new AppError('queueId is required', { code: 'INVALID_QUEUE_ID', statusCode: 400 });
+    }
+    if (!pendingQueueController) {
+      return { ok: true, removed: false, queueId: cleanQueueId };
+    }
+    const res = pendingQueueController.deletePendingQueueItem(channel.id, cleanQueueId);
+    return { ok: true, removed: res.removed, queueId: res.queueId };
+  };
+
+  const steerPendingQueueItem = async (
+    channelId: string,
+    queueId: string,
+    options?: { callerActorKey?: string },
+  ): Promise<{ ok: true; steered: boolean; queueId: string; items: GroupPendingQueueItem[] }> => {
+    const channel = resolveAuthorizedChannelForQueue(channelId, 'write', options?.callerActorKey);
+    const cleanQueueId = queueId.trim();
+    if (!cleanQueueId) {
+      throw new AppError('queueId is required', { code: 'INVALID_QUEUE_ID', statusCode: 400 });
+    }
+    if (!pendingQueueController) {
+      throw new AppError(`Pending queue item "${cleanQueueId}" not found`, {
+        code: 'QUEUE_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const res = await pendingQueueController.steerPendingQueueItem(channel.id, cleanQueueId);
+    return {
+      ok: true,
+      steered: res.steered,
+      queueId: res.queueId,
+      items: res.items,
+    };
+  };
+
   /** Lists archived local & replicated agents so `list_group_members` MCP can expose `archived` flags cleanly. */
   const listArchivedAgentsMeta = (): Array<{
     agentId: string;
@@ -2353,6 +2709,14 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       throw new AppError('content is required', { code: 'INVALID_GROUP_MESSAGE', statusCode: 400 });
     }
 
+    const deliveryMode = parseGroupMessageDeliveryMode(input.deliveryMode);
+    if (!deliveryMode) {
+      throw new AppError('Invalid deliveryMode. Expected "action" or "status".', {
+        code: 'INVALID_DELIVERY_MODE',
+        statusCode: 400,
+      });
+    }
+
     // 1. Validate structured mentions strictly (zero legacy `'local'` / `'user:local'`).
     const { valid: normalizedMentions, invalid: invalidMentions } = validateAndNormalizeMentions(input.mentions);
     if (invalidMentions.length > 0) {
@@ -2571,6 +2935,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           mentions: normalizedMentions,
           attachments: rawArtifactInputs,
           defaultNodeId: senderNodeId,
+          deliveryMode,
         })
       : '';
 
@@ -2667,6 +3032,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             artifacts: artifactPaths,
             attachments: resolvedAttachments,
             mentions: normalizedMentions,
+            deliveryMode,
             needsUserAttention: Boolean(input.needsUserAttention),
             createdAt,
             channel: {
@@ -2703,6 +3069,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           artifacts: artifactPaths,
           attachments: resolvedAttachments,
           mentions: normalizedMentions,
+          deliveryMode,
           needsUserAttention: Boolean(input.needsUserAttention),
           createdAt,
         });
@@ -3153,6 +3520,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     updateProjectChannelAvatar,
     setChannelHidden,
     setChannelAutoWakePause,
+    updateChannelSettings,
+    setPendingQueueController,
+    broadcastPendingQueueUpdate,
+    listPendingQueue,
+    updatePendingQueueItem,
+    deletePendingQueueItem,
+    steerPendingQueueItem,
     readMessages,
     searchMessages,
     hydrateMessages,

@@ -333,10 +333,13 @@ function AgentDetailDrawerContent({
     setRuntimeError(null);
   }, [agent.id, nodeId]);
 
+  const effectiveAgentProvider = fetchedProfile?.provider ?? agent.provider;
   useEffect(() => {
-    if (hidden || agentNodeOffline || nodeProviderProbes.length > 0) return;
-    void fetchAndCacheNodeProviderProbes(nodeId, selfPeerId);
-  }, [agentNodeOffline, hidden, nodeId, nodeProviderProbes.length, selfPeerId]);
+    if (hidden || agentNodeOffline) return;
+    void fetchAndCacheNodeProviderProbes(nodeId, selfPeerId, {
+      retryEmptyProvider: effectiveAgentProvider,
+    });
+  }, [agentNodeOffline, effectiveAgentProvider, hidden, nodeId, selfPeerId]);
   const liveAgentFromContext = useMemo(() => {
     if (!agentsCtx?.agents || agentsCtx.agents.length === 0) return null;
     return (

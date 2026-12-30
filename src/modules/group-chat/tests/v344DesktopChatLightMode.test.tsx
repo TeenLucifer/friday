@@ -126,10 +126,10 @@ describe('FRIDAY v3.4.4 Track 2 — Desktop Chat Light-Mode Semantic Tokens', ()
     expect(allMentionInSelf?.className).toContain('bg-[#FFF4D8]');
     expect(allMentionInSelf?.className).toContain('text-[var(--gba-gold-text,#975800)]');
 
-    // 2. Partner bubble uses --surface-peer-bubble + hairline border + sky-pill mention.
+    // 2. Partner message uses frameless document layout (v3.7.1) + sky-pill mention.
     const peerBubble = screen.getByTestId('group-message-bubble-p-light-1');
-    expect(peerBubble.className).toContain('bg-[var(--surface-peer-bubble,var(--surface-bubble))]');
-    expect(peerBubble.className).toContain('border-[var(--surface-hairline)]');
+    expect(peerBubble.getAttribute('data-frameless')).toBe('true');
+    expect(peerBubble.className).toContain('bg-transparent');
     const mentionInPeer = peerBubble.querySelector('[data-mention-id="user:global"]');
     expect(mentionInPeer?.className).toContain('bg-[#DFEDFF]');
     expect(mentionInPeer?.className).toContain('text-[#2055AC]');

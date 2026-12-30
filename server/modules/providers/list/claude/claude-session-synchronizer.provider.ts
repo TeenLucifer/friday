@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 
 import { sessionsDb } from '@/modules/database/index.js';
-import { resolveClaudeConfigDir } from '@/shared/cli-paths.js';
+import { listAllClaudeConfigDirs, resolveClaudeConfigDir } from '@/shared/cli-paths.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 import {
   buildLookupMap,
@@ -45,39 +45,52 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
     return pathParts.includes('subagents') || pathParts.includes('tool-results');
   }
 
+  private resolveClaudeHomeForFile(filePath: string): string {
+    const normalized = path.resolve(filePath);
+    const marker = `${path.sep}projects${path.sep}`;
+    const idx = normalized.lastIndexOf(marker);
+    if (idx > 0) {
+      return normalized.slice(0, idx);
+    }
+    return this.claudeHome;
+  }
+
   /**
-   * Scans ~/.claude/projects and upserts discovered sessions into DB.
+   * Scans default `~/.claude/projects` and all FRIDAY-managed isolated Claude account directories
+   * (`<dataDir>/accounts/claude/<id>/projects`) and upserts discovered sessions into DB.
    */
   async synchronize(since?: Date): Promise<number> {
-    const nameMap = await buildLookupMap(path.join(this.claudeHome, 'history.jsonl'), 'sessionId', 'display');
-    const files = await findFilesRecursivelyCreatedAfter(
-      path.join(this.claudeHome, 'projects'),
-      '.jsonl',
-      since ?? null
-    );
-
     let processed = 0;
-    for (const filePath of files) {
-      if (this.isSubagentTranscript(filePath)) {
-        continue;
-      }
-
-      const parsed = await this.processSessionFile(filePath, nameMap);
-      if (!parsed) {
-        continue;
-      }
-
-      const timestamps = await readFileTimestamps(filePath);
-      sessionsDb.createSession(
-        parsed.sessionId,
-        this.provider,
-        parsed.projectPath,
-        parsed.sessionName,
-        timestamps.createdAt,
-        timestamps.updatedAt,
-        filePath
+    for (const configDir of listAllClaudeConfigDirs()) {
+      const nameMap = await buildLookupMap(path.join(configDir, 'history.jsonl'), 'sessionId', 'display');
+      const files = await findFilesRecursivelyCreatedAfter(
+        path.join(configDir, 'projects'),
+        '.jsonl',
+        since ?? null
       );
-      processed += 1;
+
+      for (const filePath of files) {
+        if (this.isSubagentTranscript(filePath)) {
+          continue;
+        }
+
+        const parsed = await this.processSessionFile(filePath, nameMap);
+        if (!parsed) {
+          continue;
+        }
+
+        const timestamps = await readFileTimestamps(filePath);
+        sessionsDb.createSession(
+          parsed.sessionId,
+          this.provider,
+          parsed.projectPath,
+          parsed.sessionName,
+          timestamps.createdAt,
+          timestamps.updatedAt,
+          filePath
+        );
+        processed += 1;
+      }
     }
 
     return processed;
@@ -94,7 +107,8 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       return null;
     }
 
-    const nameMap = await buildLookupMap(path.join(this.claudeHome, 'history.jsonl'), 'sessionId', 'display');
+    const ownerHome = this.resolveClaudeHomeForFile(filePath);
+    const nameMap = await buildLookupMap(path.join(ownerHome, 'history.jsonl'), 'sessionId', 'display');
     const parsed = await this.processSessionFile(filePath, nameMap);
     if (!parsed) {
       return null;

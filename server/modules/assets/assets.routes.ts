@@ -1,12 +1,18 @@
-import { promises as fsPromises } from 'node:fs';
+import fsSync, { promises as fsPromises } from 'node:fs';
+import path from 'node:path';
 
 import express from 'express';
+import mime from 'mime-types';
 import multer from 'multer';
 
 import {
   createAssetUploadMiddleware,
   createInvalidImageTypeError,
 } from '@/modules/assets/upload.middleware.js';
+import {
+  FILE_OUTSIDE_ALLOWED_ROOTS_CODE,
+  verifyFileGrant,
+} from '@/modules/assets/services/file-grant.service.js';
 import {
   buildStoredAttachmentRecords,
   buildStoredImageRecords,
@@ -118,11 +124,98 @@ router.post('/files', createAssetUploadMiddleware(attachmentUpload.array('files'
   res.json({ attachments: buildStoredAttachmentRecords(files) });
 });
 
+function readQueryString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+const ACTIVE_DOCUMENT_ATTACHMENT_MIMES = new Set([
+  'image/svg+xml',
+  'text/html',
+  'application/xhtml+xml',
+  'text/xml',
+  'application/xml',
+]);
+
+function streamGrantedFile(
+  res: express.Response,
+  realPath: string,
+  options: { forceDownload: boolean; fallbackFilename?: string },
+): void {
+  const contentType = mime.lookup(realPath) || 'application/octet-stream';
+  const rawName = options.fallbackFilename || path.basename(realPath) || 'file';
+  const asciiFallback = rawName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file';
+  const encodedName = encodeURIComponent(rawName);
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (options.forceDownload || ACTIVE_DOCUMENT_ATTACHMENT_MIMES.has(contentType)) {
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`,
+    );
+  }
+
+  const stream = fsSync.createReadStream(realPath);
+  res.on('close', () => {
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  });
+  stream.pipe(res);
+  stream.on('error', (error) => {
+    console.error('Error streaming granted asset:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Error reading asset' });
+    }
+  });
+}
+
 /**
- * Serves one stored image asset by filename. Only files directly inside the
- * global assets folder are reachable; traversal attempts resolve to null.
+ * Serves one short-lived single-file grant issued by `file-grant.service.ts` via `?grantId=<token>`.
+ */
+router.get('/granted', (req, res) => {
+  const grantId = readQueryString(req.query.grantId);
+  if (!grantId) {
+    return res.status(400).json({ error: 'grantId is required' });
+  }
+  const expectedPath = readQueryString(req.query.path) ?? undefined;
+  const verified = verifyFileGrant(grantId, expectedPath);
+  if (!verified.ok) {
+    return res.status(403).json({
+      error: 'File is outside allowed roots or grant is invalid',
+      code: FILE_OUTSIDE_ALLOWED_ROOTS_CODE,
+      reason: verified.reason,
+    });
+  }
+  streamGrantedFile(res, verified.realPath, {
+    forceDownload: req.query.download === '1' || req.query.download === 'true',
+  });
+});
+
+/**
+ * Serves one stored image asset by filename, or a single granted file when `?grantId=` is supplied.
+ * Only files directly inside the global assets folder are reachable without a valid grant.
  */
 router.get('/images/:filename', async (req, res) => {
+  const grantId = readQueryString(req.query.grantId);
+  if (grantId) {
+    const expectedPath = readQueryString(req.query.path) ?? undefined;
+    const verified = verifyFileGrant(grantId, expectedPath);
+    if (!verified.ok) {
+      return res.status(403).json({
+        error: 'File is outside allowed roots or grant is invalid',
+        code: FILE_OUTSIDE_ALLOWED_ROOTS_CODE,
+        reason: verified.reason,
+      });
+    }
+    streamGrantedFile(res, verified.realPath, {
+      forceDownload: false,
+      fallbackFilename: path.basename(verified.realPath),
+    });
+    return;
+  }
+
   const asset = await openStoredAttachmentAsset(req.params.filename);
   if (asset.status === 'invalid') {
     return res.status(400).json({ error: 'Invalid asset filename' });
@@ -156,10 +249,28 @@ router.get('/images/:filename', async (req, res) => {
 });
 
 /**
- * Downloads one stored non-image attachment. Content-Disposition prevents
- * uploaded HTML or other active formats from rendering in the application.
+ * Downloads one stored non-image attachment, or a single granted file when `?grantId=` is supplied.
+ * Content-Disposition prevents uploaded HTML or other active formats from rendering in the application.
  */
 router.get('/files/:filename', async (req, res) => {
+  const grantId = readQueryString(req.query.grantId);
+  if (grantId) {
+    const expectedPath = readQueryString(req.query.path) ?? undefined;
+    const verified = verifyFileGrant(grantId, expectedPath);
+    if (!verified.ok) {
+      return res.status(403).json({
+        error: 'File is outside allowed roots or grant is invalid',
+        code: FILE_OUTSIDE_ALLOWED_ROOTS_CODE,
+        reason: verified.reason,
+      });
+    }
+    streamGrantedFile(res, verified.realPath, {
+      forceDownload: true,
+      fallbackFilename: path.basename(verified.realPath),
+    });
+    return;
+  }
+
   const asset = await openStoredAttachmentAsset(req.params.filename);
   if (asset.status === 'invalid') {
     return res.status(400).json({ error: 'Invalid asset filename' });

@@ -252,13 +252,16 @@ describe('Quota v3.5.8 auto-record, anti-zombie suppression, and 2-lock refresh'
     assert.equal(switched.previousAccountId, null);
     assert.equal((await f.vault.getProviderPoolState('codex')).accounts.length, 1);
 
-    // Logging back into A in CLI now auto-records A again!
+    // Under directory isolation, B (managed_dir) stays active even when host ~/.codex logs back into A;
+    // suppression is cleared so A is exposed as capturable and explicitly capturing A restores it as system_default.
     f.put(f.config, 'model = "gpt-5"\n');
     f.loginCodex('alpha@example.test', 'sub-a', 'ws-a', secretA);
-    const reRecordedAfterSwitch = await f.vault.prepareQuotaCollection!('codex');
-    assert.equal(reRecordedAfterSwitch.autoRecorded, true);
-    assert.equal(reRecordedAfterSwitch.pool.accounts.length, 2);
-    const idA2 = reRecordedAfterSwitch.pool.activeAccountId!;
+    const poolWhileBActive = await f.vault.prepareQuotaCollection!('codex');
+    assert.equal(poolWhileBActive.pool.activeAccountId, createdB.account.id);
+    assert.equal(poolWhileBActive.pool.currentUnmanaged?.canCapture, true);
+    const reCapturedAfterSwitch = await f.vault.captureCurrentLogin({ provider: 'codex' });
+    assert.equal((await f.vault.getProviderPoolState('codex')).accounts.length, 2);
+    const idA2 = reCapturedAfterSwitch.account.id;
 
     // Case 2: Delete A again, then log into B externally in CLI -> clears suppression & auto-records B, then back to A auto-records A!
     await f.vault.deleteAccount({ provider: 'codex', accountId: idA2 });

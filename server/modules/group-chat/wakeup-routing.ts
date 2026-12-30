@@ -1,4 +1,10 @@
 import {
+  normalizeGroupChannelDefaultResponder,
+  parseDefaultResponderAgentTarget,
+  type GroupChannelDefaultResponder,
+  type GroupMessageDeliveryMode,
+} from '@shared/group-chat-wave3-contract.js';
+import {
   parseCanonicalAgentKey,
   parseCanonicalDmChannelId,
   USER_GLOBAL_ID,
@@ -45,6 +51,24 @@ export type WakeupRoutingAgentRecord = Pick<
 > & {
   status?: string;
 };
+
+export type GroupMessageWithDeliveryMode = GroupMessageRecord & {
+  deliveryMode?: GroupMessageDeliveryMode;
+};
+
+export type GroupChannelWithDefaultResponder = GroupChannelRecord & {
+  defaultResponder?: GroupChannelDefaultResponder | null;
+};
+
+/**
+ * Returns true when a message is marked `deliveryMode === 'status'` (visibility/sync only).
+ * Status-only messages MUST NEVER trigger any automatic agent wakeup or `@` dispatch.
+ */
+export function isStatusDeliveryMessage(
+  message: GroupMessageWithDeliveryMode | { deliveryMode?: GroupMessageDeliveryMode } | null | undefined,
+): boolean {
+  return (message as { deliveryMode?: GroupMessageDeliveryMode } | null | undefined)?.deliveryMode === 'status';
+}
 
 export function buildWakeTargetKey(
   taskId: string,
@@ -101,12 +125,13 @@ export function getReaderIdForTarget(
  * Pure permanent-`peerId` check (zero `'local'`/`'hub'` perspective rewriting).
  */
 export function shouldWakeGroupOwner(
-  message: GroupMessageRecord,
+  message: GroupMessageWithDeliveryMode,
   options: {
     selfPeerId: string;
     localCoordinatorAgentIds?: ReadonlySet<string> | ReadonlyArray<string>;
   },
 ): boolean {
+  if (isStatusDeliveryMessage(message)) return false;
   if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return false;
   if (message.kind === 'system_fallback') {
     return message.nodeId === options.selfPeerId;
@@ -268,13 +293,14 @@ function resolveEffectiveDmParticipants(channel: GroupChannelRecord): GroupChann
 
 /** Resolves which local agent(s) on `selfPeerId` should be woken by a DM message. */
 export function resolveDmWakeTargets(
-  message: GroupMessageRecord,
+  message: GroupMessageWithDeliveryMode,
   channel: GroupChannelRecord,
   options: {
     selfPeerId: string;
     localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>;
   },
 ): DmWakeTarget[] {
+  if (isStatusDeliveryMessage(message)) return [];
   if (channel.kind !== 'dm') return [];
   const selfPeerId = options.selfPeerId.trim();
   const targets: DmWakeTarget[] = [];
@@ -301,13 +327,14 @@ export function resolveDmWakeTargets(
 
 /** Resolves which local agent(s) on `selfPeerId` should be woken by a Project Group message. */
 export function resolveProjectGroupWakeTargets(
-  message: GroupMessageRecord,
-  channel: GroupChannelRecord,
+  message: GroupMessageWithDeliveryMode,
+  channel: GroupChannelWithDefaultResponder,
   options: {
     selfPeerId: string;
     localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>;
   },
 ): DmWakeTarget[] {
+  if (isStatusDeliveryMessage(message)) return [];
   if (!isProjectGroupChannelId(channel.id)) return [];
   if (channel.projectStatus === 'archived') return [];
   if (message.kind === 'system_fallback') return [];
@@ -368,7 +395,37 @@ export function resolveProjectGroupWakeTargets(
     return results;
   }
 
-  // Unmentioned project-group message: wake project PM (if on this node), fallback to owning node coordinator.
+  // Unmentioned project-group message: apply channel `defaultResponder` policy (defaults to `'pm'`).
+  const effectivePolicy =
+    normalizeGroupChannelDefaultResponder(channel.defaultResponder ?? null) ?? 'pm';
+
+  if (effectivePolicy === 'mentions_only') {
+    return [];
+  }
+
+  if (effectivePolicy === 'all') {
+    for (const p of localParticipants) {
+      pushTarget(participantToWakeTarget(p, options.localAgents));
+    }
+    return results;
+  }
+
+  if (effectivePolicy.startsWith('agent:')) {
+    const parsed = parseDefaultResponderAgentTarget(effectivePolicy);
+    if (!parsed || !isMainGroupNodeOwnedLocally(parsed.peerId, selfPeerId)) {
+      return [];
+    }
+    const matched = localParticipants.find((p) => {
+      const pAgentId = p.agentId?.trim() || parseCanonicalAgentKey(p.key)?.agentId || '';
+      return pAgentId === parsed.agentId;
+    });
+    if (matched) {
+      pushTarget(participantToWakeTarget(matched, options.localAgents));
+    }
+    return results;
+  }
+
+  // Default `'pm'` policy: wake project PM (if on this node), fallback to owning node coordinator.
   const pmParticipants = localParticipants.filter((p) => p.memberRole?.trim().toLowerCase() === 'pm');
   if (pmParticipants.length > 0) {
     for (const pm of pmParticipants) {
@@ -418,12 +475,13 @@ function isMainGroupSelfMention(
  * plain-text mentions, and archived local agents.
  */
 export function resolveMainGroupUserMentionTargets(
-  message: GroupMessageRecord,
+  message: GroupMessageWithDeliveryMode,
   options: {
     selfPeerId: string;
     localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>;
   },
 ): DmWakeTarget[] {
+  if (isStatusDeliveryMessage(message)) return [];
   if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return [];
   if (message.senderType === 'system' || message.kind === 'system_fallback') return [];
   const selfPeerId = options.selfPeerId.trim();
@@ -505,12 +563,13 @@ export function resolveMainGroupUserMentionTargets(
 
 /** Resolves specific local coordinator session(s) explicitly `@`-mentioned in Main Group. */
 export function resolveMainGroupOwnerMentionTargets(
-  message: GroupMessageRecord,
+  message: GroupMessageWithDeliveryMode,
   options: {
     selfPeerId: string;
     localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>;
   },
 ): DmWakeTarget[] {
+  if (isStatusDeliveryMessage(message)) return [];
   if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return [];
   const selfPeerId = options.selfPeerId.trim();
 
@@ -572,4 +631,101 @@ export function resolveMainGroupOwnerMentionTargets(
   }
 
   return results;
+}
+
+/**
+ * Resolves unmentioned Main Group default wakeup targets when the channel has an explicit
+ * Wave 3 `defaultResponder` policy (`'pm' | 'all' | 'agent:<peerId>:<agentId>'`).
+ * Defaults to `'mentions_only'` (empty list) when `defaultResponder` is `null` or omitted,
+ * preserving 100% backward-compatible Main Group silence on unmentioned messages.
+ */
+export function resolveMainGroupDefaultWakeTargets(
+  message: GroupMessageWithDeliveryMode,
+  channel: GroupChannelWithDefaultResponder | null | undefined,
+  options: {
+    selfPeerId: string;
+    localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>;
+  },
+): { ownerTargets: DmWakeTarget[]; memberTargets: DmWakeTarget[] } {
+  const empty = { ownerTargets: [] as DmWakeTarget[], memberTargets: [] as DmWakeTarget[] };
+  if (isStatusDeliveryMessage(message)) return empty;
+  if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return empty;
+  if (message.senderType === 'system' || message.kind === 'system_fallback') return empty;
+  if (Array.isArray(message.mentions) && message.mentions.length > 0) return empty;
+
+  const policy = normalizeGroupChannelDefaultResponder(channel?.defaultResponder ?? null) ?? 'mentions_only';
+  if (policy === 'mentions_only') return empty;
+
+  const selfPeerId = options.selfPeerId.trim();
+  const localAgents = options.localAgents ?? [];
+  const ownerTargets: DmWakeTarget[] = [];
+  const memberTargets: DmWakeTarget[] = [];
+  const seen = new Set<string>();
+
+  const pushAgent = (ag: WakeupRoutingAgentRecord) => {
+    if (ag.status === 'archived') return;
+    const isCoord = isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator });
+    const resolvedSessionId = ag.sessionId?.trim() || undefined;
+    const targetTaskId = isCoord ? OWNER_TASK_ID : ag.id;
+    if (isMainGroupSelfMention(message, selfPeerId, {
+      agentId: ag.id,
+      taskId: targetTaskId,
+      sessionId: resolvedSessionId,
+    })) {
+      return;
+    }
+    const target: DmWakeTarget = {
+      taskId: targetTaskId,
+      agentId: ag.id,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+    };
+    const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (isCoord) {
+      ownerTargets.push(target);
+    } else {
+      memberTargets.push(target);
+    }
+  };
+
+  if (policy === 'pm') {
+    const activeCoords = localAgents.filter(
+      (ag) => ag.status !== 'archived' && isCoordinatorAgentId(ag.id, { isCoordinator: ag.isCoordinator }),
+    );
+    const preferredCoord =
+      activeCoords.find((ag) => ag.id === OWNER_TASK_ID || ag.id.endsWith('-high'))
+      ?? activeCoords[0];
+    if (preferredCoord) {
+      pushAgent(preferredCoord);
+    } else if (message.nodeId !== selfPeerId || message.senderType !== 'owner') {
+      ownerTargets.push({ taskId: OWNER_TASK_ID });
+    }
+    return { ownerTargets, memberTargets };
+  }
+
+  if (policy === 'all') {
+    for (const ag of localAgents) {
+      pushAgent(ag);
+    }
+    return { ownerTargets, memberTargets };
+  }
+
+  if (policy.startsWith('agent:')) {
+    const parsed = parseDefaultResponderAgentTarget(policy);
+    if (!parsed || !isMainGroupNodeOwnedLocally(parsed.peerId, selfPeerId)) {
+      return empty;
+    }
+    const matched = localAgents.find((ag) => ag.id === parsed.agentId);
+    if (matched) {
+      pushAgent(matched);
+    } else if (isCoordinatorAgentId(parsed.agentId)) {
+      if (!isMainGroupSelfMention(message, selfPeerId, { agentId: parsed.agentId, taskId: OWNER_TASK_ID })) {
+        ownerTargets.push({ taskId: OWNER_TASK_ID, agentId: parsed.agentId });
+      }
+    }
+    return { ownerTargets, memberTargets };
+  }
+
+  return empty;
 }

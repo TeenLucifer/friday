@@ -8,6 +8,7 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
+import { parseGroupMessageDeliveryMode } from '@shared/group-chat-wave3-contract.js';
 import {
   CHANNEL_READ_ONLY_OVERSIGHT_CODE,
   parseCanonicalDmChannelId,
@@ -425,6 +426,85 @@ export function createGroupChatRouter(
     response.json(result);
   }));
 
+  const resolveAuthorizedCallerActorKey = (request: Request, errorCode: string): string => {
+    const isLocalDispatch = (request as Request & { isLocalDispatch?: boolean }).isLocalDispatch === true;
+    if (!isLocalDispatch) {
+      return USER_GLOBAL_ID;
+    }
+    const rawActorToken = extractMcpActorTokenFromHeaders(request.headers);
+    const verified = rawActorToken
+      ? verifyMcpActorToken(rawActorToken, getOrCreateLocalDispatchToken())
+      : null;
+    if (!verified) {
+      throw new AppError('Authenticated user JWT or valid X-Friday-Actor-Token is required', {
+        code: errorCode,
+        statusCode: 403,
+      });
+    }
+    return verified.actorKey;
+  };
+
+  router.patch('/channels/:channelId/settings', asyncHandler(async (request, response) => {
+    const callerActorKey = resolveAuthorizedCallerActorKey(request, 'CHANNEL_SETTINGS_ACTOR_REQUIRED');
+    const body = readBody(request);
+    if (!('defaultResponder' in body)) {
+      throw new AppError('Request body must include "defaultResponder" (policy string or null)', {
+        code: 'INVALID_DEFAULT_RESPONDER',
+        statusCode: 400,
+      });
+    }
+    const result = service.updateChannelSettings(
+      String(request.params.channelId ?? ''),
+      { defaultResponder: body.defaultResponder },
+      { callerActorKey },
+    );
+    response.status(200).json(result);
+  }));
+
+  router.get('/channels/:channelId/pending-queue', asyncHandler(async (request, response) => {
+    const callerActorKey = resolveAuthorizedCallerActorKey(request, 'PENDING_QUEUE_ACTOR_REQUIRED');
+    const result = service.listPendingQueue(String(request.params.channelId ?? ''), { callerActorKey });
+    response.status(200).json(result);
+  }));
+
+  router.patch('/channels/:channelId/pending-queue/:queueId', asyncHandler(async (request, response) => {
+    const callerActorKey = resolveAuthorizedCallerActorKey(request, 'PENDING_QUEUE_ACTOR_REQUIRED');
+    const body = readBody(request);
+    if (typeof body.content !== 'string') {
+      throw new AppError('Request body must include string "content"', {
+        code: 'INVALID_QUEUE_CONTENT',
+        statusCode: 400,
+      });
+    }
+    const result = service.updatePendingQueueItem(
+      String(request.params.channelId ?? ''),
+      String(request.params.queueId ?? ''),
+      body.content,
+      { callerActorKey },
+    );
+    response.status(200).json(result);
+  }));
+
+  router.delete('/channels/:channelId/pending-queue/:queueId', asyncHandler(async (request, response) => {
+    const callerActorKey = resolveAuthorizedCallerActorKey(request, 'PENDING_QUEUE_ACTOR_REQUIRED');
+    const result = service.deletePendingQueueItem(
+      String(request.params.channelId ?? ''),
+      String(request.params.queueId ?? ''),
+      { callerActorKey },
+    );
+    response.status(200).json(result);
+  }));
+
+  router.post('/channels/:channelId/pending-queue/:queueId/steer', asyncHandler(async (request, response) => {
+    const callerActorKey = resolveAuthorizedCallerActorKey(request, 'PENDING_QUEUE_ACTOR_REQUIRED');
+    const result = await service.steerPendingQueueItem(
+      String(request.params.channelId ?? ''),
+      String(request.params.queueId ?? ''),
+      { callerActorKey },
+    );
+    response.status(200).json(result);
+  }));
+
   router.post('/channels/:channelId/resume-auto-wakeup', asyncHandler(async (request, response) => {
     const channelId = String(request.params.channelId ?? '').trim();
     if (!channelId) {
@@ -629,6 +709,15 @@ export function createGroupChatRouter(
       }
     }
 
+    const rawDeliveryMode = 'deliveryMode' in body ? body.deliveryMode : undefined;
+    const deliveryMode = parseGroupMessageDeliveryMode(rawDeliveryMode);
+    if (!deliveryMode) {
+      throw new AppError('Invalid deliveryMode. Expected "action" or "status".', {
+        code: 'INVALID_DELIVERY_MODE',
+        statusCode: 400,
+      });
+    }
+
     const result = await service.sendMessage({
       channelId: requestedChannelId,
       toTaskId,
@@ -654,6 +743,7 @@ export function createGroupChatRouter(
       artifacts: readArtifactInputs(body.artifacts),
       attachments: readArtifactInputs(body.attachments),
       mentions: readStringArray(body.mentions),
+      deliveryMode,
       needsUserAttention: body.needsUserAttention === true,
       msgUid: readOptionalString(body.msgUid),
       clientMsgId: readOptionalString(body.clientMsgId),

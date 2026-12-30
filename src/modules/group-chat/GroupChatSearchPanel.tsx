@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Image as ImageIcon, Loader2, Search, X } from 'lucide-react';
 
 import {
@@ -27,8 +27,14 @@ import type {
   GroupMessageSearchPayload,
 } from '@/shared/types';
 import {
+  applyTextSearchHighlights,
+  clearTextSearchHighlights,
+  collectTextSearchMatches,
+  focusIfNotComposing,
   FridaySelect,
   ImageLightboxModal,
+  ImeInput,
+  isCssCustomHighlightSupported,
   PixelCloseIcon,
   type FridaySelectOption,
   type LightboxImageItem,
@@ -305,9 +311,12 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
   const lightboxUserNavigatedRef = useRef(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsContainerRef = useRef<HTMLDivElement | null>(null);
   const searchSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const deletedMsgUidsRef = useRef<Set<string>>(new Set());
+  const highlightOwnerId = `group-chat-search:${useId()}`;
+  const useNativeHighlights = isCssCustomHighlightSupported();
 
   // Sync externally supplied initialQuery (e.g. from left sidebar global search) and focus input.
   useEffect(() => {
@@ -316,8 +325,9 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
       setQueryText(initialQuery);
     }
     const timer = setTimeout(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
+      if (focusIfNotComposing(inputRef.current, { preventScroll: true })) {
+        inputRef.current?.select();
+      }
     }, 0);
     return () => clearTimeout(timer);
   }, [focusToken, initialQuery, open]);
@@ -459,6 +469,35 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
+  // Register zero-DOM-mutation CSS.highlights across result snippets when supported by the browser.
+  useLayoutEffect(() => {
+    const trimmed = queryText.trim();
+    if (
+      !open
+      || !useNativeHighlights
+      || loading
+      || Boolean(error)
+      || !trimmed
+      || items.length === 0
+      || !resultsContainerRef.current
+    ) {
+      clearTextSearchHighlights(highlightOwnerId);
+      return () => clearTextSearchHighlights(highlightOwnerId);
+    }
+    const snippetNodes = resultsContainerRef.current.querySelectorAll<HTMLElement>(
+      '[data-chat-search-snippet="true"]',
+    );
+    const ranges: Range[] = [];
+    for (const snippetNode of Array.from(snippetNodes)) {
+      ranges.push(...collectTextSearchMatches(snippetNode, trimmed));
+    }
+    applyTextSearchHighlights({
+      ownerId: highlightOwnerId,
+      ranges,
+    });
+    return () => clearTextSearchHighlights(highlightOwnerId);
+  }, [error, highlightOwnerId, items, loading, mentionContext, open, queryText, useNativeHighlights]);
+
   const uniqueSenders = useMemo(() => {
     const seen = new Set<string>();
     const list: SearchSenderOption[] = [];
@@ -510,19 +549,17 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
       <div className="shrink-0 space-y-2 border-b border-[var(--surface-hairline)] px-3.5 py-2.5">
         <div className="friday-gba-input relative flex h-8 items-center">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
-          <input
+          <ImeInput
             ref={inputRef}
             type="text"
             data-testid="chat-search-input"
             aria-label="搜索当前会话历史消息"
             value={queryText}
-            onChange={(event) => setQueryText(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                event.stopPropagation();
-                onClose();
-              }
+            onValueChange={setQueryText}
+            onEscape={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onClose();
             }}
             placeholder="搜索记录…"
             className="h-full w-full bg-transparent pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60 focus:outline-none"
@@ -534,7 +571,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
               aria-label="清空搜索词"
               onClick={() => {
                 setQueryText('');
-                inputRef.current?.focus();
+                focusIfNotComposing(inputRef.current, { preventScroll: true });
               }}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
             >
@@ -610,7 +647,12 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
       </div>
 
       {/* Results list */}
-      <div data-testid="chat-search-results" className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+      <div
+        ref={resultsContainerRef}
+        data-testid="chat-search-results"
+        data-highlight-mode={useNativeHighlights ? 'css-highlights' : 'mark-fallback'}
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5"
+      >
         {!hasActiveFilter ? (
           <div
             data-testid="chat-search-empty-prompt"
@@ -677,8 +719,13 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                     </span>
                   </div>
 
-                  <p className="mt-1 line-clamp-3 break-words text-xs leading-relaxed text-foreground/90">
-                    {renderHighlightedSnippet(displayContent, trimmedQuery)}
+                  <p
+                    data-chat-search-snippet="true"
+                    className="mt-1 line-clamp-3 break-words text-xs leading-relaxed text-foreground/90"
+                  >
+                    {useNativeHighlights
+                      ? displayContent
+                      : renderHighlightedSnippet(displayContent, trimmedQuery)}
                   </p>
 
                   {images.length > 0 && (

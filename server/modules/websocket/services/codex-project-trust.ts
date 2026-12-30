@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 
 import TOML from '@iarna/toml';
 
+import { listManagedAccountDirs } from '@/shared/cli-paths.js';
+
 const MAX_CODEX_CONFIG_BYTES = 16 * 1024 * 1024;
 const CODEX_CONFIG_FILE_MODE = 0o600;
 const CODEX_PROJECTS_HEADER_REGEX =
@@ -305,6 +307,35 @@ function cloneWithoutTargetProjectTrust(
  * on non-fatal I/O or TOML parse errors (never throws or clobbers corrupt user config).
  */
 export function ensureCodexProjectTrusted(
+  cwd: string,
+  options: EnsureCodexProjectTrustedOptions = {},
+): boolean {
+  const ok = ensureSingleCodexProjectTrusted(cwd, options);
+  const env = options.env ?? process.env;
+  const hasExplicitOverride = Boolean(
+    options.configPath?.trim()
+    || options.codexHome?.trim()
+    || env.CODEX_HOME?.trim(),
+  );
+  if (!hasExplicitOverride) {
+    const hasExplicitContext = Boolean(options.homeDir?.trim() || options.env);
+    if (hasExplicitContext || process.env.NODE_ENV !== 'test') {
+      const managedDirs = listManagedAccountDirs('codex', {
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.env ? { env: options.env } : {}),
+      });
+      for (const dir of managedDirs) {
+        ensureSingleCodexProjectTrusted(cwd, {
+          ...options,
+          codexHome: dir,
+        });
+      }
+    }
+  }
+  return ok;
+}
+
+function ensureSingleCodexProjectTrusted(
   cwd: string,
   options: EnsureCodexProjectTrustedOptions = {},
 ): boolean {

@@ -282,6 +282,7 @@ export type LegacyTasksMigrationResult = {
   importedTaskIds: string[];
   skippedTaskIds: string[];
   backfilledAgentsTaskIds: string[];
+  migratedAgentsTaskIds: string[];
 };
 
 const VALID_STATUSES = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
@@ -654,9 +655,7 @@ export function buildFridayAgentsTemplate(options: {
   const fridayDir = joinDisplayPath(options.workbenchRoot, ['tasks', PINNED_FRIDAY_TASK_ID], platform);
   const tasksGlob = joinDisplayPath(options.workbenchRoot, ['tasks', '*'], platform);
   const rootAgentsPath = joinDisplayPath(options.workbenchRoot, ['AGENTS.md'], platform);
-  const groupMcpEndpoint = `http://127.0.0.1:${port}/mcp/group`;
-  const tasksMcpEndpoint = `http://127.0.0.1:${port}/mcp/tasks`;
-  const agentsMcpEndpoint = `http://127.0.0.1:${port}/mcp/agents`;
+  const serverUrl = `http://127.0.0.1:${port}`;
 
   return [
     '# 星期五（本机总管 · 对等组网统筹助手）',
@@ -668,41 +667,301 @@ export function buildFridayAgentsTemplate(options: {
     `- 新会话启动时先读同目录的 \`memory.md\`，了解用户偏好与近期重点，同时遵循上级 \`${rootAgentsPath}\` 的工作区规范。`,
     '- 用户的新偏好、长期上下文与跨任务重点，随时更新沉淀回 `memory.md`。',
     '',
-    '## 统筹与透明通信总线（`friday-group` + `friday-tasks` + `friday-agents` MCP）',
+    '## 统筹与透明通信总线（内置 `friday` CLI · 详见 `friday-cli` skill）',
     '',
-    `- 你拥有本机执行与全网组网视角：通过 \`friday-tasks\` MCP（\`${tasksMcpEndpoint}\`）直接查询、新建、更新 SQLite 任务台账与产物，通过 \`friday-agents\` MCP（\`${agentsMcpEndpoint}\`）管理本机持久化人员与项目成员绑定，并可直接查看各业务仓库的 \`git status / diff\` 与已配置的外部工具能力。`,
+    `- 你拥有本机执行与全网组网视角：子进程已预置 \`friday\` CLI 到 \`PATH\` 并注入 \`FRIDAY_SERVER_URL=${serverUrl}\` 与签名身份令牌 \`FRIDAY_ACTOR_TOKEN\`。通过 \`friday task\` 直接查询、新建、更新 SQLite 任务台账与产物，通过 \`friday agent\` 管理本机持久化人员与项目成员绑定，并可直接查看各业务仓库的 \`git status / diff\` 与已配置的外部工具能力。`,
     '- 轻量调研、整理、汇总（简报/周报/述职）：直接自己完成，或用内置子 Agent 并行处理。',
-    `- **禁止在子 Shell 中裸跑 \`agy\` / \`codex\` / \`claude\` CLI**（会与网页端双开撞锁 \`conversation is already open\`），旧 HTTP 派活接口已彻底下线。所有跨会话派活、协作与跨机统筹，必须统一通过本机 \`friday-group\` MCP（\`${groupMcpEndpoint}\`）、\`friday-tasks\` MCP（\`${tasksMcpEndpoint}\`）与 \`friday-agents\` MCP（\`${agentsMcpEndpoint}\`）完成，全程对用户透明可见：`,
-    '  - **`friday-tasks` MCP**：提供 `list_tasks`、`get_task`、`create_task`、`update_task`、`attach_task_artifact`、`list_agents`、`bind_project_member`、`unbind_project_member`（支持 5 态看板 `todo` / `in_progress` / `in_review` / `done` / `archived` 与 `assigneeAgentId`；多步/独立需求拆成 1 层子任务 `parentId` 并由执行 Agent 自主推进到 `in_review` 待验收，几分钟小微调不刷屏建碎片卡片；项目结项时引导成员将改动清单、关键决策与排查入口沉淀进项目目录 `SUMMARY.md`；删除任务仅限网页端人工操作）。',
-    '  - **`friday-agents` MCP**：提供 `list_agents`、`get_agent`、`create_agent`、`update_agent`、`bind_project_member`、`unbind_project_member`（员工使用通用模板，个人特长写入个人说明）。',
-    '  - **`list_group_members`**：实时查询本机与所有已配对对等节点（如 Mac / Windows / Linux 工作机）的在线成员、空闲/忙碌状态与未启动任务清单，拿到精准的 `agentId`、`mentionId`、`taskId`、`nodeId` 与 `memberId`。',
-    '  - **结构化唤醒规则（严格）**：正文手打 `@名字` 仅作展示、不会触发唤醒或通知！如需唤醒本机/远端成员、对等节点星期五或提醒用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<peerId>:<agentId>`、`session:<peerId>:<taskId>:<sessionId>`、`<peerId>:<taskId>:<sessionId>`、`task:<peerId>:<taskId>`、`user:global` 或项目群全员 `all`；裸显示名会被 `400` 拒绝）。',
-    '  - **`send_group_message`（总工作群）**：不传目标参数（或 `channelId="group"`），务必带上 `taskId="_friday"` 与自然聊天文本 `content`；总工作群不传 `mentions` 不会自动唤醒任何机器的星期五，需要联动其他节点总控时在 `mentions` 显式传入对方结构化 ID；仅在需要用户拍板、审批或存在阻塞异常时才在 `mentions` 传入 `"user:global"` 或设 `needsUserAttention=true`。',
-    '  - **`send_group_message`（透明 1v1 单聊 / 派活）**：传入 `taskId="_friday"`、`content` 以及目标参数 `toAgentId` / `toTaskId`（跨机加 `toNodeId`）或 `toMemberId`（续聊可直接传 `channelId`）。服务端会自动写入单聊房间并在网页端实时展示，同时自动唤醒目标任务的空闲托管终端（忙碌时自动排队、尚无活会话时自动拉起默认会话并回写数据库）。',
-    '  - **`read_group_messages`**：支持按 `channelId`（默认 `"group"`）读取总工作群、项目群或任意单聊房间的历史消息。',
+    `- **禁止在子 Shell 中裸跑 \`agy\` / \`codex\` / \`claude\` CLI**（会与网页端双开撞锁 \`conversation is already open\`），旧 HTTP 派活接口已彻底下线。所有跨会话派活、协作与跨机统筹，必须统一通过本机内置 \`friday\` CLI（\`friday chat\` / \`friday task\` / \`friday agent\`，直连本机 \`${serverUrl}\` 回环接口）完成，全程对用户透明可见：`,
+    '  - **`friday task`**：提供 `list`、`get`、`create`、`update`、`attach`、`bind`、`unbind`（支持 5 态看板 `todo` / `in_progress` / `in_review` / `done` / `archived` 与 `--assignee`；多步/独立需求拆成 1 层子任务 `--parent` 并由执行 Agent 自主推进到 `in_review` 待验收，几分钟小微调不刷屏建碎片卡片；项目结项时引导成员将改动清单、关键决策与排查入口沉淀进项目目录 `SUMMARY.md`；删除任务仅限网页端人工操作）。',
+    '  - **`friday agent`**：提供 `list`、`get`、`create`、`update`（员工使用通用模板，个人特长写入个人说明；`create` 严格总控专属）。',
+    '  - **`friday chat members`**：实时查询本机与所有已配对对等节点（如 Mac / Windows / Linux 工作机）的在线成员、空闲/忙碌状态与未启动任务清单，拿到精准的 `agentId`、`mentionId`、`taskId`、`nodeId` 与 `memberId`。',
+    '  - **结构化唤醒规则（严格）**：正文手打 `@名字` 仅作展示、不会触发唤醒或通知！如需唤醒本机/远端成员、对等节点星期五或提醒用户，必须在 `friday chat send` 中通过 `--mention`（可重复）传入结构化 ID（`agent:<peerId>:<agentId>`、`session:<peerId>:<taskId>:<sessionId>`、`<peerId>:<taskId>:<sessionId>`、`task:<peerId>:<taskId>`、`user:global` 或项目群全员 `all`；裸显示名会被 `400` 拒绝）。',
+    '  - **`friday chat send`（总工作群）**：传入 `--channel group --task-id "_friday"` 与自然聊天正文（多行正文优先 `--stdin` 或 `--content-file` 防跨平台转义）；总工作群不传 `--mention` 不会自动唤醒任何机器的星期五，需要联动其他节点总控时显式加 `--mention`；仅在需要用户拍板、审批或存在阻塞异常时才加 `--mention "user:global"` 或 `--needs-user-attention`。',
+    '  - **`friday chat send`（透明 1v1 单聊 / 派活）**：传入 `--task-id "_friday"`、正文以及目标参数 `--to-agent` / `--to-task`（跨机加 `--to-node`）或 `--to-member`（续聊可直接传 `--channel`）。服务端会自动写入单聊房间并在网页端实时展示，同时自动唤醒目标任务的空闲托管终端（忙碌时自动排队、尚无活会话时自动拉起默认会话并回写数据库）。',
+    '  - **`friday chat read`**：支持按 `--channel`（默认 `group`）与 `--before` / `--after` 游标读取总工作群、项目群或任意单聊房间的历史消息。',
     '',
-    '### 常用 MCP 调用示例',
+    '### 常用 `friday` CLI 调用示例',
     '',
-    '```json',
-    '// 1. 查询当前活跃任务台账',
-    '{ "tool": "list_tasks", "arguments": { "status": "in_progress" } }',
+    '```bash',
+    '# 1. 查询当前活跃任务台账',
+    'friday task list --status in_progress',
     '',
-    '// 2. 查看全网在线成员与待分配任务',
-    '{ "tool": "list_group_members", "arguments": { "scope": "all" } }',
+    '# 2. 查看全网在线成员与 mentionId',
+    'friday chat members --scope all',
     '',
-    '// 3. 发起 1v1 透明单聊给本机或远端任务派活（自动唤醒对方终端；本机可省略 toNodeId，跨机传入对方规范 peerId）',
-    '{ "tool": "send_group_message", "arguments": { "taskId": "_friday", "toAgentId": "<agentId>", "content": "请帮忙完成 XX 改动并跑完单测，完成后在这里或总群回复。" } }',
+    '# 3. 发起 1v1 透明单聊给本机或远端任务派活（推荐 --stdin 避免引号转义；跨机加 --to-node <peerId>）',
+    "friday chat send --task-id _friday --to-agent <agentId> --stdin <<'EOF'",
+    '请帮忙完成 XX 改动并跑完单测，完成后在这里或总群回复。',
+    'EOF',
     '```',
     '',
     '## 确认红线',
     '',
-    '- **可直接执行**：只读巡检本地任务/仓库与外部文档/工单，通过 `friday-tasks` MCP 创建/更新任务与待办/产物，以及维护本目录 `memory.md`。',
+    '- **可直接执行**：只读巡检本地任务/仓库与外部文档/工单，通过 `friday task` 创建/更新任务与待办/产物，以及维护本目录 `memory.md`。',
     '- **必须先征求用户确认**：',
     '  - 派发会修改业务仓库代码的任务前，先简明列出计划与目标；',
     '  - 外发消息或修改外部平台状态/评论；',
     '  - Git 提交 / 推送，或删除文件/任务。',
     '',
   ].join('\n');
+}
+
+function buildTaskAgentsCollaborationGroupLine(): string {
+  return '- **跨会话沟通与汇报（`friday chat` · 详见 `friday-cli` skill）**：使用 `friday chat send`（多行正文优先 `--stdin` 或 `--content-file` 防转义）在项目专属群、总工作群或单聊频道同步进展；需要查全网在线成员与 `mentionId` 时执行 `friday chat members`。';
+}
+
+function buildTaskAgentsCollaborationTasksLines(options: {
+  id: string;
+  workbenchRoot: string;
+  platform?: NodeJS.Platform;
+}): string[] {
+  const platform = options.platform ?? process.platform;
+  return [
+    '- **自主维护子任务看板（`friday task`）**：',
+    `  - 使用 \`friday task get ${options.id}\` / \`friday task list --parent ${options.id}\` 查阅项目目标与现有子任务；领到多步或独立需求时，由执行 Agent 自主执行 \`friday task create --parent ${options.id} --assignee <agentId>\` 拆解子任务、用 \`friday task update <taskId>\` 登记进度，**几分钟的小微调不刷屏建碎片卡片**；`,
+    '  - 自测验证完成后，将状态推进到 **`in_review`（待验收）**（5 态流转：`todo` → `in_progress` → `in_review` → `done`），并用 `friday task attach <taskId> --path <path>` 登记关键产出文件、报告、图表或模型路径；',
+    `  - **项目结项沉淀（\`SUMMARY.md\`）**：项目结项时，将改动清单、关键决策与排查入口沉淀进项目目录文档（如 \`${joinDisplayPath(options.workbenchRoot, ['tasks', options.id, 'SUMMARY.md'], platform)}\`）。`,
+  ];
+}
+
+const LEGACY_PROJECT_COLLAB_STATUS_HEADING = '## 协作与状态维护（MCP）';
+const LEGACY_PROJECT_COLLAB_KANBAN_HEADING = '## 协作与自主维护子任务看板规范（MCP）';
+const MIGRATED_PROJECT_COLLAB_STATUS_HEADING = '## 协作与状态维护（friday CLI）';
+const MIGRATED_PROJECT_COLLAB_KANBAN_HEADING = '## 协作与自主维护子任务看板规范（`friday` CLI）';
+
+const LEGACY_PROJECT_GROUP_BULLET_RE =
+  /^-\s+\*\*跨会话沟通与汇报（`friday-group`\s*MCP）\*\*[:：][^\n]*`send_group_message`[^\n]*`list_group_members`[^\n]*[；;。.]?\s*$/;
+const LEGACY_PROJECT_BRIEF_TASKS_BULLET_RE =
+  /^-\s+\*\*任务台账维护（`friday-tasks`\s*MCP）\*\*[:：][^\n]*(?:`get_task`\s*\/\s*`list_tasks`|`list_tasks`\s*\/\s*`get_task`)[^\n]*`update_task`[^\n]*`attach_task_artifact`[^\n]*[；;。.]?\s*$/;
+const LEGACY_PROJECT_MULTI_TASKS_HEADER_RE =
+  /^-\s+\*\*自主维护子任务看板（`friday-tasks`\s*MCP）\*\*[:：]\s*$/;
+const LEGACY_PROJECT_MULTI_TASKS_SUB_MCP_PATTERNS: readonly RegExp[] = [
+  /^-\s+使用\s+(?:`get_task`\s*\/\s*`list_tasks`|`list_tasks`\s*\/\s*`get_task`)[^\n]*`create_task`[^\n]*`update_task`[^\n]*碎片卡片\*\*[；;。.]?\s*$/,
+  /^-\s+自测(?:验证)?完成后[^\n]*`in_review`[^\n]*`attach_task_artifact`[^\n]*[；;。.]?\s*$/,
+];
+const LEGACY_PROJECT_MULTI_TASKS_SUB_SUMMARY_RE =
+  /^-\s+\*\*项目结项沉淀（`SUMMARY\.md`）\*\*[:：]\s*项目结项时[^\n]*SUMMARY\.md[^\n]*[；;。.]?\s*$/;
+
+type ProjectMarkdownFenceState = { char: string; length: number } | null;
+
+function splitProjectLineEol(line: string): { text: string; eol: string } {
+  if (line.endsWith('\r\n')) return { text: line.slice(0, -2), eol: '\r\n' };
+  if (line.endsWith('\n')) return { text: line.slice(0, -1), eol: '\n' };
+  return { text: line, eol: '' };
+}
+
+function advanceProjectFenceState(lineText: string, state: ProjectMarkdownFenceState): ProjectMarkdownFenceState {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(lineText);
+  if (!match) return state;
+  const marker = match[1];
+  const rest = match[2];
+  if (!state) {
+    if (marker[0] === '`' && rest.includes('`')) return state;
+    return { char: marker[0], length: marker.length };
+  }
+  if (marker[0] === state.char && marker.length >= state.length && rest.trim() === '') {
+    return null;
+  }
+  return state;
+}
+
+/**
+ * Surgically and idempotently migrates the legacy shipped MCP collaboration section in an existing
+ * `tasks/<id>/AGENTS.md` (both the early 2-line brief variant and the multi-line kanban variant)
+ * to the current `friday` CLI instructions, while preserving all other sections, custom bullets,
+ * BOM, and original LF/CRLF line endings.
+ */
+export function migrateLegacyProjectAgentsMdContent(
+  rawContent: string,
+  options: {
+    id: string;
+    workbenchRoot: string;
+    platform?: NodeJS.Platform;
+  },
+): string {
+  if (
+    !rawContent
+    || (!rawContent.includes(LEGACY_PROJECT_COLLAB_STATUS_HEADING)
+      && !rawContent.includes(LEGACY_PROJECT_COLLAB_KANBAN_HEADING))
+  ) {
+    return rawContent;
+  }
+
+  const bom = rawContent.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = bom ? rawContent.slice(1) : rawContent;
+  const defaultEol = body.includes('\r\n') ? '\r\n' : '\n';
+  const rawLines = body.split(/(?<=\n)/);
+
+  const output: string[] = [];
+  let changed = false;
+  let fence: ProjectMarkdownFenceState = null;
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const { text, eol } = splitProjectLineEol(rawLines[i]);
+    if (fence) {
+      output.push(rawLines[i]);
+      fence = advanceProjectFenceState(text, fence);
+      continue;
+    }
+
+    const nextFence = advanceProjectFenceState(text, fence);
+    if (nextFence) {
+      output.push(rawLines[i]);
+      fence = nextFence;
+      continue;
+    }
+
+    const trimmedHeading = text.trimEnd();
+    const isStatusHeading = trimmedHeading === LEGACY_PROJECT_COLLAB_STATUS_HEADING;
+    const isKanbanHeading = trimmedHeading === LEGACY_PROJECT_COLLAB_KANBAN_HEADING;
+    if (!isStatusHeading && !isKanbanHeading) {
+      output.push(rawLines[i]);
+      continue;
+    }
+
+    let sectionEnd = i + 1;
+    let sectionFence: ProjectMarkdownFenceState = null;
+    while (sectionEnd < rawLines.length) {
+      const candidateText = splitProjectLineEol(rawLines[sectionEnd]).text;
+      if (sectionFence) {
+        sectionFence = advanceProjectFenceState(candidateText, sectionFence);
+        sectionEnd += 1;
+        continue;
+      }
+      if (/^#{1,2}\s+/.test(candidateText)) {
+        break;
+      }
+      sectionFence = advanceProjectFenceState(candidateText, sectionFence);
+      sectionEnd += 1;
+    }
+
+    let contentEnd = sectionEnd;
+    while (contentEnd > i + 1 && splitProjectLineEol(rawLines[contentEnd - 1]).text.trim() === '') {
+      contentEnd -= 1;
+    }
+
+    const sectionBodyLines = rawLines.slice(i + 1, contentEnd).map((line) => splitProjectLineEol(line).text);
+    let bodyStart = 0;
+    while (bodyStart < sectionBodyLines.length && sectionBodyLines[bodyStart].trim() === '') {
+      bodyStart += 1;
+    }
+
+    const blocks: Array<{ isTopBullet: boolean; lines: string[] }> = [];
+    let currentBlock: { isTopBullet: boolean; lines: string[] } | null = null;
+    let parseFence: ProjectMarkdownFenceState = null;
+    for (let idx = bodyStart; idx < sectionBodyLines.length; idx += 1) {
+      const lineText = sectionBodyLines[idx];
+      const nextParseFence = advanceProjectFenceState(lineText, parseFence);
+      const isTopBullet = !parseFence && /^[-*]\s+/.test(lineText);
+      if (isTopBullet) {
+        if (currentBlock) blocks.push(currentBlock);
+        currentBlock = { isTopBullet: true, lines: [lineText] };
+      } else if (
+        currentBlock
+        && (!currentBlock.isTopBullet || parseFence || /^[ \t]+/.test(lineText) || lineText.trim() === '')
+      ) {
+        currentBlock.lines.push(lineText);
+      } else {
+        if (currentBlock) blocks.push(currentBlock);
+        currentBlock = { isTopBullet: false, lines: [lineText] };
+      }
+      parseFence = nextParseFence;
+    }
+    if (currentBlock) blocks.push(currentBlock);
+
+    let matchedGroup = false;
+    let matchedTasks = false;
+    const preservedTasksSubLines: string[] = [];
+    const preservedCustomLines: string[] = [];
+
+    for (const block of blocks) {
+      let endIdx = block.lines.length;
+      while (endIdx > 0 && block.lines[endIdx - 1].trim() === '') endIdx -= 1;
+      const cleanLines = block.lines.slice(0, endIdx);
+      if (cleanLines.length === 0) continue;
+
+      if (block.isTopBullet && cleanLines.length === 1) {
+        const single = cleanLines[0].trim();
+        if (LEGACY_PROJECT_GROUP_BULLET_RE.test(single)) {
+          matchedGroup = true;
+          continue;
+        }
+        if (LEGACY_PROJECT_BRIEF_TASKS_BULLET_RE.test(single)) {
+          matchedTasks = true;
+          continue;
+        }
+      }
+
+      if (block.isTopBullet && LEGACY_PROJECT_MULTI_TASKS_HEADER_RE.test(cleanLines[0].trim())) {
+        const subLines = cleanLines.slice(1);
+        let matchedSubMcp = false;
+        const customSubs: string[] = [];
+        let subIdx = 0;
+        while (subIdx < subLines.length) {
+          const subText = subLines[subIdx];
+          if (/^[ \t]+[-*]\s+/.test(subText)) {
+            const group = [subText];
+            let subNext = subIdx + 1;
+            while (subNext < subLines.length && !/^[ \t]+[-*]\s+/.test(subLines[subNext])) {
+              group.push(subLines[subNext]);
+              subNext += 1;
+            }
+            const trimmedSub = group.length === 1 ? group[0].trim() : null;
+            if (trimmedSub !== null && LEGACY_PROJECT_MULTI_TASKS_SUB_MCP_PATTERNS.some((re) => re.test(trimmedSub))) {
+              matchedSubMcp = true;
+            } else if (trimmedSub !== null && LEGACY_PROJECT_MULTI_TASKS_SUB_SUMMARY_RE.test(trimmedSub)) {
+              // Replaced by the new CLI SUMMARY.md sub-bullet when matchedSubMcp holds.
+            } else {
+              customSubs.push(...group);
+            }
+            subIdx = subNext;
+          } else {
+            if (subText.trim() !== '') customSubs.push(subText);
+            subIdx += 1;
+          }
+        }
+        if (matchedSubMcp) {
+          matchedTasks = true;
+          preservedTasksSubLines.push(...customSubs);
+          continue;
+        }
+      }
+
+      preservedCustomLines.push(...cleanLines);
+    }
+
+    if (!matchedGroup && !matchedTasks) {
+      output.push(rawLines[i]);
+      continue;
+    }
+
+    const blockEol = eol || defaultEol;
+    const endsWithNewline = splitProjectLineEol(rawLines[contentEnd - 1]).eol.length > 0;
+    const replacementHeading = isStatusHeading
+      ? MIGRATED_PROJECT_COLLAB_STATUS_HEADING
+      : MIGRATED_PROJECT_COLLAB_KANBAN_HEADING;
+
+    const replacementLines: string[] = [replacementHeading, ''];
+    if (matchedGroup) {
+      replacementLines.push(buildTaskAgentsCollaborationGroupLine());
+    }
+    if (matchedTasks) {
+      replacementLines.push(
+        ...buildTaskAgentsCollaborationTasksLines(options),
+        ...preservedTasksSubLines,
+      );
+    }
+    replacementLines.push(...preservedCustomLines);
+
+    output.push(`${replacementLines.join(blockEol)}${endsWithNewline ? blockEol : ''}`);
+    for (let k = contentEnd; k < sectionEnd; k += 1) {
+      output.push(rawLines[k]);
+    }
+    changed = true;
+    i = sectionEnd - 1;
+  }
+
+  return changed ? `${bom}${output.join('')}` : rawContent;
 }
 
 /** Builds the dedicated per-task `tasks/<id>/AGENTS.md` context file loaded natively by coding CLIs. */
@@ -737,13 +996,14 @@ export function buildTaskAgentsTemplate(options: {
     `- 业务代码仓与公共资料通常位于上上级工作台根目录 \`${displayRoot}\`，你可按任务需要自由访问（任务数据库中登记的关联仓库/目录仅用于前端展示与快捷打开，不限制你的目录访问范围）。`,
     `- 临时实验脚本、PoC、测试日志与中间验证产物请统一放到本任务目录的 \`${sandboxDir}\`，避免污染业务仓库。`,
     '',
-    '## 协作与自主维护子任务看板规范（MCP）',
+    MIGRATED_PROJECT_COLLAB_KANBAN_HEADING,
     '',
-    `- **跨会话沟通与汇报（\`friday-group\` MCP）**：使用 \`send_group_message\`（务必携带 \`taskId="${options.id}"\`）在项目专属群、总工作群或单聊频道同步进展；需要查全网在线成员时调用 \`list_group_members\`。`,
-    `- **自主维护子任务看板（\`friday-tasks\` MCP）**：`,
-    `  - 使用 \`get_task\` / \`list_tasks\` 查阅项目目标与现有子任务；领到多步或独立需求时，由执行 Agent 自主调用 \`create_task\`（传入 \`parentId\` 与 \`assigneeAgentId\`）拆解子任务、用 \`update_task\` 登记进度，**几分钟的小微调不刷屏建碎片卡片**；`,
-    `  - 自测验证完成后，将状态推进到 **\`in_review\`（待验收）**（5 态流转：\`todo\` → \`in_progress\` → \`in_review\` → \`done\`），并用 \`attach_task_artifact\` 登记关键产出文件、报告、图表或模型路径；`,
-    `  - **项目结项沉淀（\`SUMMARY.md\`）**：项目结项时，将改动清单、关键决策与排查入口沉淀进项目目录文档（如 \`${joinDisplayPath(options.workbenchRoot, ['tasks', options.id, 'SUMMARY.md'], platform)}\`）。`,
+    buildTaskAgentsCollaborationGroupLine(),
+    ...buildTaskAgentsCollaborationTasksLines({
+      id: options.id,
+      workbenchRoot: options.workbenchRoot,
+      platform,
+    }),
     '',
     '## 终端输出排版纪律与确认红线',
     '',
@@ -2999,6 +3259,51 @@ export function createTasksService(options: TasksServiceOptions) {
   }
 
   /**
+   * Idempotently migrates legacy MCP collaboration sections inside pre-existing `tasks/<id>/AGENTS.md`
+   * files for local top-level projects (`id !== '_friday'`). Never creates missing `AGENTS.md`,
+   * never touches external mounted folder repositories, symlinks/hardlinks, `memory.md`, or `README.md`.
+   */
+  async function migrateExistingProjectAgentsMd(): Promise<string[]> {
+    const migratedTaskIds: string[] = [];
+    let tasksRootStat: fsSync.Stats;
+    try {
+      tasksRootStat = await fs.lstat(tasksRoot);
+    } catch {
+      return migratedTaskIds;
+    }
+    if (!tasksRootStat.isDirectory()) return migratedTaskIds;
+
+    const projects = repository
+      .listTasks({ nodeId, includeArchived: true })
+      .filter((row) => !row.parentId && row.id !== PINNED_FRIDAY_TASK_ID && row.nodeId === nodeId);
+
+    for (const project of projects) {
+      const taskDir = resolveEffectiveTaskDir(project);
+      if (path.resolve(taskDir) !== resolveTaskDir(project.id)) continue;
+      const agentsMdPath = path.join(taskDir, 'AGENTS.md');
+      try {
+        if (!(await fs.lstat(taskDir)).isDirectory()) continue;
+        const stat = await fs.lstat(agentsMdPath);
+        if (!stat.isFile() || stat.nlink > 1) continue;
+        const current = await fs.readFile(agentsMdPath, 'utf8');
+        const next = migrateLegacyProjectAgentsMdContent(current, {
+          id: project.id,
+          workbenchRoot,
+          platform: options.platform,
+        });
+        if (next !== current) {
+          await fs.writeFile(agentsMdPath, next, 'utf8');
+          migratedTaskIds.push(project.id);
+        }
+      } catch {
+        // Missing or unreadable legacy project AGENTS.md must never block startup migration.
+      }
+    }
+
+    return migratedTaskIds;
+  }
+
+  /**
    * Idempotently ensures pinned `_friday/AGENTS.md` exists without overwriting existing files.
    * Ordinary projects (`id !== '_friday'`) are intentionally skipped because personal `AGENTS.md`
    * lives under `workbench/agents/<agentId>/` and project folders hold only project docs.
@@ -3183,11 +3488,13 @@ export function createTasksService(options: TasksServiceOptions) {
       if (!project.parentId) await ensureProjectMemory(project, resolveEffectiveTaskDir(project));
     }
     const backfilledAgentsTaskIds = await backfillTaskAgentsMd();
+    const migratedAgentsTaskIds = await migrateExistingProjectAgentsMd();
 
     return {
       importedTaskIds,
       skippedTaskIds,
       backfilledAgentsTaskIds,
+      migratedAgentsTaskIds,
     };
   }
 
@@ -3248,6 +3555,8 @@ export function createTasksService(options: TasksServiceOptions) {
     deleteTask,
     ensureFridayBootstrap: bootstrapFriday,
     migrateLegacyTasksToDatabase,
+    migrateExistingProjectAgentsMd,
+    migrateLegacyProjectAgentsMdContent,
     backfillTaskAgentsMd,
   };
 }

@@ -1102,11 +1102,11 @@ describe('wakeup-routing & wakeup-prompts (v3.0.0 canonical rules, budget trunca
       ['eng-1'],
     );
 
-    // Prompt builders: explicit send_group_message & terminal-invisibility reminders + truncation > 3000 chars + timestamp formatting
+    // Prompt builders: explicit friday chat send & terminal-invisibility reminders + truncation > 3000 chars + timestamp formatting
     const longContent = '长'.repeat(MAX_WAKEUP_MESSAGE_BODY_CHARS + 500);
     const longMsg: GroupMessageRecord = { ...baseMsg, content: longContent };
     const ownerPrompt = buildOwnerWakeupPrompt([longMsg]);
-    assert.ok(ownerPrompt.includes('send_group_message'));
+    assert.ok(ownerPrompt.includes('friday chat send'));
     assert.ok(ownerPrompt.includes('原文共'));
     assert.ok(ownerPrompt.length < MAX_WAKEUP_BATCH_BODY_CHARS + 2_000);
 
@@ -1116,14 +1116,14 @@ describe('wakeup-routing & wakeup-prompts (v3.0.0 canonical rules, budget trunca
       targetSessionId: 'sess-1',
       messages: [baseMsg],
     });
-    assert.ok(dmPrompt.includes('send_group_message'));
+    assert.ok(dmPrompt.includes('friday chat send'));
 
     const mainUserPrompt = buildMainGroupUserMentionPrompt({
       targetTaskId: 'eng-1',
       targetSessionId: 'sess-1',
       messages: [baseMsg],
     });
-    assert.ok(mainUserPrompt.includes('send_group_message'));
+    assert.ok(mainUserPrompt.includes('friday chat send'));
 
     const projPrompt = buildProjectGroupWakeupPrompt({
       channelId: projChId,
@@ -1132,7 +1132,7 @@ describe('wakeup-routing & wakeup-prompts (v3.0.0 canonical rules, budget trunca
       targetSessionId: 'sess-1',
       messages: [baseMsg],
     });
-    assert.ok(projPrompt.includes('send_group_message'));
+    assert.ok(projPrompt.includes('friday chat send'));
 
     const onboardPrompt = buildProjectOnboardingPrompt({
       projectId: 'p-1',

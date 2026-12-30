@@ -31,6 +31,7 @@ const MCP_SERVER_INSTRUCTIONS = [
   `  Typing \`@name\` in \`content\` is display-only and NEVER triggers wakeups. You MUST pass canonical structured IDs in \`mentions\`: \`"agent:<peerId>:<agentId>"\`, \`"session:<peerId>:<taskId>:<sessionId>"\`, \`"task:<peerId>:<taskId>"\`, \`"${USER_GLOBAL_ID}"\` (human operator), or \`"all"\` (Project Groups only). Bare names and legacy \`local\`/\`user:local\` aliases are rejected with 400 INVALID_MENTION_TARGET.`,
   '- Offline Write Boundary:',
   '  Sending to a DM or Project Group whose target peer is offline is rejected with 403 OWNER_NODE_OFFLINE. Sending a DM to an archived agent is rejected with 403 AGENT_ARCHIVED.',
+  '- Message Wakeup Intent (`deliveryMode`): pass `deliveryMode: "action"` (default) to wake mentioned/default targets, or `deliveryMode: "status"` for progress/sync broadcasts that persist and display normally but NEVER trigger any agent wakeup or `@` dispatch.',
   '- Use list_group_members to discover live sessions (`memberId`, `agentId`, `mentionId`, `nodeId`, `online`/`busy`/`archived`, and relative `dmChannelId`).',
   '- Use read_group_messages with `channelId` and `sortKey` cursors (`beforeCursor` / `afterCursor`) to paginate deterministically across nodes (cursor is strictly bound to your own callerActorKey).',
 ].join('\n');
@@ -153,6 +154,10 @@ export function createGroupChatMcpServer(
           .array(z.string())
           .optional()
           .describe(`Optional canonical structured mention IDs: "agent:<peerId>:<agentId>", "session:<peerId>:<taskId>:<sessionId>", "task:<peerId>:<taskId>", "${USER_GLOBAL_ID}", or "all".`),
+        deliveryMode: z
+          .enum(['action', 'status'])
+          .optional()
+          .describe('Optional wakeup intent: "action" (default, wakes mentioned/default targets) or "status" (persists & broadcasts for visibility only, NEVER triggers any agent wakeup or @ dispatch).'),
         needsUserAttention: z.boolean().optional().describe('Set true only when human approval/intervention is required.'),
         taskId: z.string().optional().describe('Sender workbench task ID (coordinator MUST pass "_friday").'),
         taskTitle: z.string().optional().describe('Optional human-readable sender task title.'),
@@ -187,6 +192,7 @@ export function createGroupChatMcpServer(
           artifacts: args.artifacts,
           attachments: args.attachments,
           mentions: args.mentions,
+          deliveryMode: args.deliveryMode,
           needsUserAttention: args.needsUserAttention,
           callerActorKey: actor.actorKey,
           senderType: isCoordinator ? 'owner' : 'member',

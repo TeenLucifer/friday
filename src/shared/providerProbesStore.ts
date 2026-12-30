@@ -33,6 +33,12 @@ export type CachedProviderProbes = {
   cachedAt: number;
 };
 
+/** Normal TTL for warm node provider probe snapshots (5 minutes). */
+export const PROVIDER_PROBES_CACHE_TTL_MS = 5 * 60_000;
+
+/** Short TTL when any installed managed provider returned an empty model list (15 seconds). */
+export const PROVIDER_PROBES_EMPTY_MODELS_TTL_MS = 15_000;
+
 /**
  * Shared module-level per-node cache for `GET /api/providers/available` responses so
  * `AgentDetailDrawer`, `TeamBoard`, `SidebarAgentsPanel`, `AgentSwitchProviderModal`,
@@ -41,6 +47,8 @@ export type CachedProviderProbes = {
 export const availableProvidersCacheByNode = new Map<string, CachedProviderProbes>();
 
 const inFlightNodeRequests = new Map<string, Promise<SharedProviderProbeInfo[] | null>>();
+const inFlightRefreshRequests = new Map<string, Promise<SharedProviderProbeInfo[] | null>>();
+const emptyModelRetryAtByKey = new Map<string, number>();
 const listeners = new Set<() => void>();
 let cacheVersion = 0;
 
@@ -51,6 +59,58 @@ function notifyListeners(): void {
   }
 }
 
+/**
+ * Returns true when an installed managed provider unexpectedly has an empty model list
+ * (excluding API-locked quota accounts whose model is fixed externally).
+ */
+export function isInstalledProviderWithEmptyModels(
+  probe: SharedProviderProbeInfo | null | undefined,
+): boolean {
+  if (!probe || !probe.installed || probe.supportsManagedAgent === false) {
+    return false;
+  }
+  if (probe.quotaAccountKind === 'api' || Boolean(probe.quotaLockedModel?.trim())) {
+    return false;
+  }
+  return !Array.isArray(probe.models) || probe.models.length === 0;
+}
+
+/**
+ * Returns true when a probe list contains an installed managed provider with empty models
+ * (scoped to `targetProvider` when specified, otherwise across all providers).
+ */
+export function hasInstalledProviderWithEmptyModels(
+  probes: readonly SharedProviderProbeInfo[] | null | undefined,
+  targetProvider?: string | null,
+): boolean {
+  if (!probes || probes.length === 0) return false;
+  if (targetProvider) {
+    return isInstalledProviderWithEmptyModels(findProviderProbe(probes, targetProvider));
+  }
+  return probes.some((probe) => isInstalledProviderWithEmptyModels(probe));
+}
+
+/** Resolves the effective cache TTL: 15s when an installed provider has empty models, otherwise 5min. */
+export function getNodeProviderProbesTtlMs(
+  probes: readonly SharedProviderProbeInfo[] | null | undefined,
+  targetProvider?: string | null,
+): number {
+  return hasInstalledProviderWithEmptyModels(probes, targetProvider)
+    ? PROVIDER_PROBES_EMPTY_MODELS_TTL_MS
+    : PROVIDER_PROBES_CACHE_TTL_MS;
+}
+
+/** Returns true when a node's cached probe entry is missing, empty, or past its effective TTL. */
+export function isNodeProviderProbesExpired(
+  entry: CachedProviderProbes | null | undefined,
+  nowMs: number = Date.now(),
+  targetProvider?: string | null,
+): boolean {
+  if (!entry || entry.probes.length === 0) return true;
+  const ttlMs = getNodeProviderProbesTtlMs(entry.probes, targetProvider);
+  return nowMs - entry.cachedAt >= ttlMs;
+}
+
 export function setNodeProviderProbes(
   nodeId: string,
   probes: SharedProviderProbeInfo[],
@@ -59,6 +119,11 @@ export function setNodeProviderProbes(
     probes,
     cachedAt: Date.now(),
   });
+  for (const probe of probes) {
+    if (!isInstalledProviderWithEmptyModels(probe)) {
+      emptyModelRetryAtByKey.delete(`${nodeId}:${probe.provider}`);
+    }
+  }
   notifyListeners();
 }
 
@@ -86,13 +151,24 @@ export function useProviderProbesVersion(): number {
   );
 }
 
-/** Deduplicated background probe loader per nodeId (reuses warm cache or in-flight request). */
+/** Deduplicated background probe loader per nodeId (reuses unexpired warm cache or in-flight request). */
 export function ensureNodeProviderProbes(
   nodeId: string,
   fetcher: () => Promise<SharedProviderProbeInfo[] | null>,
+  options?: {
+    nowMs?: number;
+    targetProvider?: string | null;
+    force?: boolean;
+  },
 ): Promise<SharedProviderProbeInfo[] | null> {
+  const nowMs = options?.nowMs ?? Date.now();
   const existing = availableProvidersCacheByNode.get(nodeId);
-  if (existing && existing.probes.length > 0) {
+  if (
+    !options?.force
+    && existing
+    && existing.probes.length > 0
+    && !isNodeProviderProbesExpired(existing, nowMs, options?.targetProvider)
+  ) {
     return Promise.resolve(existing.probes);
   }
   const pending = inFlightNodeRequests.get(nodeId);
@@ -295,21 +371,50 @@ export function parseSharedProviderProbes(payload: unknown): SharedProviderProbe
 
 /**
  * Deduplicated background fetcher for `GET /api/providers/available` for a given node.
- * Pass `{ refresh: true }` to bypass warm client & server caches (e.g. after switching quota accounts).
- * Silently no-ops if `api.providers.available` is unavailable or the request fails.
+ * - Normal warm caches stay fresh for `PROVIDER_PROBES_CACHE_TTL_MS` (5 min).
+ * - Caches containing any installed provider with empty `models` expire in `PROVIDER_PROBES_EMPTY_MODELS_TTL_MS` (15 s)
+ *   and bust the server probe cache (`?refresh=1`) on reload.
+ * - Pass `retryEmptyProvider` (e.g. when opening an agent detail drawer) to trigger a silent background
+ *   `?refresh=1` retry immediately if that installed provider currently has empty models (throttled to once per 15s).
+ * - Pass `{ refresh: true }` to unconditionally bypass warm client & server caches.
  */
 export function fetchAndCacheNodeProviderProbes(
   nodeId: string,
   selfPeerId?: string,
-  options?: { refresh?: boolean },
+  options?: {
+    refresh?: boolean;
+    retryEmptyProvider?: string | null;
+    nowMs?: number;
+  },
 ): Promise<SharedProviderProbeInfo[] | null> {
   if (!nodeId || typeof api.providers?.available !== 'function') {
     return Promise.resolve(null);
   }
-  const runFetch = async (): Promise<SharedProviderProbeInfo[] | null> => {
+  const nowMs = options?.nowMs ?? Date.now();
+  const existing = availableProvidersCacheByNode.get(nodeId);
+  const retryProvider = options?.retryEmptyProvider?.trim().toLowerCase() || null;
+  const targetHasEmptyModels = Boolean(
+    retryProvider && existing && hasInstalledProviderWithEmptyModels(existing.probes, retryProvider),
+  );
+  const anyHasEmptyModels = Boolean(existing && hasInstalledProviderWithEmptyModels(existing.probes));
+  const expired = isNodeProviderProbesExpired(existing, nowMs, retryProvider);
+  const retryKey = retryProvider ? `${nodeId}:${retryProvider}` : '';
+  const lastEmptyRetryAt = retryKey ? (emptyModelRetryAtByKey.get(retryKey) ?? 0) : 0;
+  const canRetryTargetEmptyNow =
+    targetHasEmptyModels && (lastEmptyRetryAt === 0 || nowMs - lastEmptyRetryAt >= PROVIDER_PROBES_EMPTY_MODELS_TTL_MS);
+
+  if (!options?.refresh && !expired && !canRetryTargetEmptyNow && existing && existing.probes.length > 0) {
+    return Promise.resolve(existing.probes);
+  }
+
+  const shouldBustServerCache = Boolean(
+    options?.refresh || canRetryTargetEmptyNow || (expired && anyHasEmptyModels),
+  );
+
+  const runFetch = async (bustServerCache: boolean): Promise<SharedProviderProbeInfo[] | null> => {
     const response = await api.providers.available(
       isLocalNode(nodeId, selfPeerId) ? undefined : nodeId,
-      options?.refresh ? { refresh: true } : undefined,
+      bustServerCache ? { refresh: true } : undefined,
     );
     if (!response?.ok) return null;
     const payload = await response.json().catch(() => null);
@@ -317,21 +422,42 @@ export function fetchAndCacheNodeProviderProbes(
     const probes = parseSharedProviderProbes(payload);
     return probes.length > 0 ? probes : null;
   };
-  if (options?.refresh) {
-    return runFetch()
+
+  if (shouldBustServerCache) {
+    if (retryKey && targetHasEmptyModels) {
+      emptyModelRetryAtByKey.set(retryKey, nowMs);
+    }
+    const existingRefresh = inFlightRefreshRequests.get(nodeId);
+    if (existingRefresh) {
+      return existingRefresh;
+    }
+    const request = runFetch(true)
       .then((probes) => {
         if (probes && probes.length > 0) {
           setNodeProviderProbes(nodeId, probes);
         }
         return probes;
       })
-      .catch(() => null);
+      .catch(() => null)
+      .finally(() => {
+        if (inFlightRefreshRequests.get(nodeId) === request) {
+          inFlightRefreshRequests.delete(nodeId);
+        }
+      });
+    inFlightRefreshRequests.set(nodeId, request);
+    return request;
   }
-  return ensureNodeProviderProbes(nodeId, runFetch);
+
+  return ensureNodeProviderProbes(nodeId, () => runFetch(false), {
+    nowMs,
+    targetProvider: retryProvider,
+  });
 }
 
 export function clearAvailableProvidersCache(): void {
   inFlightNodeRequests.clear();
+  inFlightRefreshRequests.clear();
+  emptyModelRetryAtByKey.clear();
   if (availableProvidersCacheByNode.size > 0) {
     availableProvidersCacheByNode.clear();
     notifyListeners();

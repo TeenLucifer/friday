@@ -52,7 +52,54 @@ export {
   type ImageLightboxModalProps,
   type LightboxImageItem,
 } from '@/shared/ui/ImageLightboxModal';
+export {
+  ImeField,
+  ImeInput,
+  ImeTextarea,
+  type ImeFieldProps,
+  type ImeInputProps,
+  type ImeTextareaProps,
+} from '@/shared/ui/ImeField';
+export {
+  DEFAULT_SAFARI_COMPOSITION_END_GRACE_MS,
+  canBackgroundStealFocus,
+  focusIfNotComposing,
+  getActiveImeElement,
+  installGlobalImeGuard,
+  isImeComposing,
+  isImeComposingEvent,
+  onImeStateChange,
+  type ImeGuardState,
+} from '@/shared/ui/imeGuard';
 export { Input } from '@/shared/ui/Input';
+export {
+  acquireScrollLock,
+  broadcastContextMenuOpen,
+  closeOtherContextMenus,
+  getActiveScrollLockCount,
+  getOverlayStackSnapshot,
+  isOverlayTop,
+  isTopOverlayOfKind,
+  registerOverlayLayer,
+  releaseScrollLock,
+  restoreFocusSafely,
+  subscribeContextMenuOpen,
+  useOverlayLayer,
+  type OverlayCloseReason,
+  type OverlayLayerKind,
+  type OverlayLayerRegistration,
+  type UseOverlayLayerOptions,
+} from '@/shared/ui/overlayStack';
+export {
+  createProgrammaticScrollTracker,
+  type InstantScrollMarkInput,
+  type ProgrammaticScrollSource,
+  type ProgrammaticScrollTracker,
+  type ProgrammaticScrollTrackerOptions,
+  type ScrollClassification,
+  type ScrollMetrics,
+  type SmoothScrollMarkInput,
+} from '@/shared/ui/programmaticScrollMarks';
 export {
   getProviderBadgeClass,
   getProviderDisplayLabel,
@@ -106,3 +153,17 @@ export {
   type PixelIconProps,
 } from '@/shared/ui/PixelIcons';
 export { PokemonTypeBadge, type PokemonTypeBadgeProps } from '@/shared/ui/PokemonTypeBadge';
+export {
+  DEFAULT_MAX_SEARCH_MATCHES,
+  DEFAULT_SEARCH_ACTIVE_HIGHLIGHT_NAME,
+  DEFAULT_SEARCH_MATCH_HIGHLIGHT_NAME,
+  applyTextSearchHighlights,
+  clearTextSearchHighlights,
+  collectTextSearchMatches,
+  isCssCustomHighlightSupported,
+  scrollSearchRangeIntoView,
+  type ApplyTextSearchHighlightsOptions,
+  type ApplyTextSearchHighlightsResult,
+  type ClearTextSearchHighlightsOptions,
+  type CollectTextSearchMatchesOptions,
+} from '@/shared/ui/textSearchHighlights';

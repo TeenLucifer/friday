@@ -6,7 +6,9 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 
+import { getFileTreeDynamicAllowedRoots } from '@/modules/file-tree/index.js';
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
+import { isFilesystemOrBroadRoot, isSensitiveFridayOrSystemPath } from '@/shared/cli-paths.js';
 import { listFridayAssetDirectories, resolveFridayDataDir } from '@/shared/data-dir.js';
 import { expandHomePath, isPathInsideRoot } from '@/shared/fs-utils.js';
 import type {
@@ -40,6 +42,8 @@ export type ResolveGroupAttachmentsOptions = {
   homeDir?: string;
   assetsDir?: string;
   taskRepos?: string[];
+  /** Optional explicit mounted project roots (in addition to live file-tree dynamic mounted roots). */
+  extraAllowedRoots?: readonly string[];
   getRemoteNodeById?: (nodeId: string) => StoredRemoteNode | null | undefined;
 };
 
@@ -137,41 +141,146 @@ function resolveCandidateLocalPath(options: {
   return path.resolve(workbenchRoot, expanded);
 }
 
-async function resolveAllowedImageRoots(workbenchRoot: string, homeDir: string, assetsDir: string): Promise<{
+async function resolveAllowedImageRoots(options: {
+  workbenchRoot: string;
+  homeDir: string;
+  assetsDir: string;
+  taskRepos?: readonly string[];
+  extraAllowedRoots?: readonly string[];
+}): Promise<{
   lexicalRoots: string[];
   realRoots: string[];
   realAssetsDir: string;
+  fridayDataDir: string;
+  safeAssetRoots: string[];
 }> {
+  const { workbenchRoot, homeDir, assetsDir, taskRepos = [], extraAllowedRoots = [] } = options;
+  const resolvedWorkbench = path.resolve(workbenchRoot);
   const resolvedAssets = path.resolve(assetsDir);
-  const candidateRoots = [
-    path.resolve(workbenchRoot),
+  const fridayDataDir = path.resolve(resolveFridayDataDir({ homeDir }));
+  const safeAssetRoots = [
     resolvedAssets,
     ...listFridayAssetDirectories({ homeDir }),
-    path.resolve(homeDir, '.gemini', 'antigravity-cli', 'brain'),
   ];
+
+  // In fresh `~/.friday` mode (`workbenchRoot === fridayDataDir`), never allow the raw
+  // data directory root itself — only `tasks/` and `agents/` are readable workspace roots.
+  const isFreshDataDirRoot =
+    normalizeComparePath(resolvedWorkbench) === normalizeComparePath(fridayDataDir);
+  const workspaceBaseRoots = isFreshDataDirRoot
+    ? [path.join(fridayDataDir, 'tasks'), path.join(fridayDataDir, 'agents')]
+    : [resolvedWorkbench];
+
+  const dynamicMountedRoots = (() => {
+    try {
+      return Array.from(getFileTreeDynamicAllowedRoots());
+    } catch {
+      return [];
+    }
+  })();
+
+  const resolvedTaskRepoRoots = taskRepos
+    .map((repo) => repo.trim())
+    .filter(Boolean)
+    .map((repo) => {
+      const expanded = expandHomePath(repo, homeDir);
+      return path.isAbsolute(expanded)
+        ? path.resolve(expanded)
+        : path.resolve(resolvedWorkbench, expanded);
+    });
+
+  const externalMountedCandidates = [
+    ...dynamicMountedRoots,
+    ...extraAllowedRoots,
+    ...resolvedTaskRepoRoots,
+  ]
+    .map((root) => root.trim())
+    .filter(Boolean)
+    .map((root) => path.resolve(expandHomePath(root, homeDir)))
+    .filter((root) => !isFilesystemOrBroadRoot(root, { homeDir }));
+
+  const externalCandidateKeys = new Set(
+    externalMountedCandidates.map((root) => normalizeComparePath(root)),
+  );
+
+  const candidateRoots = [
+    ...workspaceBaseRoots,
+    ...safeAssetRoots,
+    path.resolve(homeDir, '.gemini', 'antigravity-cli', 'brain'),
+    ...externalMountedCandidates,
+  ];
+
   const lexicalRoots: string[] = [];
   const seenRoots = new Set<string>();
-  for (const root of candidateRoots) {
-    const key = normalizeComparePath(root);
-    if (seenRoots.has(key)) continue;
-    seenRoots.add(key);
-    lexicalRoots.push(path.resolve(root));
-  }
   const realRoots: string[] = [];
-  for (const root of lexicalRoots) {
+  const seenRealRoots = new Set<string>();
+
+  for (const root of candidateRoots) {
+    const resolvedRoot = path.resolve(root);
+    const lexicalKey = normalizeComparePath(resolvedRoot);
+    if (seenRoots.has(lexicalKey)) continue;
+
+    // Never elevate sensitive system or internal FRIDAY data roots into the image allowlist.
+    if (
+      isSensitiveFridayOrSystemPath(resolvedRoot, {
+        homeDir,
+        fridayDataDir,
+        safeAssetRoots,
+        allowFridayDocs: true,
+        allowAssets: true,
+      })
+    ) {
+      continue;
+    }
+
+    let resolvedRealRoot = resolvedRoot;
     try {
-      realRoots.push(await fs.realpath(root));
+      resolvedRealRoot = await fs.realpath(resolvedRoot);
     } catch {
-      realRoots.push(root);
+      // Directory may not exist yet; keep lexical path.
+    }
+    if (
+      externalCandidateKeys.has(lexicalKey)
+      && isFilesystemOrBroadRoot(resolvedRealRoot, { homeDir })
+    ) {
+      continue;
+    }
+    if (
+      isSensitiveFridayOrSystemPath(resolvedRealRoot, {
+        homeDir,
+        fridayDataDir,
+        safeAssetRoots,
+        allowFridayDocs: true,
+        allowAssets: true,
+      })
+    ) {
+      continue;
+    }
+
+    seenRoots.add(lexicalKey);
+    lexicalRoots.push(resolvedRoot);
+    const realKey = normalizeComparePath(resolvedRealRoot);
+    if (!seenRealRoots.has(realKey)) {
+      seenRealRoots.add(realKey);
+      realRoots.push(resolvedRealRoot);
     }
   }
+
   let realAssetsDir = resolvedAssets;
   try {
     realAssetsDir = await fs.realpath(resolvedAssets);
   } catch {
     // Directory may not exist yet; resolved path is fine.
   }
-  return { lexicalRoots, realRoots, realAssetsDir };
+
+  const canonicalSafeAssetRoots = Array.from(new Set([...safeAssetRoots, realAssetsDir]));
+  return {
+    lexicalRoots,
+    realRoots,
+    realAssetsDir,
+    fridayDataDir,
+    safeAssetRoots: canonicalSafeAssetRoots,
+  };
 }
 
 function fetchRemoteArtifactBytes(node: StoredRemoteNode, remotePath: string): Promise<Buffer | null> {
@@ -246,9 +355,13 @@ async function archiveSingleLocalImage(options: {
   homeDir: string;
   assetsDir: string;
   taskRepos?: string[];
+  extraAllowedRoots?: readonly string[];
 }): Promise<GroupMessageImageAttachment | null> {
-  const { rawPath, explicitName, nodeId, workbenchRoot, homeDir, assetsDir, taskRepos } = options;
+  const { rawPath, explicitName, nodeId, workbenchRoot, homeDir, assetsDir, taskRepos, extraAllowedRoots } = options;
   const trimmedRaw = rawPath.trim();
+  if (!trimmedRaw || trimmedRaw.includes('\0')) {
+    return null;
+  }
   const assetUrlPrefix = '/api/assets/images/';
   const effectiveRawPath = trimmedRaw.startsWith(assetUrlPrefix)
     ? (() => {
@@ -265,9 +378,34 @@ async function archiveSingleLocalImage(options: {
     : trimmedRaw;
 
   const candidate = resolveCandidateLocalPath({ rawPath: effectiveRawPath, workbenchRoot, homeDir, taskRepos });
-  const { lexicalRoots, realRoots, realAssetsDir } = await resolveAllowedImageRoots(workbenchRoot, homeDir, assetsDir);
+  const {
+    lexicalRoots,
+    realRoots,
+    realAssetsDir,
+    fridayDataDir,
+    safeAssetRoots,
+  } = await resolveAllowedImageRoots({
+    workbenchRoot,
+    homeDir,
+    assetsDir,
+    taskRepos,
+    extraAllowedRoots,
+  });
 
-  if (!lexicalRoots.some((root) => isPathInsideRoot(candidate, root))) {
+  if (
+    isSensitiveFridayOrSystemPath(candidate, {
+      homeDir,
+      fridayDataDir,
+      safeAssetRoots,
+      allowFridayDocs: true,
+      allowAssets: true,
+    })
+  ) {
+    return null;
+  }
+
+  const allAllowedLexicalOrRealRoots = Array.from(new Set([...lexicalRoots, ...realRoots]));
+  if (!allAllowedLexicalOrRealRoots.some((root) => isPathInsideRoot(candidate, root))) {
     return null;
   }
 
@@ -275,6 +413,18 @@ async function archiveSingleLocalImage(options: {
   try {
     realPath = await fs.realpath(candidate);
   } catch {
+    return null;
+  }
+
+  if (
+    isSensitiveFridayOrSystemPath(realPath, {
+      homeDir,
+      fridayDataDir,
+      safeAssetRoots,
+      allowFridayDocs: true,
+      allowAssets: true,
+    })
+  ) {
     return null;
   }
 
@@ -341,7 +491,7 @@ export async function resolveGroupMessageAttachments(
   attachments: GroupMessageAttachment[];
   legacyArtifacts: string[];
 }> {
-  const { items, defaultNodeId, workbenchRoot, taskRepos, getRemoteNodeById } = options;
+  const { items, defaultNodeId, workbenchRoot, taskRepos, extraAllowedRoots, getRemoteNodeById } = options;
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const assetsDir = path.resolve(options.assetsDir ?? getDefaultGroupAssetsDir(homeDir));
 
@@ -396,6 +546,7 @@ export async function resolveGroupMessageAttachments(
           homeDir,
           assetsDir,
           taskRepos,
+          extraAllowedRoots,
         });
       }
     }

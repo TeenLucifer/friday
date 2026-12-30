@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isLegacyMcpRegistrationEnabled } from '@shared/friday-cli-contract.js';
 import {
   FRIDAY_ACTOR_TOKEN_ENV,
   getOrCreateLocalDispatchToken,
@@ -19,6 +20,16 @@ export const TASKS_MCP_SERVER_NAME = 'friday-tasks';
 /** Default MCP server identifier for FRIDAY persistent agents across local coding-agent CLIs. */
 export const AGENTS_MCP_SERVER_NAME = 'friday-agents';
 
+/** Exact built-in FRIDAY MCP keys eligible for legacy host cleanup (never touches any other user MCP). */
+export const LEGACY_WORKBENCH_MCP_SERVER_NAMES: readonly string[] = [
+  GROUP_MCP_SERVER_NAME,
+  TASKS_MCP_SERVER_NAME,
+  AGENTS_MCP_SERVER_NAME,
+];
+
+const LEGACY_WORKBENCH_MCP_NAME_SET = new Set<string>(LEGACY_WORKBENCH_MCP_SERVER_NAMES);
+const MAX_MCP_CONFIG_FILE_BYTES = 16 * 1024 * 1024;
+
 /**
  * Private POSIX permissions for local CLI MCP configs containing dispatch tokens.
  * Prevents Ubuntu `umask 0002` from creating group-writable files (`0664`) or dirs (`0775`)
@@ -34,6 +45,36 @@ export type McpClientRegistrationOutcome = {
   configPath: string;
   status: 'updated' | 'unchanged' | 'skipped' | 'error';
   reason?: string;
+};
+
+export type LegacyMcpCleanupOutcome = {
+  client: McpClientTarget;
+  configPath: string;
+  status: 'updated' | 'unchanged' | 'skipped' | 'error';
+  removed: string[];
+  reason?: string;
+};
+
+export type UnregisterLegacyMcpOptions = {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Optional subset of clients to clean (defaults to all 4: claude, codex, agy, gemini). */
+  clients?: readonly McpClientTarget[];
+  /** Optional explicit primary config path overrides. */
+  claudeConfigPath?: string;
+  codexConfigPath?: string;
+  agyConfigPath?: string;
+  geminiConfigPath?: string;
+  /** Additional Claude `.claude.json` paths (e.g. managed isolated account directories). */
+  extraClaudeConfigPaths?: readonly string[];
+  /** Additional Codex `config.toml` paths (e.g. managed isolated account directories). */
+  extraCodexConfigPaths?: readonly string[];
+  /** Additional AGY `mcp_config.json` paths. */
+  extraAgyConfigPaths?: readonly string[];
+  /** Additional Gemini CLI `settings.json` paths. */
+  extraGeminiConfigPaths?: readonly string[];
+  /** Optional subset of legacy FRIDAY MCP server names (strictly restricted to the 3 built-in keys). */
+  serverNames?: readonly string[];
 };
 
 export type RegisterLocalMcpOptions = {
@@ -169,6 +210,304 @@ function parseTomlHeaderPath(line: string): string[] | null {
 
 function isTargetCodexMcpHeader(segments: string[], serverName: string): boolean {
   return segments.length >= 2 && segments[0] === 'mcp_servers' && segments[1] === serverName;
+}
+
+function isTomlArrayTableHeader(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[[')) return false;
+  const closeIdx = trimmed.indexOf(']]', 2);
+  if (closeIdx <= 2) return false;
+  const trailing = trimmed.slice(closeIdx + 2).trim();
+  return trailing.length === 0 || trailing.startsWith('#');
+}
+
+function advanceTomlMultilineStringState(
+  line: string,
+  currentDelim: '"""' | "'''" | null,
+): '"""' | "'''" | null {
+  let delim = currentDelim;
+  let i = 0;
+  while (i < line.length) {
+    if (delim === null) {
+      const ch = line[i];
+      if (ch === '#') break;
+      if (line.startsWith('"""', i)) {
+        delim = '"""';
+        i += 3;
+        continue;
+      }
+      if (line.startsWith("'''", i)) {
+        delim = "'''";
+        i += 3;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        while (i < line.length) {
+          if (line[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (line[i] === '"') {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        i += 1;
+        while (i < line.length && line[i] !== "'") {
+          i += 1;
+        }
+        if (i < line.length) i += 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (delim === '"""') {
+      if (line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (line.startsWith('"""', i)) {
+        delim = null;
+        i += 3;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (line.startsWith("'''", i)) {
+      delim = null;
+      i += 3;
+      continue;
+    }
+    i += 1;
+  }
+  return delim;
+}
+
+function isAnyTomlTableHeader(line: string): boolean {
+  return parseTomlHeaderPath(line) !== null || isTomlArrayTableHeader(line);
+}
+
+/**
+ * Surgically removes ONLY the specified exact `mcpServers[name]` keys from an existing JSON
+ * MCP config file, preserving all other MCP servers and top-level keys untouched.
+ *
+ * - Never creates missing files (`status: 'skipped'`).
+ * - Never modifies symlinks, non-regular files, or malformed/corrupt JSON (`status: 'skipped'`).
+ * - Never rewrites the file when none of the target keys are present (`status: 'unchanged'`).
+ * - Atomically writes back with `0o600` permissions when entries are removed (`status: 'updated'`).
+ */
+export function removeJsonMcpServerEntries(options: {
+  configPath: string;
+  serverNames?: readonly string[];
+}): { status: 'updated' | 'unchanged' | 'skipped'; removed: string[]; reason?: string } {
+  const { configPath } = options;
+  const targetNames = Array.from(
+    new Set((options.serverNames ?? LEGACY_WORKBENCH_MCP_SERVER_NAMES).map((n) => n.trim()).filter(Boolean)),
+  );
+  if (targetNames.length === 0) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.lstatSync(configPath, { throwIfNoEntry: false });
+  } catch (error) {
+    return {
+      status: 'skipped',
+      removed: [],
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (!stat) {
+    return { status: 'skipped', removed: [], reason: 'Config file not found' };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { status: 'skipped', removed: [], reason: 'Refusing to modify symlink or non-regular file' };
+  }
+  if (stat.size > MAX_MCP_CONFIG_FILE_BYTES) {
+    return { status: 'skipped', removed: [], reason: 'Config file exceeds maximum safe size' };
+  }
+  if (stat.size === 0) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  const raw = fs.readFileSync(configPath, 'utf8');
+  if (raw.trim().length === 0) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    return { status: 'skipped', removed: [], reason: 'Malformed JSON config; skipped without overwriting' };
+  }
+  if (!isPlainObject(parsed)) {
+    return { status: 'skipped', removed: [], reason: 'Expected JSON object root; skipped without overwriting' };
+  }
+  if (!isPlainObject(parsed.mcpServers)) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  const existingServers = parsed.mcpServers;
+  const removed = targetNames.filter((name) => Object.prototype.hasOwnProperty.call(existingServers, name));
+  if (removed.length === 0) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  const removedSet = new Set(removed);
+  const nextServers: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(existingServers)) {
+    if (!removedSet.has(key)) {
+      nextServers[key] = value;
+    }
+  }
+
+  const nextRoot: Record<string, unknown> = {
+    ...parsed,
+    mcpServers: nextServers,
+  };
+  writeFileAtomically(configPath, `${JSON.stringify(nextRoot, null, 2)}\n`, PRIVATE_MCP_WRITE_OPTIONS);
+  return { status: 'updated', removed };
+}
+
+/**
+ * Surgically removes `[mcp_servers.<name>]` and all nested subtables `[mcp_servers.<name>.*]`
+ * for the specified exact server names from a Codex `config.toml` string while preserving all
+ * unrelated sections, `[[array_of_tables]]`, comments (including header comments above following
+ * sections), and line endings.
+ */
+export function removeCodexMcpServersToml(
+  rawToml: string,
+  serverNames: readonly string[] = LEGACY_WORKBENCH_MCP_SERVER_NAMES,
+): { content: string; changed: boolean; removed: string[] } {
+  const targetNames = Array.from(new Set(serverNames.map((n) => n.trim()).filter(Boolean)));
+  if (!rawToml.trim() || targetNames.length === 0) {
+    return { content: rawToml, changed: false, removed: [] };
+  }
+
+  const eol = rawToml.includes('\r\n') ? '\r\n' : '\n';
+  const normalized = rawToml.replace(/\r\n/g, '\n');
+  const hadTrailingNewline = normalized.endsWith('\n');
+  const lines = (hadTrailingNewline ? normalized.slice(0, -1) : normalized).split('\n');
+
+  const removeRanges: Array<{ start: number; end: number }> = [];
+  const removedNamesSet = new Set<string>();
+  let multilineDelim: '"""' | "'''" | null = null;
+  let idx = 0;
+
+  while (idx < lines.length) {
+    const line = lines[idx]!;
+    if (multilineDelim !== null) {
+      multilineDelim = advanceTomlMultilineStringState(line, multilineDelim);
+      idx += 1;
+      continue;
+    }
+
+    const segments = parseTomlHeaderPath(line);
+    const matchedServer = segments
+      ? targetNames.find((name) => isTargetCodexMcpHeader(segments, name))
+      : undefined;
+
+    if (!matchedServer) {
+      multilineDelim = advanceTomlMultilineStringState(line, multilineDelim);
+      idx += 1;
+      continue;
+    }
+
+    removedNamesSet.add(matchedServer);
+
+    let sectionEnd = idx + 1;
+    let bodyDelim: '"""' | "'''" | null = null;
+    while (sectionEnd < lines.length) {
+      const scanLine = lines[sectionEnd]!;
+      if (bodyDelim === null && isAnyTomlTableHeader(scanLine)) {
+        break;
+      }
+      bodyDelim = advanceTomlMultilineStringState(scanLine, bodyDelim);
+      sectionEnd += 1;
+    }
+
+    // Preserve comment blocks separated from the removed section's body by a blank line
+    // (whether they describe the next table header or sit as trailing user notes at EOF).
+    let deleteEnd = sectionEnd;
+    let cursor = sectionEnd - 1;
+    while (cursor > idx) {
+      let probe = cursor;
+      while (probe > idx && lines[probe]!.trim() === '') {
+        probe -= 1;
+      }
+      if (probe <= idx || !lines[probe]!.trim().startsWith('#')) {
+        break;
+      }
+      let commentStart = probe;
+      while (commentStart > idx + 1 && lines[commentStart - 1]!.trim().startsWith('#')) {
+        commentStart -= 1;
+      }
+      if (commentStart > idx + 1 && lines[commentStart - 1]!.trim() === '') {
+        deleteEnd = commentStart;
+        cursor = commentStart - 1;
+      } else {
+        break;
+      }
+    }
+
+    removeRanges.push({ start: idx, end: deleteEnd });
+    idx = sectionEnd;
+  }
+
+  if (removeRanges.length === 0) {
+    return { content: rawToml, changed: false, removed: [] };
+  }
+
+  const keptLines: string[] = [];
+  let rangeCursor = 0;
+  let lineIdx = 0;
+  let justSkippedRange = false;
+
+  while (lineIdx < lines.length) {
+    const currentRange = removeRanges[rangeCursor];
+    if (currentRange && lineIdx === currentRange.start) {
+      lineIdx = currentRange.end;
+      rangeCursor += 1;
+      justSkippedRange = true;
+      continue;
+    }
+
+    const line = lines[lineIdx]!;
+    if (justSkippedRange) {
+      // Avoid leaving duplicate blank lines at the splice boundary or leading blanks if top block was removed.
+      if (line.trim() === '' && (keptLines.length === 0 || keptLines[keptLines.length - 1]!.trim() === '')) {
+        lineIdx += 1;
+        continue;
+      }
+      justSkippedRange = false;
+    }
+
+    keptLines.push(line);
+    lineIdx += 1;
+  }
+
+  while (keptLines.length > 0 && keptLines[keptLines.length - 1]!.trim() === '') {
+    keptLines.pop();
+  }
+
+  const removed = targetNames.filter((name) => removedNamesSet.has(name));
+  const rebuilt = keptLines.length === 0 ? '' : `${keptLines.join(eol)}${hadTrailingNewline ? eol : ''}`;
+  return {
+    content: rebuilt,
+    changed: rebuilt !== rawToml,
+    removed,
+  };
 }
 
 /**
@@ -651,5 +990,190 @@ export function registerWorkbenchMcpsForLocalClients(
       }),
     );
   }
+  return outcomes;
+}
+
+function dedupeResolvedPaths(candidates: readonly (string | null | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(resolved);
+    }
+  }
+  return result;
+}
+
+function removeCodexMcpConfigFile(options: {
+  configPath: string;
+  serverNames: readonly string[];
+}): { status: 'updated' | 'unchanged' | 'skipped'; removed: string[]; reason?: string } {
+  const { configPath, serverNames } = options;
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.lstatSync(configPath, { throwIfNoEntry: false });
+  } catch (error) {
+    return {
+      status: 'skipped',
+      removed: [],
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (!stat) {
+    return { status: 'skipped', removed: [], reason: 'Config file not found' };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { status: 'skipped', removed: [], reason: 'Refusing to modify symlink or non-regular file' };
+  }
+  if (stat.size > MAX_MCP_CONFIG_FILE_BYTES) {
+    return { status: 'skipped', removed: [], reason: 'Config file exceeds maximum safe size' };
+  }
+  if (stat.size === 0) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  const raw = fs.readFileSync(configPath, 'utf8');
+  const result = removeCodexMcpServersToml(raw, serverNames);
+  if (!result.changed) {
+    return { status: 'unchanged', removed: [] };
+  }
+
+  writeFileAtomically(configPath, result.content, PRIVATE_MCP_WRITE_OPTIONS);
+  return { status: 'updated', removed: result.removed };
+}
+
+/**
+ * Surgically removes residual legacy FRIDAY Workbench MCP entries (`friday-group`,
+ * `friday-tasks`, `friday-agents`) from existing local CLI and managed-account config files
+ * while leaving all other user MCP configs, settings, and comments untouched.
+ *
+ * - Never runs when `FRIDAY_ENABLE_LEGACY_MCP_REGISTRATION=1`.
+ * - Never creates missing files (`status: 'skipped'`) or rewrites files with no match (`status: 'unchanged'`).
+ * - Never overwrites malformed JSON (`status: 'skipped'`).
+ */
+export function unregisterLegacyWorkbenchMcpsForLocalClients(
+  options: UnregisterLegacyMcpOptions = {},
+): LegacyMcpCleanupOutcome[] {
+  const env = options.env ?? process.env;
+  if (isLegacyMcpRegistrationEnabled(env)) {
+    return [];
+  }
+
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const requestedNames = options.serverNames ?? LEGACY_WORKBENCH_MCP_SERVER_NAMES;
+  const targetNames = Array.from(
+    new Set(requestedNames.map((name) => name.trim()).filter((name) => LEGACY_WORKBENCH_MCP_NAME_SET.has(name))),
+  );
+  if (targetNames.length === 0) {
+    return [];
+  }
+
+  const clientSet = new Set<McpClientTarget>(
+    options.clients && options.clients.length > 0
+      ? options.clients
+      : ['claude', 'codex', 'agy', 'gemini'],
+  );
+
+  const targets: Array<{ client: McpClientTarget; configPath: string; format: 'json' | 'toml' }> = [];
+
+  if (clientSet.has('claude')) {
+    const primaryClaudePaths = options.claudeConfigPath?.trim()
+      ? [options.claudeConfigPath]
+      : [
+          path.join(homeDir, '.claude.json'),
+          env.CLAUDE_CONFIG_DIR?.trim()
+            ? path.join(path.resolve(env.CLAUDE_CONFIG_DIR.trim()), '.claude.json')
+            : null,
+        ];
+    for (const configPath of dedupeResolvedPaths([
+      ...primaryClaudePaths,
+      ...(options.extraClaudeConfigPaths ?? []),
+    ])) {
+      targets.push({ client: 'claude', configPath, format: 'json' });
+    }
+  }
+
+  if (clientSet.has('codex')) {
+    const primaryCodexPath = options.codexConfigPath?.trim()
+      ? options.codexConfigPath
+      : path.join(
+          env.CODEX_HOME?.trim() ? path.resolve(env.CODEX_HOME.trim()) : path.join(homeDir, '.codex'),
+          'config.toml',
+        );
+    for (const configPath of dedupeResolvedPaths([
+      primaryCodexPath,
+      ...(options.extraCodexConfigPaths ?? []),
+    ])) {
+      targets.push({ client: 'codex', configPath, format: 'toml' });
+    }
+  }
+
+  if (clientSet.has('agy')) {
+    const primaryAgyPaths = options.agyConfigPath?.trim()
+      ? [options.agyConfigPath]
+      : [
+          path.join(homeDir, '.gemini', 'config', 'mcp_config.json'),
+          path.join(homeDir, '.gemini', 'antigravity-cli', 'mcp_config.json'),
+          path.join(homeDir, '.gemini', 'antigravity', 'mcp_config.json'),
+        ];
+    for (const configPath of dedupeResolvedPaths([
+      ...primaryAgyPaths,
+      ...(options.extraAgyConfigPaths ?? []),
+    ])) {
+      targets.push({ client: 'agy', configPath, format: 'json' });
+    }
+  }
+
+  if (clientSet.has('gemini')) {
+    const primaryGeminiPath = options.geminiConfigPath?.trim()
+      ? options.geminiConfigPath
+      : path.join(
+          env.GEMINI_CLI_HOME?.trim()
+            ? path.resolve(env.GEMINI_CLI_HOME.trim())
+            : path.join(homeDir, '.gemini'),
+          'settings.json',
+        );
+    for (const configPath of dedupeResolvedPaths([
+      primaryGeminiPath,
+      ...(options.extraGeminiConfigPaths ?? []),
+    ])) {
+      targets.push({ client: 'gemini', configPath, format: 'json' });
+    }
+  }
+
+  const outcomes: LegacyMcpCleanupOutcome[] = [];
+  for (const target of targets) {
+    try {
+      const result = target.format === 'toml'
+        ? removeCodexMcpConfigFile({ configPath: target.configPath, serverNames: targetNames })
+        : removeJsonMcpServerEntries({ configPath: target.configPath, serverNames: targetNames });
+      outcomes.push({
+        client: target.client,
+        configPath: target.configPath,
+        status: result.status,
+        removed: result.removed,
+        ...(result.reason ? { reason: result.reason } : {}),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[WARN] Legacy workbench MCP cleanup failed for ${target.client} (${target.configPath}): ${reason}`,
+      );
+      outcomes.push({
+        client: target.client,
+        configPath: target.configPath,
+        status: 'error',
+        removed: [],
+        reason,
+      });
+    }
+  }
+
   return outcomes;
 }

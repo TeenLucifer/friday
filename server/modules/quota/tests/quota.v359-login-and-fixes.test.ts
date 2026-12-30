@@ -835,13 +835,17 @@ describe('v3.5.9 One-Click Official Login Flow (URL allowlist, local/remote, Cla
     // Live DeepSeek settings remain completely untouched until the user explicitly switches.
     assert.equal(fs.readFileSync(liveSettingsPath, 'utf8'), originalSettings);
 
-    // Explicitly activating the newly imported Claude official account removes DeepSeek env keys while preserving hooks.
+    // Explicitly activating the newly imported Claude official account switches launch env to its isolated managed dir
+    // (removing DeepSeek env keys while preserving hooks) and leaves host ~/.claude/settings.json 100% untouched.
     const switched = await service.activateAccount(completed.account!.id, { provider: 'claude' });
     assert.equal(switched.ok, true);
     assert.equal((await vault.resolveActiveCollectorTarget('claude')).accessToken, officialAccessToken);
-    const liveSettingsAfter = JSON.parse(fs.readFileSync(liveSettingsPath, 'utf8'));
-    assert.deepEqual(liveSettingsAfter.hooks, ['keep-me']);
-    assert.equal(liveSettingsAfter.env?.ANTHROPIC_AUTH_TOKEN, undefined);
+    assert.equal(fs.readFileSync(liveSettingsPath, 'utf8'), originalSettings, 'host ~/.claude/settings.json must stay untouched');
+    const managedClaudeDir = vault.getLaunchEnv('claude').set.CLAUDE_CONFIG_DIR!;
+    assert.ok(managedClaudeDir && managedClaudeDir !== path.dirname(liveSettingsPath));
+    const managedSettingsAfter = JSON.parse(fs.readFileSync(path.join(managedClaudeDir, 'settings.json'), 'utf8'));
+    assert.deepEqual(managedSettingsAfter.hooks, ['keep-me']);
+    assert.equal(managedSettingsAfter.env?.ANTHROPIC_AUTH_TOKEN, undefined);
   });
 
   it('supports remote cross-node modes (req.isNodeAuth=true): AGY paste_code, Codex device_code, and Claude loopback/code#state paste', async (t) => {

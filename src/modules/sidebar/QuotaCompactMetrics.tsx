@@ -6,7 +6,9 @@ import {
   formatResetClock,
   formatResetCountdown,
   getQuotaBarTone,
+  resolveQuotaWindowDisplayPercent,
   type QuotaBarTone,
+  type QuotaPercentDisplayMode,
 } from '@/modules/sidebar/utils/quotaFormat';
 import type {
   QuotaBalanceSnapshot,
@@ -34,6 +36,8 @@ export type QuotaCompactMetricsProps = {
   balances: QuotaBalanceSnapshot[];
   errorMessage?: string | null;
   nowMs: number;
+  /** Controls whether progress bars and percentages show remaining headroom or consumed usage. */
+  percentMode?: QuotaPercentDisplayMode;
   /** Prefix for window/balance `data-testid`s: defaults to `quota` for active card, or `quota-standby-<id>` for standby rows. */
   testIdPrefix?: string;
   mutedTestId?: string;
@@ -56,6 +60,7 @@ export default function QuotaCompactMetrics({
   balances,
   errorMessage,
   nowMs,
+  percentMode = 'remaining',
   testIdPrefix = 'quota',
   mutedTestId,
   errorTestId,
@@ -98,7 +103,7 @@ export default function QuotaCompactMetrics({
 
   const rows = groups.flatMap((group, groupIdx) =>
     group.windows.map((windowItem, winIdx) => {
-      const clampedPercent = Math.max(0, Math.min(100, Math.round(windowItem.remainingPercent)));
+      const clampedPercent = resolveQuotaWindowDisplayPercent(windowItem, percentMode);
       const tone = getQuotaBarTone(windowItem.remainingPercent);
       const compactCountdown = formatCompactResetCountdown(windowItem.resetAt, nowMs);
       const fullCountdown = formatResetCountdown(windowItem.resetAt, nowMs);
@@ -135,6 +140,7 @@ export default function QuotaCompactMetrics({
             <div
               key={row.key}
               data-testid={`${testIdPrefix}-window-${row.id}`}
+              data-percent-mode={percentMode}
               title={row.rowTooltip || undefined}
               className="flex items-center gap-2 text-xs tabular-nums leading-4"
             >

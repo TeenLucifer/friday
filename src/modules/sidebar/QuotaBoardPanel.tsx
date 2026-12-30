@@ -8,8 +8,11 @@ import { useQuotaSnapshot } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import {
   formatRelativeUpdatedAt,
   getQuotaGridClassName,
+  readQuotaPercentDisplayMode,
   shouldDisplayQuotaCard,
   sortQuotaItems,
+  writeQuotaPercentDisplayMode,
+  type QuotaPercentDisplayMode,
 } from '@/modules/sidebar/utils/quotaFormat';
 import { normalizePeerId } from '@/shared/nodeRouting';
 import { availableProvidersCacheByNode } from '@/shared/providerProbesStore';
@@ -31,8 +34,15 @@ export default function QuotaBoardPanel() {
     refresh,
     refreshProvider,
     commitProviderSnapshot,
+    commitProviderAutoSwitch,
     reloadAfterChange,
   } = useQuotaSnapshot();
+  // Persists whether quota progress bars show remaining headroom or consumed usage percentage.
+  const [percentMode, setPercentMode] = useState<QuotaPercentDisplayMode>(readQuotaPercentDisplayMode);
+  const handleSelectPercentMode = useCallback((nextMode: QuotaPercentDisplayMode) => {
+    setPercentMode(nextMode);
+    writeQuotaPercentDisplayMode(nextMode);
+  }, []);
   const handleReloadAfterChange = useCallback(
     async (snapshot?: ProviderQuotaSnapshot) => {
       availableProvidersCacheByNode.delete(nodeId);
@@ -59,6 +69,39 @@ export default function QuotaBoardPanel() {
         {Boolean(data?.stale && isBackgroundRefreshing && !offline && !error) && (
           <span data-testid="quota-stale-refreshing" className="shrink-0 text-xs text-muted-foreground">后台刷新中…</span>
         )}
+        <div
+          role="group"
+          aria-label="额度百分比显示"
+          data-testid="quota-percent-mode-toggle"
+          className="inline-flex h-8 shrink-0 items-center rounded-sm border border-[var(--surface-hairline)] bg-[var(--surface-card)] p-0.5 text-xs"
+        >
+          <button
+            type="button"
+            data-testid="quota-percent-mode-remaining"
+            aria-pressed={percentMode === 'remaining'}
+            onClick={() => handleSelectPercentMode('remaining')}
+            className={`h-full rounded-sm px-2 font-medium transition-colors ${
+              percentMode === 'remaining'
+                ? 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary dark:text-[var(--gba-blue)]'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            剩余
+          </button>
+          <button
+            type="button"
+            data-testid="quota-percent-mode-used"
+            aria-pressed={percentMode === 'used'}
+            onClick={() => handleSelectPercentMode('used')}
+            className={`h-full rounded-sm px-2 font-medium transition-colors ${
+              percentMode === 'used'
+                ? 'bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary dark:text-[var(--gba-blue)]'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            已用
+          </button>
+        </div>
         {updated && <span className="shrink-0 text-xs text-muted-foreground"><span data-testid="quota-updated-at">{updated}</span>更新</span>}
         <button type="button" title="刷新额度" aria-label="刷新额度" data-testid="quota-refresh-btn"
           disabled={!selfPeerId || offline || isLoading || isRefreshing} onClick={() => void refresh()}
@@ -90,11 +133,13 @@ export default function QuotaBoardPanel() {
                         key={item.provider}
                         item={item}
                         machine={name}
+                        percentMode={percentMode}
                         unavailable={Boolean(error || isCardRefreshing)}
                         isProviderRefreshing={isCardRefreshing}
                         onRefresh={handleReloadAfterChange}
                         onRefreshProvider={refreshProvider}
                         onCommitSnapshot={commitProviderSnapshot}
+                        onCommitAutoSwitch={commitProviderAutoSwitch}
                         nowMs={nowMs}
                       >
                         <QuotaCompactMetrics
@@ -104,6 +149,7 @@ export default function QuotaBoardPanel() {
                           balances={item.balances}
                           errorMessage={item.errorMessage}
                           nowMs={nowMs}
+                          percentMode={percentMode}
                           mutedTestId={`quota-muted-state-${itemKey}`}
                           errorTestId={`quota-error-state-${itemKey}`}
                           retryTestId={`quota-retry-btn-${itemKey}`}

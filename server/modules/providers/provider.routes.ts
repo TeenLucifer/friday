@@ -1,11 +1,18 @@
 import express, { type Request, type Response } from 'express';
 
 import { probeAvailableProviders } from '@/modules/providers/adapters/index.js';
+import {
+  createProviderReadinessService,
+  parseProviderReadinessIdInput,
+  type ProviderReadinessService,
+} from '@/modules/providers/services/provider-readiness.service.js';
 import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import { AppError, asyncHandler, createApiSuccessResponse } from '@/shared/index.js';
 
-const router = express.Router();
+export type ProviderRouterOptions = {
+  readinessService?: ProviderReadinessService;
+};
 
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9._-]{1,120}$/;
 
@@ -112,17 +119,58 @@ const parseSessionSearchQuery = (value: unknown): string => {
 const parseSessionSearchLimit = (value: unknown): number =>
   parseBoundedIntegerQuery(value, 'limit', 50, 1, 200);
 
-// ----------------- Available provider probes (v3.3.0) -----------------
+export function createProviderRouter(options: ProviderRouterOptions = {}): express.Router {
+  const router = express.Router();
+  const readinessService = options.readinessService ?? createProviderReadinessService();
 
-router.get(
-  '/available',
-  asyncHandler(async (req: Request, res: Response) => {
-    const rawRefresh = readOptionalQueryString(req.query.refresh);
-    const refresh = rawRefresh === '1' || rawRefresh === 'true';
-    const result = await probeAvailableProviders({ refresh });
-    res.json(createApiSuccessResponse(result));
-  }),
-);
+  // ----------------- Available provider probes (v3.3.0) -----------------
+
+  router.get(
+    '/available',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawRefresh = readOptionalQueryString(req.query.refresh);
+      const refresh = rawRefresh === '1' || rawRefresh === 'true';
+      const result = await probeAvailableProviders({ refresh });
+      res.json(createApiSuccessResponse(result));
+    }),
+  );
+
+  // ----------------- Provider Skill / MCP Readiness Matrix (v3.6.1) -----------------
+
+  router.get(
+    '/readiness',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const result = await readinessService.getReadiness();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    }),
+  );
+
+  router.post(
+    '/readiness/repair',
+    asyncHandler(async (req: Request, res: Response) => {
+      const rawBody = req.body;
+      if (rawBody !== undefined && (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody))) {
+        throw new AppError('Request body must be a JSON object.', {
+          code: 'INVALID_REQUEST_BODY',
+          statusCode: 400,
+        });
+      }
+      const body = (rawBody ?? {}) as Record<string, unknown>;
+      let provider;
+      try {
+        provider = parseProviderReadinessIdInput(body.provider);
+      } catch {
+        throw new AppError('provider must be one of "claude", "codex", or "agy".', {
+          code: 'INVALID_PROVIDER',
+          statusCode: 400,
+        });
+      }
+      const result = await readinessService.repair({ provider });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    }),
+  );
 
 // ----------------- Live session & search routes -----------------
 
@@ -277,4 +325,9 @@ router.get('/search/sessions', asyncHandler(async (req: Request, res: Response) 
   }
 }));
 
-export default router;
+  return router;
+}
+
+const defaultProviderRouter = createProviderRouter();
+
+export default defaultProviderRouter;

@@ -3,12 +3,13 @@ import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { NodeManagerContent } from '@/modules/nodes';
-import { APP_VERSION } from '@/shared/constants';
-import { Button, PixelCloseIcon } from '@/shared/ui';
-import SettingsSidebar from '@/modules/settings/SettingsSidebar';
+import ProviderReadinessCard from '@/modules/settings/components/ProviderReadinessCard';
+import SettingsSidebar, { type SettingsDialogTabId } from '@/modules/settings/SettingsSidebar';
 import AppearanceSettingsTab from '@/modules/settings/tabs/AppearanceSettingsTab';
 import ImBridgeSettingsTab from '@/modules/settings/tabs/ImBridgeSettingsTab';
 import { useSettingsController } from '@/modules/settings/hooks/useSettingsController';
+import { APP_VERSION } from '@/shared/constants';
+import { Button, PixelCloseIcon, restoreFocusSafely, useOverlayLayer } from '@/shared/ui';
 
 type SettingsProps = {
   isOpen: boolean;
@@ -16,38 +17,47 @@ type SettingsProps = {
   initialTab?: string;
 };
 
-/** Exported as the settings module's public entry point and rendered by the sidebar module as its settings dialog. */
-function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps) {
+type SettingsDialogBodyProps = {
+  onClose: () => void;
+  initialTab: string;
+};
+
+/** Mounted only while Settings is open so per-open tab overrides and refresh state reset cleanly on close/reopen. */
+function SettingsDialogBody({ onClose, initialTab }: SettingsDialogBodyProps) {
   const { t } = useTranslation('settings');
-  const { activeTab, setActiveTab } = useSettingsController({
-    isOpen,
+  const { activeTab: controllerTab, setActiveTab: setControllerTab } = useSettingsController({
+    isOpen: true,
     initialTab,
   });
+  // Tracks user tab selection relative to initialTab for this open session (unmounts on close so reopen always honors initialTab).
+  const [readinessOverride, setReadinessOverride] = useState<{
+    initialTab: string;
+    selected: boolean;
+  } | null>(null);
+  // Tracks remote nodes refresh spinner state in the nodes tab header.
   const [nodesRefreshing, setNodesRefreshing] = useState(false);
+  // Incremented to trigger manual refresh inside NodeManagerContent.
   const [nodesRefreshTrigger, setNodesRefreshTrigger] = useState(0);
+  const backdropMouseDownRef = useRef(false);
 
-  useEffect(() => {
-    if (!isOpen) {
-      return;
-    }
+  const readinessTabSelected =
+    readinessOverride?.initialTab === initialTab
+      ? readinessOverride.selected
+      : initialTab === 'readiness';
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || document.querySelector('[data-escape-layer="friday-select"]')) {
+  const activeTab: SettingsDialogTabId = readinessTabSelected ? 'readiness' : controllerTab;
+
+  const handleSelectTab = useCallback(
+    (tab: SettingsDialogTabId) => {
+      if (tab === 'readiness') {
+        setReadinessOverride({ initialTab, selected: true });
         return;
       }
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      onClose();
-    };
-
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [isOpen, onClose]);
-
-  const backdropMouseDownRef = useRef(false);
+      setReadinessOverride({ initialTab, selected: false });
+      setControllerTab(tab);
+    },
+    [initialTab, setControllerTab],
+  );
 
   const handleBackdropMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     backdropMouseDownRef.current = event.target === event.currentTarget;
@@ -64,13 +74,11 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
     [onClose],
   );
 
-  if (!isOpen) {
-    return null;
-  }
-
   return (
     <div
       data-friday-scrim="true"
+      data-overlay-managed="true"
+      data-overlay-kind="dialog"
       className="modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center bg-[var(--surface-scrim)] backdrop-blur-[2px] md:p-0"
       onMouseDown={handleBackdropMouseDown}
       onClick={handleBackdropClick}
@@ -95,7 +103,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
           </Button>
         </div>
 
-        <SettingsSidebar activeTab={activeTab} onChange={setActiveTab} showFooter={false} />
+        <SettingsSidebar activeTab={activeTab} onChange={handleSelectTab} showFooter={false} />
 
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--surface-card)] dark:bg-[var(--surface-chat)]">
           <div
@@ -104,6 +112,10 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
             className="settings-content-enter min-w-0 space-y-5 overflow-x-hidden px-[26px] py-5 pb-safe-area-inset-bottom"
           >
             {activeTab === 'appearance' && <AppearanceSettingsTab />}
+
+            {activeTab === 'readiness' && (
+              <ProviderReadinessCard isActive={activeTab === 'readiness'} />
+            )}
 
             {activeTab === 'nodes' && (
               <div data-testid="settings-nodes-tab" className="space-y-3">
@@ -120,7 +132,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
                   </Button>
                 </div>
                 <NodeManagerContent
-                  isActive={isOpen && activeTab === 'nodes'}
+                  isActive={activeTab === 'nodes'}
                   onRefreshingChange={setNodesRefreshing}
                   refreshTrigger={nodesRefreshTrigger}
                 />
@@ -140,6 +152,50 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
       </div>
     </div>
   );
+}
+
+/** Exported as the settings module's public entry point and rendered by the sidebar module as its settings dialog. */
+function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps) {
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useOverlayLayer({
+    open: isOpen,
+    kind: 'dialog',
+    closeOnEscape: true,
+    onClose,
+  });
+
+  useEffect(() => {
+    if (isOpen) {
+      wasOpenRef.current = true;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      restoreFocusSafely(prev);
+    }
+  }, [isOpen]);
+
+  useEffect(
+    () => () => {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        const prev = previousFocusRef.current;
+        previousFocusRef.current = null;
+        restoreFocusSafely(prev);
+      }
+    },
+    [],
+  );
+
+  if (!isOpen) {
+    return null;
+  }
+
+  return <SettingsDialogBody onClose={onClose} initialTab={initialTab} />;
 }
 
 export default Settings;

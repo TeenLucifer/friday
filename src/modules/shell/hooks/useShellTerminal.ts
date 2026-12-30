@@ -195,6 +195,8 @@ type UseShellTerminalOptions = {
   onOpenFile?: (target: TerminalFileLinkTarget) => void;
   readFallbackSelection?: () => Promise<string | null>;
   closeSocket: () => void;
+  isViewportHeldByOtherRef?: MutableRefObject<boolean>;
+  onLocalViewportSizeChange?: (cols: number, rows: number) => void;
 };
 
 type TerminalWithInternalViewport = Terminal & {
@@ -210,6 +212,7 @@ type SyncTerminalLayoutOptions = {
   forceSendResize?: boolean;
   nudgePtyRedraw?: boolean;
   scrollToBottom?: boolean;
+  claimViewport?: boolean;
 };
 
 type UseShellTerminalResult = {
@@ -234,10 +237,16 @@ export function useShellTerminal({
   onOpenFile,
   readFallbackSelection,
   closeSocket,
+  isViewportHeldByOtherRef,
+  onLocalViewportSizeChange,
 }: UseShellTerminalOptions): UseShellTerminalResult {
   const { isDarkMode } = useTheme();
   const { getNodePlatform, nodes, selfPeerId } = useNodes();
   const normalizedNodeId = normalizePeerId(nodeId, selfPeerId);
+  const onLocalViewportSizeChangeRef = useRef(onLocalViewportSizeChange);
+  useEffect(() => {
+    onLocalViewportSizeChangeRef.current = onLocalViewportSizeChange;
+  }, [onLocalViewportSizeChange]);
   const targetNodePlatform = useMemo(() => {
     const fromGetter = getNodePlatform?.(normalizedNodeId);
     if (fromGetter) return fromGetter;
@@ -825,11 +834,15 @@ export function useShellTerminal({
       }
     };
 
-    const sendPtyResize = (options?: { force?: boolean; nudge?: boolean }) => {
+    const sendPtyResize = (options?: { force?: boolean; nudge?: boolean; claimViewport?: boolean }) => {
       const currentTerminal = terminalRef.current;
       const socket = wsRef.current;
       // Never cache dimensions unless the WebSocket is actually OPEN and receives the resize frame.
       if (!currentTerminal || !isContainerVisible() || !socket || socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      // Do not passively steal PTY dimensions when another window holds the shared viewport.
+      if (isViewportHeldByOtherRef?.current && !options?.claimViewport) {
         return;
       }
       if (socket !== lastSentSocket) {
@@ -838,7 +851,7 @@ export function useShellTerminal({
         lastSentRows = 0;
       }
       const sameSize = currentTerminal.cols === lastSentCols && currentTerminal.rows === lastSentRows;
-      if (sameSize && !options?.force && !options?.nudge) {
+      if (sameSize && !options?.force && !options?.nudge && !options?.claimViewport) {
         return;
       }
       lastSentCols = currentTerminal.cols;
@@ -852,6 +865,7 @@ export function useShellTerminal({
           type: 'resize',
           cols: nudgedCols,
           rows: currentTerminal.rows,
+          ...(options.claimViewport ? { claimViewport: true } : {}),
         });
         if (nudgeTimeoutRef.current !== null) {
           window.clearTimeout(nudgeTimeoutRef.current);
@@ -859,12 +873,28 @@ export function useShellTerminal({
         nudgeTimeoutRef.current = window.setTimeout(() => {
           nudgeTimeoutRef.current = null;
           if (wsRef.current !== socket || terminalRef.current !== currentTerminal) return;
-          sendSocketMessage(socket, {
-            type: 'resize',
-            cols: currentTerminal.cols,
-            rows: currentTerminal.rows,
-          });
+          if (options.claimViewport) {
+            sendSocketMessage(socket, {
+              type: 'claim_viewport',
+              cols: currentTerminal.cols,
+              rows: currentTerminal.rows,
+            });
+          } else {
+            sendSocketMessage(socket, {
+              type: 'resize',
+              cols: currentTerminal.cols,
+              rows: currentTerminal.rows,
+            });
+          }
         }, 60);
+        return;
+      }
+      if (options?.claimViewport) {
+        sendSocketMessage(socket, {
+          type: 'claim_viewport',
+          cols: currentTerminal.cols,
+          rows: currentTerminal.rows,
+        });
         return;
       }
       sendSocketMessage(socket, {
@@ -917,18 +947,24 @@ export function useShellTerminal({
         suppressScrollTracking = false;
       }
 
+      onLocalViewportSizeChangeRef.current?.(currentTerminal.cols, currentTerminal.rows);
+
       const resized = currentTerminal.cols !== prevCols || currentTerminal.rows !== prevRows;
-      if ((resized || options?.forceSendResize || options?.nudgePtyRedraw) && scrollAnchor.pinnedToBottom) {
+      if ((resized || options?.forceSendResize || options?.nudgePtyRedraw || options?.claimViewport) && scrollAnchor.pinnedToBottom) {
         postResizeFollowUntil = Date.now() + POST_RESIZE_FOLLOW_MS;
       }
       restoreScrollPosition(currentTerminal);
 
-      if (options?.immediatePtyResize || options?.forceSendResize || options?.nudgePtyRedraw) {
+      if (options?.immediatePtyResize || options?.forceSendResize || options?.nudgePtyRedraw || options?.claimViewport) {
         if (ptyResizeTimeoutRef.current !== null) {
           window.clearTimeout(ptyResizeTimeoutRef.current);
           ptyResizeTimeoutRef.current = null;
         }
-        sendPtyResize({ force: options?.forceSendResize, nudge: options?.nudgePtyRedraw });
+        sendPtyResize({
+          force: options?.forceSendResize,
+          nudge: options?.nudgePtyRedraw,
+          claimViewport: options?.claimViewport,
+        });
         return;
       }
 
@@ -1043,6 +1079,7 @@ export function useShellTerminal({
     disposeTerminal,
     fitAddonRef,
     isRestarting,
+    isViewportHeldByOtherRef,
     hasSelectedProject,
     minimal,
     normalizedNodeId,

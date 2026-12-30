@@ -41,6 +41,9 @@ export function isQuotaProviderId(provider: string): provider is QuotaProviderId
 export type QuotaScope = 'local' | 'all';
 export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_expired' | 'unsupported' | 'error';
 export type QuotaAccountKind = 'official' | 'api';
+export type QuotaIsolationMode = 'directory' | 'native_slot';
+export type QuotaAccountStorageKind = 'managed_dir' | 'system_default' | 'native_slot';
+export type QuotaSkippedSessionReason = 'busy' | 'draft' | 'shared_session';
 export type QuotaAccountProtocol =
   | 'codex-responses'
   | 'claude-messages'
@@ -110,6 +113,8 @@ export type QuotaAccountSummary = {
   /** Masked hint only (e.g. "sk-...9a2f"); NEVER plaintext secret. */
   secretHint?: string | null;
   hasSecret?: boolean;
+  /** How this account's runtime credentials are stored (`managed_dir` | `system_default` | `native_slot`). */
+  storageKind?: QuotaAccountStorageKind;
   isActive: boolean;
   /** Last active-time quota snapshot; null if never captured while active. */
   cachedQuota?: QuotaCachedSnapshot | null;
@@ -141,6 +146,7 @@ export type QuotaSessionReopenSkipReason =
   | 'busy'
   | 'has_draft'
   | 'user_typing'
+  | 'shared_session'
   | 'external_locked'
   | 'untracked_session_id'
   | 'transcript_unreadable'
@@ -152,10 +158,20 @@ export type QuotaSessionReopenOutcome =
   | 'reopened'
   | 'skipped_busy'
   | 'skipped_draft'
+  | 'skipped_shared_session'
   | 'skipped_locked'
   | 'skipped_already_active'
   | 'incompatible'
   | 'failed';
+
+export type QuotaSkippedSessionItem = {
+  ptyKey: string;
+  sessionId?: string | null;
+  agentId?: string | null;
+  agentName?: string | null;
+  reason: QuotaSkippedSessionReason;
+  canReopenWhenIdle: boolean;
+};
 
 export type QuotaProviderSessionItemStatus = {
   ptyKey: string;
@@ -201,10 +217,16 @@ export type QuotaProviderSessionSummary = {
   targetAccountLabel?: string | null;
   previousAccountId?: string | null;
   previousAccountLabel?: string | null;
+  /** Fine-grained list of stale sessions skipped due to busy, draft, or shared_session protection. */
+  skippedSessions?: QuotaSkippedSessionItem[];
   sessions: QuotaProviderSessionItemStatus[];
 };
 
 export type QuotaAccountPoolState = {
+  /** Directory isolation (`directory` for Claude/Codex) vs native slot swap (`native_slot` for AGY). */
+  isolationMode?: QuotaIsolationMode;
+  /** Whether automatic switching to the next healthy account on quota exhaustion is enabled (default false). */
+  autoSwitchOnLimit?: boolean;
   /** Whether this provider on the current platform supports fully isolated official login (no disruption to active account/sessions; add-only by default). */
   isolatedOfficialLogin?: boolean;
   /** Whether this provider on the current platform supports refreshing a standby official account without switching the active account. */
@@ -235,6 +257,10 @@ export type ProviderQuotaSnapshot = {
   enabled?: boolean;
   /** True strictly for `codex | agy | claude` (always populated by server). */
   supportsAccountPool?: boolean;
+  /** Directory isolation (`directory` for Claude/Codex) vs native slot swap (`native_slot` for AGY). */
+  isolationMode?: QuotaIsolationMode;
+  /** Whether automatic switching to the next healthy account on quota exhaustion is enabled (default false). */
+  autoSwitchOnLimit?: boolean;
   status: QuotaStatus;
   source: string;
   planLabel?: string | null;
@@ -317,6 +343,21 @@ export type QuotaReopenSessionsRequest = {
   expectedRevision?: number;
 };
 
+export type QuotaSettingsUpdateRequest = {
+  provider: QuotaPoolProviderId;
+  autoSwitchOnLimit: boolean;
+  expectedRevision?: number;
+};
+
+export type QuotaSettingsUpdateResponse = {
+  ok: true;
+  nodeId: string;
+  provider: QuotaPoolProviderId;
+  autoSwitchOnLimit: boolean;
+  revision: number;
+  snapshot?: ProviderQuotaSnapshot;
+};
+
 export type QuotaAccountMutationResponse = {
   ok: true;
   nodeId: string;
@@ -358,6 +399,7 @@ export type QuotaActivateAccountResponse = {
   account: QuotaAccountSummary;
   snapshot: ProviderQuotaSnapshot;
   sessions: QuotaProviderSessionSummary;
+  skippedSessions?: QuotaSkippedSessionItem[];
   autoReopen?: QuotaSessionReopenResponse | null;
 };
 
@@ -392,6 +434,7 @@ export type QuotaSessionReopenResponse = {
   };
   results: QuotaSessionReopenItemResult[];
   sessions: QuotaProviderSessionSummary;
+  skippedSessions?: QuotaSkippedSessionItem[];
   canRollback: boolean;
   rollbackAccountId: string | null;
   rollbackAccountLabel: string | null;

@@ -349,7 +349,7 @@ test('readTextFile rejects traversal before invoking the filesystem adapter', as
   await assert.rejects(
     service.readTextFile('project-1', '../secret.txt'),
     (error: unknown) => error instanceof AppError
-      && error.code === 'PATH_OUTSIDE_PROJECT'
+      && error.code === 'FILE_OUTSIDE_ALLOWED_ROOTS'
       && error.statusCode === 403,
   );
   assert.deepEqual(readPaths, []);
@@ -572,11 +572,11 @@ test('reading through a symlink escaping out of allowed roots (including temp an
     ]) {
       await assert.rejects(
         service.readTextFile('project-1', candidate),
-        (error: unknown) => error instanceof AppError && error.code === 'PATH_OUTSIDE_PROJECT' && error.statusCode === 403,
+        (error: unknown) => error instanceof AppError && error.code === 'FILE_OUTSIDE_ALLOWED_ROOTS' && error.statusCode === 403,
       );
       await assert.rejects(
         service.openFile('project-1', candidate),
-        (error: unknown) => error instanceof AppError && error.code === 'PATH_OUTSIDE_PROJECT' && error.statusCode === 403,
+        (error: unknown) => error instanceof AppError && error.code === 'FILE_OUTSIDE_ALLOWED_ROOTS' && error.statusCode === 403,
       );
     }
 
@@ -674,12 +674,12 @@ test('B35 read policy allows workspace/project/asset reads while blocking arbitr
     for (const forbidden of forbiddenTargets) {
       await assert.rejects(
         service.readTextFile('project-1', forbidden),
-        (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'PATH_OUTSIDE_PROJECT',
+        (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'FILE_OUTSIDE_ALLOWED_ROOTS',
         `Expected readTextFile 403 for ${forbidden}`,
       );
       await assert.rejects(
         service.openFile('project-1', forbidden),
-        (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'PATH_OUTSIDE_PROJECT',
+        (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'FILE_OUTSIDE_ALLOWED_ROOTS',
         `Expected openFile 403 for ${forbidden}`,
       );
     }
@@ -742,7 +742,7 @@ test('a file in another folder of the workspace can be read, but never written t
     // A symlink escaping to an outside directory is rejected with 403 for both reads and writes.
     await assert.rejects(
       service.readTextFile('project-1', path.join(workspaceRoot, 'escape', 'secret.txt')),
-      (error: unknown) => (error as AppError).code === 'PATH_OUTSIDE_PROJECT' && (error as AppError).statusCode === 403,
+      (error: unknown) => (error as AppError).code === 'FILE_OUTSIDE_ALLOWED_ROOTS' && (error as AppError).statusCode === 403,
     );
     await assert.rejects(
       service.saveTextFile('project-1', path.join(workspaceRoot, 'escape', 'secret.txt'), 'overwritten'),

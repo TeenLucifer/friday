@@ -112,11 +112,14 @@ for (const provider of ['codex', 'claude'] as const) {
 test('fresh Codex OAuth drops API-only model and endpoint, preserves unrelated config and prior API account', async (t) => {
   const provider = 'codex';
   const { make, homeDir, config, creds, put } = fixture(t, provider);
+  const hostConfigBefore = fs.readFileSync(config, 'utf8');
   const vault = make();
   const oldKey = randomUUID();
   const original = await vault.createApiAccount({
     provider, label: 'private', model: 'private-only-model', baseUrl: 'https://api.example.test/v1', apiKey: oldKey, activate: true,
   });
+  const apiDir = vault.getLaunchEnv(provider).set.CODEX_HOME;
+  assert.ok(apiDir && fs.existsSync(apiDir));
   const isolated = fs.mkdtempSync(path.join(homeDir, 'login-'));
   const freshToken = randomUUID();
   put(path.join(isolated, 'auth.json'), { tokens: { account_id: 'first', access_token: freshToken } });
@@ -124,20 +127,28 @@ test('fresh Codex OAuth drops API-only model and endpoint, preserves unrelated c
     provider, expectedRevision: original.revision, sourceEnv: { CODEX_HOME: isolated },
   });
   assert.equal(imported.previousAccountId, original.account.id);
-  const current = fs.readFileSync(config, 'utf8');
-  assert.ok(!current.includes('private-only-model') && !current.includes('api.example.test'));
-  assert.ok(current.includes('[projects.sample]'));
-  assert.ok(!fs.readFileSync(creds, 'utf8').includes(oldKey));
+  const officialDir = vault.getLaunchEnv(provider).set.CODEX_HOME!;
+  assert.ok(officialDir && officialDir !== apiDir);
+  const officialConfig = fs.readFileSync(path.join(officialDir, 'config.toml'), 'utf8');
+  assert.ok(!officialConfig.includes('private-only-model') && !officialConfig.includes('api.example.test'));
+  assert.ok(officialConfig.includes('[projects.sample]'));
+  assert.ok(!fs.readFileSync(path.join(officialDir, 'auth.json'), 'utf8').includes(oldKey));
+  assert.equal(fs.readFileSync(config, 'utf8'), hostConfigBefore, 'host ~/.codex/config.toml must never be overwritten');
+  assert.equal(fs.existsSync(creds), false, 'host ~/.codex/auth.json must never be created');
   assert.ok((await vault.resolveActiveCollectorTarget(provider)).accessToken === freshToken);
   await vault.activateAccount({ provider, accountId: original.account.id });
-  assert.ok(fs.readFileSync(creds, 'utf8').includes(oldKey));
-  assert.ok(fs.readFileSync(config, 'utf8').includes('private-only-model'));
+  const backApiDir = vault.getLaunchEnv(provider).set.CODEX_HOME!;
+  assert.equal(backApiDir, apiDir);
+  assert.ok(fs.readFileSync(path.join(backApiDir, 'auth.json'), 'utf8').includes(oldKey));
+  assert.ok(fs.readFileSync(path.join(backApiDir, 'config.toml'), 'utf8').includes('private-only-model'));
+  assert.equal(fs.readFileSync(config, 'utf8'), hostConfigBefore);
 });
 
 for (const provider of ['codex','claude','agy'] as const) {
   test(provider + ' official and API bidirectional rotation, latest token writeback, deletion and isolation', async t => {
     const f = fixture(t, provider);
     const [a, b, d, refreshed] = Array.from({ length: 4 }, () => randomUUID());
+    const hostConfigBefore = fs.readFileSync(f.config, 'utf8');
     f.login('one', a);
     const vault = f.make();
     const accountA = (await vault.captureCurrentLogin({ provider, label: 'A' })).account.id;
@@ -156,18 +167,26 @@ for (const provider of ['codex','claude','agy'] as const) {
       const pool = await vault.getProviderPoolState(provider);
       assert.equal(pool.accounts.length,3);
       assert.equal(pool.accounts.filter(item => item.isActive).length,1);
-      const publicData = JSON.stringify([pool,result,vault.getLaunchEnv(provider)]);
+      const launch = vault.getLaunchEnv(provider);
+      const publicData = JSON.stringify([pool,result,launch]);
       const encrypted = fs.readFileSync(path.join(f.dataDir,'quota-accounts',provider+'.vault'),'utf8');
       for (const secret of [a,b,d,refreshed]) assert.ok(!publicData.includes(secret) && !encrypted.includes(secret));
-      const config = fs.readFileSync(f.config,'utf8');
       if (provider === 'codex') {
-        assert.ok(config.includes('# keep\r\n') && config.includes('[projects.sample]\r\ntrust_level = "trusted"'));
-        assert.equal(config.includes('openai_base_url'),id===accountD);
+        assert.equal(fs.readFileSync(f.config, 'utf8'), hostConfigBefore, 'host codex config must stay untouched');
+        const activeDir = launch.set.CODEX_HOME;
+        const activeCfg = fs.readFileSync(activeDir ? path.join(activeDir, 'config.toml') : f.config, 'utf8');
+        assert.ok(activeCfg.includes('# keep\r\n') && activeCfg.includes('[projects.sample]\r\ntrust_level = "trusted"'));
+        assert.equal(activeCfg.includes('openai_base_url'), id === accountD);
       } else if (provider === 'claude') {
-        assert.equal(JSON.parse(config).env.KEEP,'yes');
-        assert.equal(JSON.parse(fs.readFileSync(f.account,'utf8')).installations,4);
-        assert.equal(Boolean(JSON.parse(config).env.ANTHROPIC_AUTH_TOKEN),id===accountD);
+        assert.equal(fs.readFileSync(f.config, 'utf8'), hostConfigBefore, 'host claude settings must stay untouched');
+        const activeDir = launch.set.CLAUDE_CONFIG_DIR;
+        const activeCfg = fs.readFileSync(activeDir ? path.join(activeDir, 'settings.json') : f.config, 'utf8');
+        const activeAcct = fs.readFileSync(activeDir ? path.join(activeDir, '.claude.json') : f.account, 'utf8');
+        assert.equal(JSON.parse(activeCfg).env.KEEP, 'yes');
+        assert.equal(JSON.parse(activeAcct).installations, 4);
+        assert.equal(Boolean(JSON.parse(activeCfg).env.ANTHROPIC_AUTH_TOKEN), id === accountD);
       } else {
+        const config = fs.readFileSync(f.config,'utf8');
         assert.equal(JSON.parse(config).keep,1);
         assert.equal(JSON.parse(config).models.defaultModelId,id===accountD?'deepseek-flash':'mine');
         assert.equal(JSON.parse(config).gateway.customHeaders?.team,id===accountD?undefined:'demo');
@@ -176,9 +195,17 @@ for (const provider of ['codex','claude','agy'] as const) {
     const before = fs.readFileSync(f.config);
     await vault.deleteAccount({provider,accountId:accountA});
     assert.ok(before.equals(fs.readFileSync(f.config)));
-    const login = await vault.resolveActiveCollectorTarget(provider);
-    assert.ok(login.accessToken === a && login.accountId === null);
-    assert.ok((await vault.getProviderPoolState(provider)).currentUnmanaged?.canCapture);
+    if (provider === 'agy') {
+      const login = await vault.resolveActiveCollectorTarget(provider);
+      assert.ok(login.accessToken === a && login.accountId === null);
+      assert.ok((await vault.getProviderPoolState(provider)).currentUnmanaged?.canCapture);
+    } else {
+      // Account A was converted to managed_dir when B became system_default; deleting A removes its managed dir
+      // while leaving host `~/.codex` / `~/.claude` (account B) intact.
+      const poolAfterDelete = await vault.getProviderPoolState(provider);
+      assert.equal(poolAfterDelete.accounts.length, 2);
+      assert.equal(poolAfterDelete.activeAccountId, accountB);
+    }
   });
 }
 
@@ -339,7 +366,15 @@ test('launch re-reads the managed identity after a second process switches, with
   assert.equal(first.getLaunchEnv(provider).accountId, two.account.id);
   assert.equal((first.getLaunchEnv(provider) as {model?:string}).model, 'model-2');
   await assert.rejects(record('--bad-option'), { code: 'QUOTA_INVALID_REQUEST' });
+  // Under directory isolation, an external CLI login in host ~/.codex does NOT hijack an active managed_dir account.
   f.login('external', randomUUID());
+  assert.equal(first.getLaunchEnv(provider).accountId, two.account.id);
+  assert.ok(first.getLaunchEnv(provider).set.CODEX_HOME);
+  // Once captured as system_default, a subsequent external host change IS detected immediately.
+  const hostAcc = await second.captureCurrentLogin({ provider, label: 'host-default' });
+  assert.equal(first.getLaunchEnv(provider).accountId, hostAcc.account.id);
+  assert.equal(first.getLaunchEnv(provider).set.CODEX_HOME, undefined);
+  f.login('external-2', randomUUID());
   assert.equal(first.getLaunchEnv(provider).accountId, null);
   assert.equal((first.getLaunchEnv(provider) as {model?:string}).model, null);
   f.map.clear();
@@ -414,19 +449,24 @@ test('Codex official and internal Responses /v1 preserve live web search, MCP an
   assert.equal(created.account.protocol,'codex-responses');
   assert.equal(created.account.wireProtocol,'responses');
   assert.equal(created.account.model,input.model);
-  const config = () => fs.readFileSync(f.config,'utf8');
-  assert.ok(config().endsWith(keep));
-  assert.ok(config().includes('openai_base_url = "'+input.baseUrl+'"'));
-  assert.ok(!config().includes(input.apiKey));
+  const hostConfig = () => fs.readFileSync(f.config,'utf8');
+  const apiDir = vault.getLaunchEnv(provider).set.CODEX_HOME!;
+  assert.ok(apiDir);
+  const apiConfig = () => fs.readFileSync(path.join(apiDir, 'config.toml'), 'utf8');
+  assert.ok(hostConfig().endsWith(keep), 'host config.toml must stay untouched');
+  assert.ok(!hostConfig().includes(input.baseUrl));
+  assert.ok(apiConfig().endsWith(keep));
+  assert.ok(apiConfig().includes('openai_base_url = "'+input.baseUrl+'"'));
+  assert.ok(!apiConfig().includes(input.apiKey));
   const updated = keep.replace('sample-mcp','adjusted-mcp');
-  f.put(f.config, config().replace(keep,updated));
+  f.put(f.config, hostConfig().replace(keep,updated));
   await vault.activateAccount({provider,accountId:official.account.id});
-  assert.ok(config().endsWith(updated));
-  assert.ok(!config().includes(input.baseUrl));
+  assert.ok(hostConfig().endsWith(updated));
+  assert.ok(!hostConfig().includes(input.baseUrl));
   assert.ok(!fs.readFileSync(f.creds,'utf8').includes(input.apiKey));
   assert.equal((vault.getLaunchEnv(provider) as {model?:string}).model,'official-before');
   await vault.activateAccount({provider,accountId:created.account.id});
-  assert.ok(config().endsWith(updated));
+  assert.ok(apiConfig().endsWith(updated), 'reactivating managed dir re-syncs latest host MCP/projects');
   assert.ok((await vault.resolveActiveCollectorTarget(provider)).apiKey === input.apiKey);
 });
 

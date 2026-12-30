@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS group_channels (
     deleted_at TEXT,
     updated_hlc TEXT NOT NULL DEFAULT '',
     hidden INTEGER NOT NULL DEFAULT 0,
+    default_responder TEXT,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -180,6 +181,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
     attachments_json TEXT NOT NULL DEFAULT '[]',
     mentions_json TEXT NOT NULL DEFAULT '[]',
     needs_user_attention INTEGER NOT NULL DEFAULT 0,
+    delivery_mode TEXT,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted_at TEXT
 );

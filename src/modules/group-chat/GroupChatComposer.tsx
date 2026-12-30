@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChangeEvent as ReactChangeEvent,
   ClipboardEvent as ReactClipboardEvent,
@@ -6,9 +6,11 @@ import type {
   RefObject,
 } from 'react';
 import type { JSONContent } from '@tiptap/core';
-import { AlertCircle, CornerUpLeft, Image as ImageIcon, Lock } from 'lucide-react';
+import { AlertCircle, Check, ChevronDown, CornerUpLeft, Image as ImageIcon, Lock } from 'lucide-react';
 
 import {
+  isArchivedAgentTarget,
+  lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
@@ -31,15 +33,39 @@ import {
   type MentionCandidate,
 } from '@/modules/group-chat/GroupChatMentionMenu';
 import { getPokemonAvatarForTask } from '@/modules/group-chat/pokemonAvatars';
-import type { SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
+import {
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
+} from '@/modules/group-chat/structuredMentions';
+import {
+  buildComposerDocFromDraft,
+  serializeComposerDoc,
+  type SerializedComposerDoc,
+} from '@/modules/group-chat/tiptap/composerDocCodec';
 import {
   GroupChatTiptapEditor,
   type GroupChatComposerEditorHandle,
 } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import type { MentionSuggestionControllerState } from '@/modules/group-chat/tiptap/mentionSuggestion';
+import {
+  formatDefaultResponderLabel,
+  resolveEffectiveDefaultResponder,
+  type GroupChannelDefaultResponder,
+} from '@/modules/group-chat/utils/wave3Compat';
 import { normalizePeerId } from '@/shared/nodeRouting';
-import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
-import { PixelCloseIcon } from '@/shared/ui';
+import type {
+  GroupChannelParticipant,
+  GroupChannelSummary,
+  GroupMemberNodeStatus,
+  GroupMemberRecord,
+} from '@/shared/types';
+import {
+  focusIfNotComposing,
+  isImeComposing,
+  PixelCloseIcon,
+  restoreFocusSafely,
+  useOverlayLayer,
+} from '@/shared/ui';
 
 export type ComposerBusyActor = {
   key: string;
@@ -72,6 +98,98 @@ export type GroupChatComposerNameplateProps = {
 };
 
 const MAX_VISIBLE_GROUP_BUSY_SPRITES = 5;
+const FRIDAY_QUOTE_TO_CHAT_EVENT = 'friday:quote-to-chat';
+const FRIDAY_PENDING_QUOTE_QUEUE_KEY = '__FRIDAY_PENDING_QUOTE_TO_CHAT_QUEUE__';
+
+type IncomingQuoteToChatDetail = {
+  text: string;
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+  note?: string;
+};
+
+type WindowWithPendingQuotes = Window & {
+  [FRIDAY_PENDING_QUOTE_QUEUE_KEY]?: IncomingQuoteToChatDetail[];
+};
+
+function sanitizeQuoteLineNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const rounded = Math.trunc(value);
+  return rounded > 0 ? rounded : undefined;
+}
+
+function formatIncomingQuoteToChatBlock(detail: IncomingQuoteToChatDetail): string {
+  const filePath = typeof detail.filePath === 'string' ? detail.filePath.trim() : '';
+  const rawText = typeof detail.text === 'string' ? detail.text.replace(/\r\n/g, '\n').trim() : '';
+  const note = typeof detail.note === 'string' ? detail.note.trim() : '';
+  if (!rawText && !filePath) return '';
+
+  const startLine = sanitizeQuoteLineNumber(detail.startLine);
+  const rawEndLine = sanitizeQuoteLineNumber(detail.endLine);
+  const endLine = startLine && rawEndLine ? Math.max(startLine, rawEndLine) : rawEndLine;
+
+  const location = filePath
+    ? startLine && endLine && endLine > startLine
+      ? `${filePath}:${startLine}-${endLine}`
+      : startLine
+        ? `${filePath}:${startLine}`
+        : filePath
+    : '';
+
+  const lines: string[] = [];
+  if (location) {
+    lines.push(`> \`${location}\``);
+  }
+  if (rawText) {
+    for (const line of rawText.split('\n')) {
+      lines.push(line.length > 0 ? `> ${line}` : '>');
+    }
+  }
+  if (note) {
+    lines.push(note);
+  }
+  return lines.join('\n');
+}
+
+function isComposerParagraphEmpty(block: JSONContent | undefined): boolean {
+  if (!block || block.type !== 'paragraph') return false;
+  if (!Array.isArray(block.content) || block.content.length === 0) return true;
+  return block.content.every(
+    (node) => node.type === 'text' && (!node.text || node.text.trim().length === 0),
+  );
+}
+
+/**
+ * Appends a formatted code/diff quote block to a Tiptap composer doc without overwriting
+ * existing draft text or structured `@mention` nodes.
+ */
+function appendQuoteBlockToComposerDoc(
+  currentDoc: JSONContent,
+  blockText: string,
+): JSONContent {
+  const quoteParagraphs: JSONContent[] = blockText.split('\n').map((line) =>
+    line.length > 0
+      ? { type: 'paragraph', content: [{ type: 'text', text: line }] }
+      : { type: 'paragraph' },
+  );
+  const currentSerialized = serializeComposerDoc(currentDoc);
+  if (!currentSerialized.hasContent) {
+    return {
+      type: 'doc',
+      content: [...quoteParagraphs, { type: 'paragraph' }],
+    };
+  }
+
+  const existingBlocks = Array.isArray(currentDoc.content) ? [...currentDoc.content] : [];
+  while (existingBlocks.length > 1 && isComposerParagraphEmpty(existingBlocks[existingBlocks.length - 1])) {
+    existingBlocks.pop();
+  }
+  return {
+    type: 'doc',
+    content: [...existingBlocks, { type: 'paragraph' }, ...quoteParagraphs, { type: 'paragraph' }],
+  };
+}
 
 function dispatchCompanionTerminalPeek(actor: ComposerBusyActor, resolvedPokemonId?: number | null) {
   if (typeof window === 'undefined') return;
@@ -430,12 +548,22 @@ export type GroupChatComposerProps = {
   activeChannel: GroupChannelSummary;
   channelDisplay: ChannelDisplayInfo;
   members?: readonly GroupMemberRecord[];
+  nodes?: readonly GroupMemberNodeStatus[];
   agentAvatarIndex?: AgentAvatarIndex | null;
   busyChannelByMember?: ReadonlyMap<string, string>;
   busyStatus?: ComposerBusyStatus | null;
   activePeekingActorKey?: string | null;
   onPeekActor?: (actor: ComposerBusyActor) => void;
+  isProjectGroup?: boolean;
+  isArchivedProjectGroup?: boolean;
+  isOwnerOffline?: boolean;
   isTransparentAgentDm: boolean;
+  /** Optional optimistic/saved override for `activeChannel.defaultResponder` on project groups. */
+  defaultResponderOverride?: GroupChannelDefaultResponder | null;
+  isUpdatingDefaultResponder?: boolean;
+  onChangeDefaultResponder?: (
+    value: GroupChannelDefaultResponder | null,
+  ) => void | Promise<unknown>;
   /** When true (archived project group, offline owner node, or agent-to-agent oversight), locks the composer in read-only mode. */
   isReadOnly?: boolean;
   /** Distinguishes archived project lock, owning-node offline lock, and boss read-only oversight mode. */
@@ -478,12 +606,19 @@ export function GroupChatComposer({
   activeChannel,
   channelDisplay,
   members = [],
+  nodes = [],
   agentAvatarIndex = null,
   busyChannelByMember,
   busyStatus = null,
   activePeekingActorKey = null,
   onPeekActor,
+  isProjectGroup = false,
+  isArchivedProjectGroup = false,
+  isOwnerOffline = false,
   isTransparentAgentDm,
+  defaultResponderOverride,
+  isUpdatingDefaultResponder = false,
+  onChangeDefaultResponder,
   isReadOnly = false,
   readOnlyReason = null,
   errorBannerMessage,
@@ -553,13 +688,305 @@ export function GroupChatComposer({
       );
 
   const composerCardRef = useRef<HTMLDivElement | null>(null);
+  const responderTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const responderMenuRef = useRef<HTMLDivElement | null>(null);
+  const [responderMenuChannelId, setResponderMenuChannelId] = useState<string | null>(null);
   const extractImageFilesRef = useRef(extractImageFiles);
   const onPasteImagesRef = useRef(onPasteImages);
+  const activeDraftRef = useRef(activeDraft);
+  const onDocChangeRef = useRef(onDocChange);
+
+  const showDefaultResponderControl = Boolean(
+    isProjectGroup
+    && !isArchivedProjectGroup
+    && !isReadOnly
+    && !isOversightReadOnly
+    && onChangeDefaultResponder,
+  );
+
+  // Reset open menu state synchronously when `@` mention opens, owner goes offline, control hides,
+  // or channel switches so the popover never zombie-reopens when those conditions clear.
+  const [prevResponderResetDeps, setPrevResponderResetDeps] = useState({
+    channelId: activeChannel.id,
+    mentionMenuOpen,
+    isOwnerOffline,
+    showDefaultResponderControl,
+  });
+  if (
+    prevResponderResetDeps.channelId !== activeChannel.id
+    || prevResponderResetDeps.mentionMenuOpen !== mentionMenuOpen
+    || prevResponderResetDeps.isOwnerOffline !== isOwnerOffline
+    || prevResponderResetDeps.showDefaultResponderControl !== showDefaultResponderControl
+  ) {
+    setPrevResponderResetDeps({
+      channelId: activeChannel.id,
+      mentionMenuOpen,
+      isOwnerOffline,
+      showDefaultResponderControl,
+    });
+    if (
+      responderMenuChannelId !== null
+      && (
+        responderMenuChannelId !== activeChannel.id
+        || mentionMenuOpen
+        || isOwnerOffline
+        || !showDefaultResponderControl
+      )
+    ) {
+      setResponderMenuChannelId(null);
+    }
+  }
+
+  const responderMenuOpen = Boolean(
+    showDefaultResponderControl
+    && !isOwnerOffline
+    && !mentionMenuOpen
+    && responderMenuChannelId === activeChannel.id,
+  );
+
+  const closeResponderMenuWithFocus = useCallback(() => {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusWasInMenuOrBody =
+      !activeEl
+      || activeEl === document.body
+      || Boolean(responderMenuRef.current?.contains(activeEl));
+    setResponderMenuChannelId(null);
+    if (focusWasInMenuOrBody && responderTriggerRef.current) {
+      const triggerEl = responderTriggerRef.current;
+      queueMicrotask(() => {
+        restoreFocusSafely(triggerEl);
+      });
+    }
+  }, []);
+
+  useOverlayLayer({
+    open: responderMenuOpen,
+    kind: 'popover',
+    closeOnEscape: true,
+    onClose: closeResponderMenuWithFocus,
+  });
+
+  // Outside mousedown dismisses quietly without stealing focus from whatever the user clicked.
+  useEffect(() => {
+    if (!responderMenuOpen || typeof document === 'undefined') return undefined;
+    const handleOutsideMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (responderMenuRef.current?.contains(target)) return;
+      if (responderTriggerRef.current?.contains(target)) return;
+      setResponderMenuChannelId(null);
+    };
+    document.addEventListener('mousedown', handleOutsideMouseDown);
+    return () => document.removeEventListener('mousedown', handleOutsideMouseDown);
+  }, [responderMenuOpen]);
+
+  const offlineNodeIds = useMemo(() => buildOfflineRemoteNodeIdSet(nodes), [nodes]);
+
+  const projectResponderAgents = useMemo(() => {
+    if (!isProjectGroup) return [];
+    const seen = new Set<string>();
+    const options: Array<{
+      value: `agent:${string}:${string}`;
+      label: string;
+      roleLabel: string | null;
+      offline: boolean;
+    }> = [];
+
+    for (const participant of activeChannel.participants ?? []) {
+      if (participant.kind === 'user') continue;
+      const pMeta = participant as GroupChannelParticipant & {
+        agentId?: string | null;
+        memberRole?: string | null;
+      };
+      const nodeId = normalizePeerId(participant.nodeId);
+      const rawKey = participant.key?.trim() || '';
+      const keyParts = rawKey.startsWith('agent:') ? rawKey.split(':') : [];
+      const keyAgentId = keyParts.length === 3 ? (keyParts[2]?.trim() || null) : null;
+      const explicitAgentId = pMeta.agentId?.trim() || keyAgentId;
+      const authMeta = agentAvatarIndex
+        ? lookupAuthoritativeAgentMeta(
+            {
+              nodeId,
+              agentId: explicitAgentId,
+              taskId: participant.taskId,
+              sessionId: participant.sessionId,
+            },
+            agentAvatarIndex,
+          )
+        : null;
+      if (
+        agentAvatarIndex
+        && isArchivedAgentTarget(
+          {
+            nodeId,
+            agentId: explicitAgentId ?? authMeta?.id ?? null,
+            taskId: participant.taskId,
+            sessionId: participant.sessionId,
+            key: participant.key,
+          },
+          agentAvatarIndex,
+        )
+      ) {
+        continue;
+      }
+      const agentId = explicitAgentId || authMeta?.id?.trim() || null;
+      if (!nodeId || !agentId) continue;
+      const value = `agent:${nodeId}:${agentId}` as const;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const matchedMember = members.find(
+        (m) => normalizePeerId(m.nodeId) === nodeId && m.agentId?.trim() === agentId,
+      );
+      const label =
+        authMeta?.name?.trim()
+        || participant.label?.trim()
+        || matchedMember?.sessionLabel?.trim()
+        || agentId;
+      const roleLabel =
+        pMeta.memberRole?.toLowerCase() === 'pm'
+          ? 'PM'
+          : authMeta?.isCoordinator || participant.kind === 'owner'
+            ? '总控'
+            : null;
+      options.push({
+        value,
+        label,
+        roleLabel,
+        offline: isRemoteNodeOffline(nodeId, offlineNodeIds),
+      });
+    }
+    return options;
+  }, [activeChannel.participants, agentAvatarIndex, isProjectGroup, members, offlineNodeIds]);
+
+  const effectiveDefaultResponder = useMemo(
+    () =>
+      resolveEffectiveDefaultResponder(
+        activeChannel,
+        isProjectGroup,
+        defaultResponderOverride,
+      ),
+    [activeChannel, defaultResponderOverride, isProjectGroup],
+  );
+
+  const defaultResponderDisplayLabel = useMemo(
+    () =>
+      formatDefaultResponderLabel(effectiveDefaultResponder, (agentKey) => {
+        const matched = projectResponderAgents.find((item) => item.value === agentKey);
+        return matched?.label ?? null;
+      }),
+    [effectiveDefaultResponder, projectResponderAgents],
+  );
+
+  const handleToggleResponderMenu = () => {
+    setResponderMenuChannelId((prev) => (prev === activeChannel.id ? null : activeChannel.id));
+  };
+
+  const handleSelectDefaultResponder = (nextValue: GroupChannelDefaultResponder) => {
+    setResponderMenuChannelId(null);
+    if (nextValue === effectiveDefaultResponder) return;
+    void onChangeDefaultResponder?.(nextValue);
+  };
 
   useEffect(() => {
     extractImageFilesRef.current = extractImageFiles;
     onPasteImagesRef.current = onPasteImages;
-  }, [extractImageFiles, onPasteImages]);
+    activeDraftRef.current = activeDraft;
+    onDocChangeRef.current = onDocChange;
+  }, [activeDraft, extractImageFiles, onDocChange, onPasteImages]);
+
+  // Contract D (`friday:quote-to-chat`): append formatted code/diff/markdown quotes into the
+  // composer without overwriting any existing user draft or structured `@mention` pills.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+
+    const applyQuotesBatch = (items: readonly IncomingQuoteToChatDetail[]) => {
+      if (isReadOnly || isOversightReadOnly || items.length === 0) return;
+      const blocks = items
+        .map((item) => formatIncomingQuoteToChatBlock(item))
+        .filter((block) => block.length > 0);
+      if (blocks.length === 0) return;
+
+      const editor = editorRef.current?.getEditor?.() ?? null;
+      let workingDoc: JSONContent =
+        editor && !editor.isDestroyed
+          ? editor.getJSON()
+          : (activeDraftRef.current.doc
+            ?? buildComposerDocFromDraft(
+              activeDraftRef.current.text,
+              activeDraftRef.current.mentions,
+            ));
+
+      for (const block of blocks) {
+        workingDoc = appendQuoteBlockToComposerDoc(workingDoc, block);
+      }
+
+      if (editor && !editor.isDestroyed) {
+        editor.commands.setContent(workingDoc, { emitUpdate: true });
+        const editorDom = editor.view?.dom;
+        if (editorDom instanceof HTMLElement) {
+          focusIfNotComposing(editorDom, { preventScroll: true });
+        }
+        if (!isImeComposing()) {
+          editor.commands.focus('end');
+        }
+      } else {
+        const serialized = serializeComposerDoc(workingDoc);
+        // Keep activeDraftRef updated synchronously so same-tick batch dispatches never overwrite earlier quotes.
+        activeDraftRef.current = {
+          ...activeDraftRef.current,
+          text: serialized.content,
+          mentions: serialized.mentions,
+          doc: workingDoc,
+        };
+        onDocChangeRef.current(workingDoc, serialized);
+      }
+    };
+
+    const handleQuoteToChat = (event: Event) => {
+      const detail = (event as CustomEvent<IncomingQuoteToChatDetail | undefined>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      // Mark consumed so a live composer owns the event (read-only composers discard safely
+      // instead of leaving stale quotes buffered for a later channel switch).
+      event.preventDefault();
+      if (isReadOnly || isOversightReadOnly) return;
+      applyQuotesBatch([detail]);
+    };
+
+    window.addEventListener(FRIDAY_QUOTE_TO_CHAT_EVENT, handleQuoteToChat);
+
+    // Drain any quotes dispatched while the user was on a non-chat view before switching here.
+    const MAX_QUOTE_DRAIN_RAF_RETRIES = 12;
+    let retryRafId: number | null = null;
+    let retryFrames = 0;
+    const drainPendingQuotes = () => {
+      const win = window as WindowWithPendingQuotes;
+      const pending = win[FRIDAY_PENDING_QUOTE_QUEUE_KEY];
+      if (!Array.isArray(pending) || pending.length === 0) return;
+      if (isReadOnly || isOversightReadOnly) {
+        // Discard stale queued quotes when landing on a read-only channel so they never leak on later switches.
+        win[FRIDAY_PENDING_QUOTE_QUEUE_KEY] = [];
+        return;
+      }
+      const liveEditor = editorRef.current?.getEditor?.() ?? null;
+      if (!liveEditor || liveEditor.isDestroyed) {
+        if (retryFrames < MAX_QUOTE_DRAIN_RAF_RETRIES) {
+          retryFrames += 1;
+          retryRafId = window.requestAnimationFrame(drainPendingQuotes);
+          return;
+        }
+      }
+      win[FRIDAY_PENDING_QUOTE_QUEUE_KEY] = [];
+      applyQuotesBatch(pending);
+    };
+    drainPendingQuotes();
+
+    return () => {
+      if (retryRafId !== null) {
+        window.cancelAnimationFrame(retryRafId);
+      }
+      window.removeEventListener(FRIDAY_QUOTE_TO_CHAT_EVENT, handleQuoteToChat);
+    };
+  }, [activeChannel.id, editorRef, isOversightReadOnly, isReadOnly]);
 
   const handleComposerPaste = (event: ReactClipboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.nativeEvent?.defaultPrevented || isReadOnly) {
@@ -889,33 +1316,193 @@ export function GroupChatComposer({
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2 px-3 pb-2.5 pt-0.5">
-              <button
-                type="button"
-                aria-label="上传图片"
-                title="上传图片"
-                onClick={() => {
-                  fileInputRef.current?.click();
-                }}
-                className="flex h-8 w-8 shrink-0 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground"
-              >
-                <ImageIcon className="h-[18px] w-[18px]" strokeWidth={1.75} />
-              </button>
+            <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-0.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                {showDefaultResponderControl && (
+                  <div className="relative">
+                    <button
+                      ref={responderTriggerRef}
+                      type="button"
+                      data-testid="chat-composer-default-responder-trigger"
+                      data-default-responder={effectiveDefaultResponder}
+                      aria-haspopup="menu"
+                      aria-expanded={responderMenuOpen}
+                      disabled={isOwnerOffline || isUpdatingDefaultResponder}
+                      title={
+                        isOwnerOffline
+                          ? '节点离线，暂不可更改默认响应者'
+                          : `无 @ 时默认回复：${defaultResponderDisplayLabel}`
+                      }
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={handleToggleResponderMenu}
+                      className="inline-flex h-7 max-w-[168px] shrink-0 items-center gap-1 border border-[var(--surface-hairline)] px-2 text-[11px] font-medium text-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)] disabled:cursor-not-allowed disabled:opacity-50"
+                      style={{
+                        backgroundColor: responderMenuOpen
+                          ? 'color-mix(in srgb, var(--gba-blue, #2563EB) 14%, transparent)'
+                          : 'color-mix(in srgb, var(--surface-card) 85%, transparent)',
+                      }}
+                    >
+                      <span className="shrink-0 text-[10px] text-muted-foreground">默认回复:</span>
+                      <span className="truncate font-semibold text-foreground">
+                        {isUpdatingDefaultResponder ? '保存中…' : defaultResponderDisplayLabel}
+                      </span>
+                      <ChevronDown
+                        className={`h-3 w-3 shrink-0 text-muted-foreground transition-transform ${
+                          responderMenuOpen ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </button>
 
-              <button
-                type="button"
-                disabled={!canSendMessage}
-                onClick={onSend}
-                aria-label="发送消息"
-                title="发送消息 (Enter)"
-                className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 px-4 text-xs transition-all disabled:cursor-not-allowed ${
-                  canSendMessage
-                    ? 'friday-gba-btn-primary'
-                    : 'bg-[#E8EEF6] font-medium text-[#6D7E94] [clip-path:var(--gba-cut-sm)] dark:bg-[var(--surface-active)] dark:text-muted-foreground/50'
-                }`}
-              >
-                <span>发送</span>
-              </button>
+                    {responderMenuOpen && (
+                      <div
+                        ref={responderMenuRef}
+                        role="menu"
+                        aria-label="选择项目群默认响应者"
+                        data-testid="chat-composer-default-responder-menu"
+                        data-overlay-managed="true"
+                        data-escape-layer="chat-composer-default-responder-menu"
+                        onMouseDown={(event) => event.preventDefault()}
+                        className="friday-gba-step-enter absolute bottom-full left-0 z-[9400] mb-1.5 w-[248px] border border-[var(--surface-hairline)] bg-[var(--surface-card)] p-1.5 text-foreground shadow-[0_14px_36px_rgba(0,0,0,0.22)] [clip-path:var(--gba-cut)] dark:bg-[#161920] dark:shadow-[0_18px_46px_rgba(0,0,0,0.55)]"
+                      >
+                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          无 @ 时的默认响应策略
+                        </div>
+                        {(
+                          [
+                            { value: 'pm', label: 'PM', desc: '未 @ 时自动由项目 PM 接单' },
+                            { value: 'mentions_only', label: '仅@', desc: '仅显式 @ 提及才唤醒成员' },
+                            { value: 'all', label: '全员', desc: '未 @ 时项目群所有成员响应' },
+                          ] as const
+                        ).map((preset) => {
+                          const selected = effectiveDefaultResponder === preset.value;
+                          return (
+                            <button
+                              key={preset.value}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={selected}
+                              data-testid={`default-responder-option-${preset.value}`}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => handleSelectDefaultResponder(preset.value)}
+                              className="flex w-full items-start justify-between gap-2 px-2 py-1.5 text-left transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)]"
+                              style={
+                                selected
+                                  ? {
+                                      backgroundColor: 'color-mix(in srgb, var(--gba-blue, #2563EB) 14%, transparent)',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              <div className="min-w-0">
+                                <div className="text-[12px] font-medium text-foreground">{preset.label}</div>
+                                <div className="text-[10px] text-muted-foreground">{preset.desc}</div>
+                              </div>
+                              {selected && (
+                                <Check
+                                  className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                                  style={{ color: 'var(--gba-blue, #2563EB)' }}
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+
+                        {projectResponderAgents.length > 0 && (
+                          <>
+                            <div className="my-1 border-t border-[var(--surface-hairline)]" />
+                            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                              指定成员响应
+                            </div>
+                            <div className="max-h-40 space-y-0.5 overflow-y-auto">
+                              {projectResponderAgents.map((agentOpt) => {
+                                const selected = effectiveDefaultResponder === agentOpt.value;
+                                return (
+                                  <button
+                                    key={agentOpt.value}
+                                    type="button"
+                                    role="menuitemradio"
+                                    aria-checked={selected}
+                                    disabled={agentOpt.offline}
+                                    data-testid={`default-responder-option-${agentOpt.value}`}
+                                    onMouseDown={(event) => event.preventDefault()}
+                                    onClick={() => handleSelectDefaultResponder(agentOpt.value)}
+                                    className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)] disabled:cursor-not-allowed disabled:opacity-50"
+                                    style={
+                                      selected
+                                        ? {
+                                            backgroundColor: 'color-mix(in srgb, var(--gba-blue, #2563EB) 14%, transparent)',
+                                          }
+                                        : undefined
+                                    }
+                                  >
+                                    <div className="flex min-w-0 items-center gap-1.5">
+                                      <span className="truncate text-[12px] font-medium text-foreground">
+                                        {agentOpt.label}
+                                      </span>
+                                      {agentOpt.roleLabel && (
+                                        <span
+                                          className="shrink-0 px-1 py-0.5 text-[9px] font-semibold leading-none [clip-path:var(--gba-cut-sm)]"
+                                          style={{
+                                            backgroundColor: 'color-mix(in srgb, var(--gba-gold-fill, #F0AE25) 18%, transparent)',
+                                            color: 'var(--gba-gold-text, #975800)',
+                                          }}
+                                        >
+                                          {agentOpt.roleLabel}
+                                        </span>
+                                      )}
+                                      {agentOpt.offline && (
+                                        <span className="shrink-0 text-[10px] text-muted-foreground">离线</span>
+                                      )}
+                                    </div>
+                                    {selected && (
+                                      <Check
+                                        className="h-3.5 w-3.5 shrink-0"
+                                        style={{ color: 'var(--gba-blue, #2563EB)' }}
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  aria-label="上传图片"
+                  title="上传图片"
+                  onClick={() => {
+                    fileInputRef.current?.click();
+                  }}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground"
+                >
+                  <ImageIcon className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!canSendMessage}
+                  onClick={onSend}
+                  aria-label="发送消息"
+                  title="发送消息 (Enter)"
+                  className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 px-4 text-xs transition-all disabled:cursor-not-allowed ${
+                    canSendMessage
+                      ? 'friday-gba-btn-primary'
+                      : 'bg-[#E8EEF6] font-medium text-[#6D7E94] [clip-path:var(--gba-cut-sm)] dark:bg-[var(--surface-active)] dark:text-muted-foreground/50'
+                  }`}
+                >
+                  <span>发送</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

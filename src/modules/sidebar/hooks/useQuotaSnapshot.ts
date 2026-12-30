@@ -623,6 +623,72 @@ export function useQuotaSnapshot({
     return true;
   }, [nodeId]);
 
+  const commitProviderAutoSwitch = useCallback((
+    provider: QuotaProviderId,
+    autoSwitchOnLimit: boolean,
+    revision?: number,
+  ): boolean => {
+    if (!nodeId || nodeId !== owner || !storeState.data) {
+      return false;
+    }
+    const existingItem = storeState.data.items.find(
+      (item) => item.provider === provider && item.nodeId === nodeId,
+    );
+    if (!existingItem) {
+      return false;
+    }
+    if (inFlightRequest?.isRefresh) {
+      storeEpoch += 1;
+      pending?.abort();
+      pending = null;
+      inFlightRequest = null;
+    }
+    const existingProviderReq = providerInFlight.get(provider);
+    if (existingProviderReq && existingProviderReq.nodeEpoch === nodeEpoch) {
+      existingProviderReq.controller.abort();
+      providerInFlight.delete(provider);
+    }
+    let matched = false;
+    providerLastSuccessSeq.set(provider, ++requestSeqCounter);
+    setStoreState((prev) => {
+      if (!prev.data) return prev;
+      const items = prev.data.items.map((item) => {
+        if (item.provider !== provider || item.nodeId !== nodeId) return item;
+        matched = true;
+        const nextPool = item.accountPool
+          ? {
+              ...item.accountPool,
+              autoSwitchOnLimit,
+              ...(typeof revision === 'number' && Number.isInteger(revision) && revision >= item.accountPool.revision
+                ? { revision }
+                : {}),
+            }
+          : item.accountPool;
+        return {
+          ...item,
+          autoSwitchOnLimit,
+          accountPool: nextPool,
+        } as ProviderQuotaSnapshot;
+      });
+      if (!matched) return prev;
+      let nextRefreshingProviders = prev.refreshingProviders;
+      if (prev.refreshingProviders[provider]) {
+        nextRefreshingProviders = { ...prev.refreshingProviders };
+        delete nextRefreshingProviders[provider];
+      }
+      return {
+        ...prev,
+        data: {
+          ...prev.data,
+          items,
+        },
+        isRefreshing: inFlightRequest?.isRefresh ? prev.isRefreshing : false,
+        refreshingProviders: nextRefreshingProviders,
+      };
+    });
+    return matched;
+  }, [nodeId]);
+
   const reloadAfterChange = useCallback((snapshot?: ProviderQuotaSnapshot) => {
     if (!nodeId || nodeId !== owner) return Promise.resolve(null);
     // Commit only the changed provider and refresh only that provider; cancel any pre-switch manual full refresh.
@@ -656,6 +722,7 @@ export function useQuotaSnapshot({
     refresh,
     refreshProvider,
     commitProviderSnapshot,
+    commitProviderAutoSwitch,
     reloadAfterChange,
   };
 }

@@ -55,17 +55,23 @@ import {
 import {
   AGENTS_MCP_SERVER_NAME,
   GROUP_MCP_SERVER_NAME,
+  LEGACY_WORKBENCH_MCP_SERVER_NAMES,
   registerGeminiMcp,
   registerGeminiWorkbenchMcps,
   registerGroupChatMcpForLocalClients,
   registerWorkbenchMcpsForLocalClients,
+  removeCodexMcpServersToml,
+  removeJsonMcpServerEntries,
   resolveMcpStdioBridgeScriptPath,
   TASKS_MCP_SERVER_NAME,
+  unregisterLegacyWorkbenchMcpsForLocalClients,
   upsertCodexMcpServerToml,
   upsertJsonMcpConfigFile,
+  type LegacyMcpCleanupOutcome,
   type McpClientRegistrationOutcome,
   type McpClientTarget,
   type RegisterLocalMcpOptions,
+  type UnregisterLegacyMcpOptions,
 } from '@/modules/group-chat/group-chat.mcp-registrar.js';
 import { createGroupChatRouter, type GroupChatRouterOptions } from '@/modules/group-chat/group-chat.routes.js';
 import {
@@ -174,6 +180,7 @@ export {
   isSameParticipantNode,
   isSupportedGroupImagePath,
   isValidStructuredMention,
+  LEGACY_WORKBENCH_MCP_SERVER_NAMES,
   MAIN_GROUP_CHANNEL_ID,
   MAX_GROUP_IMAGE_ATTACHMENT_BYTES,
   MAX_WAKEUP_BATCH_BODY_CHARS,
@@ -192,6 +199,8 @@ export {
   registerGeminiWorkbenchMcps,
   registerGroupChatMcpForLocalClients,
   registerWorkbenchMcpsForLocalClients,
+  removeCodexMcpServersToml,
+  removeJsonMcpServerEntries,
   resolveDmCounterpartPeerId,
   resolveDmWakeTargets,
   resolveGroupMessageAttachments,
@@ -202,6 +211,7 @@ export {
   resolveProjectGroupWakeTargets,
   shouldWakeGroupOwner,
   TASKS_MCP_SERVER_NAME,
+  unregisterLegacyWorkbenchMcpsForLocalClients,
   upsertCodexMcpServerToml,
   upsertJsonMcpConfigFile,
   USER_PARTICIPANT_KEY,
@@ -231,6 +241,7 @@ export type {
   GroupWebSocketLike,
   IngestSyncedAttachmentsOptions,
   IngestSyncedAttachmentsResult,
+  LegacyMcpCleanupOutcome,
   ListGroupMembersOptions,
   LocalGroupMembersSnapshot,
   McpClientRegistrationOutcome,
@@ -247,6 +258,7 @@ export type {
   ResolveGroupAttachmentsOptions,
   SendGroupMessageInput,
   SyncProjectGroupChannelInput,
+  UnregisterLegacyMcpOptions,
 };
 
 /**
@@ -320,6 +332,8 @@ export function createGroupChatModule(options: {
       registerWorkbenchMcpsForLocalClients({
         serverPort: options.serverPort,
       }),
+    cleanupLegacyLocalMcpClients: (cleanupOptions?: UnregisterLegacyMcpOptions) =>
+      unregisterLegacyWorkbenchMcpsForLocalClients(cleanupOptions),
     start: () => {
       coordinator.start();
       syncManager.start();

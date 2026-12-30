@@ -48,6 +48,16 @@ function getDynamicAllowedRoots(): readonly string[] {
   return fileTreeRuntimeConfig.listDynamicAllowedRoots?.() ?? [];
 }
 
+/** Exposes active mounted project folder roots for sibling read-only modules (e.g. group-chat image archiving). */
+export function getFileTreeDynamicAllowedRoots(): readonly string[] {
+  return getDynamicAllowedRoots();
+}
+
+/** Exposes the active workbench layout configured by the server entrypoint. */
+export function getFileTreeWorkbenchLayout(): WorkbenchLayout {
+  return getActiveWorkbenchLayout();
+}
+
 const MAXIMUM_UPLOAD_SIZE_MEGABYTES = 200;
 const MAXIMUM_UPLOAD_SIZE_BYTES = MAXIMUM_UPLOAD_SIZE_MEGABYTES * 1024 * 1024;
 const MAXIMUM_UPLOAD_FILE_COUNT = 20;
