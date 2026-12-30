@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { FileReadOnlyViewer, StandaloneFileViewer } from '@/modules/code-editor';
 import { buildNodeEditorSyncWebSocketUrl } from '@/modules/code-editor/hooks/useEditorTerminalSync';
+import { isCsvFileName } from '@/modules/code-editor/utils/fileReader';
 import { api } from '@/shared/api';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
@@ -49,7 +50,7 @@ const prepare = vi.fn(async (url: string, init: RequestInit) => {
 const changed = vi.fn();
 const companion = vi.fn();
 function viewer(path: string, nodeId = 'local', requestId = 1, targetLine?: number, isActive = true) {
-  return <FileReadOnlyViewer primaryEditor file={{ path, name: path.split('/').pop()!, projectName: 'project' }}
+  return <FileReadOnlyViewer primaryEditor initialViewMode="neovim" file={{ path, name: path.split('/').pop()!, projectName: 'project' }}
     nodeId={nodeId} isActive={isActive} requestId={requestId} targetLine={targetLine} onEditorFileChanged={changed} />;
 }
 
@@ -146,6 +147,10 @@ test('standalone Markdown and Git previews replace the editor in place and keep 
   render(<MemoryRouter initialEntries={['/editor?path=/tmp/README.md&projectId=project&line=2']}>
     <StandaloneFileViewer />
   </MemoryRouter>);
+  // Standalone route opens preview-first without launching Neovim until explicitly opted in.
+  await screen.findByTestId('file-viewer-markdown-body');
+  expect(prepare).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByTestId('file-viewer-neovim-btn'));
   const shell = await screen.findByTestId('editor-shell');
   expect(JSON.parse(String(prepare.mock.calls[0][1].body)).line).toBe(2);
   const editor = EditorSocket.sockets.find((socket) => socket.url.includes('/editor-sync'))!;
@@ -173,7 +178,7 @@ test('binary, failed reads and explicit diffs never launch a PTY, missing Neovim
   vi.mocked(api.readFile).mockResolvedValueOnce(Response.json({}, { status: 403 }));
   rerender(viewer('/tmp/missing'));
   await screen.findByTestId('file-viewer-error');
-  rerender(<FileReadOnlyViewer primaryEditor file={{ path: pathB, name: 'README', diffInfo: { oldContent: 'before', newContent: 'after' } }} />);
+  rerender(<FileReadOnlyViewer primaryEditor initialViewMode="neovim" file={{ path: pathB, name: 'README', diffInfo: { oldContent: 'before', newContent: 'after' } }} />);
   expect(prepare).not.toHaveBeenCalled();
   prepare.mockResolvedValueOnce(Response.json({ available: true, editor: 'vim', command: 'vim' }));
   rerender(viewer('/tmp/config.toml'));
@@ -264,7 +269,7 @@ test('logical paths survive canonical prepare and jump replies without restartin
 
 test('disk watcher refresh checks the exact active file without repeating its initial line jump', async () => {
   const frame = (reloadToken: number) => <FileReadOnlyViewer
-    primaryEditor file={{ path: pathB, name: 'README', projectName: 'project' }}
+    primaryEditor initialViewMode="neovim" file={{ path: pathB, name: 'README', projectName: 'project' }}
     nodeId="local" targetLine={7} reloadToken={reloadToken} />;
   const { rerender } = render(frame(0));
   const shell = await screen.findByTestId('editor-shell');
@@ -574,4 +579,15 @@ test('split divider clamps both axes independently, rolls back cancellation and 
     expect(handle.getAttribute('aria-valuenow')).toBe('50');
     expect(handle.parentElement?.style.getPropertyValue('--editor-size')).toBe('calc(50% - 4px)');
   }
+});
+
+test('isCsvFileName recognizes .csv/.tsv extensions and ignores unrelated filenames', () => {
+  expect(isCsvFileName('metrics.csv')).toBe(true);
+  expect(isCsvFileName('REPORT.CSV')).toBe(true);
+  expect(isCsvFileName('table.tsv')).toBe(true);
+  expect(isCsvFileName('data.csv?raw=1#top')).toBe(true);
+  expect(isCsvFileName('', '/tmp/export.TSV')).toBe(true);
+  expect(isCsvFileName('README.md')).toBe(false);
+  expect(isCsvFileName('app.ts')).toBe(false);
+  expect(isCsvFileName('metrics.csv.bak')).toBe(false);
 });

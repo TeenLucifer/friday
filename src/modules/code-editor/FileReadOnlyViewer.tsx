@@ -25,9 +25,11 @@ import {
   GitCompare,
   ListTree,
   LocateFixed,
+  Pencil,
   RefreshCw,
   Rows2,
   Search,
+  Table2,
   Terminal,
 } from 'lucide-react';
 
@@ -36,7 +38,10 @@ import {
   CodeReadOnlyBody,
   type CodeLineSelectionQuote,
 } from '@/modules/code-editor/components/CodeReadOnlyBody';
+import { CsvReadOnlyBody } from '@/modules/code-editor/components/CsvReadOnlyBody';
 import { DiffReadOnlyBody } from '@/modules/code-editor/components/DiffReadOnlyBody';
+import { ImagePanZoomBody } from '@/modules/code-editor/components/ImagePanZoomBody';
+import { InlineCodeEditorBody } from '@/modules/code-editor/components/InlineCodeEditorBody';
 import { MarkdownSplitDivider } from '@/modules/code-editor/components/MarkdownSplitDivider';
 import { MarkdownReadOnlyBody } from '@/modules/code-editor/components/MarkdownReadOnlyBody';
 import { QuoteSelectionFloatingBar } from '@/modules/code-editor/components/QuoteSelectionFloatingBar';
@@ -52,6 +57,7 @@ import {
 } from '@/modules/code-editor/utils/quoteToChat';
 import type {
   FileReadOnlyViewerProps,
+  FileViewerMode,
   GitFileGutterData,
   ReadOnlyFileKind,
 } from '@/modules/code-editor/types';
@@ -67,10 +73,9 @@ import {
   extractMarkdownOutline,
   FILE_CHANGED_DURING_READ_CODE,
   FILE_CHANGED_DURING_READ_MESSAGE,
+  isCsvFileName,
   isEditableInTerminalKind,
   isHtmlFileName,
-  MAX_PREVIEW_IMAGE_DIMENSION,
-  MAX_PREVIEW_IMAGE_PIXELS,
   pathsMatch,
   readChunkedResponseBytesWithGuard,
   resolveProjectIdForNodeFile,
@@ -79,7 +84,7 @@ import {
 } from '@/modules/code-editor/utils/fileReader';
 import '@/modules/code-editor/viewer.css';
 import { requestRevealFileInTree } from '@/modules/file-tree';
-import { api, readApiJson } from '@/shared/api';
+import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
 import { getCurrentSelfPeerId, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
   applyTextSearchHighlights,
@@ -203,6 +208,11 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   onLoaded,
   syncState,
   primaryEditor = false,
+  initialViewMode,
+  onViewModeChange,
+  draftContent,
+  onDraftChange,
+  onSaved,
   isActive = true,
   targetLine,
   requestId,
@@ -245,15 +255,29 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
 
   const [showOutline, setShowOutline] = useState(true);
   const [markdownSourceView, setMarkdownSourceView] = useState(false);
+  // Toggles CSV/TSV preview between structured table mode and raw source code view; resets on file switch.
+  const [csvRawView, setCsvRawView] = useState(false);
   const htmlViewKey = `${effectiveNodeId}::${activePath}::${requestId ?? ''}::${targetLine ?? ''}`;
   const defaultHtmlViewMode: 'source' | 'preview' = targetLine && targetLine > 0 ? 'source' : 'preview';
   const [htmlViewOverride, setHtmlViewOverride] = useState<{ key: string; mode: 'source' | 'preview' } | null>(null);
   const htmlViewMode: 'source' | 'preview' =
     htmlViewOverride && htmlViewOverride.key === htmlViewKey ? htmlViewOverride.mode : defaultHtmlViewMode;
   const setHtmlViewMode = (mode: 'source' | 'preview') => setHtmlViewOverride({ key: htmlViewKey, mode });
-  // A layout choice never changes the terminal's key, jump target or disk snapshot.
+  // Active viewer mode: defaults to preview-first so opening files never spawns Neovim PTYs unexpectedly.
+  const [viewMode, setViewMode] = useState<FileViewerMode>(() => initialViewMode ?? 'preview');
+  // Neovim-only sub-layout (edit / fullscreen preview / columns / rows) preserved when viewMode === 'neovim'.
   const [layout, setLayout] = useState<'edit' | 'preview' | 'columns' | 'rows'>('edit');
   const formatted = layout === 'preview';
+  // Unsaved inline editor buffer for the active file (null means clean / matching disk content).
+  const [localDraft, setLocalDraft] = useState<string | null>(() => draftContent ?? null);
+  // True while api.saveFile is persisting the active inline draft.
+  const [inlineSaving, setInlineSaving] = useState(false);
+  // Brief confirmation flag set after an inline save succeeds cleanly.
+  const [inlineJustSaved, setInlineJustSaved] = useState(false);
+  // Error string surfaced in the inline editor toolbar when api.saveFile fails.
+  const [inlineSaveError, setInlineSaveError] = useState('');
+  // Set when an external disk reloadToken arrives while the inline buffer is dirty, pausing auto-reload.
+  const [externalDiskChanged, setExternalDiskChanged] = useState(false);
   const [showGitDiff, setShowGitDiff] = useState(false);
   const [gitGutter, setGitGutter] = useState<GitGutterSnapshot>({
     path: '',
@@ -295,20 +319,49 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const generationRef = useRef(0);
   const gutterGenerationRef = useRef(0);
   const prevTargetKeyRef = useRef<string>('');
+  const localDraftRef = useRef<string | null>(localDraft);
+  const activeTargetRef = useRef<{ path: string; nodeId: string }>({
+    path: activePath,
+    nodeId: effectiveNodeId,
+  });
   const onLoadedRef = useRef(onLoaded);
   useEffect(() => {
     onLoadedRef.current = onLoaded;
   }, [onLoaded]);
-
   useEffect(() => {
+    localDraftRef.current = localDraft;
+  }, [localDraft]);
+  useEffect(() => {
+    activeTargetRef.current = { path: activePath, nodeId: effectiveNodeId };
+  }, [activePath, effectiveNodeId]);
+
+  const fileSwitchKey = `${effectiveNodeId}::${activePath}::${requestId ?? ''}::${primaryEditor ? 1 : 0}`;
+  // Resets transient viewer mode and overlay states synchronously during render when switching files.
+  const [trackedFileSwitchKey, setTrackedFileSwitchKey] = useState(fileSwitchKey);
+  if (trackedFileSwitchKey !== fileSwitchKey) {
+    setTrackedFileSwitchKey(fileSwitchKey);
+    setViewMode(initialViewMode ?? 'preview');
     setLayout('edit');
     setMarkdownSourceView(false);
+    setCsvRawView(false);
     setShowGitDiff(false);
     setImageLightboxOpen(false);
     setMoreMenuOpen(false);
     setActiveQuoteBar(null);
     setClearLineSelectionNonce((prev) => prev + 1);
-  }, [activePath, effectiveNodeId, requestId]);
+  }
+
+  const draftScopeKey = `${effectiveNodeId}::${activePath}`;
+  // Reseeds inline draft state from parent tab storage only when the active file path/node changes.
+  const [trackedDraftScopeKey, setTrackedDraftScopeKey] = useState(draftScopeKey);
+  if (trackedDraftScopeKey !== draftScopeKey) {
+    setTrackedDraftScopeKey(draftScopeKey);
+    setLocalDraft(draftContent ?? null);
+    setInlineSaving(false);
+    setInlineJustSaved(false);
+    setInlineSaveError('');
+    setExternalDiskChanged(false);
+  }
 
   useEffect(() => () => {
     if (quoteShowTimerRef.current !== null) {
@@ -647,12 +700,54 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     [activeName, activePath, effectiveNodeId, file.diffInfo, file.projectName, isRemote, selfPeerId],
   );
 
+  const reloadTargetKey = `${effectiveNodeId}::${activePath}::${file.projectName ?? ''}::${initialKind}`;
+  const isInlineDirtyForReload =
+    state.loadedPath === activePath
+    && state.loadedNodeId === effectiveNodeId
+    && !state.loading
+    && !state.error
+    && localDraft !== null
+    && localDraft !== state.content;
+  // Tracks external reloadToken bumps so clean files silently hot-reload while dirty inline drafts pause and prompt.
+  const [trackedReloadState, setTrackedReloadState] = useState({
+    targetKey: reloadTargetKey,
+    reloadToken,
+    appliedReloadToken: reloadToken,
+  });
+  if (trackedReloadState.targetKey !== reloadTargetKey) {
+    setTrackedReloadState({
+      targetKey: reloadTargetKey,
+      reloadToken,
+      appliedReloadToken: reloadToken,
+    });
+    if (externalDiskChanged) {
+      setExternalDiskChanged(false);
+    }
+  } else if (trackedReloadState.reloadToken !== reloadToken) {
+    if (isInlineDirtyForReload) {
+      setTrackedReloadState({
+        targetKey: reloadTargetKey,
+        reloadToken,
+        appliedReloadToken: trackedReloadState.appliedReloadToken,
+      });
+      if (!externalDiskChanged) {
+        setExternalDiskChanged(true);
+      }
+    } else {
+      setTrackedReloadState({
+        targetKey: reloadTargetKey,
+        reloadToken,
+        appliedReloadToken: reloadToken,
+      });
+    }
+  }
+  const appliedReloadToken = trackedReloadState.appliedReloadToken;
+
   useEffect(() => {
-    const targetKey = `${effectiveNodeId}::${activePath}::${file.projectName ?? ''}::${initialKind}`;
-    const isSameFile = prevTargetKeyRef.current === targetKey;
-    prevTargetKeyRef.current = targetKey;
+    const isSameFile = prevTargetKeyRef.current === reloadTargetKey;
+    prevTargetKeyRef.current = reloadTargetKey;
     void loadDocument(isSameFile);
-  }, [activePath, effectiveNodeId, file.projectName, initialKind, loadDocument, manualReloadNonce, reloadToken]);
+  }, [appliedReloadToken, loadDocument, manualReloadNonce, reloadTargetKey]);
 
   useEffect(() => {
     const requestId = ++gutterGenerationRef.current;
@@ -687,7 +782,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     };
 
     void fetchGutter();
-  }, [activePath, effectiveNodeId, initialKind, isRemote, manualReloadNonce, reloadToken]);
+  }, [activePath, appliedReloadToken, effectiveNodeId, initialKind, isRemote, manualReloadNonce]);
 
   useEffect(() => () => {
     generationRef.current += 1;
@@ -718,11 +813,19 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const isShowingGitDiff = Boolean(showGitDiff && canToggleGitDiff);
   const isHtmlFile = !showLoading && !state.error && state.kind === 'code' && isHtmlFileName(activeName, activePath);
   const isHtmlPreview = isHtmlFile && htmlViewMode === 'preview' && !isShowingGitDiff;
-  // Only a successful text read may launch a command. Unknown extensions and empty files
+  const isCsvFile = !showLoading && !state.error && state.kind === 'code' && isCsvFileName(activeName, activePath);
+  // Only a successful text read may enter inline edit or launch Neovim. Unknown extensions and empty files
   // pass the same binary check. Disk refreshes never replay a navigation request.
-  const editable = primaryEditor && !showLoading && !state.error && state.kind === initialKind
+  const isEditableTextFile = primaryEditor && !showLoading && !state.error && state.kind === initialKind
     && (state.kind === 'code' || state.kind === 'markdown')
     && !isHtmlPreview;
+  const effectiveViewMode: FileViewerMode = !primaryEditor
+    ? 'preview'
+    : viewMode === 'split' && state.kind !== 'markdown'
+      ? 'preview'
+      : viewMode;
+  const isNeovimMode = primaryEditor && effectiveViewMode === 'neovim';
+  const editable = isNeovimMode && isEditableTextFile;
   const target = useMemo(() => editable
     ? { path: activePath, nodeId: effectiveNodeId, line: targetLine, requestId }
     : null, [editable, activePath, effectiveNodeId, targetLine, requestId]);
@@ -735,10 +838,17 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       if (isStandalone) setManualReloadNonce((prev) => prev + 1);
     },
     reloadToken + manualReloadNonce,
-    primaryEditor && !file.diffInfo ? { nodeId: effectiveNodeId, path: activePath } : undefined,
+    isNeovimMode && !file.diffInfo ? { nodeId: effectiveNodeId, path: activePath } : undefined,
     previewEnabled,
   );
-  const showEditor = (editable || Boolean(editor.view?.blockedPath))
+  const showInlineEditorOnly =
+    isEditableTextFile && !isShowingGitDiff && effectiveViewMode === 'edit';
+  const showInlineMarkdownSplit =
+    isEditableTextFile && !isShowingGitDiff && state.kind === 'markdown' && effectiveViewMode === 'split';
+  const isCsvTablePreview =
+    isCsvFile && !csvRawView && !isShowingGitDiff && effectiveViewMode === 'preview';
+  const showEditor = isNeovimMode
+    && (editable || Boolean(editor.view?.blockedPath))
     && !editor.view?.hint
     && !formatted
     && !isShowingGitDiff
@@ -746,13 +856,21 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   const blockedPath = showEditor ? editor.view?.blockedPath : undefined;
   const displayPath = blockedPath || activePath;
   const restoringPath = displayPath !== activePath;
-  const split = canSplit && showEditor && editor.view?.id && !restoringPath
+  const neovimSplit = canSplit && showEditor && editor.view?.id && !restoringPath
     && (layout === 'columns' || layout === 'rows') ? layout : null;
+  const split = showInlineMarkdownSplit ? 'columns' : neovimSplit;
+  // Inline draft content shown across edit, live split, and preview without mutating disk snapshot `state.content`.
+  const effectiveEditableContent = localDraft !== null ? localDraft : state.content;
+  const isInlineDirty =
+    !showLoading
+    && !state.error
+    && localDraft !== null
+    && localDraft !== state.content;
   // Never merge live text into state.content. Downloads, Git and read-only source use saved bytes.
   const preview = previewEnabled && !restoringPath && editor.preview?.nodeId === effectiveNodeId
     && editor.preview.filePath === activePath ? editor.preview : null;
   const live = preview && 'content' in preview ? preview : null;
-  const markdown = live?.content ?? state.content;
+  const markdown = isNeovimMode ? (live?.content ?? state.content) : effectiveEditableContent;
   const previewError = preview && 'code' in preview ? preview.code : null;
   const fallbackNotice = previewError === 'PREVIEW_TOO_LARGE'
     ? '正文超过 1 MiB，当前显示已保存版本。请保存后刷新。'
@@ -760,25 +878,37 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
       ? '实时预览不可用，当前显示已保存版本。请保存后刷新。'
       : '正在连接实时预览，当前显示已保存版本。';
   const hasHeadings = useMemo(
-    () => !isStaleDocument && !showEditor && state.kind === 'markdown' && extractMarkdownOutline(markdown).length > 0,
-    [isStaleDocument, showEditor, markdown, state.kind],
+    () =>
+      !isStaleDocument
+      && !showEditor
+      && !showInlineEditorOnly
+      && !showInlineMarkdownSplit
+      && state.kind === 'markdown'
+      && extractMarkdownOutline(markdown).length > 0,
+    [isStaleDocument, markdown, showEditor, showInlineEditorOnly, showInlineMarkdownSplit, state.kind],
   );
   const breadcrumbSegments = useMemo(
     () => buildBreadcrumbSegments(displayPath, activeName),
     [displayPath, activeName],
   );
-  const onOpenInTerminal: FileReadOnlyViewerProps['onOpenInTerminal'] = editable
-    ? ({ line }) => {
-        setShowGitDiff(false);
-        setLayout('edit');
-        editor.retry(line);
-      }
+  // In primaryEditor preview/split modes, omit terminal jump handler so double-clicking preserves native word selection.
+  const onOpenInTerminal: FileReadOnlyViewerProps['onOpenInTerminal'] = primaryEditor
+    ? (isNeovimMode && editable
+        ? ({ line }) => {
+            setShowGitDiff(false);
+            setLayout('edit');
+            editor.retry(line);
+          }
+        : undefined)
     : openFromPreview;
   const syncMatchesFile = Boolean(syncState && (!syncState.activeFilePath || pathsMatch(syncState.activeFilePath, activePath)));
-  const isModifiedWaiting = Boolean(editor.view?.modified || live?.modified || (syncMatchesFile && syncState?.modified));
+  const isModifiedWaiting = Boolean(
+    (isNeovimMode && (editor.view?.modified || live?.modified))
+    || (syncMatchesFile && syncState?.modified),
+  );
   const syncedActiveLine = isModifiedWaiting ? null
-    : editor.view?.line ?? (syncMatchesFile ? syncState?.activeLine : targetLine) ?? null;
-  const quoteViewKey = `${effectiveNodeId}::${activePath}::${showGitDiff ? 1 : 0}::${markdownSourceView ? 1 : 0}::${layout}::${isActive ? 1 : 0}`;
+    : (isNeovimMode ? editor.view?.line : undefined) ?? (syncMatchesFile ? syncState?.activeLine : targetLine) ?? null;
+  const quoteViewKey = `${effectiveNodeId}::${activePath}::${showGitDiff ? 1 : 0}::${markdownSourceView ? 1 : 0}::${csvRawView ? 1 : 0}::${effectiveViewMode}::${layout}::${isActive ? 1 : 0}`;
   const [trackedQuoteViewKey, setTrackedQuoteViewKey] = useState(quoteViewKey);
   if (trackedQuoteViewKey !== quoteViewKey) {
     setTrackedQuoteViewKey(quoteViewKey);
@@ -788,16 +918,190 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
   }
   const visibleQuoteBar =
     activeQuoteBar && activeQuoteBar.viewKey === quoteViewKey ? activeQuoteBar : null;
-  const followEnabled = primaryEditor || Boolean(syncState?.followEnabled);
+  const followEnabled = (isNeovimMode && primaryEditor) || Boolean(syncState?.followEnabled);
   const canOpenInTerminal = !primaryEditor && isEditableInTerminalKind(state.kind) && Boolean(openFromPreview);
   const canQuoteTextContent =
     isActive
     && !showLoading
     && !state.error
     && !isHtmlPreview
+    && !showInlineEditorOnly
     && (isShowingGitDiff || state.kind === 'code' || state.kind === 'diff' || state.kind === 'markdown')
     && (Boolean(split) || !(showEditor && editor.view?.id));
   const canFindInViewer = canQuoteTextContent;
+
+  const switchViewMode = useCallback(
+    (nextMode: FileViewerMode) => {
+      setViewMode(nextMode);
+      setShowGitDiff(false);
+      setMarkdownSourceView(false);
+      if (nextMode === 'preview') {
+        setCsvRawView(false);
+      }
+      if (nextMode === 'neovim') {
+        setLayout('edit');
+      }
+      onViewModeChange?.({
+        filePath: activePath,
+        nodeId: effectiveNodeId,
+        mode: nextMode,
+      });
+    },
+    [activePath, effectiveNodeId, onViewModeChange],
+  );
+
+  const handleInlineDraftChange = useCallback(
+    (nextValue: string) => {
+      const nextDirty = nextValue !== state.content;
+      const storedDraft = nextDirty ? nextValue : null;
+      localDraftRef.current = storedDraft;
+      setLocalDraft(storedDraft);
+      setInlineJustSaved(false);
+      setInlineSaveError('');
+      onDraftChange?.({
+        filePath: activePath,
+        nodeId: effectiveNodeId,
+        draft: storedDraft,
+        isDirty: nextDirty,
+      });
+    },
+    [activePath, effectiveNodeId, onDraftChange, state.content],
+  );
+
+  const hasDeferredDiskReload =
+    externalDiskChanged || trackedReloadState.appliedReloadToken !== trackedReloadState.reloadToken;
+
+  const handleInlineDiscard = useCallback(() => {
+    localDraftRef.current = null;
+    setLocalDraft(null);
+    setInlineJustSaved(false);
+    setInlineSaveError('');
+    onDraftChange?.({
+      filePath: activePath,
+      nodeId: effectiveNodeId,
+      draft: null,
+      isDirty: false,
+    });
+    if (hasDeferredDiskReload) {
+      setExternalDiskChanged(false);
+      setTrackedReloadState((prev) => ({ ...prev, appliedReloadToken: prev.reloadToken }));
+      setManualReloadNonce((prev) => prev + 1);
+    }
+  }, [activePath, effectiveNodeId, hasDeferredDiskReload, onDraftChange]);
+
+  const handleReloadFromDisk = useCallback(() => {
+    localDraftRef.current = null;
+    setLocalDraft(null);
+    setInlineJustSaved(false);
+    setInlineSaveError('');
+    setExternalDiskChanged(false);
+    setTrackedReloadState((prev) => ({ ...prev, appliedReloadToken: prev.reloadToken }));
+    onDraftChange?.({
+      filePath: activePath,
+      nodeId: effectiveNodeId,
+      draft: null,
+      isDirty: false,
+    });
+    setManualReloadNonce((prev) => prev + 1);
+  }, [activePath, effectiveNodeId, onDraftChange]);
+
+  const handleKeepCurrentDraft = useCallback(() => {
+    setExternalDiskChanged(false);
+  }, []);
+
+  const handleInlineSave = useCallback(async () => {
+    if (inlineSaving || !isInlineDirty) return;
+    const savePath = activePath;
+    const saveNodeId = effectiveNodeId;
+    const contentToSave = effectiveEditableContent;
+    setInlineSaving(true);
+    setInlineSaveError('');
+
+    try {
+      const resolvedProjectId =
+        state.projectId
+        || (await resolveProjectIdForNodeFile(savePath, file.projectName, saveNodeId, selfPeerId));
+      if (!resolvedProjectId) {
+        throw new Error('无法解析文件所属工作区');
+      }
+
+      const response = await api.saveFile(resolvedProjectId, savePath, contentToSave, saveNodeId);
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(readApiErrorMessage(payload) || `保存失败 (${response.status})`);
+      }
+
+      const stillOnSameFile =
+        activeTargetRef.current.path === savePath && activeTargetRef.current.nodeId === saveNodeId;
+      if (stillOnSameFile) {
+        setState((prev) =>
+          prev.loadedPath === savePath && prev.loadedNodeId === saveNodeId
+            ? { ...prev, content: contentToSave, projectId: resolvedProjectId }
+            : prev,
+        );
+        const unchangedDuringSave = localDraftRef.current === contentToSave;
+        if (unchangedDuringSave) {
+          localDraftRef.current = null;
+          setLocalDraft(null);
+          setInlineJustSaved(true);
+          onDraftChange?.({
+            filePath: savePath,
+            nodeId: saveNodeId,
+            draft: null,
+            isDirty: false,
+          });
+        }
+        setExternalDiskChanged(false);
+        setTrackedReloadState((prev) => ({ ...prev, appliedReloadToken: prev.reloadToken }));
+      }
+      // Background tabs reconcile dirty state conditionally via onSaved (comparing saved content against latest draft).
+      onSaved?.({ filePath: savePath, nodeId: saveNodeId, content: contentToSave });
+    } catch (err) {
+      if (activeTargetRef.current.path === savePath && activeTargetRef.current.nodeId === saveNodeId) {
+        setInlineSaveError(err instanceof Error ? err.message : '保存失败，请重试');
+      }
+    } finally {
+      if (activeTargetRef.current.path === savePath && activeTargetRef.current.nodeId === saveNodeId) {
+        setInlineSaving(false);
+      }
+    }
+  }, [
+    activePath,
+    effectiveEditableContent,
+    effectiveNodeId,
+    file.projectName,
+    inlineSaving,
+    isInlineDirty,
+    onDraftChange,
+    onSaved,
+    selfPeerId,
+    state.projectId,
+  ]);
+
+  useEffect(() => {
+    if (!isActive || (!showInlineEditorOnly && !showInlineMarkdownSplit)) return undefined;
+    const handleSaveShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey) return;
+      if (!(event.metaKey || event.ctrlKey)) return;
+      if (event.key !== 's' && event.key !== 'S') return;
+      if (isImeComposingEvent(event)) return;
+      const targetEl = event.target instanceof HTMLElement ? event.target : null;
+      if (
+        targetEl?.closest('.xterm')
+        || targetEl?.closest('[role="dialog"]')
+        || targetEl?.closest('[role="alertdialog"]')
+        || targetEl?.closest('[data-testid="group-chat-panel"]')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (isInlineDirty && !inlineSaving) {
+        void handleInlineSave();
+      }
+    };
+    window.addEventListener('keydown', handleSaveShortcut);
+    return () => window.removeEventListener('keydown', handleSaveShortcut);
+  }, [handleInlineSave, inlineSaving, isActive, isInlineDirty, showInlineEditorOnly, showInlineMarkdownSplit]);
   const findFileKey = `${effectiveNodeId}::${activePath}`;
   const currentFindActiveKey = `${findFileKey}::${isActive ? 1 : 0}::${canFindInViewer ? 1 : 0}`;
   // Tracks active file/tab/view eligibility to auto-close the find bar on switches, HTML preview, or keep-alive backgrounding.
@@ -953,6 +1257,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
     return () => clearTextSearchHighlights(viewerHighlightOwnerId);
   }, [
     activeGitGutter?.headContent,
+    csvRawView,
     file.diffInfo,
     findActiveIndex,
     findCaseSensitive,
@@ -1334,7 +1639,80 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             </button>
           )}
 
-          {!restoringPath && canSplit && editor.view?.id && !isShowingGitDiff && (
+          {/* Orca-style segmented view mode switcher (Preview / Edit / Split) + standalone Neovim opt-in */}
+          {!restoringPath && isEditableTextFile && !isShowingGitDiff && (
+            <div className="flex items-center gap-1.5">
+              <div
+                role="group"
+                aria-label="视图模式切换"
+                data-testid="file-viewer-mode-switcher"
+                className="inline-flex h-7 items-center border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-0.5"
+              >
+                <button
+                  type="button"
+                  data-testid="file-viewer-mode-preview"
+                  aria-pressed={effectiveViewMode === 'preview'}
+                  onClick={() => switchViewMode('preview')}
+                  className={`inline-flex h-6 items-center gap-1 px-2 text-xs transition-colors ${
+                    effectiveViewMode === 'preview'
+                      ? 'bg-[var(--surface-card)] font-medium text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>预览</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="file-viewer-mode-edit"
+                  aria-pressed={effectiveViewMode === 'edit'}
+                  onClick={() => switchViewMode('edit')}
+                  className={`inline-flex h-6 items-center gap-1 px-2 text-xs transition-colors ${
+                    effectiveViewMode === 'edit'
+                      ? 'bg-[var(--surface-card)] font-medium text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Pencil className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>编辑</span>
+                </button>
+                {state.kind === 'markdown' && (
+                  <button
+                    type="button"
+                    data-testid="file-viewer-mode-split"
+                    aria-pressed={effectiveViewMode === 'split'}
+                    onClick={() => switchViewMode('split')}
+                    className={`inline-flex h-6 items-center gap-1 px-2 text-xs transition-colors ${
+                      effectiveViewMode === 'split'
+                        ? 'bg-[var(--surface-card)] font-medium text-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Columns2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>分屏</span>
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                data-testid="file-viewer-neovim-btn"
+                aria-pressed={isNeovimMode}
+                title={isNeovimMode ? '退出 Neovim，返回预览模式' : '使用 Neovim 终端编辑器打开'}
+                onClick={() => switchViewMode(isNeovimMode ? 'preview' : 'neovim')}
+                className={`inline-flex h-7 items-center gap-1 border px-2 text-xs font-medium transition-colors ${
+                  isNeovimMode
+                    ? 'border-[var(--gba-brand)] bg-[color-mix(in_srgb,var(--gba-blue)_15%,transparent)] text-primary'
+                    : 'border-[var(--surface-hairline)] bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+                }`}
+              >
+                <Terminal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Neovim</span>
+              </button>
+            </div>
+          )}
+
+          {!restoringPath && isNeovimMode && canSplit && editor.view?.id && !isShowingGitDiff && (
             <div role="group" aria-label="Markdown 分屏" className="flex items-center gap-0.5">
               {(['columns', 'rows'] as const).map((direction) => {
                 const Icon = direction === 'columns' ? Columns2 : Rows2;
@@ -1344,13 +1722,13 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                     key={direction}
                     type="button"
                     data-testid={`file-viewer-split-${direction}`}
-                    title={split === direction ? '关闭分屏，返回编辑' : label}
+                    title={neovimSplit === direction ? '关闭分屏，返回编辑' : label}
                     aria-label={label}
-                    aria-pressed={split === direction}
+                    aria-pressed={neovimSplit === direction}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => {
                       setMarkdownSourceView(false);
-                      setLayout(split === direction ? 'edit' : direction);
+                      setLayout(neovimSplit === direction ? 'edit' : direction);
                     }}
                     className="inline-flex h-7 w-7 items-center justify-center text-muted-foreground hover:bg-[var(--surface-hover)] aria-pressed:bg-primary/15 aria-pressed:text-primary"
                   >
@@ -1360,7 +1738,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               })}
             </div>
           )}
-          {!restoringPath && editable && editor.view?.id && state.kind === 'markdown' && !isShowingGitDiff && (
+          {!restoringPath && isNeovimMode && editable && editor.view?.id && state.kind === 'markdown' && !isShowingGitDiff && (
             <button
               type="button"
               data-testid="file-viewer-format-toggle"
@@ -1376,14 +1754,26 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               {formatted ? '返回 Neovim' : '排版'}
             </button>
           )}
-          {!showEditor && state.kind === 'markdown' && !markdownSourceView && !isShowingGitDiff && hasHeadings && (
+          {!restoringPath && isCsvFile && csvRawView && !isShowingGitDiff && effectiveViewMode === 'preview' && (
+            <button
+              type="button"
+              data-testid="file-viewer-csv-table-btn"
+              title="返回表格视图"
+              onClick={() => setCsvRawView(false)}
+              className="friday-gba-btn-secondary inline-flex h-7 items-center gap-1.5 px-2 text-xs font-medium"
+            >
+              <Table2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>表格视图</span>
+            </button>
+          )}
+          {!showEditor && !showInlineEditorOnly && !showInlineMarkdownSplit && state.kind === 'markdown' && !markdownSourceView && !isShowingGitDiff && hasHeadings && (
             <button
               type="button"
               data-testid="file-viewer-outline-toggle"
               aria-pressed={showOutline}
               title={showOutline ? '收起本页目录' : '显示本页目录'}
               onClick={() => setShowOutline((prev) => !prev)}
-              className={`hidden h-7 items-center gap-1 px-2 text-xs transition-colors xl:inline-flex ${
+              className={`inline-flex h-7 items-center gap-1 px-2 text-xs transition-colors ${
                 showOutline
                   ? 'bg-[var(--surface-bubble)] font-medium text-foreground'
                   : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
@@ -1395,7 +1785,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           )}
 
           {/* Sync status pill: modified waiting / Vim fallback / missing editor hint / connecting */}
-          {editor.view?.hint ? (
+          {isNeovimMode && editor.view?.hint ? (
             <button
               type="button"
               data-testid="file-viewer-editor-retry"
@@ -1417,6 +1807,14 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
               className="inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2 text-[11.5px] font-medium text-[var(--gba-gold-text)]"
             >
               {primaryEditor ? '未保存' : '等待保存'}
+            </span>
+          ) : isInlineDirty && effectiveViewMode === 'preview' ? (
+            <span
+              data-testid="file-viewer-inline-dirty-pill"
+              title="当前标签有未保存的行内草稿修改"
+              className="inline-flex h-7 items-center gap-1 bg-[var(--gba-warm)] px-2 text-[11.5px] font-medium text-[var(--gba-gold-text)]"
+            >
+              未保存草稿
             </span>
           ) : syncState?.status === 'connecting' ? (
             <span
@@ -1581,7 +1979,7 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                     <span>终端定位</span>
                   </button>
                 )}
-                {!showEditor && state.kind === 'markdown' && (
+                {!showEditor && !showInlineEditorOnly && !showInlineMarkdownSplit && state.kind === 'markdown' && (
                   <button
                     type="button"
                     data-testid="file-viewer-toggle-raw-md"
@@ -1681,6 +2079,35 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
         </div>
       )}
 
+      {externalDiskChanged && isInlineDirty && (
+        <div
+          role="status"
+          data-testid="file-viewer-disk-changed-banner"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--gba-gold-fill)] bg-[var(--gba-warm)] px-4 py-1.5 text-xs text-[var(--gba-gold-text)]"
+        >
+          <span>磁盘文件已更新 · 已暂停自动重载</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-testid="file-viewer-reload-from-disk-btn"
+              onClick={handleReloadFromDisk}
+              className="friday-gba-btn-secondary inline-flex h-6 items-center gap-1 px-2 text-[11.5px] font-medium"
+            >
+              <RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>从磁盘重载</span>
+            </button>
+            <button
+              type="button"
+              data-testid="file-viewer-keep-draft-btn"
+              onClick={handleKeepCurrentDraft}
+              className="inline-flex h-6 items-center px-2 text-[11.5px] font-medium hover:underline"
+            >
+              保留当前草稿
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Keep each PTY mounted across node switches, Markdown, Git and media previews. */}
       <div data-split={split} className={`relative flex min-h-0 min-w-0 flex-1 overflow-hidden ${split === 'columns' ? 'flex-row' : 'flex-col'}`}>
       {isFindBarVisible && (
@@ -1706,8 +2133,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             data-testid="file-viewer-neovim"
             data-node-id={pane.nodeId}
             hidden={!visible}
-            data-shell-resize={split && visible ? 'continuous' : undefined}
-            style={split && visible ? { flex: '0 0 var(--editor-size, 50%)' } : undefined}
+            data-shell-resize={neovimSplit && visible ? 'continuous' : undefined}
+            style={neovimSplit && visible ? { flex: '0 0 var(--editor-size, 50%)' } : undefined}
             className="min-h-0 min-w-0 flex-1 overflow-hidden"
           >
             <Suspense fallback={<PixelBusyMatrix />}>
@@ -1727,14 +2154,38 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           </div>
         );
       })}
-      {split && <MarkdownSplitDivider key={split} columns={split === 'columns'} />}
-      {(split || !(showEditor && editor.view?.id)) && (
+      {(showInlineEditorOnly || showInlineMarkdownSplit) && (
+        <div
+          data-testid="file-viewer-inline-editor-pane"
+          style={showInlineMarkdownSplit ? { flex: '0 0 var(--editor-size, 50%)' } : undefined}
+          className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+        >
+          <InlineCodeEditorBody
+            fileName={activeName}
+            value={effectiveEditableContent}
+            isDirty={isInlineDirty}
+            saving={inlineSaving}
+            justSaved={inlineJustSaved}
+            saveError={inlineSaveError}
+            onChange={handleInlineDraftChange}
+            onSave={handleInlineSave}
+            onDiscard={handleInlineDiscard}
+          />
+        </div>
+      )}
+      {showInlineMarkdownSplit && <MarkdownSplitDivider key="inline-columns" columns />}
+      {neovimSplit && <MarkdownSplitDivider key={neovimSplit} columns={neovimSplit === 'columns'} />}
+      {!showInlineEditorOnly && (split || !(showEditor && editor.view?.id)) && (
       <div
         ref={readerContainerRef}
         onMouseDown={handleReaderMouseDown}
         onMouseUp={handleReaderMouseUp}
         onDoubleClick={handleReaderDoubleClick}
-        className={`friday-file-reader relative min-h-0 min-w-0 flex-1 ${isHtmlPreview ? 'overflow-hidden' : 'overflow-auto'}`}
+        className={`friday-file-reader relative min-h-0 min-w-0 flex-1 ${
+          isHtmlPreview || isCsvTablePreview || (state.kind === 'image' && Boolean(state.mediaUrl) && !state.error)
+            ? 'overflow-hidden'
+            : 'overflow-auto'
+        }`}
         data-testid="file-viewer-reader"
       >
         {canQuoteTextContent && visibleQuoteBar && (
@@ -1846,12 +2297,20 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
             referrerPolicy="no-referrer"
             className="block h-full w-full border-0 bg-white"
           />
+        ) : isCsvTablePreview ? (
+          <CsvReadOnlyBody
+            key={`${state.loadedNodeId}::${state.loadedPath}::csv`}
+            filePath={state.loadedPath}
+            fileName={activeName}
+            content={effectiveEditableContent}
+            onSwitchToRaw={() => setCsvRawView(true)}
+          />
         ) : state.kind === 'markdown' || state.kind === 'code' ? (
           <CodeReadOnlyBody
             key={`${state.loadedNodeId}::${state.loadedPath}`}
             filePath={state.loadedPath}
             fileName={activeName}
-            content={state.content}
+            content={isNeovimMode ? state.content : effectiveEditableContent}
             activeLine={syncedActiveLine}
             followEnabled={followEnabled}
             modified={isModifiedWaiting}
@@ -1865,42 +2324,17 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
           state.mediaUrl ? (
             <div
               data-testid="file-viewer-image-body"
-              className="flex h-full w-full flex-col items-center justify-center bg-[var(--surface-chat)] p-6"
+              className="h-full min-h-0 w-full overflow-hidden bg-[var(--surface-chat)]"
             >
-              <button
-                type="button"
-                onClick={() => setImageLightboxOpen(true)}
-                aria-label={`全屏预览 ${activeName}`}
-                className="group relative max-h-full max-w-full cursor-zoom-in overflow-hidden border border-[var(--surface-hairline)] bg-[var(--surface-card)] p-2 shadow-sm transition-colors hover:border-primary/50"
-                style={{ clipPath: 'var(--gba-cut)' }}
+              <div
+                aria-hidden={imageLightboxOpen || undefined}
+                className="h-full min-h-0 w-full"
               >
-                <img
-                  key={state.mediaUrl}
+                <ImagePanZoomBody
                   src={state.mediaUrl}
                   alt={activeName}
-                  onLoad={(event) => {
-                    const img = event.currentTarget;
-                    const width = img.naturalWidth;
-                    const height = img.naturalHeight;
-                    if (
-                      width > MAX_PREVIEW_IMAGE_DIMENSION
-                      || height > MAX_PREVIEW_IMAGE_DIMENSION
-                      || width * height > MAX_PREVIEW_IMAGE_PIXELS
-                    ) {
-                      setState((prev) => {
-                        if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
-                        return {
-                          ...prev,
-                          mediaUrl: '',
-                          error: `图片尺寸过大（${width} × ${height}），超过在线预览安全上限`,
-                          errorKind: 'image_too_large',
-                          errorCode: 'PIXELS_TOO_LARGE',
-                          errorDetail: '为避免解码占用过高显存，已停止在线渲染，请下载到本地查看。',
-                        };
-                      });
-                    }
-                  }}
-                  onError={() => {
+                  onOpenLightbox={() => setImageLightboxOpen(true)}
+                  onImageError={() => {
                     setState((prev) => {
                       if (prev.mediaUrl) URL.revokeObjectURL(prev.mediaUrl);
                       return {
@@ -1913,9 +2347,8 @@ export const FileReadOnlyViewer = memo(function FileReadOnlyViewer({
                       };
                     });
                   }}
-                  className="max-h-[78vh] max-w-full object-contain"
                 />
-              </button>
+              </div>
               {imageLightboxOpen && (
                 <ImageLightboxModal
                   src={state.mediaUrl}

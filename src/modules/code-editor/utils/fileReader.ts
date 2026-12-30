@@ -910,6 +910,12 @@ export function isHtmlFileName(name: string, filePath?: string): boolean {
   return /\.html?$/i.test(target);
 }
 
+/** Returns true when the target filename or path has a CSV or TSV tabular data extension. */
+export function isCsvFileName(name: string, filePath?: string): boolean {
+  const target = (name || filePath || '').trim().split(/[?#]/)[0] ?? '';
+  return /\.(?:csv|tsv)$/i.test(target);
+}
+
 const EXT_TO_HLJS_LANG: Readonly<Record<string, string>> = {
   ts: 'typescript',
   mts: 'typescript',

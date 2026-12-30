@@ -25,6 +25,8 @@ export type FileReadOnlyTarget = {
   diffInfo?: FileReadOnlyDiffInfo;
 };
 
+export type FileViewerMode = 'preview' | 'edit' | 'split' | 'neovim';
+
 export type FileReadOnlyViewerProps = {
   file: FileReadOnlyTarget;
   nodeId?: string;
@@ -37,6 +39,25 @@ export type FileReadOnlyViewerProps = {
   syncState?: EditorSyncState;
   /** Desktop Files and standalone routes opt in. Chat previews remain read-only. */
   primaryEditor?: boolean;
+  /** Optional initial view mode for primaryEditor ('preview' by default). */
+  initialViewMode?: FileViewerMode;
+  /** Called when the user changes view mode inside primaryEditor. */
+  onViewModeChange?: (info: {
+    filePath: string;
+    nodeId: string;
+    mode: FileViewerMode;
+  }) => void;
+  /** Optional externally managed unsaved draft content preserved across tab switches. */
+  draftContent?: string | null;
+  /** Called whenever inline editing updates, saves, or discards a file draft. */
+  onDraftChange?: (info: {
+    filePath: string;
+    nodeId: string;
+    draft: string | null;
+    isDirty: boolean;
+  }) => void;
+  /** Called after the inline editor persists the active file to disk. */
+  onSaved?: (info: { filePath: string; nodeId: string; content: string }) => void;
   isActive?: boolean;
   targetLine?: number;
   requestId?: number;

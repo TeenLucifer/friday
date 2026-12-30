@@ -161,6 +161,94 @@
 
 /* A wide desktop can still have a narrow split reader beside Neovim. */
 [data-split="columns"] > .friday-file-reader > .friday-md-layout {
-  padding: 1.25rem;
+  padding: 0;
   overflow-wrap: anywhere;
+}
+
+/* Orca-style Markdown typography, GFM task lists, zebra tables & callouts */
+.friday-md-prose {
+  line-height: 1.72;
+}
+
+.friday-md-prose ul.contains-task-list {
+  list-style: none;
+  padding-left: 0.25rem;
+}
+
+.friday-md-prose li.task-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.friday-md-prose li.task-list-item > input[type='checkbox'] {
+  margin-top: 0.36rem;
+  height: 0.95rem;
+  width: 0.95rem;
+  flex-shrink: 0;
+  border-radius: 3px;
+  accent-color: var(--gba-brand);
+  cursor: default;
+}
+
+.friday-md-prose table tbody tr:nth-child(even) {
+  background-color: color-mix(in srgb, var(--surface-sidebar) 72%, transparent);
+}
+
+.dark .friday-md-prose table tbody tr:nth-child(even) {
+  background-color: color-mix(in srgb, var(--surface-hover) 55%, transparent);
+}
+
+.friday-md-prose .friday-md-callout {
+  border-radius: 8px;
+  border: 1px solid var(--surface-hairline);
+  border-left-width: 3px;
+  padding: 0.75rem 1rem;
+  margin: 1rem 0;
+}
+
+.friday-md-prose .friday-md-callout[data-callout='note'] {
+  border-left-color: var(--gba-brand);
+  background-color: color-mix(in srgb, var(--gba-brand) 7%, var(--surface-card));
+}
+
+.friday-md-prose .friday-md-callout[data-callout='tip'] {
+  border-left-color: var(--gba-green);
+  background-color: color-mix(in srgb, var(--gba-green) 7%, var(--surface-card));
+}
+
+.friday-md-prose .friday-md-callout[data-callout='important'] {
+  border-left-color: #7c3aed;
+  background-color: color-mix(in srgb, #7c3aed 7%, var(--surface-card));
+}
+
+.friday-md-prose .friday-md-callout[data-callout='warning'] {
+  border-left-color: var(--gba-gold);
+  background-color: color-mix(in srgb, var(--gba-gold) 8%, var(--surface-card));
+}
+
+.friday-md-prose .friday-md-callout[data-callout='caution'] {
+  border-left-color: var(--gba-red);
+  background-color: color-mix(in srgb, var(--gba-red) 7%, var(--surface-card));
+}
+
+.dark .friday-md-prose .friday-md-callout[data-callout='important'] {
+  border-left-color: #a78bfa;
+  background-color: color-mix(in srgb, #a78bfa 10%, var(--surface-card));
+}
+
+.friday-md-prose .friday-md-callout > :last-child {
+  margin-bottom: 0;
+}
+
+/* Transparency checkerboard backdrop for ImagePanZoomBody */
+.friday-image-checkerboard {
+  background-color: var(--surface-card);
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--surface-hairline) 48%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--surface-hairline) 48%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--surface-hairline) 48%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--surface-hairline) 48%, transparent) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
