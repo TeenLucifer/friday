@@ -10,8 +10,10 @@ import {
   aggregateNeedsYouItems,
   fetchNeedsYouQuotaSnapshot,
   formatNeedsYouResetCountdown,
+  getNeedsYouAckKey,
   getNeedsYouItemsForAgent,
   getNeedsYouQuotaSnapshot,
+  NEEDS_YOU_CATEGORY_META,
   publishNeedsYouQuotaSnapshot,
   resetNeedsYouQuotaStoreForTests,
 } from '@/shared/needsYouAggregation';
@@ -353,6 +355,8 @@ function createEmptyGroupChatMock(overrides: Partial<MockGroupChatState> = {}): 
 }
 
 beforeEach(() => {
+  localStorage.removeItem('friday:needs-you:seen:v1');
+  localStorage.removeItem('friday:needs-you:dismissed:v1');
   setCurrentSelfPeerId('local');
   resetNeedsYouQuotaStoreForTests();
   __resetOverlayStackForTests();
@@ -367,6 +371,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem('friday:needs-you:seen:v1');
+  localStorage.removeItem('friday:needs-you:dismissed:v1');
   resetNeedsYouQuotaStoreForTests();
   __resetOverlayStackForTests();
 });
@@ -477,10 +483,15 @@ describe('v3.6.1 Wave 2 Track 3 — needsYouAggregation pure engine', () => {
       memberNodes: [
         { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
         { nodeId: 'node-win', nodeName: 'Win工作机', reachable: false, isLocal: false, reason: 'disconnected' },
+        { nodeId: 'ghost-1', nodeName: '历史幽灵1', reachable: false, isLocal: false, reason: 'disconnected' },
+        { nodeId: 'ghost-2', nodeName: '历史幽灵2', reachable: false, isLocal: false, reason: 'timeout' },
+        { nodeId: 'ghost-3', nodeName: '历史幽灵3', reachable: false, isLocal: false, reason: 'disconnected' },
+        { nodeId: 'ghost-4', nodeName: '历史幽灵4', reachable: false, isLocal: false, reason: 'disconnected' },
       ],
       workbenchNodes: [
         { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
         { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline' },
+        { id: 'node-home-linux', displayName: '家庭机', isLocal: false, status: 'offline' },
       ],
       quotaSnapshot: makeExhaustedQuotaSnapshot(nowMs),
       selfPeerId: 'local',
@@ -489,9 +500,13 @@ describe('v3.6.1 Wave 2 Track 3 — needsYouAggregation pure engine', () => {
 
     assert.equal(result.byCategoryCount.needs_decision, 1);
     assert.equal(result.byCategoryCount.quota_limit, 1);
-    assert.equal(result.byCategoryCount.circuit_or_offline, 3); // paused channel + offline node-win (deduped!) + external_locked member
+    assert.equal(result.byCategoryCount.circuit_or_offline, 2); // paused channel + external_locked member (offline remote/ghost nodes excluded!)
     assert.equal(result.byCategoryCount.session_reopen, 1); // ONLY eng-2 (canReopenNow), NOT busy eng-3!
-    assert.equal(result.totalCount, 6);
+    assert.equal(result.totalCount, 5);
+    assert.deepEqual(result.offlineByNodeId, {});
+    assert.equal(result.items.some((item) => item.id.startsWith('offline-node:')), false);
+    assert.equal(NEEDS_YOU_CATEGORY_META.circuit_or_offline.label, '熔断 / 异常');
+    assert.equal(NEEDS_YOU_CATEGORY_META.circuit_or_offline.shortLabel, '熔断异常');
 
     // Quota limit item carries resetAt countdown metadata.
     const quotaItem = result.items.find((it) => it.category === 'quota_limit');
@@ -795,11 +810,15 @@ describe('v3.6.1 Wave 2 Track 3 — SidebarActivityRail + NeedsYouInboxDrawer', 
         />,
       );
 
-      // 4 blockers: decision + codex quota_limit + pausedChannel + lockedMember + eng-2 session_reopen = 5
+      // 5 blockers: decision + codex quota_limit + pausedChannel + lockedMember + eng-2 session_reopen = 5
       assert.equal(screen.getByTestId('rail-needs-you-badge').textContent, '5');
 
       const trigger = screen.getByTestId('rail-needs-you-trigger');
       fireEvent.click(trigger);
+
+      // Opening drawer immediately clears the red dot & bell highlight while keeping all 5 active items in drawer.
+      assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+      assert.equal(trigger.getAttribute('data-has-alerts'), 'false');
 
       const drawer = screen.getByTestId('needs-you-inbox-drawer');
       assert.equal(within(drawer).getByTestId('needs-you-drawer-total').textContent, '5');
@@ -832,6 +851,237 @@ describe('v3.6.1 Wave 2 Track 3 — SidebarActivityRail + NeedsYouInboxDrawer', 
       assert.deepEqual(detailEvents[0], { kind: 'agent', id: 'eng-locked', nodeId: 'local' });
     } finally {
       window.removeEventListener('friday:open-workbench-detail', onDetail);
+    }
+  });
+
+  test('v3.7.3: getNeedsYouAckKey stays stable across 60s fetchedAt refreshes and re-lights on new cycles/trips', () => {
+    const t1 = Date.parse('2026-12-30T02:00:00.000Z');
+    const t2 = t1 + 60_000;
+    const fixedResetAt = '2026-12-30T05:00:00.000Z';
+    const nextCycleResetAt = '2026-12-30T10:00:00.000Z';
+
+    const baseQuota = makeExhaustedQuotaSnapshot(t1);
+    baseQuota.items[0]!.groups[0]!.windows[0]!.resetAt = fixedResetAt;
+    const refreshedQuota = makeExhaustedQuotaSnapshot(t2);
+    refreshedQuota.items[0]!.groups[0]!.windows[0]!.resetAt = fixedResetAt;
+    const nextCycleQuota = makeExhaustedQuotaSnapshot(t2);
+    nextCycleQuota.items[0]!.groups[0]!.windows[0]!.resetAt = nextCycleResetAt;
+
+    const r1 = aggregateNeedsYouItems({
+      channels: [
+        makeChannel({ id: 'project:cb', autoWakePausedAt: '2026-12-30T01:50:00.000Z' }),
+      ],
+      messagesByChannel: {
+        'project:alpha': [makeMessage({ msgUid: 'msg-d1' })],
+      },
+      quotaSnapshot: baseQuota,
+      selfPeerId: 'local',
+      nowMs: t1,
+    });
+    const r2 = aggregateNeedsYouItems({
+      channels: [
+        makeChannel({ id: 'project:cb', autoWakePausedAt: '2026-12-30T01:50:00.000Z' }),
+      ],
+      messagesByChannel: {
+        'project:alpha': [makeMessage({ msgUid: 'msg-d1' })],
+      },
+      quotaSnapshot: refreshedQuota,
+      selfPeerId: 'local',
+      nowMs: t2,
+    });
+    const r3 = aggregateNeedsYouItems({
+      channels: [
+        makeChannel({ id: 'project:cb', autoWakePausedAt: '2026-12-30T02:10:00.000Z' }),
+      ],
+      quotaSnapshot: nextCycleQuota,
+      selfPeerId: 'local',
+      nowMs: t2,
+    });
+
+    assert.deepEqual(r1.items.map(getNeedsYouAckKey), r2.items.map(getNeedsYouAckKey));
+    const q1 = r1.items.find((i) => i.category === 'quota_limit')!;
+    const q3 = r3.items.find((i) => i.category === 'quota_limit')!;
+    assert.notEqual(getNeedsYouAckKey(q1), getNeedsYouAckKey(q3));
+    const cb1 = r1.items.find((i) => i.id === 'circuit:project:cb')!;
+    const cb3 = r3.items.find((i) => i.id === 'circuit:project:cb')!;
+    assert.notEqual(getNeedsYouAckKey(cb1), getNeedsYouAckKey(cb3));
+  });
+
+  test('v3.7.3: opening bell clears red dot permanently across 60s quota refresh & empty-initial reload, and re-lights only on brand-new ackKey', () => {
+    const t1 = Date.parse('2026-12-30T02:00:00.000Z');
+    const fixedResetAt = '2026-12-30T06:00:00.000Z';
+    const snap1 = makeExhaustedQuotaSnapshot(t1);
+    snap1.items[0]!.groups[0]!.windows[0]!.resetAt = fixedResetAt;
+    publishNeedsYouQuotaSnapshot(snap1, 'local');
+
+    const msg1 = makeMessage({ msgUid: 'msg-seen-1' });
+    testState.groupChat = createEmptyGroupChatMock({
+      channels: [makeChannel()],
+      messagesByChannel: { 'project:alpha': [msg1] },
+      memberNodes: [
+        { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+        { nodeId: 'ghost-offline-1', nodeName: '幽灵节点', reachable: false, isLocal: false, reason: 'disconnected' },
+      ],
+    });
+    testState.nodes = [
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'home-offline', displayName: '家庭机', isLocal: false, status: 'offline', platform: 'linux' },
+    ];
+
+    const railProps = {
+      activeMode: 'chat' as const,
+      sidebarVisible: true,
+      onSelectMode: vi.fn(),
+      onNewTerminal: vi.fn(),
+      onToggleSidebar: vi.fn(),
+    };
+
+    const { rerender, unmount } = render(<SidebarActivityRail {...railProps} />);
+
+    // 3 real blockers (decision + codex quota_limit + eng-2 session_reopen); 0 offline-node blockers.
+    assert.equal(screen.getByTestId('rail-needs-you-badge').textContent, '3');
+    const trigger = screen.getByTestId('rail-needs-you-trigger');
+    assert.equal(trigger.getAttribute('data-has-alerts'), 'true');
+
+    // Click bell -> opens drawer AND immediately clears badge & bell highlight.
+    fireEvent.click(trigger);
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+    assert.equal(trigger.getAttribute('data-has-alerts'), 'false');
+    // Active items remain visible inside the drawer for inspection.
+    assert.equal(screen.getByTestId('needs-you-drawer-total').textContent, '3');
+
+    // New alert arriving WHILE drawer is open is also immediately marked seen.
+    const msgWhileOpen = makeMessage({
+      msgUid: 'msg-while-open',
+      sortKey: '0000000000250:0000:msg-while-open',
+    });
+    testState.groupChat = createEmptyGroupChatMock({
+      channels: [makeChannel()],
+      messagesByChannel: { 'project:alpha': [msg1, msgWhileOpen] },
+    });
+    rerender(<SidebarActivityRail {...railProps} onSelectMode={vi.fn()} />);
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+    assert.equal(screen.getByTestId('needs-you-drawer-total').textContent, '4');
+
+    // Close drawer -> badge stays gone.
+    fireEvent.click(trigger);
+    assert.equal(screen.queryByTestId('needs-you-inbox-drawer'), null);
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+
+    // Simulate 60s quota refresh with new `fetchedAt` but same `resetAt` -> red dot MUST NOT re-light!
+    const snap2 = makeExhaustedQuotaSnapshot(t1 + 60_000);
+    snap2.items[0]!.groups[0]!.windows[0]!.resetAt = fixedResetAt;
+    act(() => {
+      publishNeedsYouQuotaSnapshot(snap2, 'local');
+    });
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+
+    // Simulate page reload: initial render has EMPTY channels/quota before hydration -> MUST NOT wipe localStorage!
+    unmount();
+    resetNeedsYouQuotaStoreForTests();
+    testState.groupChat = createEmptyGroupChatMock();
+    const reloadView = render(<SidebarActivityRail {...railProps} />);
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+
+    // Hydrate same alerts back after reload -> red dot MUST remain off!
+    act(() => {
+      publishNeedsYouQuotaSnapshot(snap2, 'local');
+    });
+    testState.groupChat = createEmptyGroupChatMock({
+      channels: [makeChannel()],
+      messagesByChannel: { 'project:alpha': [msg1, msgWhileOpen] },
+    });
+    reloadView.rerender(<SidebarActivityRail {...railProps} onSelectMode={vi.fn()} />);
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+
+    // Brand-new alert arrives while drawer is closed -> red dot re-lights strictly for the 1 unseen item!
+    const msgBrandNew = makeMessage({
+      msgUid: 'msg-brand-new-3',
+      sortKey: '0000000000300:0000:msg-brand-new-3',
+    });
+    testState.groupChat = createEmptyGroupChatMock({
+      channels: [makeChannel()],
+      messagesByChannel: { 'project:alpha': [msg1, msgWhileOpen, msgBrandNew] },
+    });
+    reloadView.rerender(<SidebarActivityRail {...railProps} onSelectMode={vi.fn()} />);
+    assert.equal(screen.getByTestId('rail-needs-you-badge').textContent, '1');
+    assert.equal(screen.getByTestId('rail-needs-you-trigger').getAttribute('data-has-alerts'), 'true');
+  });
+
+  test('v3.7.3: supports single-item dismiss, dismiss-all with localStorage persistence, FIFO 200 cap, and corrupted storage resilience', () => {
+    // Seed 200 historical seen keys + corrupt dismissed JSON to test both FIFO eviction and safe fallback.
+    const seeded200 = Array.from({ length: 200 }, (_, idx) => `old-key-${idx}`);
+    localStorage.setItem('friday:needs-you:seen:v1', JSON.stringify(seeded200));
+    localStorage.setItem('friday:needs-you:dismissed:v1', '{corrupted-json');
+
+    const msgA = makeMessage({ msgUid: 'msg-dismiss-a', sortKey: '0000000000100:0000:a' });
+    const msgB = makeMessage({ msgUid: 'msg-dismiss-b', sortKey: '0000000000200:0000:b' });
+    testState.groupChat = createEmptyGroupChatMock({
+      channels: [makeChannel()],
+      messagesByChannel: { 'project:alpha': [msgA, msgB] },
+    });
+
+    const railProps = {
+      activeMode: 'chat' as const,
+      sidebarVisible: true,
+      onSelectMode: vi.fn(),
+      onNewTerminal: vi.fn(),
+      onToggleSidebar: vi.fn(),
+    };
+
+    const firstRender = render(<SidebarActivityRail {...railProps} />);
+    assert.equal(screen.getByTestId('rail-needs-you-badge').textContent, '2');
+
+    // Open drawer -> badge clears, both items visible, FIFO cap stays strictly <= 200 (evicting oldest).
+    fireEvent.click(screen.getByTestId('rail-needs-you-trigger'));
+    const storedSeen = JSON.parse(localStorage.getItem('friday:needs-you:seen:v1') || '[]') as string[];
+    assert.equal(storedSeen.length, 200);
+    assert.equal(storedSeen.includes('old-key-0'), false);
+    assert.equal(storedSeen.includes('old-key-1'), false);
+    assert.equal(storedSeen.includes('decision:project:alpha:msg-dismiss-a'), true);
+    assert.equal(storedSeen.includes('decision:project:alpha:msg-dismiss-b'), true);
+
+    // Dismiss single item A -> disappears immediately while item B remains.
+    fireEvent.click(screen.getByTestId('needs-you-dismiss-decision:project:alpha:msg-dismiss-a'));
+    assert.equal(screen.queryByTestId('needs-you-item-decision:project:alpha:msg-dismiss-a'), null);
+    assert.ok(screen.getByTestId('needs-you-item-decision:project:alpha:msg-dismiss-b'));
+    assert.equal(screen.getByTestId('needs-you-drawer-total').textContent, '1');
+
+    // Dismiss all remaining -> empty state renders immediately without "掉线" copy.
+    fireEvent.click(screen.getByTestId('needs-you-dismiss-all-button'));
+    const emptyState = screen.getByTestId('needs-you-empty-state');
+    assert.equal(emptyState.textContent?.includes('掉线'), false);
+    assert.ok(emptyState.textContent?.includes('熔断异常'));
+    assert.equal(screen.queryByTestId('needs-you-dismiss-all-button'), null);
+
+    // Remount -> dismissed items stay hidden and unseen badge stays off.
+    firstRender.unmount();
+    const secondRender = render(<SidebarActivityRail {...railProps} />);
+    assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+    fireEvent.click(screen.getByTestId('rail-needs-you-trigger'));
+    assert.ok(screen.getByTestId('needs-you-empty-state'));
+
+    // Brand-new alert still appears and triggers badge after remount.
+    fireEvent.click(screen.getByTestId('rail-needs-you-trigger')); // close
+    const msgC = makeMessage({ msgUid: 'msg-dismiss-c', sortKey: '0000000000300:0000:c' });
+    testState.groupChat = createEmptyGroupChatMock({
+      channels: [makeChannel()],
+      messagesByChannel: { 'project:alpha': [msgA, msgB, msgC] },
+    });
+    secondRender.rerender(<SidebarActivityRail {...railProps} onSelectMode={vi.fn()} />);
+    assert.equal(screen.getByTestId('rail-needs-you-badge').textContent, '1');
+
+    // Throwing localStorage (e.g., private browsing / QuotaExceededError) degrades cleanly without crashing.
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    try {
+      fireEvent.click(screen.getByTestId('rail-needs-you-trigger'));
+      assert.equal(screen.queryByTestId('rail-needs-you-badge'), null);
+      fireEvent.click(screen.getByTestId('needs-you-dismiss-decision:project:alpha:msg-dismiss-c'));
+      assert.ok(screen.getByTestId('needs-you-empty-state'));
+    } finally {
+      setItemSpy.mockRestore();
     }
   });
 });

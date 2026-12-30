@@ -448,7 +448,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
   assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify unified v3.5.0 icon order: Top Brand+NodeSwitcher -> Chat -> Workbench (Bag) -> Files -> Quota -> Pokédex -> Terminal -> Bottom Settings only.
+  // Verify unified icon order: Top Brand+NodeSwitcher -> Chat -> Workbench (Bag) -> Files -> Quota -> Pokédex -> Terminal -> Lower Utility Dock (Needs You Bell + Settings).
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
@@ -460,6 +460,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
     'rail-mode-quota',
     'rail-open-pokedex',
     'rail-new-terminal',
+    'rail-needs-you-trigger',
     'rail-open-settings',
   ]);
 

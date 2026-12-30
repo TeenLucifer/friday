@@ -27,6 +27,8 @@ export type NeedsYouInboxDrawerProps = {
   onRefresh?: () => void;
   onJumpToItem: (item: NeedsYouItem) => void;
   onResumeAutoWakeup?: (channelId: string) => void | Promise<unknown>;
+  onDismissItem?: (item: NeedsYouItem) => void;
+  onDismissAll?: () => void;
 };
 
 type CategoryFilter = 'all' | NeedsYouCategory;
@@ -61,6 +63,8 @@ function NeedsYouInboxDrawerContent({
   onRefresh,
   onJumpToItem,
   onResumeAutoWakeup,
+  onDismissItem,
+  onDismissAll,
 }: NeedsYouInboxDrawerProps) {
   const [activeFilter, setActiveFilter] = useState<CategoryFilter>('all');
   const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
@@ -193,6 +197,18 @@ function NeedsYouInboxDrawerContent({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {aggregation.totalCount > 0 && onDismissAll && (
+            <button
+              type="button"
+              data-testid="needs-you-dismiss-all-button"
+              aria-label="忽略全部待处理项"
+              title="忽略当前列表中的全部待处理项"
+              onClick={onDismissAll}
+              className="inline-flex h-6 items-center px-1.5 text-[11px] font-medium text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)]"
+            >
+              全部忽略
+            </button>
+          )}
           {onRefresh && (
             <button
               type="button"
@@ -311,7 +327,7 @@ function NeedsYouInboxDrawerContent({
               一切平稳，暂无待处理阻塞
             </p>
             <p className="mt-1 max-w-[270px] text-[11px] leading-relaxed text-muted-foreground">
-              仅聚合等待拍板、额度撞限、熔断掉线与切号待重开会话；运行中的员工不会制造噪音。
+              仅聚合等待拍板、额度撞限、熔断异常与切号待重开会话；运行中的员工不会制造噪音。
             </p>
           </div>
         ) : (
@@ -375,6 +391,18 @@ function NeedsYouInboxDrawerContent({
                   </p>
 
                   <div className="mt-2 flex items-center justify-end gap-2">
+                    {onDismissItem && (
+                      <button
+                        type="button"
+                        data-testid={`needs-you-dismiss-${item.id}`}
+                        aria-label={`忽略 ${item.title}`}
+                        onClick={() => onDismissItem(item)}
+                        className="inline-flex items-center px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors [clip-path:var(--gba-cut-sm)] hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)]"
+                      >
+                        忽略
+                      </button>
+                    )}
+
                     {resumeChannelId && (
                       <button
                         type="button"

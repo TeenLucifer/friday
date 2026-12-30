@@ -117,7 +117,7 @@ export const NEEDS_YOU_CATEGORY_META: Readonly<
 > = {
   needs_decision: { label: '等待拍板', shortLabel: '待拍板' },
   quota_limit: { label: '撞限停顿', shortLabel: '撞限' },
-  circuit_or_offline: { label: '熔断 / 掉线', shortLabel: '熔断掉线' },
+  circuit_or_offline: { label: '熔断 / 异常', shortLabel: '熔断异常' },
   session_reopen: { label: '切号待重开', shortLabel: '待重开' },
 };
 
@@ -200,6 +200,29 @@ export function buildNeedsYouNodeProviderKey(
   if (!cleanProvider) return null;
   const normalizedNode = normalizePeerId(nodeId, selfPeerId);
   return `${normalizedNode}:${cleanProvider}`;
+}
+
+/**
+ * Computes a stable acknowledgement key (`ackKey`) for seen/dismissed tracking across 60s polls.
+ * Deliberately excludes volatile `fetchedAt`-derived timestamps for quota/reopen items so polling
+ * never re-triggers acknowledged red dots, while re-lighting automatically when a circuit breaker
+ * re-trips (`autoWakePausedAt`), a quota hits a new reset cycle (`resetAt`), or a reopen blocker
+ * targets a new `sessionId`.
+ */
+export function getNeedsYouAckKey(item: NeedsYouItem): string {
+  if (item.category === 'needs_decision') {
+    return item.id;
+  }
+  if (item.category === 'quota_limit') {
+    return `${item.id}:${item.resetAt ?? 'no-reset'}`;
+  }
+  if (item.category === 'session_reopen') {
+    return `${item.id}:${item.sessionId ?? ''}`;
+  }
+  if (item.id.startsWith('circuit:')) {
+    return `${item.id}:${item.timestampMs}`;
+  }
+  return item.id;
 }
 
 /** Formats an ISO-8601 `resetAt` timestamp into a compact Chinese countdown string relative to `nowMs`. */
@@ -353,12 +376,14 @@ function buildSkippedSessionItem(
  * Pure aggregation engine collecting strictly the 4 real blocking categories for "等你拍板 / Needs You":
  * 1. `needs_decision` — unresolved `needsUserAttention` messages & `needs_attention` notifications;
  * 2. `quota_limit` — exhausted (<= 0%) or `auth_expired` active providers with `resetAt` countdown;
- * 3. `circuit_or_offline` — channel mutual-wakeup circuit breaker (`autoWakePausedAt`), offline remote nodes,
- *    `member_error` notifications, and `external_locked` blocked sessions;
+ * 3. `circuit_or_offline` — channel mutual-wakeup circuit breaker (`autoWakePausedAt`),
+ *    `member_error` notifications, and `external_locked` blocked sessions (remote node offline
+ *    states are intentionally excluded so home/ghost peers never keep the bell red);
  * 4. `session_reopen` — post-account-switch stale sessions that have turned idle (`canReopenNow`) or hit
  *    manual-action skip reasons (`shared_session`, `external_locked`, `resume_incompatible`, `reopen_failed`).
  *
- * Strictly excludes normally running (`busy`) and healthy idle agents so zero background noise leaks in.
+ * Strictly excludes normally running (`busy`), healthy idle agents, and offline remote nodes so zero
+ * background noise leaks in.
  */
 export function aggregateNeedsYouItems(input: NeedsYouAggregationInput): NeedsYouAggregationResult {
   const nowMs = input.nowMs ?? Date.now();
@@ -710,8 +735,10 @@ export function aggregateNeedsYouItems(input: NeedsYouAggregationInput): NeedsYo
   }
 
   // ---------------------------------------------------------------------------
-  // Category 3: `circuit_or_offline` (circuit-breaker, offline nodes, errors)
+  // Category 3: `circuit_or_offline` (circuit-breaker, abnormal exits, external locks)
   // ---------------------------------------------------------------------------
+  // Kept as an empty record for structural backward-compatibility; offline remote nodes
+  // (including historical ghost peers and offline home machines) no longer generate bell alerts.
   const offlineByNodeId: Record<string, NeedsYouItem[]> = {};
 
   // 3a. Mutual-wakeup circuit breaker (`channel.autoWakePausedAt`)
@@ -766,82 +793,7 @@ export function aggregateNeedsYouItems(input: NeedsYouAggregationInput): NeedsYo
     });
   }
 
-  // 3b. Offline remote nodes (deduplicated across memberNodes & workbenchNodes)
-  const offlineNodeMeta = new Map<string, { nodeName: string; reasonText: string | null }>();
-  for (const node of memberNodes) {
-    if (node.isLocal || node.reachable) continue;
-    const normalized = normalizePeerId(node.nodeId, selfPeerId);
-    const reasonText =
-      node.error?.trim()
-      || (node.reason === 'timeout'
-        ? '节点响应超时'
-        : node.reason === 'unsupported_version'
-          ? '节点协议版本不兼容'
-          : '节点连接已断开');
-    offlineNodeMeta.set(normalized, {
-      nodeName: resolveNodeDisplayName(normalized, selfPeerId, workbenchNodes, memberNodes, node.nodeName),
-      reasonText,
-    });
-  }
-  for (const node of workbenchNodes) {
-    if (node.isLocal || node.status === 'online') continue;
-    const normalized = normalizePeerId(node.id, selfPeerId);
-    if (!offlineNodeMeta.has(normalized)) {
-      offlineNodeMeta.set(normalized, {
-        nodeName: resolveNodeDisplayName(
-          normalized,
-          selfPeerId,
-          workbenchNodes,
-          memberNodes,
-          node.displayName || node.name,
-        ),
-        reasonText: '远程节点当前离线',
-      });
-    }
-  }
-
-  for (const [offlineNodeId, meta] of offlineNodeMeta.entries()) {
-    const affectedMembers = members.filter(
-      (m) => normalizePeerId(m.nodeId, selfPeerId) === offlineNodeId,
-    );
-    const affectedChannel = channels.find(
-      (ch) =>
-        !isChannelIgnored(ch)
-        && (normalizePeerId(ch.projectNodeId, selfPeerId) === offlineNodeId
-          || (ch.ownerOffline && ch.participants?.some((p) => normalizePeerId(p.nodeId, selfPeerId) === offlineNodeId))),
-    );
-    const primaryAgentId = affectedMembers.find((m) => m.agentId?.trim())?.agentId?.trim() ?? null;
-    const description =
-      affectedMembers.length > 0
-        ? `${meta.reasonText ?? '远程节点离线'}，影响 ${affectedMembers.length} 名员工响应`
-        : (meta.reasonText ?? '远程节点连接已断开，请检查节点在线状态');
-
-    const actionTarget: NeedsYouActionTarget = affectedChannel
-      ? { kind: 'channel', channelId: affectedChannel.id }
-      : primaryAgentId
-        ? { kind: 'agent', agentId: primaryAgentId, nodeId: offlineNodeId }
-        : { kind: 'channel', channelId: 'group' };
-
-    const offlineItem: NeedsYouItem = {
-      id: `offline-node:${offlineNodeId}`,
-      category: 'circuit_or_offline',
-      severity: 'critical',
-      title: `${meta.nodeName} 已掉线`,
-      description,
-      badgeLabel: '已掉线',
-      nodeId: offlineNodeId,
-      nodeName: meta.nodeName,
-      channelId: affectedChannel?.id ?? null,
-      channelTitle: affectedChannel?.title ?? null,
-      timestampMs: nowMs,
-      actionTarget,
-      actionLabel: affectedChannel ? '查看频道' : primaryAgentId ? '查看员工' : '进入群聊',
-    };
-    items.push(offlineItem);
-    (offlineByNodeId[offlineNodeId] ??= []).push(offlineItem);
-  }
-
-  // 3c. Explicit abnormal exits / member errors (`reason === 'member_error'`) & `external_locked` members
+  // 3b. Explicit abnormal exits / member errors (`reason === 'member_error'`) & `external_locked` members
   const seenErrorNotifKeys = new Set<string>();
   for (const notif of notifications) {
     if (notif.reason !== 'member_error') continue;

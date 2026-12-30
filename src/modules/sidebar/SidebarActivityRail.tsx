@@ -8,8 +8,13 @@ import NeedsYouInboxDrawer from '@/modules/sidebar/NeedsYouInboxDrawer';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import {
   aggregateNeedsYouItems,
+  buildNeedsYouAgentKey,
+  buildNeedsYouNodeProviderKey,
   fetchNeedsYouQuotaSnapshot,
+  getNeedsYouAckKey,
   useNeedsYouQuotaSnapshot,
+  type NeedsYouAggregationResult,
+  type NeedsYouCategory,
   type NeedsYouItem,
 } from '@/shared/needsYouAggregation';
 import { normalizePeerId } from '@/shared/nodeRouting';
@@ -202,7 +207,105 @@ function PixelNeedsYouBellIcon({
 }
 
 const RAIL_ORDER_KEY = 'friday:sidebar:rail-order:v1';
+const NEEDS_YOU_SEEN_STORAGE_KEY = 'friday:needs-you:seen:v1';
+const NEEDS_YOU_DISMISSED_STORAGE_KEY = 'friday:needs-you:dismissed:v1';
+const NEEDS_YOU_MAX_STORED_ACK_KEYS = 200;
 const RAIL_ITEMS = ['chat', 'tasks', 'files', 'quota', 'pokedex', 'terminal'] as const;
+
+function readNeedsYouAckKeyList(storageKey: string): string[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of parsed) {
+      if (typeof entry !== 'string' || !entry || seen.has(entry)) continue;
+      seen.add(entry);
+      deduped.push(entry);
+    }
+    return deduped.length > NEEDS_YOU_MAX_STORED_ACK_KEYS
+      ? deduped.slice(-NEEDS_YOU_MAX_STORED_ACK_KEYS)
+      : deduped;
+  } catch {
+    // Gracefully degrade when localStorage is unavailable or corrupted.
+    return [];
+  }
+}
+
+function mergeNeedsYouAckKeyList(prev: readonly string[], additions: readonly string[]): string[] {
+  if (additions.length === 0) return prev as string[];
+  const existing = new Set(prev);
+  const toAdd: string[] = [];
+  for (const key of additions) {
+    if (!key || existing.has(key)) continue;
+    existing.add(key);
+    toAdd.push(key);
+  }
+  if (toAdd.length === 0) return prev as string[];
+  const combined = [...prev, ...toAdd];
+  return combined.length > NEEDS_YOU_MAX_STORED_ACK_KEYS
+    ? combined.slice(-NEEDS_YOU_MAX_STORED_ACK_KEYS)
+    : combined;
+}
+
+function writeNeedsYouAckKeyList(storageKey: string, keys: readonly string[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(storageKey, JSON.stringify(keys));
+  } catch {
+    // Gracefully degrade to in-memory state when localStorage is unavailable or full.
+  }
+}
+
+function filterAggregationByDismissed(
+  aggregation: NeedsYouAggregationResult,
+  dismissedSet: ReadonlySet<string>,
+  selfPeerId: string,
+): NeedsYouAggregationResult {
+  if (dismissedSet.size === 0 || aggregation.items.length === 0) {
+    return aggregation;
+  }
+  const visibleItems = aggregation.items.filter(
+    (item) => !dismissedSet.has(getNeedsYouAckKey(item)),
+  );
+  if (visibleItems.length === aggregation.items.length) {
+    return aggregation;
+  }
+  const byCategoryCount: Record<NeedsYouCategory, number> = {
+    needs_decision: 0,
+    quota_limit: 0,
+    circuit_or_offline: 0,
+    session_reopen: 0,
+  };
+  const byAgentKey: Record<string, NeedsYouItem[]> = {};
+  const quotaLimitByNodeProvider: Record<string, NeedsYouItem[]> = {};
+
+  for (const item of visibleItems) {
+    byCategoryCount[item.category] += 1;
+    const agentKey = buildNeedsYouAgentKey(item.nodeId, item.agentId, selfPeerId);
+    if (agentKey) {
+      (byAgentKey[agentKey] ??= []).push(item);
+    }
+    if (item.category === 'quota_limit') {
+      const providerKey = buildNeedsYouNodeProviderKey(item.nodeId, item.provider, selfPeerId);
+      if (providerKey) {
+        (quotaLimitByNodeProvider[providerKey] ??= []).push(item);
+      }
+    }
+  }
+
+  return {
+    totalCount: visibleItems.length,
+    byCategoryCount,
+    items: visibleItems,
+    byAgentKey,
+    quotaLimitByNodeProvider,
+    offlineByNodeId: {},
+  };
+}
 type RailItem = typeof RAIL_ITEMS[number];
 type RailPress = {
   pointer: number;
@@ -381,6 +484,18 @@ function SidebarActivityRail({
   const { nodes, selfPeerId, activeNodeId, activeNode } = useNodes();
   const [needsYouOpen, setNeedsYouOpen] = useState(false);
   const [refreshingNeedsYou, setRefreshingNeedsYou] = useState(false);
+  // Persisted FIFO list of acknowledged Needs You `ackKey`s so opening the bell clears the red dot across refreshes.
+  const [seenAckKeys, setSeenAckKeys] = useState<string[]>(() =>
+    readNeedsYouAckKeyList(NEEDS_YOU_SEEN_STORAGE_KEY),
+  );
+  // Persisted FIFO list of explicitly dismissed Needs You `ackKey`s removed from both the drawer and unseen badge.
+  const [dismissedAckKeys, setDismissedAckKeys] = useState<string[]>(() =>
+    readNeedsYouAckKeyList(NEEDS_YOU_DISMISSED_STORAGE_KEY),
+  );
+  // Tracks the last visible `ackKey` signature auto-acknowledged while the drawer is open to avoid redundant render loops.
+  const [lastOpenAutoSeenSig, setLastOpenAutoSeenSig] = useState<string | null>(null);
+  const initialSeenAckKeysRef = useRef(seenAckKeys);
+  const initialDismissedAckKeysRef = useRef(dismissedAckKeys);
   const needsYouTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const selectedOnlineNodeId = useMemo(() => {
@@ -441,6 +556,62 @@ function SidebarActivityRail({
       selfPeerId,
     ],
   );
+
+  const dismissedAckKeySet = useMemo(() => new Set(dismissedAckKeys), [dismissedAckKeys]);
+  const visibleNeedsYouAggregation = useMemo(
+    () => filterAggregationByDismissed(needsYouAggregation, dismissedAckKeySet, selfPeerId),
+    [dismissedAckKeySet, needsYouAggregation, selfPeerId],
+  );
+
+  const visibleAckKeys = useMemo(
+    () => visibleNeedsYouAggregation.items.map(getNeedsYouAckKey),
+    [visibleNeedsYouAggregation.items],
+  );
+  const openVisibleSig = needsYouOpen ? visibleAckKeys.join('\n') : null;
+
+  // Immediately mark currently visible items (and any newly arriving items while open) as seen
+  // without waiting for an effect tick, avoiding a red-dot flicker frame and `set-state-in-effect`.
+  if (needsYouOpen && openVisibleSig !== lastOpenAutoSeenSig) {
+    setLastOpenAutoSeenSig(openVisibleSig);
+    if (visibleAckKeys.length > 0) {
+      const nextSeen = mergeNeedsYouAckKeyList(seenAckKeys, visibleAckKeys);
+      if (nextSeen !== seenAckKeys) {
+        setSeenAckKeys(nextSeen);
+      }
+    }
+  } else if (!needsYouOpen && lastOpenAutoSeenSig !== null) {
+    setLastOpenAutoSeenSig(null);
+  }
+
+  // Persist seen/dismissed ack keys only after an actual user/open mutation (never wiping storage on empty initial load).
+  useEffect(() => {
+    if (seenAckKeys === initialSeenAckKeysRef.current) return;
+    writeNeedsYouAckKeyList(NEEDS_YOU_SEEN_STORAGE_KEY, seenAckKeys);
+  }, [seenAckKeys]);
+
+  useEffect(() => {
+    if (dismissedAckKeys === initialDismissedAckKeysRef.current) return;
+    writeNeedsYouAckKeyList(NEEDS_YOU_DISMISSED_STORAGE_KEY, dismissedAckKeys);
+  }, [dismissedAckKeys]);
+
+  const seenAckKeySet = useMemo(() => new Set(seenAckKeys), [seenAckKeys]);
+  const unseenNeedsYouItems = useMemo(
+    () => visibleNeedsYouAggregation.items.filter((item) => !seenAckKeySet.has(getNeedsYouAckKey(item))),
+    [seenAckKeySet, visibleNeedsYouAggregation.items],
+  );
+  const unseenNeedsYouCount = unseenNeedsYouItems.length;
+
+  const handleDismissNeedsYouItem = useCallback((item: NeedsYouItem) => {
+    const ackKey = getNeedsYouAckKey(item);
+    setDismissedAckKeys((prev) => mergeNeedsYouAckKeyList(prev, [ackKey]));
+    setSeenAckKeys((prev) => mergeNeedsYouAckKeyList(prev, [ackKey]));
+  }, []);
+
+  const handleDismissAllNeedsYouItems = useCallback(() => {
+    if (visibleAckKeys.length === 0) return;
+    setDismissedAckKeys((prev) => mergeNeedsYouAckKeyList(prev, visibleAckKeys));
+    setSeenAckKeys((prev) => mergeNeedsYouAckKeyList(prev, visibleAckKeys));
+  }, [visibleAckKeys]);
 
   const activeNodeLabel = useMemo(() => {
     const label = activeNode?.displayName?.trim() || activeNode?.name?.trim();
@@ -633,17 +804,23 @@ function SidebarActivityRail({
           ref={needsYouTriggerRef}
           type="button"
           data-testid="rail-needs-you-trigger"
+          data-unseen-count={unseenNeedsYouCount}
+          data-has-alerts={unseenNeedsYouCount > 0 ? 'true' : 'false'}
           aria-label={
-            needsYouAggregation.totalCount > 0
-              ? `等你拍板（${needsYouAggregation.totalCount} 项待处理）`
-              : '等你拍板（暂无待处理阻塞）'
+            unseenNeedsYouCount > 0
+              ? `等你拍板（${unseenNeedsYouCount} 项未阅）`
+              : visibleNeedsYouAggregation.totalCount > 0
+                ? `等你拍板（${visibleNeedsYouAggregation.totalCount} 项待处理）`
+                : '等你拍板（暂无待处理阻塞）'
           }
           aria-haspopup="dialog"
           aria-expanded={needsYouOpen}
           title={
-            needsYouAggregation.totalCount > 0
-              ? `等你拍板 · ${needsYouAggregation.totalCount} 项待处理`
-              : '等你拍板 · 暂无待处理'
+            unseenNeedsYouCount > 0
+              ? `等你拍板 · ${unseenNeedsYouCount} 项未阅`
+              : visibleNeedsYouAggregation.totalCount > 0
+                ? `等你拍板 · ${visibleNeedsYouAggregation.totalCount} 项待处理`
+                : '等你拍板 · 暂无待处理'
           }
           onClick={() => setNeedsYouOpen((prev) => !prev)}
           className="relative flex h-8 w-8 items-center justify-center text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--gba-blue)] active:translate-y-px"
@@ -657,19 +834,19 @@ function SidebarActivityRail({
               : {}),
           }}
         >
-          <PixelNeedsYouBellIcon hasAlerts={needsYouAggregation.totalCount > 0} />
-          {needsYouAggregation.totalCount > 0 && (
+          <PixelNeedsYouBellIcon hasAlerts={unseenNeedsYouCount > 0} />
+          {unseenNeedsYouCount > 0 && (
             <span
               data-testid="rail-needs-you-badge"
               className="absolute right-0 top-0 z-10 flex h-3.5 min-w-[14px] items-center justify-center px-1 text-[9px] font-semibold tabular-nums leading-none text-white outline outline-1 outline-[var(--surface-rail)]"
               style={{
                 clipPath: 'var(--gba-cut-sm)',
-                backgroundColor: needsYouAggregation.items.some((it) => it.severity === 'critical')
+                backgroundColor: unseenNeedsYouItems.some((it) => it.severity === 'critical')
                   ? '#D73447'
                   : '#C87A19',
               }}
             >
-              {needsYouAggregation.totalCount > 99 ? '99+' : needsYouAggregation.totalCount}
+              {unseenNeedsYouCount > 99 ? '99+' : unseenNeedsYouCount}
             </span>
           )}
         </button>
@@ -690,13 +867,15 @@ function SidebarActivityRail({
       <NeedsYouInboxDrawer
         open={needsYouOpen}
         onClose={() => setNeedsYouOpen(false)}
-        aggregation={needsYouAggregation}
+        aggregation={visibleNeedsYouAggregation}
         triggerRef={needsYouTriggerRef}
         activeNodeLabel={activeNodeLabel}
         isRefreshing={refreshingNeedsYou}
         onRefresh={handleRefreshNeedsYou}
         onJumpToItem={handleJumpToNeedsYouItem}
         onResumeAutoWakeup={groupChat?.resumeAutoWakeup}
+        onDismissItem={handleDismissNeedsYouItem}
+        onDismissAll={handleDismissAllNeedsYouItems}
       />
     </nav>
   );
